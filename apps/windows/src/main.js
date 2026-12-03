@@ -552,7 +552,7 @@ function renderSettings(state) {
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('')
     + settingRow('Windows 防火墙', settingText(currentFirewallHint(state)));
-  const appVersion = state.core?.app_version || '0.1.1';
+  const appVersion = state.core?.app_version || '0.1.2';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -1165,7 +1165,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       return;
     }
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.1';
+    const currentVersion = state.core?.app_version || '0.1.2';
     if (manual) {
       state.update = { status: 'checking' };
       render();
