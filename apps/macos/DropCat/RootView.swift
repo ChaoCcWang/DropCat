@@ -13,6 +13,7 @@ private enum Page {
 struct RootView: View {
     @State private var page: Page = .devices
     @ObservedObject var core: CoreBridge
+    @ObservedObject var updater: AppUpdater
 
     private func resolvedDevice(fallback: HistoricalDevice) -> HistoricalDevice {
         if case .loaded(let devices) = core.deviceHistory,
@@ -102,7 +103,11 @@ struct RootView: View {
                     },
                     updateDeviceNote: { deviceId, note in
                         await core.updateDeviceNote(deviceId: deviceId, note: note)
-                    }
+                    },
+                    updateBannerRelease: updater.visibleBannerRelease,
+                    openUpdateDownload: { release in updater.openDownload(release) },
+                    openUpdateDetails: { page = .settings },
+                    dismissUpdateBanner: { version in updater.dismissBanner(for: version) }
                 )
             case .chat(let fallbackDevice):
                 let device = resolvedDevice(fallback: fallbackDevice)
@@ -188,7 +193,12 @@ struct RootView: View {
                     saveSettings: { updated in Task { _ = await core.saveSettings(updated) } },
                     setLaunchAtLogin: { enabled in Task { await core.setLaunchAtLogin(enabled) } },
                     requestNotifications: { Task { await core.requestNotificationPermission() } },
-                    setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } }
+                    setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
+                    appVersion: updater.currentVersion,
+                    updateState: updater.state,
+                    checkForUpdates: { updater.checkForUpdatesManually() },
+                    openReleasePage: { url in updater.openReleasePage(url) },
+                    openUpdateDownload: { release in updater.openDownload(release) }
                 )
             }
         }
@@ -209,6 +219,9 @@ struct RootView: View {
                let target = devices.first(where: { $0.id == targetPeerId }) {
                 page = .chat(target)
             }
+        }
+        .onChange(of: updater.openSettingsSignal) { _ in
+            page = .settings
         }
     }
 }
@@ -241,6 +254,10 @@ private struct DevicesView: View {
     let connectPaired: (String) -> Void
     let unpairDevice: (String) -> Void
     let updateDeviceNote: (String, String?) async -> Bool
+    let updateBannerRelease: AppReleaseInfo?
+    let openUpdateDownload: (AppReleaseInfo) -> Void
+    let openUpdateDetails: () -> Void
+    let dismissUpdateBanner: (String) -> Void
 
     @State private var editingNoteDeviceId: String?
     @State private var draftNoteText = ""
@@ -332,6 +349,43 @@ private struct DevicesView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if let release = updateBannerRelease {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .foregroundColor(.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("发现新版本 v\(release.version)")
+                                    .font(.callout.weight(.semibold))
+                                Text("来自 GitHub Release，点击可下载最新安装包。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Button("下载") {
+                                openUpdateDownload(release)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            Button("详情", action: openUpdateDetails)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            Button {
+                                dismissUpdateBanner(release.version)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("暂不提醒此版本")
+                            .accessibilityLabel("暂不提醒此版本")
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.accentColor.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
                     if let runtimeNotice {
                         Text(runtimeNotice)
                             .font(.caption)
@@ -1841,6 +1895,11 @@ private struct SettingsView: View {
     let setLaunchAtLogin: (Bool) -> Void
     let requestNotifications: () -> Void
     let setCustomDownloadDirectory: (URL?) -> Void
+    let appVersion: String
+    let updateState: UpdateCheckState
+    let checkForUpdates: () -> Void
+    let openReleasePage: (URL?) -> Void
+    let openUpdateDownload: (AppReleaseInfo) -> Void
 
     @State private var draftDeviceName = ""
 
@@ -2108,11 +2167,87 @@ private struct SettingsView: View {
                                 .foregroundColor(.secondary)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("抛猫（DropCat）")
-                                Text("版本 0.1.0 · 局域网安全文件与消息工具")
+                                Text("版本 \(appVersion) · 局域网安全文件与消息工具")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                             Spacer(minLength: 8)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        Divider()
+                            .padding(.leading, 46)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("软件更新（GitHub Release）")
+                                switch updateState {
+                                case .idle:
+                                    Text("点击右侧按钮从 GitHub 检查最新正式版本。")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                case .checking:
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("正在连接 GitHub 检查最新版本…")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                case .upToDate(let current):
+                                    Text("当前版本 v\(current) 已是最新版本。")
+                                        .font(.caption)
+                                        .foregroundColor(.green)
+                                case .noPublishedRelease(let current):
+                                    Text("当前版本 v\(current)，GitHub 尚未发布正式 Release。")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                case .failed(let message):
+                                    Text(message)
+                                        .font(.caption)
+                                        .foregroundColor(.orange)
+                                case .updateAvailable(let current, let release):
+                                    Text("发现新版本 v\(release.version)（当前 v\(current)）")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.accentColor)
+                                    if !release.notes.isEmpty {
+                                        Text(release.notes)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(4)
+                                    }
+                                    HStack(spacing: 8) {
+                                        Button("下载安装包") {
+                                            openUpdateDownload(release)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        Button("查看发布页") {
+                                            openReleasePage(release.releasePageURL)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    .padding(.top, 2)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Button(updateState == .checking ? "检查中…" : "检查更新", action: checkForUpdates)
+                                    .controlSize(.small)
+                                    .disabled(updateState == .checking)
+                                if case .failed = updateState {
+                                    Button("打开发布页") {
+                                        openReleasePage(nil)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)

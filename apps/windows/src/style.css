@@ -686,6 +686,57 @@ button:disabled {
   flex: none;
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #ebf3ff;
+  border: 1px solid #cfe0fb;
+}
+
+.update-banner-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.update-banner-text strong {
+  display: block;
+  font-size: 12px;
+  color: #1f4f9e;
+}
+
+.update-banner-text span {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #4f6b96;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.update-notes {
+  white-space: pre-line;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.update-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 /* Section headers */
 .section-header {
   display: flex;

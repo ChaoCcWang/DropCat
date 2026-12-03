@@ -33,6 +33,124 @@ export function mergeChatTimeline(messages, files) {
     || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
 }
 
+export const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/ChaoCcWang/DropCat/releases/latest';
+export const GITHUB_RELEASES_PAGE_URL = 'https://github.com/ChaoCcWang/DropCat/releases';
+
+export function parseSemver(raw) {
+  const cleaned = String(raw ?? '').trim().replace(/^[vV]/, '');
+  if (!cleaned) return null;
+  const [withoutBuild] = cleaned.split('+', 1);
+  const dashIndex = withoutBuild.indexOf('-');
+  const corePart = dashIndex >= 0 ? withoutBuild.slice(0, dashIndex) : withoutBuild;
+  const prePart = dashIndex >= 0 ? withoutBuild.slice(dashIndex + 1) : '';
+  const parts = corePart.split('.');
+  if (parts.length < 2 || parts.length > 3) return null;
+  if (!parts.every((p) => /^\d+$/.test(p))) return null;
+  const major = Number(parts[0]);
+  const minor = Number(parts[1]);
+  const patch = parts.length === 3 ? Number(parts[2]) : 0;
+  let prerelease = [];
+  if (dashIndex >= 0) {
+    if (!prePart) return null;
+    prerelease = prePart.split('.');
+    if (prerelease.some((id) => !id)) return null;
+  }
+  const normalized = `${major}.${minor}.${patch}${prerelease.length ? `-${prerelease.join('.')}` : ''}`;
+  return { major, minor, patch, prerelease, normalized };
+}
+
+export function compareSemver(left, right) {
+  const a = typeof left === 'string' ? parseSemver(left) : left;
+  const b = typeof right === 'string' ? parseSemver(right) : right;
+  if (!a || !b) return null;
+  for (const key of ['major', 'minor', 'patch']) {
+    if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+  }
+  if (!a.prerelease.length && !b.prerelease.length) return 0;
+  if (!a.prerelease.length) return 1;
+  if (!b.prerelease.length) return -1;
+  const len = Math.min(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const la = a.prerelease[i];
+    const rb = b.prerelease[i];
+    if (la === rb) continue;
+    const aNum = /^\d+$/.test(la);
+    const bNum = /^\d+$/.test(rb);
+    if (aNum && bNum) return Number(la) < Number(rb) ? -1 : 1;
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return la < rb ? -1 : 1;
+  }
+  return a.prerelease.length === b.prerelease.length ? 0 : (a.prerelease.length < b.prerelease.length ? -1 : 1);
+}
+
+export function isAllowedGitHubUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl ?? '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'github.com') {
+      return parsed.pathname.toLowerCase().startsWith('/chaoccwang/dropcat/');
+    }
+    return host === 'objects.githubusercontent.com' || host.endsWith('.githubusercontent.com');
+  } catch {
+    return false;
+  }
+}
+
+function selectWindowsAssetUrl(assets) {
+  if (!Array.isArray(assets)) return null;
+  let best = null;
+  for (const asset of assets) {
+    const name = String(asset?.name ?? '');
+    const url = String(asset?.browser_download_url ?? '');
+    if (!name || !isAllowedGitHubUrl(url)) continue;
+    const lower = name.toLowerCase();
+    if (!(/\.(exe|msi|zip)$/.test(lower))) continue;
+    if (lower.includes('macos') || lower.includes('darwin') || lower.includes('linux')) continue;
+    let score = lower.endsWith('.exe') ? 25 : lower.endsWith('.msi') ? 20 : 10;
+    if (lower.includes('windows') || lower.includes('win64') || lower.includes('x64') || lower.includes('setup')) score += 10;
+    if (!best || score > best.score) best = { score, url };
+  }
+  return best?.url ?? null;
+}
+
+export function parseGitHubRelease(payload, currentVersion) {
+  if (!payload || typeof payload !== 'object') {
+    return { status: 'error', message: '无法解析 GitHub Release 响应数据' };
+  }
+  const current = parseSemver(currentVersion);
+  if (!current) {
+    return { status: 'error', message: `本机版本号格式无效（${currentVersion}）` };
+  }
+  if (payload.draft || payload.prerelease) {
+    return { status: 'none', currentVersion: current.normalized };
+  }
+  const latest = parseSemver(payload.tag_name);
+  if (!latest) {
+    return { status: 'error', message: `远端版本号格式不受支持（${payload.tag_name ?? ''}）` };
+  }
+  if (!isAllowedGitHubUrl(payload.html_url)) {
+    return { status: 'error', message: '远端发布链接校验未通过' };
+  }
+  if (compareSemver(latest, current) <= 0) {
+    return { status: 'up-to-date', currentVersion: current.normalized };
+  }
+  const downloadUrl = selectWindowsAssetUrl(payload.assets);
+  return {
+    status: 'available',
+    currentVersion: current.normalized,
+    release: {
+      tagName: String(payload.tag_name),
+      version: latest.normalized,
+      title: String(payload.name ?? '').trim() || String(payload.tag_name),
+      notes: String(payload.body ?? '').trim(),
+      releasePageUrl: String(payload.html_url),
+      downloadUrl,
+    },
+  };
+}
+
 export function validateManualEndpoint(hostValue, portValue) {
   const rawHost = String(hostValue ?? '').trim();
   let host = rawHost;
@@ -279,7 +397,17 @@ function renderDevices(state) {
   const statusText = status ? `核心协议 ${status.protocol_major}.${status.protocol_minor}，${port > 0 ? `双向 TLS 1.3 运行时就绪（端口 ${port}）` : status.available === false ? '安全运行时不可用' : '正在准备安全运行时'}`
     : state.coreError ? '核心状态：无法连接' : '核心状态：正在检查…';
   const unavailable = state.deviceError ? '无法读取本地设备记录，请重试。' : !devices ? '正在读取本地设备记录…' : '暂无已配对或历史设备。';
-  return `<div class="section-header"><h2>设备列表</h2><div class="section-actions">
+  const bannerRelease = state.update?.status === 'available' && state.dismissedUpdateVersion !== state.update.release.version
+    ? state.update.release : null;
+  const updateBanner = bannerRelease ? `<div class="update-banner" role="status">
+    <div class="update-banner-text"><strong>发现新版本 v${e(bannerRelease.version)}</strong><span>来自 GitHub Release，可下载最新安装包。</span></div>
+    <div class="update-banner-actions">
+      ${button('下载', 'open-update-download', { css: 'btn-primary btn-sm' })}
+      ${button('详情', 'settings', { css: small })}
+      ${iconButton('暂不提醒此版本', 'close', 'dismiss-update', { id: bannerRelease.version, css: 'sm' })}
+    </div>
+  </div>` : '';
+  return `${updateBanner}<div class="section-header"><h2>设备列表</h2><div class="section-actions">
     ${button('+ 配对', 'discovery', { css: small })}${button('刷新', 'refresh-devices', { css: small, blocked: state.refreshing })}
   </div></div>
   ${devices?.length ? `<div class="card-stack">${devices.map((item) => renderDevice(item, state)).join('')}</div>` : `<div class="empty-card"><strong>${e(unavailable)}</strong>${devices ? '<p>点击右上角“配对”按钮进入发现或手动连接页面。</p>' : ''}</div>`}
@@ -424,11 +552,28 @@ function renderSettings(state) {
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('')
     + settingRow('Windows 防火墙', settingText(currentFirewallHint(state)));
+  const appVersion = state.core?.app_version || '0.1.0';
+  const upd = state.update ?? { status: 'idle' };
+  const checkingUpdate = upd.status === 'checking';
+  let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
+  if (checkingUpdate) updateDesc = settingText('正在连接 GitHub 检查最新版本…');
+  else if (upd.status === 'up-to-date') updateDesc = settingText(`当前版本 v${upd.currentVersion || appVersion} 已是最新版本。`);
+  else if (upd.status === 'none') updateDesc = settingText(`当前版本 v${upd.currentVersion || appVersion}，GitHub 尚未发布正式 Release。`);
+  else if (upd.status === 'error') updateDesc = settingText(upd.message || '检查更新失败，请稍后重试。', 'warning');
+  else if (upd.status === 'available' && upd.release) {
+    updateDesc = settingText(`发现新版本 v${upd.release.version}（当前 v${upd.currentVersion || appVersion}）`)
+      + (upd.release.notes ? `<div class="setting-desc update-notes">${e(upd.release.notes)}</div>` : '')
+      + `<div class="update-inline-actions">${button('下载安装包', 'open-update-download', { css: 'btn-primary btn-sm' })}${button('查看发布页', 'open-update-page', { css: small })}</div>`;
+  }
+  const updateControls = button(checkingUpdate ? '检查中…' : '检查更新', 'check-updates', { css: small, blocked: checkingUpdate })
+    + (upd.status === 'error' ? button('打开发布页', 'open-update-page', { css: small }) : '');
+  const aboutGroup = settingRow('抛猫（DropCat）', settingText(`版本 ${appVersion} · 局域网安全文件与消息工具`))
+    + settingRow('软件更新（GitHub Release）', updateDesc, updateControls);
   return `${state.settingsError ? notice({ text: '无法读取设置，请刷新后重试。', error: true }) : ''}
     ${state.settingsError ? button('刷新设置', 'refresh-settings', { blocked: state.settingsLoading }) : ''}
     ${settingGroup('设备', deviceGroup)}${settingGroup('文件', fileGroup)}${settingGroup('系统', systemGroup)}
     ${settingGroup('日志与诊断', settingRow('运行日志文件', settingText(logPath ?? '不可用'), button('打开日志目录', 'open-log', { css: small, blocked: !logPath || state.busy.has('open-log') })))}
-    ${settingGroup('关于', settingRow('抛猫（DropCat）', settingText('版本 0.1.0 · 局域网安全文件与消息工具')))}`;
+    ${settingGroup('关于', aboutGroup)}`;
 }
 
 function firstOffer(state) {
@@ -440,7 +585,7 @@ const errorText = (error, fallback) => typeof error === 'string' && error.trim()
 
 // The controller only requires a root element and injected platform services;
 // the production entry point below supplies Tauri, and tests supply doubles.
-export function mountApp(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window } = {}) {
+export function mountApp(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window, fetch: fetcher = hostWindow?.fetch?.bind(hostWindow) } = {}) {
   let closing = false;
   let coreRevision = 0;
   let countdown;
@@ -448,14 +593,20 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   let refreshTask;
   let modeRevision = 0;
   let summariesInitialized = false;
+  let updateRevision = 0;
   const readIncoming = new Map();
   const notifiedIncoming = new Map();
   const unlisteners = new Set();
+  const dismissedStored = (() => {
+    try { return hostWindow?.localStorage?.getItem('dropcat.updater.dismissedVersion') || null; } catch { return null; }
+  })();
   const state = {
     page: 'devices', view: {}, core: null, snapshot: null, devices: null, candidates: [], scan: null, chat: null,
     pairingActive: false, deadline: 0, manual: { open: false, host: '', port: '47890' },
     settings: null, network: {}, offerChoice: null, busy: new Set(),
     unreadCounts: new Map(),
+    update: { status: 'idle' },
+    dismissedUpdateVersion: dismissedStored,
   };
 
   root.innerHTML = `<main class="shell" id="main-content"><div class="inline-panel-host"></div><div class="page-host">
@@ -1005,6 +1156,79 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     });
   }
 
+  async function checkUpdates(manual = false) {
+    if (closing || typeof fetcher !== 'function') {
+      if (manual && !closing) {
+        state.update = { status: 'error', message: '当前环境不支持网络检查更新，请直接打开发布页。' };
+        render();
+      }
+      return;
+    }
+    const revision = ++updateRevision;
+    const currentVersion = state.core?.app_version || '0.1.0';
+    if (manual) {
+      state.update = { status: 'checking' };
+      render();
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeoutId = controller ? hostWindow.setTimeout?.(() => controller.abort(), 10000) : null;
+    try {
+      const response = await fetcher(GITHUB_LATEST_RELEASE_URL, {
+        method: 'GET',
+        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+        signal: controller?.signal,
+      });
+      if (closing || revision !== updateRevision) return;
+      if (response.status === 200) {
+        const payload = await response.json();
+        if (closing || revision !== updateRevision) return;
+        const parsed = parseGitHubRelease(payload, currentVersion);
+        if (manual || parsed.status === 'available') {
+          state.update = parsed;
+          render();
+        }
+      } else if (response.status === 404) {
+        if (manual) {
+          state.update = { status: 'none', currentVersion };
+          render();
+        }
+      } else if (response.status === 403 || response.status === 429) {
+        if (manual) {
+          state.update = { status: 'error', message: 'GitHub API 请求受限，请稍后再试或直接打开发布页。' };
+          render();
+        }
+      } else if (manual) {
+        state.update = { status: 'error', message: `检查更新失败（HTTP ${response.status}）。` };
+        render();
+      }
+    } catch {
+      if (!closing && revision === updateRevision && manual) {
+        state.update = { status: 'error', message: '无法连接 GitHub，请检查网络后重试。' };
+        render();
+      }
+    } finally {
+      if (timeoutId != null) hostWindow.clearTimeout?.(timeoutId);
+    }
+  }
+
+  function scheduleAutoUpdateCheck() {
+    if (closing || typeof fetcher !== 'function') return;
+    const now = Date.now();
+    try {
+      const last = Number(hostWindow?.localStorage?.getItem('dropcat.updater.lastAutoCheckAt') ?? 0);
+      if (Number.isFinite(last) && last > 0 && (now - last) < 12 * 3600 * 1000) return;
+      hostWindow?.localStorage?.setItem('dropcat.updater.lastAutoCheckAt', String(now));
+    } catch {
+      // 忽略受限存储
+    }
+    void checkUpdates(false);
+  }
+
+  function openReleaseLink(url) {
+    const target = isAllowedGitHubUrl(url) ? url : GITHUB_RELEASES_PAGE_URL;
+    void perform('open-release', '无法打开更新链接，请手动访问 GitHub Releases 页面。', () => requireSuccess('open_release_url', { url: target }, '无法打开更新链接。'));
+  }
+
   function click(event) {
     if (closing) return;
     const control = event.target.closest('button[data-action]');
@@ -1123,6 +1347,26 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         if (path) void perform('open-log', '无法打开日志目录。', () => requireSuccess('open_in_explorer', { path }, '无法打开日志目录。'));
         break;
       }
+      case 'check-updates':
+        void checkUpdates(true);
+        break;
+      case 'open-update-download': {
+        const release = state.update?.status === 'available' ? state.update.release : null;
+        openReleaseLink(release?.downloadUrl || release?.releasePageUrl || GITHUB_RELEASES_PAGE_URL);
+        break;
+      }
+      case 'open-update-page': {
+        const release = state.update?.status === 'available' ? state.update.release : null;
+        openReleaseLink(release?.releasePageUrl || GITHUB_RELEASES_PAGE_URL);
+        break;
+      }
+      case 'dismiss-update':
+        if (id) {
+          state.dismissedUpdateVersion = id;
+          try { hostWindow?.localStorage?.setItem('dropcat.updater.dismissedVersion', id); } catch {}
+          render();
+        }
+        break;
     }
   }
 
@@ -1233,6 +1477,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     register('dropcat-file-drop', (payload) => { void runChat('无法发送拖入的文件。', (chat) => sendPaths(chat, payload?.paths)); }),
   ]).then(async () => {
     if (!closing) await Promise.all([checkCore(), refreshState(), refreshSettings()]);
+    if (!closing) scheduleAutoUpdateCheck();
   });
   return { ready, close };
 }

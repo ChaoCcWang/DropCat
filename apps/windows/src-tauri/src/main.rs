@@ -16,7 +16,10 @@ use tauri::{DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, Stat
 
 use crate::discovery::DiscoveredCandidateDto;
 use crate::identity::IdentitySnapshot;
-use crate::platform::{open_in_file_manager, pick_regular_files, pick_save_directory, LoginItemStatusDto};
+use crate::platform::{
+    open_in_file_manager, open_release_url as open_release_link, pick_regular_files,
+    pick_save_directory, LoginItemStatusDto,
+};
 use crate::state::{
     AppSnapshotDto, AppState, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
     PairingModeDto, SettingsDto,
@@ -27,6 +30,7 @@ struct CoreStatus {
     protocol_major: u16,
     protocol_minor: u16,
     available: bool,
+    app_version: String,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -63,6 +67,7 @@ async fn core_status(
         protocol_major: version.major,
         protocol_minor: version.minor,
         available: state.listen_port() > 0,
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     app.emit("core-status", &status)
         .map_err(|error| error.to_string())?;
@@ -328,6 +333,16 @@ async fn open_in_explorer(path: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn open_release_url(url: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_release_link(&url)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsDto, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.get_settings())
@@ -449,6 +464,7 @@ fn main() {
             accept_file_offer,
             reject_file_offer,
             open_in_explorer,
+            open_release_url,
             get_settings,
             save_settings,
             set_launch_at_login,

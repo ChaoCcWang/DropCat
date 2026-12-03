@@ -103,11 +103,12 @@ final class DropCatAppDelegate: NSObject, NSApplicationDelegate {
 
 private struct MainWindowHostView: View {
     @ObservedObject var core: CoreBridge
+    @ObservedObject var updater: AppUpdater
     let appDelegate: DropCatAppDelegate
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        RootView(core: core)
+        RootView(core: core, updater: updater)
             .background(
                 WindowConfigurator { window in
                     appDelegate.registerMainWindow(window)
@@ -116,12 +117,14 @@ private struct MainWindowHostView: View {
             .onAppear {
                 appDelegate.core = core
                 appDelegate.openMainWindowAction = { openWindow(id: MainWindowID.main) }
+                updater.checkOnLaunchIfNeeded()
             }
     }
 }
 
 private struct DropCatMenuBarContent: View {
     @ObservedObject var core: CoreBridge
+    @ObservedObject var updater: AppUpdater
     let appDelegate: DropCatAppDelegate
     @Environment(\.openWindow) private var openWindow
 
@@ -136,6 +139,18 @@ private struct DropCatMenuBarContent: View {
             let openAction = { openWindow(id: MainWindowID.main) }
             appDelegate.openMainWindowAction = openAction
             appDelegate.showMainWindow(openWindow: openAction)
+        }
+        if let release = updater.availableRelease {
+            Button("发现新版本 v\(release.version)…") {
+                updater.openDownload(release)
+            }
+        } else {
+            Button("检查更新…") {
+                let openAction = { openWindow(id: MainWindowID.main) }
+                appDelegate.openMainWindowAction = openAction
+                appDelegate.showMainWindow(openWindow: openAction)
+                updater.requestCheckFromMenuBar()
+            }
         }
         if core.pairingModeActive {
             Button("退出配对模式") {
@@ -158,10 +173,11 @@ private struct DropCatMenuBarContent: View {
 struct DropCatApp: App {
     @NSApplicationDelegateAdaptor(DropCatAppDelegate.self) private var appDelegate
     @StateObject private var core = CoreBridge()
+    @StateObject private var updater = AppUpdater()
 
     var body: some Scene {
         Window("抛猫", id: MainWindowID.main) {
-            MainWindowHostView(core: core, appDelegate: appDelegate)
+            MainWindowHostView(core: core, updater: updater, appDelegate: appDelegate)
         }
         .windowStyle(.titleBar)
         .commands {
@@ -169,7 +185,7 @@ struct DropCatApp: App {
                 Button("关于抛猫") {
                     NSApp.orderFrontStandardAboutPanel(options: [
                         .applicationName: "抛猫",
-                        .applicationVersion: "0.1.0",
+                        .applicationVersion: updater.currentVersion,
                         .credits: NSAttributedString(
                             string: "抛猫（DropCat）· 局域网文件与消息安全传输",
                             attributes: [
@@ -183,7 +199,7 @@ struct DropCatApp: App {
         }
 
         MenuBarExtra("抛猫", systemImage: "pawprint") {
-            DropCatMenuBarContent(core: core, appDelegate: appDelegate)
+            DropCatMenuBarContent(core: core, updater: updater, appDelegate: appDelegate)
         }
     }
 }

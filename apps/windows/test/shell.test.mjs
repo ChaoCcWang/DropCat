@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  compareSemver,
   escapeHtml,
   formatBytes,
   formatDeviceTitle,
+  isAllowedGitHubUrl,
   mergeChatTimeline,
   mountApp,
+  parseGitHubRelease,
+  parseSemver,
   renderFileBubble,
   splitDisplayFileName,
   validateManualEndpoint,
@@ -406,6 +410,7 @@ function createHarness(overrides = {}) {
       case 'accept_file_offer':
       case 'reject_file_offer':
       case 'open_in_explorer':
+      case 'open_release_url':
         return true;
       case 'send_message':
         return 'msg-new-1';
@@ -424,7 +429,7 @@ function createHarness(overrides = {}) {
   });
 
   const emit = (name, payload) => eventHandlers.get(name)?.({ payload });
-  const app = mountApp(root, { invoke, listen, window: win });
+  const app = mountApp(root, { invoke, listen, window: win, fetch: overrides.fetch });
   return { root, win, doc, state, calls, unlistened, emit, app };
 }
 
@@ -798,6 +803,74 @@ test('device list displays latest preview, unread red dot, system notification, 
   h.root.querySelector('button[data-action="devices"]').dispatch('click');
   await flush();
   assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /unread-badge/);
+
+  h.win.triggerBeforeUnload();
+});
+
+test('GitHub release updater parses semver, validates URLs, shows banner and opens release download', async () => {
+  assert.equal(parseSemver('v0.2.0')?.normalized, '0.2.0');
+  assert.equal(parseSemver('0.2.0+meta')?.normalized, '0.2.0');
+  assert.equal(parseSemver('invalid'), null);
+  assert.equal(compareSemver('0.1.0', 'v0.2.0'), -1);
+  assert.equal(compareSemver('0.2.0-rc.1', '0.2.0'), -1);
+  assert.equal(compareSemver('0.2.0', 'v0.2.0'), 0);
+
+  assert.equal(isAllowedGitHubUrl('https://github.com/ChaoCcWang/DropCat/releases/tag/v0.2.0'), true);
+  assert.equal(isAllowedGitHubUrl('https://evil.example.com/ChaoCcWang/DropCat/releases'), false);
+
+  const untrusted = parseGitHubRelease({
+    tag_name: 'v0.9.0',
+    draft: false,
+    prerelease: false,
+    html_url: 'https://evil.example.com/v0.9.0',
+    assets: [],
+  }, '0.1.0');
+  assert.equal(untrusted.status, 'error');
+
+  const releasePayload = {
+    tag_name: 'v0.2.0',
+    name: '抛猫 v0.2.0',
+    body: '新增自动更新检测与打包流水线',
+    draft: false,
+    prerelease: false,
+    html_url: 'https://github.com/ChaoCcWang/DropCat/releases/tag/v0.2.0',
+    assets: [
+      {
+        name: 'DropCat-0.2.0-macOS-universal.dmg',
+        browser_download_url: 'https://github.com/ChaoCcWang/DropCat/releases/download/v0.2.0/DropCat-0.2.0-macOS-universal.dmg',
+      },
+      {
+        name: 'DropCat-0.2.0-windows-x64-setup.exe',
+        browser_download_url: 'https://github.com/ChaoCcWang/DropCat/releases/download/v0.2.0/DropCat-0.2.0-windows-x64-setup.exe',
+      },
+    ],
+  };
+
+  let fetchCount = 0;
+  const h = createHarness({
+    fetch: async () => {
+      fetchCount += 1;
+      return { status: 200, json: async () => releasePayload };
+    },
+  });
+  await h.app.ready;
+  await flush();
+
+  assert.equal(fetchCount, 1);
+  // Devices view shows update banner
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /发现新版本 v0\.2\.0/);
+  h.root.querySelector('button[data-action="open-update-download"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'open_release_url' && c.args.url.endsWith('DropCat-0.2.0-windows-x64-setup.exe')));
+
+  // Settings view shows release details and allows manual re-check
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /软件更新（GitHub Release）/);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /新增自动更新检测与打包流水线/);
+  h.root.querySelector('button[data-action="check-updates"]').dispatch('click');
+  await flush();
+  assert.equal(fetchCount, 2);
 
   h.win.triggerBeforeUnload();
 });

@@ -276,6 +276,53 @@ pub fn set_login_item_enabled(_enabled: bool) -> LoginItemStatusDto {
     query_login_item_status()
 }
 
+/// 仅允许打开本仓库 GitHub Release 相关 HTTPS 链接，拒绝任意第三方 URL 或控制字符。
+pub fn is_allowed_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return false;
+    }
+    if trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`')) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://github.com/chaoccwang/dropcat/")
+        || lower.starts_with("https://objects.githubusercontent.com/")
+        || lower.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+/// 使用系统默认浏览器打开经过白名单校验的 GitHub Release 链接。
+pub fn open_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_allowed_release_url(trimmed) {
+        return Err("拒绝打开未受信任的更新链接".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器：{e}"))?;
+        Ok(())
+    }
+}
+
 /// 弹出原生多文件选择器（只允许普通文件，不支持文件夹）。
 pub fn pick_regular_files() -> Vec<String> {
     rfd::FileDialog::new()
