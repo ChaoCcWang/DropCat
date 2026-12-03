@@ -234,13 +234,17 @@ jobs:
           security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
 
-          # 将临时钥匙串加入搜索列表顶部
+          # 将临时钥匙串加入搜索列表顶部（兼容 macOS 自带 Bash 3.2 的 set -u 空数组限制）
           EXISTING_KEYCHAINS=()
           while IFS= read -r line; do
             clean="$(echo "${line}" | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
             [[ -n "${clean}" ]] && EXISTING_KEYCHAINS+=("${clean}")
           done < <(security list-keychains -d user)
-          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+          if [[ "${#EXISTING_KEYCHAINS[@]}" -gt 0 ]]; then
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+          else
+            security list-keychains -d user -s "${KEYCHAIN_PATH}"
+          fi
 
           security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
           echo "signed=true" >> "${GITHUB_OUTPUT}"
@@ -359,16 +363,17 @@ jobs:
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${DMG}" "${ZIP}" "${SUMS}" --clobber
-          else
-            EXTRA_ARGS=()
-            if [[ "${IS_PRERELEASE}" == "true" ]]; then
-              EXTRA_ARGS+=(--prerelease)
-            fi
+          elif [[ "${IS_PRERELEASE}" == "true" ]]; then
             gh release create "${TAG}" \
               "${DMG}" "${ZIP}" "${SUMS}" \
               --title "抛猫 ${TAG}" \
               --generate-notes \
-              "${EXTRA_ARGS[@]}"
+              --prerelease
+          else
+            gh release create "${TAG}" \
+              "${DMG}" "${ZIP}" "${SUMS}" \
+              --title "抛猫 ${TAG}" \
+              --generate-notes
           fi
 
       - name: Write job summary
