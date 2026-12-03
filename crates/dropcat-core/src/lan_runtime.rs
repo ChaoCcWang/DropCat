@@ -1393,7 +1393,14 @@ fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addr: SocketAddr) {
         sas,
     );
     if succeeded {
-        let _ = rt.connect_paired(peer_id, peer_addr);
+        let already_online = rt
+            .online_peers
+            .lock()
+            .map(|g| g.contains_key(&peer_id.to_string()))
+            .unwrap_or(false);
+        if !already_online {
+            let _ = rt.connect_paired(peer_id, peer_addr);
+        }
     }
 }
 
@@ -1911,6 +1918,14 @@ fn run_outbound_paired(
     addr: SocketAddr,
 ) {
     let peer_key = peer_id.to_string();
+    let already_online = rt
+        .online_peers
+        .lock()
+        .map(|g| g.contains_key(&peer_key))
+        .unwrap_or(false);
+    if already_online {
+        return;
+    }
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
         log_warn(
             "lan",
@@ -2057,12 +2072,17 @@ fn run_authenticated_session_loop(
         let Ok(mut peers) = rt.online_peers.lock() else {
             return;
         };
-        // 防双端同时互连震荡：若已存在活跃连接且当前为字典序较大一方的重复出站连接，安静退出保留既有通道。
-        if peers.contains_key(&peer_key) && is_outbound && local_key > peer_key {
+        // 防双端同时互连震荡：两端采用完全对称的破局规则。
+        // 约定字典序较小一方发起的出站连接为主连接；字典序较大一方发起的出站连接为副连接。
+        // 当已有活跃连接且当前连接属于副连接（出站且 local > peer，或入站且 local < peer）时，
+        // 两端对称退出保留既有稳定通道，避免一端放弃、另一端误覆盖导致双连接同时断开。
+        let is_secondary_duplicate =
+            (is_outbound && local_key > peer_key) || (!is_outbound && local_key < peer_key);
+        if peers.contains_key(&peer_key) && is_secondary_duplicate {
             log_info(
                 "lan",
                 format!(
-                    "检测到同时互连，保留已有稳定通道并释放重复出站连接：peer={}",
+                    "检测到同时互连，保留已有稳定通道并释放重复连接：peer={}, outbound={is_outbound}",
                     short_id(&peer_key)
                 ),
             );
@@ -2094,22 +2114,33 @@ fn run_authenticated_session_loop(
     let mut last_ping = Instant::now();
     let mut ping_seq = 1u64;
     let mut peer_revoked = false;
+    let mut replaced_drain_deadline: Option<Instant> = None;
 
     loop {
         if rt.shutdown.load(Ordering::SeqCst) {
             break;
         }
-        // 检查该会话是否已被解除配对或被新连接替换。
-        let still_current = rt
-            .online_peers
-            .lock()
-            .map(|g| g.get(&peer_key).is_some_and(|e| e.conn_id == conn_id))
-            .unwrap_or(false);
-        if !still_current {
-            break;
+        // 检查该会话是否已被解除配对（立即断开）或被同一已认证设备的新连接替换（短暂排空在途消息与 ACK 后断开）。
+        let session_state = rt.online_peers.lock().ok().map(|g| {
+            g.get(&peer_key)
+                .map(|e| e.conn_id == conn_id)
+        });
+        match session_state {
+            Some(Some(true)) => {}
+            Some(Some(false)) => {
+                let deadline = *replaced_drain_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(400));
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Some(None) | None => {
+                // 已被主动解除配对或下线：立即切断连接，不做排空延迟。
+                break;
+            }
         }
 
-        if last_ping.elapsed() >= KEEPALIVE_INTERVAL {
+        if replaced_drain_deadline.is_none() && last_ping.elapsed() >= KEEPALIVE_INTERVAL {
             let _ = tx.send(WireFrame::Ping { nonce: ping_seq });
             ping_seq = ping_seq.saturating_add(1);
             last_ping = Instant::now();
