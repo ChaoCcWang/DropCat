@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "DropCat";
+"CFBundleName" = "DropCat";
+"NSLocalNetworkUsageDescription" = "DropCat needs local network access to discover LAN devices and establish secure connections during pairing.";

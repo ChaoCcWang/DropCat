@@ -18,19 +18,31 @@ enum WindowLayout {
 }
 
 struct WindowConfigurator: NSViewRepresentable {
+    var onAttachWindow: ((NSWindow) -> Void)?
+
     func makeNSView(context: Context) -> WindowConfigurationView {
-        WindowConfigurationView()
+        let view = WindowConfigurationView()
+        view.onAttachWindow = onAttachWindow
+        return view
     }
 
-    func updateNSView(_ view: WindowConfigurationView, context: Context) {}
+    func updateNSView(_ view: WindowConfigurationView, context: Context) {
+        view.onAttachWindow = onAttachWindow
+        if let window = view.window {
+            onAttachWindow?(window)
+        }
+    }
 }
 
 final class WindowConfigurationView: NSView {
     private var configuredWindow: NSWindow?
+    var onAttachWindow: ((NSWindow) -> Void)?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard let window, configuredWindow !== window,
+        guard let window else { return }
+        onAttachWindow?(window)
+        guard configuredWindow !== window,
               let screen = window.screen ?? NSScreen.main else { return }
 
         let contentRect = window.contentRect(forFrameRect: window.frame)

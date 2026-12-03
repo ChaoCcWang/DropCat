@@ -17,16 +17,24 @@ targets:
     info:
       path: DropCat/Info.plist
       properties:
-        CFBundleDevelopmentRegion: zh_CN
+        CFBundleDevelopmentRegion: en
         CFBundleLocalizations:
+          - en
           - zh_CN
-        CFBundleDisplayName: 抛猫
-        CFBundleName: 抛猫
-        CFBundleIconFile: AppIcon
+        CFBundleDisplayName: DropCat
+        CFBundleName: DropCat
+        CFBundleIconFile: AppIcon.icns
         CFBundleIconName: AppIcon
         CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "4"
+        CFBundleSignature: "????"
+        CFBundleSupportedPlatforms:
+          - MacOSX
+        CFBundleVersion: "7"
         LSApplicationCategoryType: public.app-category.productivity
+        LSHasLocalizedDisplayName: true
+        LSMinimumSystemVersion: "13.0"
+        NSHighResolutionCapable: true
+        NSPrincipalClass: NSApplication
         NSLocalNetworkUsageDescription: "抛猫（DropCat）需要访问本地网络，以在配对模式下发现局域网设备并建立安全连接。"
         NSBonjourServices:
           - _dropcat._tcp

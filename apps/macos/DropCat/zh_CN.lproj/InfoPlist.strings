@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "抛猫";
+"CFBundleName" = "抛猫";
+"NSLocalNetworkUsageDescription" = "抛猫（DropCat）需要访问本地网络，以在配对模式下发现局域网设备并建立安全连接。";

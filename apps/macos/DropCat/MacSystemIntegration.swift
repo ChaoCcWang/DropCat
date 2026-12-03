@@ -244,12 +244,19 @@ private final class DropCatNotificationDelegate: NSObject, UNUserNotificationCen
         let peerId = response.notification.request.content.userInfo["peerId"] as? String
         let callback = onActivatePeer
         Task { @MainActor in
-            NSApp.activate(ignoringOtherApps: true)
-            for window in NSApp.windows where window.canBecomeMain {
-                window.makeKeyAndOrderFront(nil)
-                break
+            if let callback {
+                callback(peerId)
+            } else {
+                NSApp.unhide(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                for window in NSApp.windows where window.canBecomeMain {
+                    if window.isMiniaturized {
+                        window.deminiaturize(nil)
+                    }
+                    window.makeKeyAndOrderFront(nil)
+                    break
+                }
             }
-            callback?(peerId)
         }
         completionHandler()
     }

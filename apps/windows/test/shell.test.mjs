@@ -7,6 +7,7 @@ import {
   mergeChatTimeline,
   mountApp,
   renderFileBubble,
+  splitDisplayFileName,
   validateManualEndpoint,
 } from '../src/main.js';
 
@@ -488,6 +489,14 @@ test('renderFileBubble renders progress bar, statuses, actions, and escapes XSS'
   }, false);
   assert.match(failedOffline, /失败/);
   assert.doesNotMatch(failedOffline, /重新发送/);
+
+  assert.deepEqual(splitDisplayFileName('2026年度架构设计文档最终版.pdf'), { stem: '2026年度架构设计文档最终版', ext: '.pdf' });
+  assert.deepEqual(splitDisplayFileName('backup-full.tar.gz'), { stem: 'backup-full', ext: '.tar.gz' });
+  assert.deepEqual(splitDisplayFileName('.gitignore'), { stem: '.gitignore', ext: '' });
+  assert.deepEqual(splitDisplayFileName('.config.json'), { stem: '.config', ext: '.json' });
+  assert.deepEqual(splitDisplayFileName('README'), { stem: 'README', ext: '' });
+  assert.deepEqual(splitDisplayFileName('v1.20260401_very_long_release_notes'), { stem: 'v1.20260401_very_long_release_notes', ext: '' });
+  assert.match(completedHtml, /<div class="file-name" title="ok\.pdf"><span class="file-name-stem">ok<\/span><span class="file-name-ext">\.pdf<\/span><\/div>/);
 });
 
 test('navigation flow (devices -> discovery -> chat -> settings), unauthenticated guard, and XSS escaping', async () => {

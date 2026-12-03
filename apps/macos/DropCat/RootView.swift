@@ -909,6 +909,37 @@ private struct ChatView: View {
     }
 }
 
+enum FileNameDisplayFormatter {
+    private static let compoundExtensions = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4"]
+    private static let maxExtensionLength = 12
+
+    /// 将文件名拆分为前缀与扩展名后缀，用于单行超长截断时保留后缀名（前缀…后缀名）。
+    static func split(_ fileName: String) -> (stem: String, ext: String) {
+        guard !fileName.isEmpty else { return ("", "") }
+        let lower = fileName.lowercased()
+        for compound in compoundExtensions {
+            if lower.hasSuffix(compound), fileName.count > compound.count {
+                let splitIndex = fileName.index(fileName.endIndex, offsetBy: -compound.count)
+                let stem = String(fileName[..<splitIndex])
+                if !stem.isEmpty && stem != "." {
+                    return (stem, String(fileName[splitIndex...]))
+                }
+            }
+        }
+        guard let dotIndex = fileName.lastIndex(of: "."),
+              dotIndex != fileName.startIndex else {
+            return (fileName, "")
+        }
+        let ext = String(fileName[dotIndex...])
+        guard ext.count > 1,
+              ext.count <= maxExtensionLength,
+              !ext.contains(where: { $0.isWhitespace }) else {
+            return (fileName, "")
+        }
+        return (String(fileName[..<dotIndex]), ext)
+    }
+}
+
 private struct FileMessageBubble: View {
     let file: FileTransferItem
     let isOnline: Bool
@@ -973,18 +1004,34 @@ private struct FileMessageBubble: View {
             }
             VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(alignment: .top, spacing: 8) {
                         Image(systemName: isOutgoing ? "arrow.up.doc.fill" : "arrow.down.doc.fill")
                             .font(.system(size: 22))
                             .foregroundColor(statusBadgeColor)
                             .frame(width: 28, height: 28)
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(file.fileName)
-                                .font(.callout.weight(.semibold))
-                                .foregroundColor(.primary)
-                                .lineLimit(2)
-                                .textSelection(.enabled)
+                            let nameParts = FileNameDisplayFormatter.split(file.fileName)
+                            Group {
+                                if nameParts.ext.isEmpty {
+                                    Text(nameParts.stem)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                } else {
+                                    HStack(spacing: 0) {
+                                        Text(nameParts.stem)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Text(nameParts.ext)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                            .layoutPriority(1)
+                                    }
+                                }
+                            }
+                            .font(.callout.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .help(file.fileName)
 
                             HStack(spacing: 6) {
                                 Text(sizeText)
@@ -997,11 +1044,13 @@ private struct FileMessageBubble: View {
                                 }
                             }
                         }
-
-                        Spacer(minLength: 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         Text(statusBadgeText)
                             .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(2)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(statusBadgeColor.opacity(0.14))

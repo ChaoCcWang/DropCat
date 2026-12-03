@@ -1197,6 +1197,10 @@ progress.pairing-progress::-moz-progress-bar {
   gap: 9px;
 }
 
+.file-bubble-head .pill {
+  flex: none;
+}
+
 .file-icon {
   flex: none;
   width: 30px;
@@ -1239,12 +1243,28 @@ progress.pairing-progress::-moz-progress-bar {
 }
 
 .file-name {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
   color: #182437;
   line-height: 1.35;
-  word-break: break-all;
+  white-space: nowrap;
   user-select: text;
+}
+
+.file-name-stem {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-name-ext {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .file-size {

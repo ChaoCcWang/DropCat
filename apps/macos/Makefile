@@ -3,6 +3,7 @@ SCHEME := DropCat
 DERIVED_DATA ?= $(CURDIR)/.build
 DIST_DIR ?= $(CURDIR)/dist
 APP_VERSION ?= 0.1.0
+APP_BUNDLE_NAME := DropCat
 APP_DISPLAY_NAME := 抛猫
 SIGN_IDENTITY ?= "Developer ID Application: chao Wang (83UAUWR23C)"
 
@@ -28,19 +29,21 @@ package-zip: release
 	mkdir -p "$(DIST_DIR)"
 	rm -rf "$(DIST_DIR)/stage-zip" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.zip"
 	mkdir -p "$(DIST_DIR)/stage-zip"
-	ditto "$(DERIVED_DATA)/Build/Products/Release/DropCat.app" "$(DIST_DIR)/stage-zip/$(APP_DISPLAY_NAME).app"
-	codesign --force --deep --sign $(SIGN_IDENTITY) --options runtime --timestamp "$(DIST_DIR)/stage-zip/$(APP_DISPLAY_NAME).app"
-	codesign --verify --deep --strict "$(DIST_DIR)/stage-zip/$(APP_DISPLAY_NAME).app"
-	ditto -c -k --sequesterRsrc --keepParent "$(DIST_DIR)/stage-zip/$(APP_DISPLAY_NAME).app" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.zip"
+	ditto "$(DERIVED_DATA)/Build/Products/Release/DropCat.app" "$(DIST_DIR)/stage-zip/$(APP_BUNDLE_NAME).app"
+	touch "$(DIST_DIR)/stage-zip/$(APP_BUNDLE_NAME).app"
+	codesign --force --deep --sign $(SIGN_IDENTITY) --options runtime --timestamp "$(DIST_DIR)/stage-zip/$(APP_BUNDLE_NAME).app"
+	codesign --verify --deep --strict "$(DIST_DIR)/stage-zip/$(APP_BUNDLE_NAME).app"
+	ditto -c -k --sequesterRsrc --keepParent "$(DIST_DIR)/stage-zip/$(APP_BUNDLE_NAME).app" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.zip"
 	rm -rf "$(DIST_DIR)/stage-zip"
 
 package-dmg: release
 	mkdir -p "$(DIST_DIR)"
 	rm -rf "$(DIST_DIR)/stage-dmg" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.dmg"
 	mkdir -p "$(DIST_DIR)/stage-dmg"
-	ditto "$(DERIVED_DATA)/Build/Products/Release/DropCat.app" "$(DIST_DIR)/stage-dmg/$(APP_DISPLAY_NAME).app"
-	codesign --force --deep --sign $(SIGN_IDENTITY) --options runtime --timestamp "$(DIST_DIR)/stage-dmg/$(APP_DISPLAY_NAME).app"
-	codesign --verify --deep --strict "$(DIST_DIR)/stage-dmg/$(APP_DISPLAY_NAME).app"
+	ditto "$(DERIVED_DATA)/Build/Products/Release/DropCat.app" "$(DIST_DIR)/stage-dmg/$(APP_BUNDLE_NAME).app"
+	touch "$(DIST_DIR)/stage-dmg/$(APP_BUNDLE_NAME).app"
+	codesign --force --deep --sign $(SIGN_IDENTITY) --options runtime --timestamp "$(DIST_DIR)/stage-dmg/$(APP_BUNDLE_NAME).app"
+	codesign --verify --deep --strict "$(DIST_DIR)/stage-dmg/$(APP_BUNDLE_NAME).app"
 	ln -s /Applications "$(DIST_DIR)/stage-dmg/Applications"
 	hdiutil create -volname "$(APP_DISPLAY_NAME)" -srcfolder "$(DIST_DIR)/stage-dmg" -ov -format UDZO "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.dmg"
 	rm -rf "$(DIST_DIR)/stage-dmg"

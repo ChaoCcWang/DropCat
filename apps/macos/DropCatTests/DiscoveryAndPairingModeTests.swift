@@ -79,11 +79,19 @@ final class DiscoveryAndPairingModeTests: XCTestCase {
 
     func testAppBundleDeclaresChineseNameLocalNetworkAndBonjourServices() {
         let appBundle = Bundle(for: CoreBridge.self)
-        XCTAssertEqual(appBundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, "抛猫")
-        XCTAssertEqual(appBundle.object(forInfoDictionaryKey: "CFBundleName") as? String, "抛猫")
+        XCTAssertEqual(appBundle.infoDictionary?["CFBundleDisplayName"] as? String, "DropCat")
+        XCTAssertEqual(appBundle.infoDictionary?["CFBundleName"] as? String, "DropCat")
+        XCTAssertEqual(appBundle.infoDictionary?["LSHasLocalizedDisplayName"] as? Bool, true)
+        if let zhPath = appBundle.path(forResource: "InfoPlist", ofType: "strings", inDirectory: nil, forLocalization: "zh_CN"),
+           let zhDict = NSDictionary(contentsOfFile: zhPath) as? [String: String] {
+            XCTAssertEqual(zhDict["CFBundleDisplayName"], "抛猫")
+            XCTAssertEqual(zhDict["CFBundleName"], "抛猫")
+        } else {
+            XCTFail("缺少 zh_CN.lproj/InfoPlist.strings 本地化配置")
+        }
         let usage = appBundle.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription") as? String
         XCTAssertNotNil(usage)
-        XCTAssertTrue(usage?.contains("抛猫") == true)
+        XCTAssertTrue(usage?.contains("抛猫") == true || usage?.contains("DropCat") == true)
         let services = appBundle.object(forInfoDictionaryKey: "NSBonjourServices") as? [String]
         XCTAssertEqual(services, ["_dropcat._tcp"])
     }

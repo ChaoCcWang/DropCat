@@ -262,4 +262,34 @@ final class WindowLayoutTests: XCTestCase {
         XCTAssertEqual(frame.height, 640)
         XCTAssertTrue(screen.contains(frame))
     }
+
+    func testFileNameDisplayFormatterSplitsPrefixAndExtension() {
+        let pdf = FileNameDisplayFormatter.split("2026年第四季度项目文档最终版.pdf")
+        XCTAssertEqual(pdf.stem, "2026年第四季度项目文档最终版")
+        XCTAssertEqual(pdf.ext, ".pdf")
+
+        let archive = FileNameDisplayFormatter.split("backup-2026-12-03.tar.gz")
+        XCTAssertEqual(archive.stem, "backup-2026-12-03")
+        XCTAssertEqual(archive.ext, ".tar.gz")
+
+        let hidden = FileNameDisplayFormatter.split(".gitignore")
+        XCTAssertEqual(hidden.stem, ".gitignore")
+        XCTAssertEqual(hidden.ext, "")
+
+        let hiddenWithExt = FileNameDisplayFormatter.split(".config.json")
+        XCTAssertEqual(hiddenWithExt.stem, ".config")
+        XCTAssertEqual(hiddenWithExt.ext, ".json")
+
+        let noExt = FileNameDisplayFormatter.split("README")
+        XCTAssertEqual(noExt.stem, "README")
+        XCTAssertEqual(noExt.ext, "")
+
+        let trailingDot = FileNameDisplayFormatter.split("notes.")
+        XCTAssertEqual(trailingDot.stem, "notes.")
+        XCTAssertEqual(trailingDot.ext, "")
+
+        let overlyLongPseudoExt = FileNameDisplayFormatter.split("v1.20260401_very_long_release_notes")
+        XCTAssertEqual(overlyLongPseudoExt.stem, "v1.20260401_very_long_release_notes")
+        XCTAssertEqual(overlyLongPseudoExt.ext, "")
+    }
 }

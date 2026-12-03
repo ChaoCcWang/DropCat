@@ -110,6 +110,32 @@ function renderTextBubble(msg, online, busy) {
   </article>`;
 }
 
+const compoundFileExtensions = ['.tar.gz', '.tar.bz2', '.tar.xz', '.tar.zst', '.tar.lz4'];
+const maxFileExtensionLength = 12;
+
+export function splitDisplayFileName(fileName) {
+  const name = String(fileName ?? '');
+  if (!name) return { stem: '', ext: '' };
+  const lower = name.toLowerCase();
+  for (const suffix of compoundFileExtensions) {
+    if (lower.endsWith(suffix) && name.length > suffix.length) {
+      const stem = name.slice(0, name.length - suffix.length);
+      if (stem && stem !== '.') {
+        return { stem, ext: name.slice(name.length - suffix.length) };
+      }
+    }
+  }
+  const dotIndex = name.lastIndexOf('.');
+  if (dotIndex <= 0 || dotIndex === name.length - 1) {
+    return { stem: name, ext: '' };
+  }
+  const ext = name.slice(dotIndex);
+  if (ext.length > maxFileExtensionLength || /\s/.test(ext)) {
+    return { stem: name, ext: '' };
+  }
+  return { stem: name.slice(0, dotIndex), ext };
+}
+
 export function renderFileBubble(file, online, busy = false) {
   const outgoing = isOutgoing(file);
   const transferring = file.status === 'transferring' || file.status === 'accepted';
@@ -122,11 +148,12 @@ export function renderFileBubble(file, online, busy = false) {
   ]).get(file.status) ?? ['状态未知', 'neutral'];
   const actions = (canOpenFile(file) ? button('打开目录', 'open-file', { id: file.file_id, css: small, glyph: 'folder', blocked: busy }) : '')
     + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '');
+  const { stem, ext } = splitDisplayFileName(file.name);
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
     <div class="file-bubble">
       <div class="file-bubble-head">
         <span class="file-icon tone-${e(tone)}">${icon(outgoing ? 'outgoing' : 'incoming')}</span>
-        <div class="file-info"><div class="file-name">${e(file.name)}</div>
+        <div class="file-info"><div class="file-name" title="${e(file.name)}"><span class="file-name-stem">${e(stem)}</span>${ext ? `<span class="file-name-ext">${e(ext)}</span>` : ''}</div>
           <div class="file-size">${e(formatBytes(file.total_bytes))}${file.status === 'transferring' && file.total_bytes > 0 ? ` · ${percentage}%` : ''}</div>
         </div>${pill(label, tone)}
       </div>
