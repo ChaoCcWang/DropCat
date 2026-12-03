@@ -324,12 +324,52 @@ jobs:
           xcrun stapler validate "${DMG_NAME}"
           echo "notarized=true" >> "${GITHUB_OUTPUT}"
 
-      - name: Generate SHA-256 checksums
+      - name: Generate SHA-256 checksums and latest.json manifest
         working-directory: apps/macos/dist
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
         run: |
           set -euo pipefail
-          shasum -a 256 "${{ steps.pkg.outputs.dmg_name }}" "${{ steps.pkg.outputs.zip_name }}" > SHA256SUMS.txt
+          shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
+          DMG_SHA256="$(shasum -a 256 "${DMG_NAME}" | awk '{print $1}')"
+          ZIP_SHA256="$(shasum -a 256 "${ZIP_NAME}" | awk '{print $1}')"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export DMG_SHA256 ZIP_SHA256 PUBLISHED_AT
+          python3 - <<'PY' > latest.json
+          import json, os
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          dmg = os.environ["DMG_NAME"]
+          zip_name = os.environ["ZIP_NAME"]
+          payload = {
+              "tag_name": tag,
+              "name": f"抛猫 {tag}",
+              "body": "",
+              "draft": False,
+              "prerelease": os.environ["IS_PRERELEASE"] == "true",
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "published_at": os.environ["PUBLISHED_AT"],
+              "assets": [
+                  {
+                      "name": dmg,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{dmg}",
+                      "sha256": os.environ["DMG_SHA256"],
+                  },
+                  {
+                      "name": zip_name,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{zip_name}",
+                      "sha256": os.environ["ZIP_SHA256"],
+                  },
+              ],
+          }
+          print(json.dumps(payload, ensure_ascii=False, indent=2))
+          PY
           cat SHA256SUMS.txt
+          cat latest.json
           ls -lh
 
       - name: Clean up temporary signing keychain
@@ -349,6 +389,7 @@ jobs:
             apps/macos/dist/${{ steps.pkg.outputs.dmg_name }}
             apps/macos/dist/${{ steps.pkg.outputs.zip_name }}
             apps/macos/dist/SHA256SUMS.txt
+            apps/macos/dist/latest.json
 
       - name: Publish GitHub Release
         if: steps.meta.outputs.create_release == 'true'
@@ -359,19 +400,20 @@ jobs:
           DMG: apps/macos/dist/${{ steps.pkg.outputs.dmg_name }}
           ZIP: apps/macos/dist/${{ steps.pkg.outputs.zip_name }}
           SUMS: apps/macos/dist/SHA256SUMS.txt
+          MANIFEST: apps/macos/dist/latest.json
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${DMG}" "${ZIP}" "${SUMS}" --clobber
+            gh release upload "${TAG}" "${DMG}" "${ZIP}" "${SUMS}" "${MANIFEST}" --clobber
           elif [[ "${IS_PRERELEASE}" == "true" ]]; then
             gh release create "${TAG}" \
-              "${DMG}" "${ZIP}" "${SUMS}" \
+              "${DMG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
               --title "抛猫 ${TAG}" \
               --generate-notes \
               --prerelease
           else
             gh release create "${TAG}" \
-              "${DMG}" "${ZIP}" "${SUMS}" \
+              "${DMG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
               --title "抛猫 ${TAG}" \
               --generate-notes
           fi

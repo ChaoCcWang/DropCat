@@ -105,4 +105,34 @@ final class AppUpdaterTests: XCTestCase {
             XCTFail("期望拒绝非 GitHub 仓库域名的发布链接")
         }
     }
+
+    func testParseRedirectedReleaseExtractsTagAndMacAssetWithoutAPIRateLimit() {
+        let finalURL = URL(string: "https://github.com/ChaoCcWang/DropCat/releases/tag/v0.1.1")!
+        let html = """
+        <li><a href="/ChaoCcWang/DropCat/releases/download/v0.1.1/DropCat-0.1.1-macOS-universal.zip">zip</a></li>
+        <li><a href="/ChaoCcWang/DropCat/releases/download/v0.1.1/DropCat-0.1.1-macOS-universal.dmg">dmg</a></li>
+        <li><a href="/ChaoCcWang/DropCat/releases/download/v0.1.1/SHA256SUMS.txt">sums</a></li>
+        """
+
+        let state = GitHubReleaseParser.parseRedirectedRelease(
+            finalURL: finalURL,
+            currentVersion: "0.1.0",
+            expandedAssetsHTML: html,
+            currentArch: "arm64"
+        )
+        guard case .updateAvailable(let current, let release) = state else {
+            return XCTFail("期望通过网页重定向检测到 v0.1.1 更新，实际：\(state)")
+        }
+        XCTAssertEqual(current, "0.1.0")
+        XCTAssertEqual(release.version, "0.1.1")
+        XCTAssertEqual(
+            release.downloadURL?.absoluteString,
+            "https://github.com/ChaoCcWang/DropCat/releases/download/v0.1.1/DropCat-0.1.1-macOS-universal.dmg"
+        )
+
+        XCTAssertEqual(
+            GitHubReleaseParser.parseRedirectedRelease(finalURL: finalURL, currentVersion: "0.1.1"),
+            .upToDate(currentVersion: "0.1.1")
+        )
+    }
 }

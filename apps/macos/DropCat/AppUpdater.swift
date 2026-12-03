@@ -106,8 +106,17 @@ enum UpdateCheckState: Equatable, Sendable {
 enum GitHubReleaseConfig {
     static let owner = "ChaoCcWang"
     static let repo = "DropCat"
+    static let latestManifestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest/download/latest.json")!
+    static let latestReleasePageURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest")!
     static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(owner)/\(repo)/releases")!
+
+    static func expandedAssetsURL(for tag: String) -> URL? {
+        guard let encoded = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            return nil
+        }
+        return URL(string: "https://github.com/\(owner)/\(repo)/releases/expanded_assets/\(encoded)")
+    }
 }
 
 enum GitHubReleaseParser {
@@ -239,6 +248,84 @@ enum GitHubReleaseParser {
         return "universal"
         #endif
     }
+
+    /// 从 `github.com/<owner>/<repo>/releases/latest` 重定向后的最终 URL 中提取 tag（免 API 限流）。
+    static func extractTag(fromRedirectedReleaseURL url: URL) -> String? {
+        guard isAllowedGitHubURL(url), url.host?.lowercased() == "github.com" else {
+            return nil
+        }
+        let expectedPrefix = "/\(GitHubReleaseConfig.owner.lowercased())/\(GitHubReleaseConfig.repo.lowercased())/releases/tag/"
+        let path = url.path
+        guard path.lowercased().hasPrefix(expectedPrefix) else {
+            return nil
+        }
+        let tag = String(path.dropFirst(expectedPrefix.count))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return tag.isEmpty ? nil : tag
+    }
+
+    /// 从 `releases/expanded_assets/<tag>` HTML 片段中提取本仓库合法的资产下载链接。
+    static func extractAssets(fromExpandedAssetsHTML html: String) -> [(name: String, url: URL)] {
+        let escapedOwner = NSRegularExpression.escapedPattern(for: GitHubReleaseConfig.owner)
+        let escapedRepo = NSRegularExpression.escapedPattern(for: GitHubReleaseConfig.repo)
+        let pattern = "/\(escapedOwner)/\(escapedRepo)/releases/download/[^\"'<>\\s]+"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return []
+        }
+        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        var seen = Set<String>()
+        var results: [(name: String, url: URL)] = []
+        for match in regex.matches(in: html, options: [], range: nsRange) {
+            guard let range = Range(match.range, in: html) else { continue }
+            let rawPath = String(html[range])
+            guard seen.insert(rawPath).inserted,
+                  let fullURL = URL(string: "https://github.com\(rawPath)"),
+                  isAllowedGitHubURL(fullURL) else {
+                continue
+            }
+            let fileName = fullURL.lastPathComponent
+            if !fileName.isEmpty {
+                results.append((name: fileName, url: fullURL))
+            }
+        }
+        return results
+    }
+
+    static func parseRedirectedRelease(
+        finalURL: URL,
+        currentVersion: String,
+        expandedAssetsHTML: String? = nil,
+        currentArch: String = currentArchitectureName()
+    ) -> UpdateCheckState {
+        guard let currentSemver = SemanticVersion(currentVersion) else {
+            return .failed("本机版本号格式无效（\(currentVersion)）")
+        }
+        guard let tag = extractTag(fromRedirectedReleaseURL: finalURL) else {
+            if isAllowedGitHubURL(finalURL),
+               finalURL.path.lowercased().hasSuffix("/releases") {
+                return .noPublishedRelease(currentVersion: currentSemver.normalizedString)
+            }
+            return .failed("无法从 GitHub 发布页解析最新版本号")
+        }
+        guard let latestSemver = SemanticVersion(tag) else {
+            return .failed("远端版本号格式不受支持（\(tag)）")
+        }
+        if latestSemver <= currentSemver {
+            return .upToDate(currentVersion: currentSemver.normalizedString)
+        }
+        let assets = expandedAssetsHTML.map(extractAssets(fromExpandedAssetsHTML:)) ?? []
+        let downloadURL = selectMacAssetURL(from: assets, currentArch: currentArch)
+        let release = AppReleaseInfo(
+            tagName: tag,
+            version: latestSemver.normalizedString,
+            title: "抛猫 \(tag)",
+            notes: "",
+            releasePageURL: finalURL,
+            downloadURL: downloadURL,
+            publishedAt: nil
+        )
+        return .updateAvailable(currentVersion: currentSemver.normalizedString, release: release)
+    }
 }
 
 @MainActor
@@ -333,56 +420,101 @@ final class AppUpdater: ObservableObject {
         NSWorkspace.shared.open(target)
     }
 
+    private func makeRequest(url: URL, accept: String? = nil) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 10
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("DropCat/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        if let accept {
+            request.setValue(accept, forHTTPHeaderField: "Accept")
+        }
+        return request
+    }
+
     private func performCheck(manual: Bool) async {
         if manual {
             state = .checking
         }
-        var request = URLRequest(url: GitHubReleaseConfig.latestReleaseAPIURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 10
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue("DropCat/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+        // 1. 优先读取 Release 静态清单 latest.json（走 GitHub CDN，不受 api.github.com 60次/小时限流）
+        if let manifestResult = await checkViaLatestManifest() {
             guard !Task.isCancelled else { return }
-            guard let http = response as? HTTPURLResponse else {
-                if manual { state = .failed("未收到有效的网络响应") }
-                return
+            applyResult(manifestResult, manual: manual)
+            return
+        }
+
+        // 2. 兼容未附带 latest.json 的 Release：跟随 github.com/.../releases/latest 302 重定向（同样零 API 限流）
+        let redirectResult = await checkViaWebRedirect()
+        guard !Task.isCancelled else { return }
+        applyResult(redirectResult, manual: manual)
+    }
+
+    private func applyResult(_ result: UpdateCheckState, manual: Bool) {
+        if manual {
+            state = result
+        } else if case .updateAvailable = result {
+            state = result
+        }
+    }
+
+    private func checkViaLatestManifest() async -> UpdateCheckState? {
+        let request = makeRequest(url: GitHubReleaseConfig.latestManifestURL, accept: "application/json")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200 else {
+            return nil
+        }
+        let parsed = GitHubReleaseParser.parseLatestRelease(
+            data: data,
+            currentVersion: currentVersion
+        )
+        if case .failed = parsed {
+            return nil
+        }
+        return parsed
+    }
+
+    private func checkViaWebRedirect() async -> UpdateCheckState {
+        let request = makeRequest(url: GitHubReleaseConfig.latestReleasePageURL, accept: "text/html")
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            guard !Task.isCancelled else { return .idle }
+            guard let http = response as? HTTPURLResponse, let finalURL = http.url else {
+                return .failed("未收到有效的网络响应")
             }
 
             switch http.statusCode {
             case 200:
-                let parsed = GitHubReleaseParser.parseLatestRelease(
-                    data: data,
-                    currentVersion: currentVersion
+                var assetsHTML: String?
+                if let tag = GitHubReleaseParser.extractTag(fromRedirectedReleaseURL: finalURL),
+                   let currentSemver = SemanticVersion(currentVersion),
+                   let latestSemver = SemanticVersion(tag),
+                   latestSemver > currentSemver,
+                   let assetsURL = GitHubReleaseConfig.expandedAssetsURL(for: tag) {
+                    let assetsReq = makeRequest(url: assetsURL, accept: "text/html")
+                    if let (assetsData, assetsResp) = try? await URLSession.shared.data(for: assetsReq),
+                       let assetsHTTP = assetsResp as? HTTPURLResponse,
+                       assetsHTTP.statusCode == 200 {
+                        assetsHTML = String(data: assetsData, encoding: .utf8)
+                    }
+                }
+                return GitHubReleaseParser.parseRedirectedRelease(
+                    finalURL: finalURL,
+                    currentVersion: currentVersion,
+                    expandedAssetsHTML: assetsHTML
                 )
-                if manual {
-                    state = parsed
-                } else if case .updateAvailable = parsed {
-                    state = parsed
-                }
             case 404:
-                if manual {
-                    state = .noPublishedRelease(currentVersion: currentVersion)
-                }
-            case 403, 429:
-                if manual {
-                    state = .failed("GitHub API 请求受限，请稍后再试或直接打开发布页")
-                }
+                return .failed("未找到公开的 GitHub Release（若仓库为私有请先设为公开，或直接打开发布页）")
+            case 429:
+                return .failed("GitHub 请求过于频繁，请稍后再试或直接打开发布页")
             default:
-                if manual {
-                    state = .failed("检查更新失败（HTTP \(http.statusCode)）")
-                }
+                return .failed("检查更新失败（HTTP \(http.statusCode)）")
             }
         } catch is CancellationError {
-            return
+            return .idle
         } catch {
-            if manual {
-                state = .failed("无法连接 GitHub，请检查网络后重试")
-            }
+            return .failed("无法连接 GitHub，请检查网络后重试")
         }
     }
 }
