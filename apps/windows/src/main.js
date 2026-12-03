@@ -1,0 +1,1214 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+const htmlEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+export function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (character) => htmlEntities[character]);
+}
+const e = escapeHtml;
+
+export function formatDeviceTitle(device) {
+  const note = device.note?.trim();
+  return note ? `${note} (${device.name})` : device.name;
+}
+
+const byteUnits = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
+const byteFormatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+export function formatBytes(bytes) {
+  let size = Number(bytes);
+  if (!Number.isFinite(size) || size < 0) size = 0;
+  let unit = 0;
+  while (size >= 1000 && unit < byteUnits.length - 1) {
+    size /= 1000;
+    unit += 1;
+  }
+  return `${byteFormatter.format(size)} ${byteUnits[unit]}`;
+}
+
+export function mergeChatTimeline(messages, files) {
+  return [
+    ...messages.map((data) => ({ type: 'message', key: `msg:${data.sender_id}:${data.message_id}`, data })),
+    ...files.map((data) => ({ type: 'file', key: `file:${data.file_id}`, data })),
+  ].sort((left, right) => left.data.created_at_ms - right.data.created_at_ms
+    || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+}
+
+export function validateManualEndpoint(hostValue, portValue) {
+  const rawHost = String(hostValue ?? '').trim();
+  let host = rawHost;
+  let validHost = /^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/.test(host)
+    && host.split('.').every((part) => Number(part) <= 255);
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host.includes(':') && /^[0-9a-f:.]+$/i.test(host)) {
+    try {
+      // Use the platform IPv6 parser without accepting DNS, URL paths or ports.
+      new URL(`http://[${host}]/`);
+      validHost = true;
+    } catch { /* invalid IPv6 literal */ }
+  }
+  if (!validHost) return { error: '请输入有效的对端 IPv4 或 IPv6 地址。' };
+  const portText = String(portValue ?? '').trim();
+  const port = Number(portText);
+  if (!/^[0-9]{1,5}$/.test(portText) || port < 1 || port > 65535) {
+    return { error: '端口必须是 1–65535 之间的整数。' };
+  }
+  return { host, port };
+}
+
+const iconPaths = {
+  back: '<path d="m14 5-7 7 7 7"/>',
+  forward: '<path d="m9 5 7 7-7 7"/>',
+  settings: '<path d="M10 3h4l.5 2.5 2 .9 2.2-1.2 2.1 2.1-1.2 2.2.9 2 2.5.5v3l-2.5.5-.9 2 1.2 2.2-2.1 2.1-2.2-1.2-2 .9-.5 2.5h-4l-.5-2.5-2-.9-2.2 1.2-2.1-2.1 1.2-2.2-.9-2L1 15v-3l2.5-.5.9-2-1.2-2.2 2.1-2.1 2.2 1.2 2-.9Z" transform="translate(1 0) scale(.92)"/><circle cx="12" cy="12.4" r="3"/>',
+  pencil: '<path d="m4 16-1 5 5-1L21 7l-4-4L4 16zm10-10 4 4"/>',
+  refresh: '<path d="M20 4v6h-6M20 10a8 8 0 1 0 0 5"/>',
+  close: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
+  lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
+  incoming: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h7m-8 2v6m-3-3 3 3 3-3"/>',
+  outgoing: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h7m-8 8v-6m-3 3 3-3 3 3"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  clip: '<path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8m-5 9 6-6"/>',
+  radio: '<circle cx="12" cy="12" r="2"/><path d="M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/>',
+};
+
+const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
+const disabled = (condition) => condition ? ' disabled' : '';
+const dataAction = (action, id) => `data-action="${e(action)}"${id == null ? '' : ` data-id="${e(id)}"`}`;
+const button = (label, action, { id, css = '', blocked = false, glyph } = {}) => `<button type="button" class="${css === 'link' ? 'btn-link' : `btn ${e(css)}`}" ${dataAction(action, id)}${disabled(blocked)}>${glyph ? icon(glyph) : ''}${e(label)}</button>`;
+const iconButton = (label, glyph, action, { id, css = '', blocked = false } = {}) => `<button type="button" class="icon-btn ${e(css)}" ${dataAction(action, id)} title="${e(label)}" aria-label="${e(label)}"${disabled(blocked)}>${icon(glyph)}</button>`;
+const submit = (label, blocked = false, id = '') => `<button type="submit" class="btn btn-primary"${id ? ` id="${e(id)}"` : ''}${disabled(blocked)}>${e(label)}</button>`;
+const pill = (label, tone = 'neutral') => `<span class="pill pill-${e(tone)}">${e(label)}</span>`;
+const notice = (message) => message ? `<div class="notice-banner${message.error ? ' error' : ''}" role="${message.error ? 'alert' : 'status'}">${e(message.text)}</div>` : '';
+const primary = 'btn-primary';
+const small = 'btn-sm';
+const danger = 'btn-danger';
+const cancellation = (action) => button('取消', action, { css: small });
+const backButton = () => iconButton('返回设备列表', 'back', 'devices');
+const timerText = (seconds) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+function formatTime(ms) {
+  const date = new Date(Number(ms));
+  return Number.isFinite(date.getTime()) ? dateFormatter.format(date) : '—';
+}
+
+const messageLabels = new Map([
+  ['pending', '发送中…'], ['acknowledged', '已送达'], ['failed', '发送失败'], ['unknown', '结果未知'], ['received', '已接收'],
+]);
+const retryMessageStatus = (status) => status === 'failed' || status === 'unknown';
+const isOutgoing = (item) => item.direction === 'outgoing';
+const canOpenFile = (file) => file.local_path && (isOutgoing(file) || file.status === 'completed');
+const canResendFile = (file) => file.local_path && isOutgoing(file) && (file.status === 'failed' || file.status === 'rejected');
+
+function renderTextBubble(msg, online, busy) {
+  const outgoing = isOutgoing(msg);
+  const retry = retryMessageStatus(msg.status);
+  return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
+    <div class="msg-bubble">${e(msg.text)}</div>
+    <div class="timeline-meta"><time>${e(formatTime(msg.created_at_ms))}</time>
+      ${outgoing ? `<span class="${retry ? 'meta-warn' : ''}">${e(messageLabels.get(msg.status) ?? '状态未知')}</span>` : ''}
+      ${outgoing && online && retry ? button('重试', 'retry-message', { id: msg.message_id, css: 'link', blocked: busy }) : ''}
+    </div>
+  </article>`;
+}
+
+export function renderFileBubble(file, online, busy = false) {
+  const outgoing = isOutgoing(file);
+  const transferring = file.status === 'transferring' || file.status === 'accepted';
+  const ratio = Number(file.transferred_bytes) / Number(file.total_bytes);
+  const percentage = file.total_bytes > 0 && Number.isFinite(ratio) ? Math.round(Math.max(0, Math.min(1, ratio)) * 100) : 0;
+  const [label, tone] = new Map([
+    ['pending', ['等待确认', 'neutral']], ['accepted', ['准备传输', 'transferring']],
+    ['transferring', [`传输中 ${percentage}%`, 'transferring']], ['completed', ['完成', 'success']],
+    ['failed', ['失败', 'danger']], ['rejected', ['拒绝', 'warning']],
+  ]).get(file.status) ?? ['状态未知', 'neutral'];
+  const actions = (canOpenFile(file) ? button('打开目录', 'open-file', { id: file.file_id, css: small, glyph: 'folder', blocked: busy }) : '')
+    + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '');
+  return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
+    <div class="file-bubble">
+      <div class="file-bubble-head">
+        <span class="file-icon tone-${e(tone)}">${icon(outgoing ? 'outgoing' : 'incoming')}</span>
+        <div class="file-info"><div class="file-name">${e(file.name)}</div>
+          <div class="file-size">${e(formatBytes(file.total_bytes))}${file.status === 'transferring' && file.total_bytes > 0 ? ` · ${percentage}%` : ''}</div>
+        </div>${pill(label, tone)}
+      </div>
+      ${file.error ? `<div class="file-error${file.status === 'rejected' ? ' warning' : ''}">${e(file.error)}</div>` : ''}
+      ${actions ? `<div class="file-actions">${actions}</div>` : ''}
+      ${transferring ? `<progress class="file-progress" max="100" value="${e(percentage)}" aria-label="文件传输进度"></progress>` : ''}
+    </div>
+    <div class="timeline-meta"><time>${e(formatTime(file.created_at_ms))}</time><span>${outgoing ? '发出文件' : '收到文件'}</span></div>
+  </article>`;
+}
+
+const phase = { idle: 0, handshaking: 1, awaiting: 2, uncertain: 3, completed: 4, failed: 5 };
+const pairingTitles = ['设备配对', '正在建立安全配对握手', '核对双方配对短码', '配对提交状态不确定', '设备配对成功', '设备配对失败'];
+const panelHeader = (title, description, glyph) => `<header class="inline-panel-header"><span class="inline-panel-icon">${icon(glyph)}</span>
+  <div><h2 class="inline-panel-title" id="inline-panel-title">${e(title)}</h2>${description ? `<p class="inline-panel-subtitle">${e(description)}</p>` : ''}</div></header>`;
+const confirmationPill = (confirmed, label) => pill(confirmed ? `${label}已确认` : `等待${label}确认`, confirmed ? 'success' : 'warning');
+
+function renderPairing(pairing, busy, message) {
+  const { attempt_id: id, local_confirmed: local, peer_confirmed: peer } = pairing;
+  const step = pairing.phase;
+  const handshaking = step === phase.handshaking;
+  const awaiting = step === phase.awaiting;
+  const showConfirmation = awaiting || step === phase.uncertain || step === phase.completed;
+  const tint = step === phase.uncertain ? 'warning' : step === phase.completed ? 'success' : step === phase.failed ? 'danger' : '';
+  const code = String(pairing.sas_code ?? '').trim();
+  return `<section class="inline-panel pairing-panel tone-${tint}" aria-labelledby="inline-panel-title">
+    ${panelHeader(pairingTitles[step], pairing.detail, 'lock')}
+    <div class="inline-panel-meta">
+      <div class="meta-row"><span class="meta-label">对端设备</span><span class="meta-value">${e(pairing.peer_name || '正在识别…')}</span></div>
+      ${pairing.peer_address ? `<div class="meta-row"><span class="meta-label">连接地址</span><span class="meta-value mono">${e(pairing.peer_address)}</span></div>` : ''}
+      ${pairing.peer_id ? `<div class="fingerprint-block"><span class="meta-label">对端公钥 SHA-256 指纹</span><code class="fingerprint-value mono">${e(pairing.peer_id)}</code></div>` : ''}
+    </div>
+    ${handshaking ? '<p class="offer-summary">正在完成双向 TLS 1.3 证书验证与 Matrix SAS 短码派生…</p>' : ''}
+    ${code && showConfirmation ? `<div class="sas-box"><div class="sas-label">安全核对短码（Matrix SAS）</div><div class="sas-code mono">${e(code)}</div><p class="sas-hint">请与对端设备屏幕核对以上 4 位短码，确认完全一致后再点击确认。</p></div>` : ''}
+    ${showConfirmation ? `<div class="status-pills">${confirmationPill(local, '本机')}${confirmationPill(peer, '对方')}</div>` : ''}
+    ${notice(message)}
+    <div class="inline-panel-actions${awaiting ? '' : ' end'}">
+      ${handshaking || awaiting ? button('拒绝并断开', 'reject-pairing', { id, css: danger, blocked: busy }) : button('关闭', 'clear-pairing', { id, css: primary, blocked: busy })}
+      ${awaiting ? button('确认短码一致', 'confirm-pairing', { id, css: primary, blocked: busy || local || !code }) : ''}
+    </div>
+  </section>`;
+}
+
+function downloadDir(snapshot) {
+  return snapshot?.effective_download_dir || snapshot?.default_download_dir || null;
+}
+
+function renderOffer(offer, directory, busy, message) {
+  const id = offer.request_id;
+  return `<section class="inline-panel file-offer-panel" aria-labelledby="inline-panel-title">
+    ${panelHeader('收到文件传输请求', `来自已认证设备：${offer.peer_name}`, 'incoming')}
+    <p class="offer-summary">共 ${e(offer.files.length)} 个文件，合计 ${e(formatBytes(offer.total_bytes))}（确认前不会写入文件内容，同名文件将自动重命名保留原文件）：</p>
+    <ul class="offer-file-list" aria-label="待接收文件">${offer.files.map((file) => `<li class="offer-file-row"><span class="offer-file-name" title="${e(file.name)}">${e(file.name)}</span><span class="offer-file-size">${e(formatBytes(file.size))}</span></li>`).join('')}</ul>
+    <div class="offer-dir-row"><div class="offer-dir-info"><strong>保存位置</strong><span>${e(directory ?? '不可用，请选择保存位置')}</span></div>
+      ${button('选择其他位置…', 'pick-offer-dir', { id, css: small, blocked: busy })}
+    </div>
+    ${notice(message)}
+    <div class="inline-panel-actions">${button('拒绝', 'reject-offer', { id, css: danger, blocked: busy })}
+      ${button('确认接收全部', 'accept-offer', { id, css: primary, blocked: busy || !directory })}
+    </div>
+  </section>`;
+}
+
+const pairingLabels = new Map([
+  ['none', '未配对（仅本地记录）'], ['pending_confirmation', '配对未完成（待确认，未建立信任）'],
+  ['commit_uncertain', '配对提交不确定，需显式恢复或重新配对'],
+]);
+const onlineInfo = (state, device) => device?.pairing_state === 'available'
+  ? (state.snapshot?.online_devices ?? []).find((entry) => entry.device_id === device.id) : undefined;
+const reconnectButton = (device, online, busy) => device?.pairing_state === 'available' && !online && device.last_known_address
+  ? iconButton('重新连接', 'refresh', 'reconnect', { id: device.id, css: 'accent', blocked: busy }) : '';
+
+function renderDevice(device, state) {
+  const { id, pairing_state: pairingState } = device;
+  const online = onlineInfo(state, device);
+  const editable = state.note?.id === id;
+  const removing = state.unpairId === id;
+  const address = online?.address ? `在线地址：${online.address}` : device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
+  const label = formatDeviceTitle(device);
+  const unread = state.unreadCounts?.get(id) ?? 0;
+  const preview = device.latest_preview ? String(device.latest_preview) : '';
+  const previewTime = device.latest_timestamp_ms > 0 ? formatTime(device.latest_timestamp_ms) : '';
+  const previewSender = preview ? (Number(device.latest_is_incoming) ? '对方：' : '我：') : '';
+  return `<article class="device-card${online ? ' online' : ''}" data-device="${e(id)}">
+    <div class="device-card-top"><div class="device-title-wrap">
+      <span class="status-dot ${online ? 'online' : 'offline'}" role="img" aria-label="${online ? '在线' : '离线'}" title="${online ? '已认证在线' : '离线'}"></span>
+      <button class="device-title" type="button" ${dataAction('chat', id)} title="${e(label)}">${e(label)}</button>
+      ${iconButton('修改备注', 'pencil', 'edit-note', { id, css: 'sm', blocked: state.busy.has('note') })}
+    </div><div class="device-badges">
+      ${unread > 0 ? `<span class="unread-badge" aria-label="未读消息 ${unread} 条">${unread > 99 ? '99+' : unread}</span>` : ''}
+    </div></div>
+    ${editable ? `<form class="inline-editor" data-form="note" data-id="${e(id)}">
+      <input class="text-input" id="device-note" aria-label="备注" placeholder="输入备注（留空清除）" value="${e(state.note.text)}">${submit('保存', state.busy.has('note'))}${cancellation('cancel-note')}
+    </form>` : ''}
+    ${preview ? `<div class="device-preview-row"><span class="device-preview-sender${Number(device.latest_is_incoming) ? ' incoming' : ''}">${e(previewSender)}</span><span class="device-preview${unread > 0 ? ' unread' : ''}" title="${e(preview)}">${e(preview)}</span>${previewTime ? `<span class="device-preview-time">${e(previewTime)}</span>` : ''}</div>` : ''}
+    <div class="device-card-bottom"><div class="device-meta">
+      <div class="device-address" title="${e(address)}">${e(address)}</div>
+      ${pairingState !== 'available' ? `<div class="device-warning">${e(pairingLabels.get(pairingState) ?? '未建立信任')}</div>` : ''}
+    </div><div class="device-actions">
+      ${reconnectButton(device, online, state.busy.has('reconnect'))}
+      ${pairingState === 'available' ? iconButton('解除配对', 'close', 'ask-unpair', { id, css: 'danger', blocked: state.busy.has('unpair') }) : ''}
+      <span class="chevron-icon">${icon('forward')}</span>
+    </div></div>
+    ${removing ? `<div class="inline-confirm" role="group" aria-label="确认解除配对"><p>解除与“${e(label)}”的配对授权后将立即断开连接，但会保留本地历史消息与已接收文件。</p><div class="inline-confirm-actions">
+      ${cancellation('cancel-unpair')}${button('确认解除', 'unpair', { id, css: danger, blocked: state.busy.has('unpair') })}
+    </div></div>` : ''}
+  </article>`;
+}
+
+function renderHomeHeader(state) {
+  const port = state.snapshot?.listen_port;
+  const identity = state.snapshot?.identity;
+  return `<div class="top-bar-left"><div class="brand-header-text"><h1 tabindex="-1">抛猫</h1><div class="brand-sub-row">
+    <span class="brand-subtitle">DropCat · 局域网文件与消息</span>${port > 0 ? pill(`本机监听端口：${port}`, 'accent') : ''}</div>
+    ${identity?.status === 'ready' && identity.device_id ? `<div class="brand-fingerprint mono">本机指纹：${e(identity.device_id.slice(0, 16))}…</div>` : ''}
+  </div></div>${iconButton('设置', 'settings', 'settings', { css: 'bordered' })}`;
+}
+
+function renderDevices(state) {
+  const { core, snapshot, devices } = state;
+  const port = snapshot?.listen_port;
+  const status = core ?? snapshot;
+  const statusText = status ? `核心协议 ${status.protocol_major}.${status.protocol_minor}，${port > 0 ? `双向 TLS 1.3 运行时就绪（端口 ${port}）` : status.available === false ? '安全运行时不可用' : '正在准备安全运行时'}`
+    : state.coreError ? '核心状态：无法连接' : '核心状态：正在检查…';
+  const unavailable = state.deviceError ? '无法读取本地设备记录，请重试。' : !devices ? '正在读取本地设备记录…' : '暂无已配对或历史设备。';
+  return `<div class="section-header"><h2>设备列表</h2><div class="section-actions">
+    ${button('+ 配对', 'discovery', { css: small })}${button('刷新', 'refresh-devices', { css: small, blocked: state.refreshing })}
+  </div></div>
+  ${devices?.length ? `<div class="card-stack">${devices.map((item) => renderDevice(item, state)).join('')}</div>` : `<div class="empty-card"><strong>${e(unavailable)}</strong>${devices ? '<p>点击右上角“配对”按钮进入发现或手动连接页面。</p>' : ''}</div>`}
+  ${state.deviceError && devices?.length ? notice({ text: unavailable, error: true }) : ''}
+  <p class="core-footer" role="status">${e(statusText)}</p>`;
+}
+
+const firewallHint = '若无法发现或连接设备，请在 Windows Defender 防火墙中允许抛猫通过专用网络，勿关闭防火墙或对公网开放端口。';
+const currentFirewallHint = (state) => state.snapshot?.firewall_hint || firewallHint;
+function renderScanPlan(state) {
+  const plan = state.scan;
+  return `<div class="section-header"><h2>多网卡受限 IPv4 扫描范围</h2>${button('刷新范围', 'refresh-scan', { css: small, blocked: state.scanLoading })}</div>
+    ${plan ? `<p class="muted-text">总目标上限：${e(plan.total_targets)}（并发 ≤ ${e(plan.max_concurrency)}，速率 ≤ ${e(plan.max_probes_per_second)}/秒）；已跳过 ${e(plan.skipped_interfaces)} 个回环/公网/IPv6 接口。</p>
+    ${plan.interfaces.length ? `<div class="card-stack">${plan.interfaces.map((item) => `<div class="scan-iface-card">
+      <strong>${e(item.interface_name)} · ${e(item.local_ip)}/${e(item.original_prefix)}</strong>
+      <span>${item.subnet_restricted ? '大网段已收窄至' : '网段'} /${e(item.effective_prefix)}，计划探测 ${e(item.planned_count)} 个候选${item.dropped_by_budget > 0 ? `，按全局上限截断 ${e(item.dropped_by_budget)} 个地址` : ''}</span>
+    </div>`).join('')}</div>` : '<p class="muted-text">未检测到可扫描的私网或链路本地 IPv4 接口。</p>'}`
+    : `<p class="muted-text">${state.scanError ? '无法读取本机网络接口，请重试或使用手动连接。' : '正在计算受限局域网扫描范围…'}</p>`}`;
+}
+
+function endpointText({ address, port }) {
+  return `${address.includes(':') && !address.startsWith('[') ? `[${address}]` : address}:${port}`;
+}
+
+function renderDiscovery(state, seconds) {
+  const active = state.pairingActive;
+  const busy = state.busy.has('pairing-mode');
+  const connecting = state.busy.has('connect-pairing');
+  return `<section class="card pairing-mode-card" aria-label="配对模式">
+    <div class="pairing-mode-head"><span class="inline-panel-icon">${icon('radio')}</span><div>
+      <strong>${active ? '配对模式已开启' : '配对模式未开启'}</strong>
+      <p>${active ? `剩余有效时间 <span data-countdown>${e(timerText(seconds))}</span>，到期自动停止发现未知设备` : '仅在双方均开启配对模式时才允许发现未知设备与配对握手。'}</p>
+    </div></div>
+    ${active ? `<progress class="pairing-progress" max="180" value="${e(seconds)}" aria-label="配对模式剩余有效时间"></progress>
+      <div class="pairing-mode-buttons">${button('关闭配对模式', 'exit-mode', { css: danger, blocked: busy })}${button('重新计时 3 分钟', 'enter-mode', { blocked: busy })}</div>`
+      : button('开启配对模式（3 分钟）', 'enter-mode', { css: 'btn-primary btn-block', blocked: busy })}
+  </section>
+  <div class="section-header"><h2>局域网候选设备（未认证）</h2></div>
+  ${active && state.candidates.length ? `<div class="card-stack">${state.candidates.map((candidate) => `<button type="button" class="candidate-card" ${dataAction('candidate', candidate.id)}${disabled(connecting)}>
+    <span class="candidate-info"><span class="candidate-name">${e(candidate.display_name)}</span><span class="candidate-meta">${e([endpointText(candidate), candidate.interface_description, candidate.source, '未经身份认证'].filter(Boolean).join(' · '))}</span></span>
+    ${pill('发起配对', 'warning')}
+  </button>`).join('')}</div>` : `<p class="muted-text">${active ? state.candidateError ? '无法读取候选设备，请重试或使用手动连接。' : '正在搜索同一局域网内处于配对模式的抛猫设备…' : '配对模式关闭时不会广播或发现未知设备。'}</p>`}
+  ${renderScanPlan(state)}
+  <div class="card manual-form-card">
+    ${button(state.manual.open ? '收起手动 IP / 端口连接' : '手动 IP / 端口连接', 'toggle-manual')}
+    ${state.manual.open ? `<p class="muted-text">手动地址仅作为未授信候选，不替代双方短码核对与公钥认证。</p>
+      <form class="manual-form-card" data-form="manual">
+        <label class="field-group"><span class="field-label">对端 IP 地址（IPv4 或 IPv6）</span><input class="text-input" id="manual-host" placeholder="例如 192.168.1.23 或 fd00::23" value="${e(state.manual.host)}" spellcheck="false" autocomplete="off"></label>
+        <label class="field-group"><span class="field-label">端口</span><input class="text-input" id="manual-port" inputmode="numeric" value="${e(state.manual.port)}" autocomplete="off"></label>
+        ${submit(connecting ? '正在发起安全握手…' : '发起安全配对连接', connecting)}
+      </form>` : ''}
+    ${notice(state.discoveryNotice)}
+  </div>
+  <aside class="firewall-card"><strong>Windows 防火墙</strong><p>${e(currentFirewallHint(state))}</p></aside>`;
+}
+
+function subpageHeader(title) {
+  return `<div class="top-bar-left">${backButton()}<div class="page-title-group"><h1 tabindex="-1">${e(title)}</h1></div></div>`;
+}
+
+function chatDevice(state) {
+  return state.devices?.find((item) => item.id === state.chat?.peerId);
+}
+
+function renderChatHeader(state) {
+  const device = chatDevice(state);
+  const online = Boolean(onlineInfo(state, device));
+  const title = device ? formatDeviceTitle(device) : state.chat.title;
+  return `<div class="top-bar-left">${backButton()}<div class="page-title-group">
+    <h1 tabindex="-1" title="${e(title)}">${e(title)}</h1>
+    <div class="page-title-sub">${online ? `${pill('已认证在线', 'success')} · 端到端加密` : pill('离线 · 只读', 'neutral')}</div>
+  </div></div><div class="top-bar-actions">${reconnectButton(device, online, state.busy.has('reconnect'))}
+    ${button('清空记录', 'ask-clear', { css: 'btn-sm btn-danger', blocked: state.chat.busy })}
+  </div>`;
+}
+
+function renderChatTimeline(state) {
+  const chat = state.chat;
+  const online = Boolean(onlineInfo(state, chatDevice(state)));
+  const items = mergeChatTimeline(chat.messages, chat.files);
+  return items.length ? items.map(({ type, data }) => type === 'file' ? renderFileBubble(data, online, chat.busy) : renderTextBubble(data, online, chat.busy)).join('')
+    : `<p class="chat-empty">${chat.loading ? '正在读取聊天和文件记录…' : `暂无消息或文件记录。${online ? '可将普通文件拖入窗口发送。' : ''}`}</p>`;
+}
+
+function renderChatComposer(state) {
+  const chat = state.chat;
+  return onlineInfo(state, chatDevice(state)) ? `<form class="chat-composer" data-form="message">
+    ${iconButton('选择文件', 'clip', 'pick-files', { css: 'bordered', blocked: chat.busy })}
+    <input class="text-input" id="chat-text" aria-label="消息" placeholder="输入要加密发送的消息…" value="${e(chat.draft)}" autocomplete="off">
+    ${submit('发送', chat.busy || !chat.draft.trim(), 'send-message-button')}
+  </form>` : '<div class="chat-offline-banner" role="status">设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。</div>';
+}
+
+const settingGroup = (title, content) => `<section class="settings-group"><h2>${e(title)}</h2><div class="settings-card">${content}</div></section>`;
+const settingRow = (title, description, controls = '', className = '') => `<div class="setting-row"><div class="setting-main"><strong>${e(title)}</strong>${description}</div>${controls ? `<div class="setting-controls ${e(className)}">${controls}</div>` : ''}</div>`;
+const settingText = (text, css = '') => `<div class="setting-desc ${e(css)}">${e(text)}</div>`;
+const toggle = (label, key, value, blocked) => `<label class="toggle-label"><input type="checkbox" class="toggle-input" data-setting="${e(key)}" aria-label="${e(label)}"${value ? ' checked' : ''}${disabled(blocked)}></label>`;
+const settingToggle = (label, key, value, blocked, description = '') => settingRow(label, description, toggle(label, key, value, blocked));
+const toggleNames = new Map([
+  ['background_on_close', '关闭窗口后后台驻留托盘'], ['pairing_notifications', '配对通知'],
+  ['file_notifications', '文件通知'], ['message_notifications', '消息通知'],
+  ['file_transfer_prompt', '接收文件前确认'],
+]);
+
+function settingList(entries, format, empty, error) {
+  if (!entries?.length) return settingText(entries ? empty : error || '正在读取…');
+  return `<ul class="net-list">${entries.map((entry) => `<li>${e(format(entry))}</li>`).join('')}</ul>`;
+}
+
+function renderSettings(state) {
+  const { snapshot, network, settings } = state;
+  const identity = snapshot?.identity;
+  const canReset = identity?.status === 'key_unavailable';
+  const login = state.loginOverride ?? snapshot?.login_item_status;
+  const settingsBusy = state.busy.has('settings') || state.settingsLoading;
+  const directory = downloadDir(snapshot);
+  const logPath = snapshot?.log_file_path;
+  const protection = identity?.protection_level;
+  const protectionLabel = /^(windows[_ -]?)?dpapi/i.test(protection ?? '') && !protection.includes('用户') ? 'Windows DPAPI 用户级加密' : protection;
+  const identityInfo = (identity?.device_id ? settingText(identity.device_id, 'mono') : '')
+    + (protectionLabel ? settingText(`保护级别：${protectionLabel}`) : '')
+    + (identity?.detail ? settingText(identity.detail, canReset ? 'warning' : identity.status === 'failed' ? 'danger' : '') : '')
+    + (identity ? '' : settingText(state.deviceError ? '无法读取本机身份' : '正在检查本机身份…'));
+  const identityControls = canReset && !state.resetIdentity ? button('重置身份', 'ask-reset', { css: 'btn-sm btn-danger' }) : '';
+  const resetRow = canReset && state.resetIdentity ? `<div class="setting-row"><div class="inline-confirm"><p>重置将生成新的本机身份，原有设备将不再信任本机，需重新配对。</p><div class="inline-confirm-actions">${cancellation('cancel-reset')}${button('确认重置身份', 'reset-identity', { css: 'btn-sm btn-danger', blocked: state.busy.has('reset-identity') })}</div></div></div>` : '';
+  const nameControl = `<form class="setting-inline-form" data-form="name">
+    <input class="text-input" id="device-name" aria-label="广播展示名称" value="${e(state.nameDraft ?? settings?.device_name ?? '')}" placeholder="留空使用系统名" autocomplete="off"${disabled(!settings)}>${submit('保存', !settings || settingsBusy)}
+  </form>`;
+  const networkControls = button('刷新', 'refresh-network', { css: small, blocked: state.networkLoading });
+  const deviceGroup = settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
+    + settingRow('广播展示名称（留空使用系统名）', nameControl)
+    + settingRow('系统主机名', settingText(network.hostname || (state.networkLoading ? '正在读取…' : '不可用')))
+    + settingRow('网络接口与 IP', settingList(network.addresses, (item) => `${item.interface_name}: ${item.address}/${item.prefix_length}${item.is_loopback ? '（回环）' : ''}`, '未发现网络地址', network.addressError), networkControls)
+    + settingRow('MAC 地址（仅供展示）', settingList(network.macs, (item) => `${item.interface_name}: ${item.mac || '不可用'}`, '未发现网络接口', network.macError));
+  const fileGroup = settingRow('默认保存位置', settingText(directory ?? '不可用'),
+    button('选择…', 'pick-download-dir', { css: small, blocked: !settings || settingsBusy })
+    + (settings?.download_directory ? button('恢复默认', 'reset-download-dir', { css: small, blocked: settingsBusy }) : ''))
+    + settingToggle('接收文件前确认', 'file_transfer_prompt', settings?.file_transfer_prompt !== false, !settings || settingsBusy,
+      settingText(settings?.file_transfer_prompt === false
+        ? '自动接收并保存到默认保存位置；同名自动重命名不覆盖'
+        : '每次接收前确认；同名自动重命名不覆盖'));
+  const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
+    + Array.from(toggleNames, ([key, label]) => settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('')
+    + settingRow('Windows 防火墙', settingText(currentFirewallHint(state)));
+  return `${state.settingsError ? notice({ text: '无法读取设置，请刷新后重试。', error: true }) : ''}
+    ${state.settingsError ? button('刷新设置', 'refresh-settings', { blocked: state.settingsLoading }) : ''}
+    ${settingGroup('设备', deviceGroup)}${settingGroup('文件', fileGroup)}${settingGroup('系统', systemGroup)}
+    ${settingGroup('日志与诊断', settingRow('运行日志文件', settingText(logPath ?? '不可用'), button('打开日志目录', 'open-log', { css: small, blocked: !logPath || state.busy.has('open-log') })))}
+    ${settingGroup('关于', settingRow('抛猫（DropCat）', settingText('版本 0.1.0 · 局域网安全文件与消息工具')))}`;
+}
+
+function firstOffer(state) {
+  if (!state.snapshot || state.snapshot.active_pairing?.phase !== phase.idle) return undefined;
+  return (state.snapshot.pending_file_offers ?? [])[0];
+}
+
+const errorText = (error, fallback) => typeof error === 'string' && error.trim() ? error : error?.message || fallback;
+
+// The controller only requires a root element and injected platform services;
+// the production entry point below supplies Tauri, and tests supply doubles.
+export function mountApp(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window } = {}) {
+  let closing = false;
+  let coreRevision = 0;
+  let countdown;
+  let refreshRequested = false;
+  let refreshTask;
+  let modeRevision = 0;
+  let summariesInitialized = false;
+  const readIncoming = new Map();
+  const notifiedIncoming = new Map();
+  const unlisteners = new Set();
+  const state = {
+    page: 'devices', view: {}, core: null, snapshot: null, devices: null, candidates: [], scan: null, chat: null,
+    pairingActive: false, deadline: 0, manual: { open: false, host: '', port: '47890' },
+    settings: null, network: {}, offerChoice: null, busy: new Set(),
+    unreadCounts: new Map(),
+  };
+
+  root.innerHTML = `<main class="shell" id="main-content"><div class="inline-panel-host"></div><div class="page-host">
+    <header class="top-bar"></header><div class="page-strip"></div><div class="page-notice"></div>
+    <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div>
+  </div></main>`;
+  const regions = Object.fromEntries(['inline-panel-host', 'page-host', 'top-bar', 'page-strip', 'page-notice', 'page-scroll', 'page-footer']
+    .map((key) => [key, root.querySelector(`.${key}`)]));
+  const panel = regions['inline-panel-host'];
+  const header = regions['top-bar'];
+  const strip = regions['page-strip'];
+  const feedback = regions['page-notice'];
+  const body = regions['page-scroll'];
+  const footer = regions['page-footer'];
+  const rendered = new Map();
+  let displayedView;
+  let lastTimelineKey;
+
+  function patch(region, markup, preserveFocus = true) {
+    if (rendered.get(region) === markup) return;
+    const active = root.ownerDocument.activeElement;
+    const focused = preserveFocus && active && active !== region && region.contains(active);
+    const id = focused ? active.id : '';
+    const action = focused ? active.dataset?.action : undefined;
+    const actionId = focused ? active.dataset?.id : undefined;
+    const setting = focused ? active.dataset?.setting : undefined;
+    const selection = focused && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
+    region.innerHTML = markup;
+    rendered.set(region, markup);
+    if (!focused) return;
+    const replacement = Array.from(region.querySelectorAll('input, button')).find((node) => id ? node.id === id
+      : action ? node.dataset.action === action && node.dataset.id === actionId : setting && node.dataset.setting === setting);
+    if (replacement && !replacement.disabled) {
+      replacement.focus({ preventScroll: true });
+      if (selection) replacement.setSelectionRange(...selection);
+    }
+  }
+
+  function remainingSeconds() {
+    return Math.min(180, Math.max(0, Math.ceil((state.deadline - hostWindow.performance.now()) / 1000)));
+  }
+
+  function render() {
+    if (closing) return;
+    const changed = displayedView !== state.view;
+    const provideFocus = changed && displayedView !== undefined;
+    displayedView = state.view;
+    const seconds = remainingSeconds();
+    const pairing = state.snapshot?.active_pairing;
+    const offer = firstOffer(state);
+    const chosenDir = offer && state.offerChoice?.id === offer.request_id ? state.offerChoice.path : downloadDir(state.snapshot);
+    patch(panel, pairing && pairing.phase !== phase.idle
+      ? renderPairing(pairing, state.busy.has('pairing'), state.panelNotice)
+      : offer ? renderOffer(offer, chosenDir, state.busy.has('offer'), state.panelNotice) : '');
+    const chat = state.chat;
+    const chatPage = state.page === 'chat';
+    regions['page-host'].dataset.page = state.page;
+    body.className = chatPage ? 'page-scroll chat-timeline' : 'page-scroll';
+    body.setAttribute('aria-label', chatPage ? '聊天与文件记录' : '页面内容');
+    patch(header, chatPage ? renderChatHeader(state) : state.page === 'devices' ? renderHomeHeader(state)
+      : subpageHeader(state.page === 'settings' ? '设置' : '发现并配对设备'), !changed);
+    patch(strip, chatPage && chat.confirmClear ? `<div class="chat-clear-bar"><span>仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。</span><div class="section-actions">
+      ${cancellation('cancel-clear')}${button('确认清空', 'clear-history', { css: 'btn-sm btn-danger', blocked: chat.busy })}</div></div>`
+      : state.page === 'devices' && state.pairingActive ? `<div class="pairing-strip"><div class="pairing-strip-info"><strong>配对模式已开启</strong>
+      <span>剩余 <span data-countdown>${e(timerText(seconds))}</span>，到期自动停止发现未知设备</span></div>
+      ${button('退出', 'exit-mode', { css: small, blocked: state.busy.has('pairing-mode') })}</div>` : '', !changed);
+    patch(feedback, notice(state.view.notice), !changed);
+    const scrollTop = body.scrollTop;
+    const atEnd = body.scrollHeight - body.clientHeight - scrollTop < 36;
+    patch(body, chatPage ? renderChatTimeline(state) : state.page === 'devices' ? renderDevices(state)
+      : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
+    patch(footer, chatPage ? renderChatComposer(state) : '', !changed);
+    if (chatPage) {
+      const items = mergeChatTimeline(chat.messages, chat.files);
+      const lastKey = items.at(-1)?.key;
+      if (changed || (atEnd && lastKey !== lastTimelineKey)) body.scrollTop = body.scrollHeight;
+      else body.scrollTop = scrollTop;
+      lastTimelineKey = lastKey;
+    } else if (changed) body.scrollTop = 0;
+    else body.scrollTop = scrollTop;
+    if (provideFocus) header.querySelector('h1')?.focus({ preventScroll: true });
+  }
+
+  function tickCountdown() {
+    if (closing || !state.pairingActive) return;
+    const seconds = remainingSeconds();
+    if (seconds <= 0) {
+      setPairingMode(false, 0);
+      render();
+      void refreshState();
+      return;
+    }
+    root.querySelectorAll('[data-countdown]').forEach((node) => { node.textContent = timerText(seconds); });
+    const progress = root.querySelector('.pairing-progress');
+    if (progress) progress.value = seconds;
+  }
+
+  function setPairingMode(active, seconds) {
+    state.pairingActive = Boolean(active) && Number(seconds) > 0;
+    state.deadline = state.pairingActive ? hostWindow.performance.now() + Number(seconds) * 1000 : 0;
+    if (state.pairingActive) {
+      countdown ??= hostWindow.setInterval(tickCountdown, 1000);
+    } else {
+      clearCountdown();
+      state.candidates = [];
+    }
+  }
+
+  function sendSystemNotification(title, body, peerId) {
+    const Notif = hostWindow.Notification;
+    if (!Notif) return;
+    const emit = () => {
+      try {
+        const n = new Notif(title, { body, tag: peerId ? `dropcat-${peerId}` : 'dropcat' });
+        n.onclick = () => {
+          try { hostWindow.focus?.(); } catch {}
+          if (peerId) {
+            const dev = state.devices?.find((item) => item.id === peerId);
+            if (dev) navigate('chat', dev);
+          }
+        };
+      } catch {}
+    };
+    if (Notif.permission === 'granted') emit();
+    else if (Notif.permission === 'default' && typeof Notif.requestPermission === 'function') {
+      Promise.resolve(Notif.requestPermission()).then((perm) => {
+        if (perm === 'granted') emit();
+      }).catch(() => {});
+    }
+  }
+
+  function playAlertTone() {
+    try {
+      const Ctx = hostWindow.AudioContext || hostWindow.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      gain.gain.value = 0.06;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.12);
+    } catch {
+      // 音频上下文在无头测试或受限环境下忽略
+    }
+  }
+
+  function markDeviceRead(peerId) {
+    const dev = state.devices?.find((item) => item.id === peerId);
+    const count = Number(dev?.incoming_count ?? 0);
+    readIncoming.set(peerId, count);
+    notifiedIncoming.set(peerId, count);
+    state.unreadCounts.delete(peerId);
+  }
+
+  function syncUnreadFromDevices(devices) {
+    if (!Array.isArray(devices)) return;
+    if (!summariesInitialized) {
+      for (const dev of devices) {
+        const count = Number(dev.incoming_count ?? 0);
+        readIncoming.set(dev.id, count);
+        notifiedIncoming.set(dev.id, count);
+      }
+      summariesInitialized = true;
+      return;
+    }
+    const activePeer = state.page === 'chat' ? state.chat?.peerId : null;
+    for (const dev of devices) {
+      const count = Number(dev.incoming_count ?? 0);
+      const prevNotified = notifiedIncoming.get(dev.id) ?? 0;
+      if (count < prevNotified) {
+        readIncoming.set(dev.id, count);
+        notifiedIncoming.set(dev.id, count);
+        state.unreadCounts.delete(dev.id);
+        continue;
+      }
+      if (activePeer === dev.id) {
+        readIncoming.set(dev.id, count);
+        state.unreadCounts.delete(dev.id);
+      } else {
+        const readBase = readIncoming.get(dev.id) ?? 0;
+        const delta = Math.max(0, count - readBase);
+        if (delta > 0) state.unreadCounts.set(dev.id, delta);
+        else state.unreadCounts.delete(dev.id);
+      }
+      if (count > prevNotified) {
+        notifiedIncoming.set(dev.id, count);
+        const peerName = formatDeviceTitle(dev);
+        const preview = dev.latest_preview || '收到新消息';
+        if (state.settings?.message_notifications !== false) {
+          playAlertTone();
+          sendSystemNotification(`来自 ${peerName} 的新消息`, preview, dev.id);
+        }
+      }
+    }
+  }
+
+  function clearCountdown() {
+    if (countdown !== undefined) hostWindow.clearInterval(countdown);
+    countdown = undefined;
+  }
+
+  function panelKey() {
+    const pairing = state.snapshot?.active_pairing;
+    if (pairing && pairing.phase !== phase.idle) return `pairing:${pairing.attempt_id}`;
+    const offer = firstOffer(state);
+    return offer ? `offer:${offer.request_id}` : '';
+  }
+
+  async function refreshChat(chat = state.chat) {
+    if (closing || !chat) return;
+    const revision = ++chat.revision;
+    const peerId = chat.peerId;
+    const [messages, files] = await Promise.allSettled([call('messages_list', { peerId }), call('files_list', { peerId })]);
+    if (closing || state.chat !== chat || chat.revision !== revision) return;
+    if (messages.status === 'fulfilled') chat.messages = messages.value;
+    if (files.status === 'fulfilled') chat.files = files.value;
+    chat.loading = false;
+    if ((messages.status === 'rejected' || files.status === 'rejected') && !state.view.notice) {
+      state.view.notice = { text: '无法读取聊天或文件记录，请返回后重试。', error: true };
+    }
+    render();
+  }
+
+  let pairingAutoCleared = false;
+
+  /// 双方确认配对完成后自动关闭确认面板并回到设备列表。
+  async function autoCloseCompletedPairing() {
+    if (closing || pairingAutoCleared) return;
+    pairingAutoCleared = true;
+    try {
+      await call('clear_pairing');
+    } catch {
+      pairingAutoCleared = false;
+      return;
+    }
+    if (closing) return;
+    if (state.page !== 'devices') navigate('devices');
+    else render();
+    void refreshState();
+  }
+
+  const autoAcceptedOffers = new Set();
+
+  /// 关闭“接收文件前确认”后，自动把新文件请求接收到默认保存目录。
+  function autoAcceptPendingOffers() {
+    if (state.settings?.file_transfer_prompt !== false) return;
+    const offer = state.snapshot?.pending_file_offers?.[0];
+    if (!offer || autoAcceptedOffers.has(offer.request_id)) return;
+    const saveDir = downloadDir(state.snapshot);
+    if (!saveDir) return;
+    autoAcceptedOffers.add(offer.request_id);
+    void call('accept_file_offer', { requestId: offer.request_id, saveDir })
+      .then(() => refreshState())
+      .catch(() => { autoAcceptedOffers.delete(offer.request_id); });
+  }
+
+  async function refreshState() {
+    if (closing) return;
+    refreshRequested = true;
+    if (refreshTask) return refreshTask;
+    state.refreshing = true;
+    render();
+    refreshTask = (async () => {
+      while (refreshRequested && !closing) {
+        refreshRequested = false;
+        const revision = modeRevision;
+        const [snapshot, devices] = await Promise.allSettled([call('app_snapshot'), call('devices_snapshot')]);
+        if (closing) return;
+        const previousPanel = panelKey();
+        if (snapshot.status === 'fulfilled') {
+          state.snapshot = snapshot.value;
+          state.loginOverride = null;
+          if (modeRevision === revision) setPairingMode(snapshot.value.pairing_mode_active, snapshot.value.pairing_remaining_seconds);
+          const offer = (state.snapshot.pending_file_offers ?? [])[0];
+          if (state.offerChoice && state.offerChoice.id !== offer?.request_id) state.offerChoice = null;
+        } else {
+          // A failed snapshot cannot establish that a peer is still authenticated online.
+          if (state.snapshot) state.snapshot = { ...state.snapshot, online_devices: [] };
+        }
+        if (previousPanel !== panelKey()) state.panelNotice = null;
+        const pairingSnapshot = state.snapshot?.active_pairing;
+        if (pairingSnapshot && pairingSnapshot.phase === phase.completed) {
+          void autoCloseCompletedPairing();
+        } else {
+          pairingAutoCleared = false;
+        }
+        autoAcceptPendingOffers();
+        state.deviceError = devices.status === 'rejected' || snapshot.status === 'rejected';
+        if (devices.status === 'fulfilled') {
+          state.devices = devices.value;
+          syncUnreadFromDevices(devices.value);
+        } else if (state.snapshot) state.snapshot = { ...state.snapshot, online_devices: [] };
+        render();
+        const mode = modeRevision;
+        if (state.pairingActive) {
+          try {
+            const candidates = await call('discovered_candidates');
+            if (!closing && mode === modeRevision && state.pairingActive) {
+              state.candidates = candidates;
+              state.candidateError = false;
+            }
+          } catch {
+            if (!closing && mode === modeRevision) state.candidateError = true;
+          }
+        }
+        if (!closing) await refreshChat();
+      }
+    })();
+    try {
+      await refreshTask;
+    } finally {
+      refreshTask = undefined;
+      if (!closing) {
+        state.refreshing = false;
+        render();
+      }
+    }
+  }
+
+  async function refreshScan() {
+    if (closing || state.scanLoading) return;
+    state.scanLoading = true;
+    render();
+    try {
+      const plan = await call('discovery_scan_plan');
+      if (!closing) { state.scan = plan; state.scanError = false; }
+    } catch {
+      if (!closing) state.scanError = true;
+    } finally {
+      if (!closing) { state.scanLoading = false; render(); }
+    }
+  }
+
+  async function refreshNetwork() {
+    if (closing || state.networkLoading) return;
+    state.networkLoading = true;
+    render();
+    const [addresses, macs, hostname] = await Promise.allSettled([call('network_addresses'), call('network_macs'), call('system_hostname')]);
+    if (closing) return;
+    state.network = {
+      addresses: addresses.value, macs: macs.value, hostname: hostname.value,
+      addressError: addresses.status === 'rejected' ? '无法读取网络接口，请重试' : null,
+      macError: macs.status === 'rejected' ? '无法读取 MAC 地址' : null,
+    };
+    state.networkLoading = false;
+    render();
+  }
+
+  async function refreshSettings() {
+    if (closing || state.settingsLoading || state.busy.has('settings')) return;
+    state.settingsLoading = true;
+    render();
+    try {
+      const settings = await call('get_settings');
+      if (!closing) { state.settings = settings; state.settingsError = false; }
+      if (!closing) autoAcceptPendingOffers();
+    } catch {
+      if (!closing) state.settingsError = true;
+    } finally {
+      if (!closing) { state.settingsLoading = false; render(); }
+    }
+  }
+
+  function navigate(page, device) {
+    if (closing || (page === state.page && (!device || state.chat?.peerId === device.id))) return;
+    state.page = page;
+    state.view = {};
+    state.chat = device ? { peerId: device.id, title: formatDeviceTitle(device), draft: '', messages: [], files: [], revision: 0, loading: true } : null;
+    if (page === 'chat' && device) markDeviceRead(device.id);
+    state.note = null;
+    state.unpairId = null;
+    state.resetIdentity = false;
+    state.discoveryNotice = null;
+    state.nameDraft = null;
+    render();
+    if (page === 'chat') void refreshChat();
+    if (page === 'discovery') void refreshScan();
+    if (page === 'settings') {
+      void refreshSettings();
+      void refreshNetwork();
+      void refreshState();
+    }
+  }
+
+  function displayError(text, error, target) {
+    if (closing) return;
+    const message = { text, error };
+    if (target === 'panel') state.panelNotice = message;
+    else if (target === 'discovery') state.discoveryNotice = message;
+    else state.view.notice = message;
+  }
+
+  async function perform(key, fallback, work, target = 'page') {
+    if (closing || state.busy.has(key)) return;
+    const view = state.view;
+    const panelId = panelKey();
+    const stillHere = () => target === 'panel' ? panelId === panelKey() : view === state.view;
+    if (target === 'panel') state.panelNotice = null;
+    else if (target === 'discovery') state.discoveryNotice = null;
+    else state.view.notice = null;
+    state.busy.add(key);
+    render();
+    try {
+      await work(stillHere);
+    } catch (error) {
+      if (stillHere()) displayError(errorText(error, fallback), true, target);
+    } finally {
+      if (!closing) { state.busy.delete(key); render(); }
+    }
+  }
+
+  async function requireSuccess(command, args, failure) {
+    const result = await call(command, args);
+    if (result === false || result == null || result === '') throw new Error(failure);
+    return result;
+  }
+
+  function chatAvailable(chat) {
+    return !closing && chat && state.chat === chat && Boolean(onlineInfo(state, chatDevice(state)));
+  }
+
+  async function runChat(failure, work, requiresOnline = true) {
+    const chat = state.chat;
+    if (closing || !chat || chat.busy || (requiresOnline && !chatAvailable(chat))) return;
+    const view = state.view;
+    chat.busy = true;
+    view.notice = null;
+    render();
+    try {
+      await work(chat);
+      if (!closing && state.chat === chat) await refreshChat(chat);
+    } catch (error) {
+      if (!closing && state.chat === chat) view.notice = { text: errorText(error, failure), error: true };
+    } finally {
+      if (!closing && state.chat === chat) { chat.busy = false; render(); }
+    }
+  }
+
+  async function sendPaths(chat, paths) {
+    const valid = Array.isArray(paths) ? paths.filter((path) => typeof path === 'string' && path.length > 0) : [];
+    if (valid.length && chatAvailable(chat)) await requireSuccess('send_files', { peerId: chat.peerId, paths: valid }, '无法发送文件，请检查设备连接与文件路径。');
+  }
+
+  function connectPairing(host, port) {
+    if (!state.pairingActive || remainingSeconds() <= 0) {
+      displayError('本机未开启配对模式。首次配对需要双方均处于有效配对模式。', true, 'discovery');
+      render();
+      return;
+    }
+    void perform('connect-pairing', '无法发起配对，请检查对端地址、端口及配对模式。', async (stillHere) => {
+      await requireSuccess('connect_pairing', { host, port }, '无法发起配对，请检查对端地址、端口及配对模式。');
+      if (!closing && stillHere()) displayError('已发起配对连接，请在页面上方核对双方短码。', false, 'discovery');
+      await refreshState();
+    }, 'discovery');
+  }
+
+  async function saveSettings(changes) {
+    if (closing || !state.settings) return;
+    const failure = '无法保存设置，请重试。';
+    const settings = { ...state.settings, ...changes };
+    await requireSuccess('save_settings', { settings }, failure);
+    if (closing) return;
+    try {
+      const saved = await call('get_settings');
+      if (!closing) state.settings = saved;
+    } catch {
+      if (!closing) state.settings = settings;
+    }
+    await refreshState();
+  }
+
+  function changeSetting(key, value) {
+    if (key === 'launch_at_login') {
+      const login = state.loginOverride ?? state.snapshot?.login_item_status;
+      if (!login || login.state === 'unavailable') return;
+      void perform('settings', '无法设置登录时启动。', async () => {
+        const status = await call('set_launch_at_login', { enabled: value });
+        if (closing) return;
+        state.loginOverride = status;
+        if (state.settings) state.settings = { ...state.settings, launch_at_login: status.state === 'enabled' };
+        if (status.state !== (value ? 'enabled' : 'disabled')) throw new Error(status.label || '无法设置登录时启动。');
+      });
+    } else if (toggleNames.has(key) && state.settings && !state.settingsLoading) {
+      void perform('settings', '无法保存设置，请重试。', () => saveSettings({ [key]: value }));
+    }
+  }
+
+  function pairingAction(action, id) {
+    const pairing = state.snapshot?.active_pairing;
+    if (!pairing || pairing.phase === phase.idle || String(pairing.attempt_id) !== id) return;
+    const commands = { 'confirm-pairing': 'confirm_pairing', 'reject-pairing': 'reject_pairing', 'clear-pairing': 'clear_pairing' };
+    const pending = pairing.phase === phase.awaiting || pairing.phase === phase.handshaking;
+    if (action === 'confirm-pairing' && (pairing.phase !== phase.awaiting || pairing.local_confirmed || !pairing.sas_code?.trim())) return;
+    if (action === 'reject-pairing' && !pending || action === 'clear-pairing' && pending) return;
+    const failure = '配对状态已变化或操作未完成，请重试。';
+    void perform('pairing', failure, async () => {
+      try {
+        await requireSuccess(commands[action], action === 'clear-pairing' ? undefined : { attemptId: pairing.attempt_id }, failure);
+      } finally {
+        await refreshState();
+      }
+    }, 'panel');
+  }
+
+  function offerAction(action, id) {
+    const offer = firstOffer(state);
+    if (!offer || String(offer.request_id) !== id) return;
+    const saveDir = state.offerChoice?.id === offer.request_id ? state.offerChoice.path : downloadDir(state.snapshot);
+    const failure = '无法处理文件传输请求，请重试。';
+    void perform('offer', failure, async (stillHere) => {
+      if (action === 'pick-offer-dir') {
+        const path = await call('pick_directory', { initialDir: saveDir });
+        if (!closing && stillHere() && path) state.offerChoice = { id: offer.request_id, path };
+      } else {
+        const requestId = offer.request_id;
+        try {
+          if (action === 'reject-offer') await requireSuccess('reject_file_offer', { requestId }, failure);
+          else if (saveDir) await requireSuccess('accept_file_offer', { requestId, saveDir }, failure);
+        } finally {
+          await refreshState();
+        }
+      }
+    }, 'panel');
+  }
+
+  function modeAction(start) {
+    const failure = start ? '无法开启配对模式，请检查本机安全运行时。' : '无法关闭配对模式，请重试。';
+    void perform('pairing-mode', failure, async () => {
+      if (start) {
+        const status = await call('enter_pairing_mode', { durationSeconds: 180 });
+        if (closing) return;
+        modeRevision += 1;
+        setPairingMode(status.active, status.remaining_seconds);
+        if (!status.active) throw new Error(failure);
+      } else {
+        await requireSuccess('exit_pairing_mode', undefined, failure);
+        if (closing) return;
+        modeRevision += 1;
+        setPairingMode(false, 0);
+      }
+      render();
+      await refreshState();
+    });
+  }
+
+  function click(event) {
+    if (closing) return;
+    const control = event.target.closest('button[data-action]');
+    const action = control?.dataset.action;
+    const id = control?.dataset.id;
+    if (control?.disabled) return;
+    if (!action) {
+      if (event.target.closest('button, form, .inline-confirm')) return;
+      const card = event.target.closest('[data-device]');
+      const device = state.devices?.find((item) => item.id === card?.dataset.device);
+      if (device && state.note?.id !== device.id && state.unpairId !== device.id) navigate('chat', device);
+      return;
+    }
+    if (event.target.closest('[data-device]') && action !== 'chat') event.stopPropagation();
+    const device = id && state.devices?.find((item) => item.id === id);
+    switch (action) {
+      case 'devices': case 'discovery': case 'settings': navigate(action); break;
+      case 'chat': if (device) navigate('chat', device); break;
+      case 'refresh-devices': void refreshState(); break;
+      case 'refresh-scan': void refreshScan(); break;
+      case 'refresh-network': void refreshNetwork(); break;
+      case 'refresh-settings': void refreshSettings(); break;
+      case 'edit-note':
+        if (device) {
+          state.note = state.note?.id === id ? null : { id, text: device.note ?? '' };
+          render();
+          if (state.note) root.querySelector('#device-note')?.focus();
+        }
+        break;
+      case 'cancel-note': state.note = null; render(); break;
+      case 'reconnect':
+        if (device?.pairing_state === 'available' && device.last_known_address && !onlineInfo(state, device)) {
+          const failure = '重新连接失败，请确认对端在线且地址可达。';
+          void perform('reconnect', failure, async () => {
+            await requireSuccess('connect_paired', { deviceId: id, ipPort: null }, failure);
+            await refreshState();
+          });
+        }
+        break;
+      case 'ask-unpair': if (device?.pairing_state === 'available') { state.unpairId = id; render(); } break;
+      case 'cancel-unpair': state.unpairId = null; render(); break;
+      case 'unpair':
+        if (device?.pairing_state === 'available' && state.unpairId === id) {
+          const failure = '解除配对失败，请重试。';
+          void perform('unpair', failure, async () => {
+            await requireSuccess('unpair_device', { deviceId: id }, failure);
+            if (!closing && state.unpairId === id) state.unpairId = null;
+            await refreshState();
+          });
+        }
+        break;
+      case 'enter-mode': case 'exit-mode': modeAction(action === 'enter-mode'); break;
+      case 'toggle-manual':
+        state.manual.open = !state.manual.open;
+        render();
+        if (state.manual.open) root.querySelector('#manual-host')?.focus();
+        break;
+      case 'candidate': {
+        const candidate = state.candidates.find((item) => String(item.id) === id);
+        if (candidate) connectPairing(candidate.address, candidate.port);
+        break;
+      }
+      case 'confirm-pairing': case 'reject-pairing': case 'clear-pairing': pairingAction(action, id); break;
+      case 'pick-offer-dir': case 'accept-offer': case 'reject-offer': offerAction(action, id); break;
+      case 'pick-files':
+        void runChat('无法选择或发送文件。', async (chat) => {
+          const paths = await call('pick_files');
+          await sendPaths(chat, paths);
+        });
+        break;
+      case 'retry-message': {
+        const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && retryMessageStatus(item.status));
+        if (message) void runChat('重试发送失败。', (chat) => requireSuccess('retry_message', { peerId: chat.peerId, messageId: message.message_id }, '重试发送失败。'));
+        break;
+      }
+      case 'open-file': case 'resend-file': {
+        const file = state.chat?.files.find((item) => String(item.file_id) === id);
+        if (file && action === 'resend-file' && canResendFile(file)) void runChat('无法重新发送文件。', (chat) => sendPaths(chat, [file.local_path]));
+        if (file && action === 'open-file' && canOpenFile(file)) {
+          void runChat('无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: file.local_path }, '无法打开文件目录。'), false);
+        }
+        break;
+      }
+      case 'ask-clear': case 'cancel-clear':
+        if (state.chat) { state.chat.confirmClear = action === 'ask-clear'; render(); }
+        break;
+      case 'clear-history':
+        if (state.chat?.confirmClear) void runChat('无法清空聊天记录。', async (chat) => {
+          await requireSuccess('clear_history', { peerId: chat.peerId }, '无法清空聊天记录。');
+          if (!closing && state.chat === chat) chat.confirmClear = false;
+        }, false);
+        break;
+      case 'pick-download-dir': case 'reset-download-dir':
+        if (state.settings && !state.settingsLoading) void perform('settings', '无法更改默认保存位置。', async (stillHere) => {
+          const path = action === 'reset-download-dir' ? null : await call('pick_directory', { initialDir: downloadDir(state.snapshot) });
+          if (stillHere() && (path || action === 'reset-download-dir')) await saveSettings({ download_directory: path });
+        });
+        break;
+      case 'ask-reset': case 'cancel-reset':
+        state.resetIdentity = action === 'ask-reset' && state.snapshot?.identity?.status === 'key_unavailable';
+        render();
+        break;
+      case 'reset-identity':
+        if (state.resetIdentity && state.snapshot?.identity?.status === 'key_unavailable') {
+          void perform('reset-identity', '无法重置本机身份。', async () => {
+            const identity = await call('reset_identity');
+            if (closing) return;
+            state.resetIdentity = false;
+            if (identity.status !== 'ready') throw new Error(identity.detail || '无法重置本机身份。');
+            await refreshState();
+          });
+        }
+        break;
+      case 'open-log': {
+        const path = state.snapshot?.log_file_path;
+        if (path) void perform('open-log', '无法打开日志目录。', () => requireSuccess('open_in_explorer', { path }, '无法打开日志目录。'));
+        break;
+      }
+    }
+  }
+
+  function input(event) {
+    if (closing) return;
+    const { id, value } = event.target;
+    if (id === 'device-note' && state.note) state.note.text = value;
+    if (id === 'device-name') state.nameDraft = value;
+    if (id === 'manual-host') state.manual.host = value;
+    if (id === 'manual-port') state.manual.port = value;
+    if (id === 'chat-text' && state.chat) {
+      state.chat.draft = value;
+      const send = root.querySelector('#send-message-button');
+      if (send) send.disabled = state.chat.busy || !value.trim();
+    }
+  }
+
+  function change(event) {
+    if (!closing && event.target.dataset.setting) changeSetting(event.target.dataset.setting, event.target.checked);
+  }
+
+  function submitForm(event) {
+    const form = event.target.dataset.form;
+    if (!form) return;
+    event.preventDefault();
+    if (closing) return;
+    if (form === 'note') {
+      const draft = state.note;
+      if (!draft || draft.id !== event.target.dataset.id) return;
+      const failure = '无法保存备注，请重试。';
+      void perform('note', failure, async () => {
+        await requireSuccess('update_device_note', { deviceId: draft.id, note: draft.text.trim() || null }, failure);
+        if (!closing && state.note === draft) state.note = null;
+        await refreshState();
+      });
+    } else if (form === 'manual') {
+      const endpoint = validateManualEndpoint(state.manual.host, state.manual.port);
+      if (endpoint.error) {
+        displayError(endpoint.error, true, 'discovery');
+        render();
+      } else connectPairing(endpoint.host, endpoint.port);
+    } else if (form === 'message') {
+      const text = state.chat?.draft.trim();
+      if (text) void runChat('消息发送失败，请重试。', async (chat) => {
+        const draft = chat.draft;
+        await requireSuccess('send_message', { peerId: chat.peerId, text }, '消息发送失败，请重试。');
+        if (!closing && state.chat === chat && chat.draft === draft) chat.draft = '';
+      });
+    } else if (form === 'name' && state.settings && !state.settingsLoading) {
+      const draft = state.nameDraft ?? state.settings.device_name ?? '';
+      void perform('settings', '无法保存广播展示名称。', async (stillHere) => {
+        await saveSettings({ device_name: draft.trim() || null });
+        if (!closing && stillHere() && state.nameDraft === draft) state.nameDraft = null;
+      });
+    }
+  }
+
+  function release(unlisten) {
+    try { Promise.resolve(unlisten()).catch(() => {}); } catch { /* release the remaining listeners even if one fails */ }
+  }
+
+  function close() {
+    if (closing) return;
+    closing = true;
+    clearCountdown();
+    for (const unlisten of unlisteners) release(unlisten);
+    unlisteners.clear();
+    root.removeEventListener('click', click);
+    root.removeEventListener('input', input);
+    root.removeEventListener('change', change);
+    root.removeEventListener('submit', submitForm);
+    hostWindow.removeEventListener('beforeunload', close);
+  }
+
+  async function register(name, handler) {
+    try {
+      const unlisten = await subscribe(name, (event) => { if (!closing) handler(event.payload); });
+      if (closing) release(unlisten);
+      else unlisteners.add(unlisten);
+    } catch {
+      if (!closing) {
+        state.view.notice = { text: '无法订阅实时更新，请使用刷新按钮重试。', error: true };
+        render();
+      }
+    }
+  }
+
+  root.addEventListener('click', click);
+  root.addEventListener('input', input);
+  root.addEventListener('change', change);
+  root.addEventListener('submit', submitForm);
+  hostWindow.addEventListener('beforeunload', close, { once: true });
+  render();
+
+  async function checkCore() {
+    const revision = coreRevision;
+    try {
+      const core = await call('core_status');
+      if (!closing && coreRevision === revision) { state.core = core; render(); }
+    } catch {
+      if (!closing && coreRevision === revision) { state.coreError = true; render(); }
+    }
+  }
+
+  const ready = Promise.all([
+    register('core-status', (status) => { coreRevision += 1; state.core = status; render(); }),
+    register('dropcat-state-changed', () => { void refreshState(); }),
+    register('dropcat-file-drop', (payload) => { void runChat('无法发送拖入的文件。', (chat) => sendPaths(chat, payload?.paths)); }),
+  ]).then(async () => {
+    if (!closing) await Promise.all([checkCore(), refreshState(), refreshSettings()]);
+  });
+  return { ready, close };
+}
+
+const app = globalThis.document?.querySelector('#app');
+if (app) mountApp(app);

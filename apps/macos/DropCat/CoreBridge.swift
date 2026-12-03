@@ -1,0 +1,2693 @@
+import AppKit
+import Foundation
+import SystemConfiguration
+
+struct CoreStatus: Equatable {
+    let protocolMajor: UInt16
+    let protocolMinor: UInt16
+    let available: Bool
+}
+
+struct NetworkAddress: Equatable {
+    let name: String
+    let address: String
+    let prefix: UInt8
+    let isLoopback: Bool
+}
+
+enum NetworkInfoState: Equatable {
+    case loading
+    case loaded([NetworkAddress])
+    case failed
+}
+
+struct NetworkMac: Equatable {
+    let name: String
+    let address: String?
+}
+
+enum NetworkMacState: Equatable {
+    case loading
+    case loaded([NetworkMac])
+    case failed
+}
+
+/// 持久化配对状态；均不代表当前连接已通过身份认证。
+enum StoredPairingState: Equatable {
+    case none
+    case pendingConfirmation
+    case commitUncertain
+    case available
+
+    init(rawCode: UInt8) {
+        switch rawCode {
+        case UInt8(DROPCAT_PAIRING_STATE_PENDING_CONFIRMATION):
+            self = .pendingConfirmation
+        case UInt8(DROPCAT_PAIRING_STATE_COMMIT_UNCERTAIN):
+            self = .commitUncertain
+        case UInt8(DROPCAT_PAIRING_STATE_AVAILABLE):
+            self = .available
+        default:
+            self = .none
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .none:
+            return "未配对（仅本地记录）"
+        case .pendingConfirmation:
+            return "配对未完成（待确认，未建立信任）"
+        case .commitUncertain:
+            return "配对提交不确定，需显式恢复或重新配对"
+        case .available:
+            return "已配对（离线）"
+        }
+    }
+}
+
+struct HistoricalDevice: Equatable, Identifiable {
+    let id: String
+    let name: String
+    let note: String?
+    let address: String?
+    let pairingState: StoredPairingState
+
+    init(
+        id: String,
+        name: String,
+        note: String?,
+        address: String?,
+        pairingState: StoredPairingState = .none
+    ) {
+        self.id = id
+        self.name = name
+        self.note = note
+        self.address = address
+        self.pairingState = pairingState
+    }
+}
+
+enum DeviceHistoryState: Equatable {
+    case loading
+    case loaded([HistoricalDevice])
+    case failed
+}
+
+enum CorePollOutcome: Equatable {
+    case upToDate(UInt64)
+    case changed(UInt64)
+    case resyncRequired(UInt64)
+    case failed
+}
+
+struct DiscoveryInterfaceSummary: Equatable, Identifiable {
+    let interfaceName: String
+    let localIP: String
+    let originalPrefix: UInt8
+    let effectivePrefix: UInt8
+    let subnetRestricted: Bool
+    let plannedCount: UInt32
+    let droppedByBudget: UInt32
+
+    var id: String { "\(interfaceName)-\(localIP)" }
+}
+
+struct DiscoveryScanPlan: Equatable {
+    let interfaces: [DiscoveryInterfaceSummary]
+    let totalTargets: UInt32
+    let skippedInterfaces: UInt32
+    let maxConcurrency: UInt32
+    let maxProbesPerSecond: UInt32
+}
+
+enum DiscoveryScanPlanState: Equatable {
+    case idle
+    case loading
+    case loaded(DiscoveryScanPlan)
+    case failed
+}
+
+enum ActivePairingPhase: UInt8, Equatable, Sendable {
+    case idle = 0
+    case handshaking = 1
+    case awaitingConfirmation = 2
+    case commitUncertain = 3
+    case completed = 4
+    case failed = 5
+}
+
+struct ActivePairingState: Equatable, Sendable {
+    let phase: ActivePairingPhase
+    let attemptId: UInt64
+    let peerId: String
+    let peerName: String
+    let peerAddress: String
+    let sasCode: String
+    let localConfirmed: Bool
+    let peerConfirmed: Bool
+    let detail: String
+
+    static let idle = ActivePairingState(
+        phase: .idle,
+        attemptId: 0,
+        peerId: "",
+        peerName: "",
+        peerAddress: "",
+        sasCode: "",
+        localConfirmed: false,
+        peerConfirmed: false,
+        detail: ""
+    )
+}
+
+struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
+    var id: String { deviceId }
+    let deviceId: String
+    let displayName: String
+    let address: String
+}
+
+enum ChatMessageDirection: UInt8, Equatable, Sendable {
+    case incoming = 0
+    case outgoing = 1
+}
+
+enum ChatMessageStatus: UInt8, Equatable, Sendable {
+    case pending = 0
+    case acknowledged = 1
+    case failed = 2
+    case unknown = 3
+    case received = 4
+
+    var displayLabel: String {
+        switch self {
+        case .pending:
+            return "发送中…"
+        case .acknowledged:
+            return "已送达"
+        case .failed:
+            return "发送失败"
+        case .unknown:
+            return "结果未知"
+        case .received:
+            return "已接收"
+        }
+    }
+}
+
+struct ChatMessage: Equatable, Identifiable, Sendable {
+    let senderId: String
+    let messageId: String
+    let direction: ChatMessageDirection
+    let text: String
+    let status: ChatMessageStatus
+    let createdAtMs: Int64
+
+    var id: String { "\(senderId):\(messageId)" }
+}
+
+enum FileTransferStatus: UInt8, Equatable, Sendable {
+    case pending = 0
+    case accepted = 1
+    case transferring = 2
+    case completed = 3
+    case failed = 4
+    case rejected = 5
+
+    var displayLabel: String {
+        switch self {
+        case .pending:
+            return "等待确认"
+        case .accepted:
+            return "已同意，准备传输"
+        case .transferring:
+            return "传输中"
+        case .completed:
+            return "已完成"
+        case .failed:
+            return "传输失败"
+        case .rejected:
+            return "已拒绝"
+        }
+    }
+}
+
+struct FileTransferItem: Equatable, Identifiable, Sendable {
+    let fileId: String
+    let requestId: String
+    let direction: ChatMessageDirection
+    let fileName: String
+    let totalBytes: UInt64
+    let transferredBytes: UInt64
+    let status: FileTransferStatus
+    let localPath: String?
+    let digest: String?
+    let error: String?
+    let createdAtMs: Int64
+
+    var id: String { fileId }
+}
+
+struct PendingOfferFile: Equatable, Identifiable, Sendable {
+    let fileId: String
+    let fileName: String
+    let size: UInt64
+
+    var id: String { fileId }
+}
+
+struct PendingFileOffer: Equatable, Identifiable, Sendable {
+    let requestId: String
+    let peerId: String
+    let peerName: String
+    let files: [PendingOfferFile]
+
+    var id: String { requestId }
+    var totalBytes: UInt64 {
+        files.reduce(0) { $0 &+ $1.size }
+    }
+}
+
+struct AppSettingsModel: Equatable, Sendable {
+    var deviceName: String?
+    var downloadDirectory: String?
+    var pairingNotifications: Bool
+    var fileNotifications: Bool
+    var messageNotifications: Bool
+    var launchAtLogin: Bool
+    var backgroundOnClose: Bool
+    /// 接收文件前是否弹确认；关闭后自动保存到默认下载目录。
+    var fileTransferPrompt: Bool
+
+    static let defaults = AppSettingsModel(
+        deviceName: nil,
+        downloadDirectory: nil,
+        pairingNotifications: true,
+        fileNotifications: true,
+        messageNotifications: true,
+        launchAtLogin: false,
+        backgroundOnClose: true,
+        fileTransferPrompt: true
+    )
+}
+
+struct DeviceConversationSummary: Equatable, Sendable {
+    let deviceId: String
+    let latestPreview: String
+    let latestTimestampMs: Int64
+    let latestIsIncoming: Bool
+    let incomingCount: UInt64
+}
+
+private let externalIdentitySignCallback: DropCatExternalSignFn = { context, msg, msgLen, outSig, outCap, outLen in
+    guard let context, let msg, let outSig, let outLen, outCap > 0 else { return -1 }
+    let store = Unmanaged<DeviceIdentityStore>.fromOpaque(context).takeUnretainedValue()
+    let data = Data(bytes: msg, count: msgLen)
+    guard let signature = try? store.sign(message: data), signature.count <= outCap else {
+        return -2
+    }
+    signature.copyBytes(to: outSig, count: signature.count)
+    outLen.pointee = signature.count
+    return 0
+}
+
+private final class ActivePairingReceiver {
+    var state: ActivePairingState = .idle
+}
+
+private let receiveActivePairing: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UInt8,
+    UInt64,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UInt8,
+    UnsafePointer<CChar>?
+) -> Void = { context, phase, attemptId, peerId, peerName, peerAddress, sasCode, localConfirmed, peerConfirmed, detail in
+    guard let context else { return }
+    let receiver = Unmanaged<ActivePairingReceiver>.fromOpaque(context).takeUnretainedValue()
+    receiver.state = ActivePairingState(
+        phase: ActivePairingPhase(rawValue: phase) ?? .idle,
+        attemptId: attemptId,
+        peerId: peerId.map { String(cString: $0) } ?? "",
+        peerName: peerName.map { String(cString: $0) } ?? "",
+        peerAddress: peerAddress.map { String(cString: $0) } ?? "",
+        sasCode: sasCode.map { String(cString: $0) } ?? "",
+        localConfirmed: localConfirmed != 0,
+        peerConfirmed: peerConfirmed != 0,
+        detail: detail.map { String(cString: $0) } ?? ""
+    )
+}
+
+private final class OnlinePeersReceiver {
+    var peers: [OnlinePeerInfo] = []
+}
+
+private let receiveOnlinePeer: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?
+) -> Void = { context, deviceId, displayName, address in
+    guard let context, let deviceId, let displayName, let address else { return }
+    Unmanaged<OnlinePeersReceiver>.fromOpaque(context).takeUnretainedValue().peers.append(
+        OnlinePeerInfo(
+            deviceId: String(cString: deviceId),
+            displayName: String(cString: displayName),
+            address: String(cString: address)
+        )
+    )
+}
+
+private final class ChatMessagesReceiver {
+    var messages: [ChatMessage] = []
+}
+
+private let receiveChatMessage: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UInt8,
+    Int64
+) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs in
+    guard let context, let senderId, let messageId, let text else { return }
+    Unmanaged<ChatMessagesReceiver>.fromOpaque(context).takeUnretainedValue().messages.append(
+        ChatMessage(
+            senderId: String(cString: senderId),
+            messageId: String(cString: messageId),
+            direction: ChatMessageDirection(rawValue: direction) ?? .incoming,
+            text: String(cString: text),
+            status: ChatMessageStatus(rawValue: status) ?? .received,
+            createdAtMs: createdAtMs
+        )
+    )
+}
+
+private final class PendingOffersReceiver {
+    struct Row {
+        let requestId: String
+        let peerId: String
+        let peerName: String
+        let fileId: String
+        let fileName: String
+        let size: UInt64
+    }
+    var rows: [Row] = []
+}
+
+private let receivePendingFileOfferRow: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt64
+) -> Void = { context, reqId, peerId, peerName, fileId, fileName, fileSize in
+    guard let context, let reqId, let peerId, let peerName, let fileId, let fileName else { return }
+    Unmanaged<PendingOffersReceiver>.fromOpaque(context).takeUnretainedValue().rows.append(
+        PendingOffersReceiver.Row(
+            requestId: String(cString: reqId),
+            peerId: String(cString: peerId),
+            peerName: String(cString: peerName),
+            fileId: String(cString: fileId),
+            fileName: String(cString: fileName),
+            size: fileSize
+        )
+    )
+}
+
+private final class FileTransfersReceiver {
+    var items: [FileTransferItem] = []
+}
+
+private let receiveFileTransferItem: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UInt64,
+    UInt64,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    Int64
+) -> Void = { context, fileId, reqId, direction, fileName, totalBytes, transferredBytes, status, localPath, digest, error, createdAtMs in
+    guard let context, let fileId, let reqId, let fileName else { return }
+    let localStr = localPath.map { String(cString: $0) }
+    let digestStr = digest.map { String(cString: $0) }
+    let errorStr = error.map { String(cString: $0) }
+    Unmanaged<FileTransfersReceiver>.fromOpaque(context).takeUnretainedValue().items.append(
+        FileTransferItem(
+            fileId: String(cString: fileId),
+            requestId: String(cString: reqId),
+            direction: ChatMessageDirection(rawValue: direction) ?? .incoming,
+            fileName: String(cString: fileName),
+            totalBytes: totalBytes,
+            transferredBytes: transferredBytes,
+            status: FileTransferStatus(rawValue: status) ?? .pending,
+            localPath: localStr?.isEmpty == false ? localStr : nil,
+            digest: digestStr?.isEmpty == false ? digestStr : nil,
+            error: errorStr?.isEmpty == false ? errorStr : nil,
+            createdAtMs: createdAtMs
+        )
+    )
+}
+
+private final class SettingsReceiver {
+    var settings: AppSettingsModel = .defaults
+}
+
+private let receiveSettings: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UInt8,
+    UInt8,
+    UInt8,
+    UInt8,
+    UInt8
+) -> Void = { context, deviceName, downloadDir, pairingN, fileN, msgN, launchLogin, bgClose, fileTransferPrompt in
+    guard let context else { return }
+    let devStr = deviceName.map { String(cString: $0) }
+    let dirStr = downloadDir.map { String(cString: $0) }
+    Unmanaged<SettingsReceiver>.fromOpaque(context).takeUnretainedValue().settings = AppSettingsModel(
+        deviceName: devStr?.isEmpty == false ? devStr : nil,
+        downloadDirectory: dirStr?.isEmpty == false ? dirStr : nil,
+        pairingNotifications: pairingN != 0,
+        fileNotifications: fileN != 0,
+        messageNotifications: msgN != 0,
+        launchAtLogin: launchLogin != 0,
+        backgroundOnClose: bgClose != 0,
+        fileTransferPrompt: fileTransferPrompt != 0
+    )
+}
+
+private final class ConversationSummariesReceiver {
+    var summaries: [DeviceConversationSummary] = []
+}
+
+private let receiveConversationSummary: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    Int64,
+    UInt8,
+    UInt64
+) -> Void = { context, devId, preview, ts, isInc, count in
+    guard let context, let devId, let preview else { return }
+    Unmanaged<ConversationSummariesReceiver>.fromOpaque(context).takeUnretainedValue().summaries.append(
+        DeviceConversationSummary(
+            deviceId: String(cString: devId),
+            latestPreview: String(cString: preview),
+            latestTimestampMs: ts,
+            latestIsIncoming: isInc != 0,
+            incomingCount: count
+        )
+    )
+}
+
+private final class DiscoveryPlanReceiver {
+    var interfaces: [DiscoveryInterfaceSummary] = []
+}
+
+private let receiveDiscoveryPlanInterface: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UInt8,
+    UInt8,
+    UInt32,
+    UInt32
+) -> Void = { context, name, localIP, orig, eff, restricted, planned, dropped in
+    guard let context, let name, let localIP else { return }
+    Unmanaged<DiscoveryPlanReceiver>.fromOpaque(context).takeUnretainedValue().interfaces.append(
+        DiscoveryInterfaceSummary(
+            interfaceName: String(cString: name),
+            localIP: String(cString: localIP),
+            originalPrefix: orig,
+            effectivePrefix: eff,
+            subnetRestricted: restricted != 0,
+            plannedCount: planned,
+            droppedByBudget: dropped
+        )
+    )
+}
+
+private final class SnapshotReceiver {
+    var devices: [HistoricalDevice] = []
+}
+
+private let receiveSnapshotDevice: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8
+) -> Void = { context, id, name, note, address, state in
+    guard let context, let id, let name, let note, let address else { return }
+    let noteValue = String(cString: note)
+    let addressValue = String(cString: address)
+    Unmanaged<SnapshotReceiver>.fromOpaque(context).takeUnretainedValue().devices.append(
+        HistoricalDevice(
+            id: String(cString: id),
+            name: String(cString: name),
+            note: noteValue.isEmpty ? nil : noteValue,
+            address: addressValue.isEmpty ? nil : addressValue,
+            pairingState: StoredPairingState(rawCode: state)
+        )
+    )
+}
+
+private final class MacReceiver {
+    var interfaces: [NetworkMac] = []
+}
+
+private let receiveMac: @convention(c) (
+    UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
+) -> Void = { context, name, mac in
+    guard let context, let name, let mac else { return }
+    let address = String(cString: mac)
+    Unmanaged<MacReceiver>.fromOpaque(context).takeUnretainedValue().interfaces.append(
+        NetworkMac(name: String(cString: name), address: address.isEmpty ? nil : address)
+    )
+}
+
+private final class HostnameReceiver {
+    var name: String?
+}
+
+private let receiveHostname: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void = { context, name in
+    guard let context, let name else { return }
+    Unmanaged<HostnameReceiver>.fromOpaque(context).takeUnretainedValue().name = String(cString: name)
+}
+
+private final class NetworkReceiver {
+    var addresses: [NetworkAddress] = []
+}
+
+private let receiveNetworkAddress: @convention(c) (
+    UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UInt8, UInt8
+) -> Void = { context, name, address, prefix, loopback in
+    guard let context, let name, let address else { return }
+    let receiver = Unmanaged<NetworkReceiver>.fromOpaque(context).takeUnretainedValue()
+    receiver.addresses.append(NetworkAddress(
+        name: String(cString: name), address: String(cString: address),
+        prefix: prefix, isLoopback: loopback != 0
+    ))
+}
+
+/// 回调仅在同步 FFI 调用期间使用，引用不会跨越调用边界。
+private final class StatusReceiver {
+    var status: CoreStatus?
+}
+
+private let receiveCoreStatus: @convention(c) (UnsafeMutableRawPointer?, DropCatCoreStatus) -> Void = { context, raw in
+    guard let context else { return }
+    let receiver = Unmanaged<StatusReceiver>.fromOpaque(context).takeUnretainedValue()
+    receiver.status = CoreStatus(
+        protocolMajor: raw.protocol_major,
+        protocolMinor: raw.protocol_minor,
+        available: raw.available != 0
+    )
+}
+
+/// 串行管理唯一的 Rust 核心句柄与 SQLite 连接，确保线程安全和精确释放。
+private final class SerialCoreHandle: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.dropcat.core.handle")
+    private var handle: OpaquePointer?
+    private var openedPath: String?
+    private var runtimeEpoch: UInt64 = 0
+    /// 在 Rust 局域网运行时存活期间强引用外部签名器宿主，仅在 stop_network / destroy 同步 join 后释放。
+    private var retainedSignerOwner: AnyObject?
+
+    private func ensureOpenLocked(path: String) -> OpaquePointer? {
+        if let existing = handle, openedPath == path {
+            return existing
+        }
+        if let existing = handle {
+            dropcat_core_destroy(existing)
+            handle = nil
+            openedPath = nil
+            retainedSignerOwner = nil
+        }
+        guard let created = path.withCString({ dropcat_core_create($0) }) else {
+            return nil
+        }
+        handle = created
+        openedPath = path
+        return created
+    }
+
+    func nextRuntimeEpoch() -> UInt64 {
+        queue.sync {
+            runtimeEpoch &+= 1
+            return runtimeEpoch
+        }
+    }
+
+    func startNetwork(
+        path: String,
+        spki: Data,
+        signFn: DropCatExternalSignFn,
+        signCtx: UnsafeMutableRawPointer,
+        signerOwner: AnyObject? = nil,
+        displayName: String,
+        preferredPort: UInt16,
+        expectedEpoch: UInt64? = nil
+    ) -> UInt16? {
+        queue.sync {
+            if let expectedEpoch, expectedEpoch != runtimeEpoch {
+                return nil
+            }
+            guard let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            _ = dropcat_core_stop_network(active)
+            retainedSignerOwner = signerOwner
+
+            func attemptStart(port: UInt16) -> (Int32, UInt16) {
+                var boundPort: UInt16 = 0
+                let code: Int32 = spki.withUnsafeBytes { spkiBytes in
+                    displayName.withCString { namePtr in
+                        dropcat_core_start_network(
+                            active,
+                            spkiBytes.bindMemory(to: UInt8.self).baseAddress,
+                            spki.count,
+                            signFn,
+                            signCtx,
+                            namePtr,
+                            port,
+                            &boundPort
+                        )
+                    }
+                }
+                return (code, boundPort)
+            }
+
+            var (code, boundPort) = attemptStart(port: preferredPort)
+            if code == -2 && preferredPort == 47890 {
+                (code, boundPort) = attemptStart(port: 0)
+            }
+            if code == 0 && boundPort > 0 {
+                return boundPort
+            }
+            retainedSignerOwner = nil
+            return nil
+        }
+    }
+
+    func stopNetwork() {
+        queue.sync {
+            runtimeEpoch &+= 1
+            if let existing = handle {
+                _ = dropcat_core_stop_network(existing)
+            }
+            retainedSignerOwner = nil
+        }
+    }
+
+    func setDisplayName(_ name: String) {
+        queue.sync {
+            guard let existing = handle else { return }
+            _ = name.withCString { dropcat_core_set_display_name(existing, $0) }
+        }
+    }
+
+    func connectPairing(path: String, ipPort: String) -> Int32 {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return -2
+            }
+            return ipPort.withCString { dropcat_core_connect_pairing(active, $0) }
+        }
+    }
+
+    func connectPaired(path: String, deviceId: String, ipPort: String?) -> Int32 {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return -2
+            }
+            return deviceId.withCString { idPtr in
+                if let ipPort, !ipPort.isEmpty {
+                    return ipPort.withCString { addrPtr in
+                        dropcat_core_connect_paired(active, idPtr, addrPtr)
+                    }
+                } else {
+                    return dropcat_core_connect_paired(active, idPtr, nil)
+                }
+            }
+        }
+    }
+
+    func activePairing() -> ActivePairingState {
+        queue.sync {
+            guard let existing = handle else {
+                return .idle
+            }
+            let receiver = ActivePairingReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_active_pairing(existing, receiveActivePairing, context)
+            }
+            return code == 0 ? receiver.state : .idle
+        }
+    }
+
+    func confirmPairing(attemptId: UInt64) -> Bool {
+        queue.sync {
+            guard let existing = handle else { return false }
+            return dropcat_core_confirm_pairing(existing, attemptId) == 0
+        }
+    }
+
+    func rejectPairing(attemptId: UInt64) -> Bool {
+        queue.sync {
+            guard let existing = handle else { return false }
+            return dropcat_core_reject_pairing(existing, attemptId) == 0
+        }
+    }
+
+    func clearPairing() {
+        queue.sync {
+            guard let existing = handle else { return }
+            _ = dropcat_core_clear_pairing(existing)
+        }
+    }
+
+    func onlineDevices() -> [OnlinePeerInfo] {
+        queue.sync {
+            guard let existing = handle else { return [] }
+            let receiver = OnlinePeersReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_online_devices(existing, receiveOnlinePeer, context)
+            }
+            return code == 0 ? receiver.peers : []
+        }
+    }
+
+    func unpairDevice(path: String, deviceId: String) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let code = deviceId.withCString { dropcat_core_unpair_device(active, $0, &sequence) }
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
+    func sendMessage(path: String, peerId: String, text: String) -> String? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            var buffer = [CChar](repeating: 0, count: 64)
+            let code: Int32 = peerId.withCString { peerPtr in
+                text.withCString { textPtr in
+                    buffer.withUnsafeMutableBufferPointer { bufPtr in
+                        dropcat_core_send_message(active, peerPtr, textPtr, bufPtr.baseAddress, bufPtr.count)
+                    }
+                }
+            }
+            guard code == 0 else { return nil }
+            let messageId = String(cString: buffer)
+            return messageId.isEmpty ? nil : messageId
+        }
+    }
+
+    func retryMessage(path: String, peerId: String, messageId: String) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return false
+            }
+            let code: Int32 = peerId.withCString { peerPtr in
+                messageId.withCString { msgPtr in
+                    dropcat_core_retry_message(active, peerPtr, msgPtr)
+                }
+            }
+            return code == 0
+        }
+    }
+
+    func messages(path: String, peerId: String) -> ([ChatMessage], UInt64)? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            let receiver = ChatMessagesReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            var sequence: UInt64 = 0
+            let code = withExtendedLifetime(receiver) {
+                peerId.withCString { peerPtr in
+                    dropcat_core_messages(active, peerPtr, receiveChatMessage, context, &sequence)
+                }
+            }
+            return code == 0 ? (receiver.messages, sequence) : nil
+        }
+    }
+
+    func clearHistory(path: String, peerId: String) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let code = peerId.withCString { peerPtr in
+                dropcat_core_clear_history(active, peerPtr, &sequence)
+            }
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
+    func sendFiles(path: String, peerId: String, filePaths: [String]) -> String? {
+        queue.sync {
+            guard !filePaths.isEmpty, let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            let cStrings = filePaths.map { strdup($0) }
+            defer {
+                for ptr in cStrings {
+                    if let ptr { free(ptr) }
+                }
+            }
+            let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+            var reqBuf = [CChar](repeating: 0, count: 64)
+            let code: Int32 = peerId.withCString { peerPtr in
+                constPtrs.withUnsafeBufferPointer { arrPtr in
+                    reqBuf.withUnsafeMutableBufferPointer { outPtr in
+                        dropcat_core_send_files(
+                            active,
+                            peerPtr,
+                            arrPtr.baseAddress,
+                            constPtrs.count,
+                            outPtr.baseAddress,
+                            outPtr.count
+                        )
+                    }
+                }
+            }
+            guard code == 0 else { return nil }
+            let reqId = String(cString: reqBuf)
+            return reqId.isEmpty ? nil : reqId
+        }
+    }
+
+    func pendingFileOffers() -> [PendingFileOffer] {
+        queue.sync {
+            guard let existing = handle else { return [] }
+            let receiver = PendingOffersReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_pending_file_offers(existing, receivePendingFileOfferRow, context)
+            }
+            guard code == 0 else { return [] }
+            var order: [String] = []
+            var grouped: [String: (peerId: String, peerName: String, files: [PendingOfferFile])] = [:]
+            for row in receiver.rows {
+                if grouped[row.requestId] == nil {
+                    order.append(row.requestId)
+                    grouped[row.requestId] = (row.peerId, row.peerName, [])
+                }
+                grouped[row.requestId]?.files.append(
+                    PendingOfferFile(fileId: row.fileId, fileName: row.fileName, size: row.size)
+                )
+            }
+            return order.compactMap { reqId in
+                guard let g = grouped[reqId] else { return nil }
+                return PendingFileOffer(requestId: reqId, peerId: g.peerId, peerName: g.peerName, files: g.files)
+            }
+        }
+    }
+
+    func acceptFileOffer(requestId: String, saveDirectory: String) -> Bool {
+        queue.sync {
+            guard let existing = handle else { return false }
+            return requestId.withCString { reqPtr in
+                saveDirectory.withCString { dirPtr in
+                    dropcat_core_accept_file_offer(existing, reqPtr, dirPtr) == 0
+                }
+            }
+        }
+    }
+
+    func rejectFileOffer(requestId: String) -> Bool {
+        queue.sync {
+            guard let existing = handle else { return false }
+            return requestId.withCString { reqPtr in
+                dropcat_core_reject_file_offer(existing, reqPtr) == 0
+            }
+        }
+    }
+
+    func files(path: String, peerId: String) -> ([FileTransferItem], UInt64)? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            let receiver = FileTransfersReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            var sequence: UInt64 = 0
+            let code = withExtendedLifetime(receiver) {
+                peerId.withCString { peerPtr in
+                    dropcat_core_files(active, peerPtr, receiveFileTransferItem, context, &sequence)
+                }
+            }
+            return code == 0 ? (receiver.items, sequence) : nil
+        }
+    }
+
+    func settings(path: String) -> AppSettingsModel? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            let receiver = SettingsReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_settings(active, receiveSettings, context)
+            }
+            return code == 0 ? receiver.settings : nil
+        }
+    }
+
+    func saveSettings(path: String, settings: AppSettingsModel) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let withOptionalCString: (String?, (UnsafePointer<CChar>?) -> Int32) -> Int32 = { str, body in
+                if let str, !str.isEmpty {
+                    return str.withCString(body)
+                } else {
+                    return body(nil)
+                }
+            }
+            let code = withOptionalCString(settings.deviceName) { devPtr in
+                withOptionalCString(settings.downloadDirectory) { dirPtr in
+                    dropcat_core_save_settings(
+                        active,
+                        devPtr,
+                        dirPtr,
+                        settings.pairingNotifications ? 1 : 0,
+                        settings.fileNotifications ? 1 : 0,
+                        settings.messageNotifications ? 1 : 0,
+                        settings.launchAtLogin ? 1 : 0,
+                        settings.backgroundOnClose ? 1 : 0,
+                        settings.fileTransferPrompt ? 1 : 0,
+                        &sequence
+                    )
+                }
+            }
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
+    func conversationSummaries(path: String) -> [DeviceConversationSummary]? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            let receiver = ConversationSummariesReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_conversation_summaries(active, receiveConversationSummary, context)
+            }
+            return code == 0 ? receiver.summaries : nil
+        }
+    }
+
+    func snapshot(path: String) -> (DeviceHistoryState, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (.failed, nil)
+            }
+            let receiver = SnapshotReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            var sequence: UInt64 = 0
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_snapshot_devices(active, receiveSnapshotDevice, context, &sequence)
+            }
+            return code == 0 ? (.loaded(receiver.devices), sequence) : (.failed, nil)
+        }
+    }
+
+    func updateDeviceNote(path: String, deviceId: String, note: String?) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let code: Int32 = deviceId.withCString { idPtr in
+                if let note {
+                    return note.withCString { notePtr in
+                        dropcat_core_update_device_note(active, idPtr, notePtr, &sequence)
+                    }
+                } else {
+                    return dropcat_core_update_device_note(active, idPtr, nil, &sequence)
+                }
+            }
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
+    func pollChanges(path: String, lastSeen: UInt64) -> CorePollOutcome {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return .failed
+            }
+            var current: UInt64 = 0
+            let code = dropcat_core_poll_changes(active, lastSeen, &current)
+            switch code {
+            case 0: return .upToDate(current)
+            case 1: return .changed(current)
+            case 2: return .resyncRequired(current)
+            default: return .failed
+            }
+        }
+    }
+
+    func enterPairingMode(path: String, durationSeconds: UInt64) -> (Bool, UInt64, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, 0, nil)
+            }
+            var remainingMs: UInt64 = 0
+            var sequence: UInt64 = 0
+            let code = dropcat_core_enter_pairing_mode(active, durationSeconds, &remainingMs, &sequence)
+            return code == 0 ? (true, remainingMs, sequence) : (false, 0, nil)
+        }
+    }
+
+    func exitPairingMode(path: String) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let code = dropcat_core_exit_pairing_mode(active, &sequence)
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
+    func pairingModeStatus(path: String) -> (Bool, UInt64) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, 0)
+            }
+            var activeFlag: UInt8 = 0
+            var remainingMs: UInt64 = 0
+            let code = dropcat_core_pairing_mode_status(active, &activeFlag, &remainingMs)
+            return code == 0 ? (activeFlag != 0, remainingMs) : (false, 0)
+        }
+    }
+
+    func close() {
+        queue.sync {
+            runtimeEpoch &+= 1
+            if let existing = handle {
+                dropcat_core_destroy(existing)
+                handle = nil
+                openedPath = nil
+            }
+            retainedSignerOwner = nil
+        }
+    }
+
+    deinit {
+        if let existing = handle {
+            dropcat_core_destroy(existing)
+            handle = nil
+            openedPath = nil
+        }
+        retainedSignerOwner = nil
+    }
+}
+
+/// 平台层负责异步调度与订阅生命周期，Rust 不持有 Swift 对象或回调。
+@MainActor
+final class CoreBridge: ObservableObject {
+    @Published private(set) var status: CoreStatus?
+    @Published private(set) var networkInfo: NetworkInfoState = .loading
+    @Published private(set) var macInfo: NetworkMacState = .loading
+    @Published private(set) var hostname: String?
+    @Published private(set) var deviceName: String?
+    @Published private(set) var deviceHistory: DeviceHistoryState = .loading
+    @Published private(set) var lastEventSequence: UInt64 = 0
+    @Published private(set) var localIdentity: LocalIdentityState = .loading
+    @Published private(set) var pairingModeActive = false
+    @Published private(set) var pairingRemainingSeconds = 0
+    @Published private(set) var discoveryScanPlan: DiscoveryScanPlanState = .idle
+    @Published private(set) var discoveredCandidates: [DiscoveredCandidate] = []
+    @Published private(set) var discoveryStatus: LanDiscoveryStatus = .idle
+    @Published private(set) var listenPort: UInt16 = 0
+    @Published private(set) var activePairing: ActivePairingState = .idle
+    @Published private(set) var onlineDevices: [OnlinePeerInfo] = []
+    @Published private(set) var runtimeNotice: String?
+    @Published private(set) var selectedChatPeerId: String?
+    @Published private(set) var activeChatMessages: [ChatMessage] = []
+    @Published private(set) var activeChatFiles: [FileTransferItem] = []
+    @Published private(set) var pendingFileOffers: [PendingFileOffer] = []
+    @Published private(set) var conversationSummaries: [String: DeviceConversationSummary] = [:]
+    @Published private(set) var unreadCounts: [String: Int] = [:]
+    @Published private(set) var notificationTargetPeerId: String?
+    @Published private(set) var chatErrorNotice: String?
+    @Published private(set) var appSettings: AppSettingsModel = .defaults
+    @Published private(set) var loginItemStatus: SystemCapabilityStatus = .disabled
+    @Published private(set) var notificationStatus: SystemCapabilityStatus = .disabled
+    @Published private(set) var downloadDirectoryNotice: String?
+
+    var totalUnreadCount: Int {
+        unreadCounts.values.reduce(0, +)
+    }
+
+    var onlineDeviceIDs: Set<String> {
+        Set(onlineDevices.map(\.deviceId))
+    }
+
+    private let coreHandle = SerialCoreHandle()
+    private let discoveryBrowser = LanDiscoveryBrowser()
+    private let pairingAdvertiser = LanPairingAdvertiser()
+    /// 在 Rust 局域网运行时激活期间保持强引用，仅在 stopNetwork() / close() 同步返回后释放。
+    private var retainedIdentityStore: DeviceIdentityStore?
+    private var activeDatabaseURL: URL?
+    private var bonjourEnabledForCurrentPairing = false
+    private var pairingInstanceToken: String?
+    private var candidateSelfCache: [String: Bool] = [:]
+    private var candidateVerifyingIDs: Set<String> = []
+    private var latestRawCandidates: [DiscoveredCandidate] = []
+    private var discoveryFilterGeneration: UInt64 = 0
+
+    private var localDeviceIdPrefix: String? {
+        if case .ready(let identity) = localIdentity {
+            return String(identity.deviceId.prefix(16))
+        }
+        return nil
+    }
+    private var generation: UInt64 = 0
+    private var historyGeneration: UInt64 = 0
+    private var historyWorker: Task<Void, Never>?
+    private var chatGeneration: UInt64 = 0
+    private var lastChatSequence: UInt64 = 0
+    private var lastReadIncomingCounts: [String: UInt64] = [:]
+    private var lastNotifiedIncomingCounts: [String: UInt64] = [:]
+    private var summariesInitialized = false
+    private var connectWatchdogTask: Task<Void, Never>?
+    /// 已尝试自动接收的文件请求，避免同一请求在轮询中重复触发。
+    private var autoAcceptingOfferIds: Set<String> = []
+    private var identityGeneration: UInt64 = 0
+    private var identityWorker: Task<Void, Never>?
+    private var pairingTimerTask: Task<Void, Never>?
+    private var runtimeGeneration: UInt64 = 0
+    private var runtimePollTask: Task<Void, Never>?
+    private var autoStartTask: Task<Void, Never>?
+    private var scanPlanGeneration: UInt64 = 0
+    private var scanPlanWorker: Task<Void, Never>?
+    private var started = false
+    private var networkGeneration: UInt64 = 0
+    private var worker: Task<Void, Never>?
+    private var networkWorker: Task<Void, Never>?
+
+    private var effectiveDisplayName: String {
+        if let custom = appSettings.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if let deviceName, !deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return deviceName
+        }
+        if let hostname, !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return hostname
+        }
+        if let computerName = SCDynamicStoreCopyComputerName(nil, nil) as String?,
+           !computerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return computerName
+        }
+        let fallback = ProcessInfo.processInfo.hostName
+        return fallback.isEmpty ? "抛猫设备" : fallback
+    }
+
+    var effectiveDownloadDirectoryURL: URL {
+        if let custom = appSettings.downloadDirectory, !custom.isEmpty {
+            let url = URL(fileURLWithPath: custom, isDirectory: true)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                return url
+            }
+        }
+        return MacSystemIntegration.defaultDownloadsDirectoryURL()
+    }
+
+    var logFileURL: URL {
+        MacSystemIntegration.defaultLogFileURL()
+    }
+
+    @discardableResult
+    nonisolated static func initDiagnosticLog(at url: URL = MacSystemIntegration.defaultLogFileURL()) -> Bool {
+        url.path.withCString { dropcat_core_init_log($0) == 0 }
+    }
+
+    nonisolated static func writeLog(level: UInt8 = 1, tag: String, _ message: String) {
+        tag.withCString { tagPtr in
+            message.withCString { msgPtr in
+                _ = dropcat_core_write_log(level, tagPtr, msgPtr)
+            }
+        }
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            let logURL = logFileURL
+            _ = Self.initDiagnosticLog(at: logURL)
+            Self.writeLog(tag: "macos", "抛猫应用启动，日志文件：\(logURL.path)")
+        }
+        refreshHistory()
+        let currentGeneration = generation
+        worker = Task { [weak self] in
+            let value = await Task.detached(priority: .userInitiated) { () -> CoreStatus? in
+                let receiver = StatusReceiver()
+                let context = Unmanaged.passUnretained(receiver).toOpaque()
+                let result = withExtendedLifetime(receiver) {
+                    dropcat_core_status_event(receiveCoreStatus, context)
+                }
+                return result == 0 ? receiver.status : nil
+            }.value
+            guard let self, self.generation == currentGeneration, !Task.isCancelled else { return }
+            self.status = value
+            self.worker = nil
+        }
+
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            refreshNetwork()
+            autoStartTask?.cancel()
+            autoStartTask = Task { [weak self] in
+                guard let self, self.generation == currentGeneration, !Task.isCancelled else { return }
+                await self.refreshSettings()
+                _ = await self.startNetworkRuntime()
+                guard self.generation == currentGeneration else { return }
+                self.autoStartTask = nil
+            }
+        }
+    }
+
+    /// 显式初始化本机长期身份并启动 Rust 双向 TLS 1.3 局域网监听运行时。
+    @discardableResult
+    func startNetworkRuntime(
+        identityStore: DeviceIdentityStore? = nil,
+        databaseURL: URL? = nil,
+        preferredPort: UInt16 = 47890
+    ) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        runtimeGeneration &+= 1
+        let currentGeneration = runtimeGeneration
+        runtimePollTask?.cancel()
+        runtimePollTask = nil
+        localIdentity = .loading
+
+        let (resolvedStore, identityState) = await Task.detached(priority: .userInitiated) { () -> (DeviceIdentityStore?, LocalIdentityState) in
+            do {
+                let store: DeviceIdentityStore
+                if let identityStore {
+                    store = identityStore
+                } else {
+                    let directory = try Self.defaultAppSupportDirectory()
+                    let metadataURL = directory.appendingPathComponent("identity-fingerprint.txt")
+                    store = DeviceIdentityStore(metadataURL: metadataURL)
+                }
+                return (store, store.loadOrInitialize())
+            } catch {
+                return (nil, .failed("无法准备设备身份目录：\(error.localizedDescription)"))
+            }
+        }.value
+
+        guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return false }
+        localIdentity = identityState
+
+        guard let store = resolvedStore, case .ready(let identity) = identityState else {
+            listenPort = 0
+            runtimeNotice = "本机设备身份未就绪，暂未启动局域网安全监听。"
+            return false
+        }
+
+        let handle = coreHandle
+        let expectedEpoch = await Task.detached(priority: .userInitiated) { () -> UInt64 in
+            handle.stopNetwork()
+            return handle.nextRuntimeEpoch()
+        }.value
+
+        guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return false }
+        retainedIdentityStore = store
+        let displayName = effectiveDisplayName
+
+        let boundPort = await Task.detached(priority: .userInitiated) { () -> UInt16? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                let signCtx = Unmanaged.passUnretained(store).toOpaque()
+                return withExtendedLifetime(store) {
+                    handle.startNetwork(
+                        path: path.path,
+                        spki: identity.spkiPublicKey,
+                        signFn: externalIdentitySignCallback,
+                        signCtx: signCtx,
+                        signerOwner: store,
+                        displayName: displayName,
+                        preferredPort: preferredPort,
+                        expectedEpoch: expectedEpoch
+                    )
+                }
+            } catch {
+                return nil
+            }
+        }.value
+
+        guard runtimeGeneration == currentGeneration else {
+            return false
+        }
+        if Task.isCancelled {
+            await Task.detached(priority: .userInitiated) {
+                handle.stopNetwork()
+            }.value
+            if runtimeGeneration == currentGeneration {
+                retainedIdentityStore = nil
+                listenPort = 0
+            }
+            return false
+        }
+
+        guard let port = boundPort, port > 0 else {
+            retainedIdentityStore = nil
+            listenPort = 0
+            runtimeNotice = "无法启动局域网安全监听端口，请检查系统防火墙或端口占用后重试。"
+            return false
+        }
+
+        listenPort = port
+        runtimeNotice = nil
+        if pairingModeActive && bonjourEnabledForCurrentPairing {
+            pairingAdvertiser.start(
+                displayName: effectiveDisplayName,
+                port: port,
+                instanceToken: pairingInstanceToken,
+                deviceIdPrefix: localDeviceIdPrefix
+            )
+        }
+        refreshHistory(databaseURL: targetURL)
+        startRuntimePolling(databaseURL: targetURL)
+        return true
+    }
+
+    private func startRuntimePolling(databaseURL: URL?) {
+        runtimePollTask?.cancel()
+        let currentGeneration = runtimeGeneration
+        runtimePollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.runtimeGeneration == currentGeneration else { return }
+                await self.syncRuntimeSnapshot(databaseURL: databaseURL)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+    }
+
+    private func syncRuntimeSnapshot(databaseURL: URL?) async {
+        let currentGeneration = runtimeGeneration
+        let handle = coreHandle
+        let (pairing, peers, offers, summaries) = await Task.detached(priority: .userInitiated) {
+            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?) in
+            let summaryList: [DeviceConversationSummary]?
+            if let path = try? Self.resolveDatabaseURL(databaseURL) {
+                summaryList = handle.conversationSummaries(path: path.path)
+            } else {
+                summaryList = nil
+            }
+            return (handle.activePairing(), handle.onlineDevices(), handle.pendingFileOffers(), summaryList)
+        }.value
+        guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
+        if activePairing != pairing {
+            activePairing = pairing
+        }
+        if onlineDevices != peers {
+            onlineDevices = peers
+        }
+        if let summaries {
+            applyConversationSummaries(summaries)
+        }
+        if pendingFileOffers != offers {
+            let newOffers = offers.filter { o in
+                !pendingFileOffers.contains(where: { $0.requestId == o.requestId })
+            }
+            pendingFileOffers = offers
+            autoAcceptingOfferIds.formIntersection(Set(offers.map(\.requestId)))
+            if !appSettings.fileTransferPrompt {
+                // 关闭“接收前确认”后：直接接收新请求到默认保存目录，不再弹确认面板。
+                autoAcceptPendingOffersIfConfigured(newOffers)
+            } else if let newOffer = newOffers.first, appSettings.fileNotifications {
+                playIncomingAlertSoundIfAllowed()
+                MacSystemIntegration.postLocalNotificationIfAuthorized(
+                    title: "收到文件传输请求",
+                    body: "\(newOffer.peerName) 请求向你发送 \(newOffer.files.count) 个文件",
+                    peerId: newOffer.peerId
+                )
+            }
+        }
+        var shouldRefreshChat = false
+        if historyWorker == nil {
+            let outcome = await pollAndResyncIfNeeded(databaseURL: databaseURL)
+            switch outcome {
+            case .changed, .resyncRequired:
+                shouldRefreshChat = true
+            case .upToDate(let current):
+                if current != lastChatSequence {
+                    shouldRefreshChat = true
+                }
+            case .failed:
+                break
+            }
+        } else {
+            shouldRefreshChat = true
+        }
+        guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
+        if selectedChatPeerId != nil {
+            let hasPendingOutgoing = activeChatMessages.contains(where: { $0.status == .pending })
+            let hasActiveTransfers = activeChatFiles.contains(where: {
+                $0.status == .pending || $0.status == .accepted || $0.status == .transferring
+            })
+            if shouldRefreshChat || hasPendingOutgoing || hasActiveTransfers || lastChatSequence != lastEventSequence {
+                await refreshActiveChatMessages(databaseURL: databaseURL)
+            }
+        }
+    }
+
+    private nonisolated static func defaultAppSupportDirectory() throws -> URL {
+        let support = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let directory = support.appendingPathComponent("DropCat", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private nonisolated static func resolveDatabaseURL(_ targetURL: URL?) throws -> URL {
+        if let targetURL {
+            return targetURL
+        }
+        let directory = try defaultAppSupportDirectory()
+        return directory.appendingPathComponent("history.sqlite")
+    }
+
+    func refreshHistory(databaseURL: URL? = nil) {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        historyGeneration &+= 1
+        let currentGeneration = historyGeneration
+        historyWorker?.cancel()
+        deviceHistory = .loading
+        let handle = coreHandle
+        historyWorker = Task { [weak self] in
+            let (result, sequence) = await Task.detached(priority: .userInitiated) { () -> (DeviceHistoryState, UInt64?) in
+                do {
+                    let path: URL
+                    if let targetURL {
+                        path = targetURL
+                    } else {
+                        let directory = try Self.defaultAppSupportDirectory()
+                        path = directory.appendingPathComponent("history.sqlite")
+                    }
+                    return handle.snapshot(path: path.path)
+                } catch {
+                    return (.failed, nil)
+                }
+            }.value
+            guard let self, self.historyGeneration == currentGeneration, !Task.isCancelled else { return }
+            self.deviceHistory = result
+            if let sequence {
+                self.lastEventSequence = sequence
+            }
+            self.historyWorker = nil
+        }
+    }
+
+    func updateDeviceNote(deviceId: String, note: String?, databaseURL: URL? = nil) async -> Bool {
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (ok, seq) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64?) in
+            do {
+                let path: URL
+                if let targetURL {
+                    path = targetURL
+                } else {
+                    let directory = try Self.defaultAppSupportDirectory()
+                    path = directory.appendingPathComponent("history.sqlite")
+                }
+                return handle.updateDeviceNote(path: path.path, deviceId: deviceId, note: note)
+            } catch {
+                return (false, nil)
+            }
+        }.value
+        if ok {
+            if let seq {
+                lastEventSequence = seq
+            }
+            refreshHistory(databaseURL: targetURL)
+        }
+        return ok
+    }
+
+    /// 检查事件序号是否发生变更或断档；当存在变更或断档时自动拉取完整快照恢复状态。
+    func pollAndResyncIfNeeded(simulatedLastSeen: UInt64? = nil, databaseURL: URL? = nil) async -> CorePollOutcome {
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let seen = simulatedLastSeen ?? lastEventSequence
+        let handle = coreHandle
+        let outcome = await Task.detached(priority: .userInitiated) { () -> CorePollOutcome in
+            do {
+                let path: URL
+                if let targetURL {
+                    path = targetURL
+                } else {
+                    let directory = try Self.defaultAppSupportDirectory()
+                    path = directory.appendingPathComponent("history.sqlite")
+                }
+                return handle.pollChanges(path: path.path, lastSeen: seen)
+            } catch {
+                return .failed
+            }
+        }.value
+        switch outcome {
+        case .changed, .resyncRequired:
+            refreshHistory(databaseURL: targetURL)
+        case .upToDate(let current):
+            lastEventSequence = current
+        case .failed:
+            deviceHistory = .failed
+        }
+        return outcome
+    }
+
+    func refreshIdentity(store: DeviceIdentityStore? = nil) {
+        identityGeneration &+= 1
+        let currentGeneration = identityGeneration
+        identityWorker?.cancel()
+        localIdentity = .loading
+        identityWorker = Task { [weak self] in
+            let state = await Task.detached(priority: .userInitiated) { () -> LocalIdentityState in
+                do {
+                    let identityStore: DeviceIdentityStore
+                    if let store {
+                        identityStore = store
+                    } else {
+                        let directory = try Self.defaultAppSupportDirectory()
+                        let metadataURL = directory.appendingPathComponent("identity-fingerprint.txt")
+                        identityStore = DeviceIdentityStore(metadataURL: metadataURL)
+                    }
+                    return identityStore.loadOrInitialize()
+                } catch {
+                    return .failed("无法准备设备身份目录：\(error.localizedDescription)")
+                }
+            }.value
+            guard let self, self.identityGeneration == currentGeneration, !Task.isCancelled else { return }
+            self.localIdentity = state
+            self.identityWorker = nil
+        }
+    }
+
+    func refreshDiscoveryScanPlan() {
+        scanPlanGeneration &+= 1
+        let currentGeneration = scanPlanGeneration
+        scanPlanWorker?.cancel()
+        discoveryScanPlan = .loading
+        scanPlanWorker = Task { [weak self] in
+            let state = await Task.detached(priority: .userInitiated) { () -> DiscoveryScanPlanState in
+                let receiver = DiscoveryPlanReceiver()
+                let context = Unmanaged.passUnretained(receiver).toOpaque()
+                var totalTargets: UInt32 = 0
+                var skippedInterfaces: UInt32 = 0
+                var maxConcurrency: UInt32 = 0
+                var maxProbesPerSecond: UInt32 = 0
+                let code = withExtendedLifetime(receiver) {
+                    dropcat_discovery_scan_plan(
+                        receiveDiscoveryPlanInterface,
+                        context,
+                        &totalTargets,
+                        &skippedInterfaces,
+                        &maxConcurrency,
+                        &maxProbesPerSecond
+                    )
+                }
+                guard code == 0 else { return .failed }
+                return .loaded(DiscoveryScanPlan(
+                    interfaces: receiver.interfaces,
+                    totalTargets: totalTargets,
+                    skippedInterfaces: skippedInterfaces,
+                    maxConcurrency: maxConcurrency,
+                    maxProbesPerSecond: maxProbesPerSecond
+                ))
+            }.value
+            guard let self, self.scanPlanGeneration == currentGeneration, !Task.isCancelled else { return }
+            self.discoveryScanPlan = state
+            self.scanPlanWorker = nil
+        }
+    }
+
+    /// 进入配对模式（使用 Rust 核心的单调时钟权威计时）；仅在此期间启动 Bonjour 候选浏览。
+    @discardableResult
+    func enterPairingMode(
+        durationSeconds: UInt64 = 180,
+        databaseURL: URL? = nil,
+        enableBonjour: Bool = (ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil)
+    ) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (ok, remainingMs, seq) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64, UInt64?) in
+            do {
+                let path: URL
+                if let targetURL {
+                    path = targetURL
+                } else {
+                    let directory = try Self.defaultAppSupportDirectory()
+                    path = directory.appendingPathComponent("history.sqlite")
+                }
+                return handle.enterPairingMode(path: path.path, durationSeconds: durationSeconds)
+            } catch {
+                return (false, 0, nil)
+            }
+        }.value
+
+        guard ok else { return false }
+        if let seq {
+            lastEventSequence = seq
+        }
+        pairingModeActive = true
+        pairingRemainingSeconds = Int((remainingMs + 999) / 1000)
+        discoveredCandidates = []
+        latestRawCandidates = []
+        candidateSelfCache = [:]
+        candidateVerifyingIDs = []
+        discoveryFilterGeneration &+= 1
+        bonjourEnabledForCurrentPairing = enableBonjour
+        let sessionToken = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
+        pairingInstanceToken = sessionToken
+        refreshDiscoveryScanPlan()
+
+        if enableBonjour {
+            if listenPort > 0 {
+                pairingAdvertiser.start(
+                    displayName: effectiveDisplayName,
+                    port: listenPort,
+                    instanceToken: sessionToken,
+                    deviceIdPrefix: localDeviceIdPrefix
+                )
+                Self.writeLog(tag: "bonjour", "开启配对模式 Bonjour 广播：name=\(effectiveDisplayName), port=\(listenPort)")
+            }
+            discoveryBrowser.start(
+                excludingInstanceToken: sessionToken,
+                excludingDeviceIdPrefix: localDeviceIdPrefix,
+                onStatus: { [weak self] status in
+                    self?.discoveryStatus = status
+                    Self.writeLog(tag: "bonjour", "Bonjour 发现状态变更：\(status)")
+                },
+                onCandidates: { [weak self] candidates in
+                    guard let self, self.pairingModeActive else { return }
+                    self.handleDiscoveredCandidatesUpdate(candidates)
+                }
+            )
+        } else {
+            discoveryStatus = .browsing
+        }
+
+        pairingTimerTask?.cancel()
+        pairingTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                await self.syncPairingModeStatus(databaseURL: targetURL)
+                if !self.pairingModeActive {
+                    return
+                }
+            }
+        }
+        return true
+    }
+
+    /// 立即退出配对模式，停止 Bonjour 发现与广播并清空所有未授信未知候选。
+    func exitPairingMode(databaseURL: URL? = nil) async {
+        pairingTimerTask?.cancel()
+        pairingTimerTask = nil
+        bonjourEnabledForCurrentPairing = false
+        pairingAdvertiser.stop()
+        discoveryBrowser.stop()
+        pairingModeActive = false
+        pairingRemainingSeconds = 0
+        discoveredCandidates = []
+        discoveryStatus = .idle
+
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (_, seq) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64?) in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.exitPairingMode(path: path.path)
+            } catch {
+                return (false, nil)
+            }
+        }.value
+        if let seq {
+            lastEventSequence = seq
+        }
+    }
+
+    private func syncPairingModeStatus(databaseURL: URL?) async {
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (active, remainingMs) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64) in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.pairingModeStatus(path: path.path)
+            } catch {
+                return (false, 0)
+            }
+        }.value
+        if active {
+            pairingModeActive = true
+            pairingRemainingSeconds = Int((remainingMs + 999) / 1000)
+        } else {
+            pairingTimerTask?.cancel()
+            pairingTimerTask = nil
+            bonjourEnabledForCurrentPairing = false
+            pairingInstanceToken = nil
+            discoveryFilterGeneration &+= 1
+            latestRawCandidates = []
+            candidateSelfCache = [:]
+            candidateVerifyingIDs = []
+            pairingAdvertiser.stop()
+            discoveryBrowser.stop()
+            pairingModeActive = false
+            pairingRemainingSeconds = 0
+            discoveredCandidates = []
+            discoveryStatus = .idle
+        }
+    }
+
+    private func handleDiscoveredCandidatesUpdate(_ rawCandidates: [DiscoveredCandidate]) {
+        latestRawCandidates = rawCandidates
+        publishVerifiedRemoteCandidates()
+
+        let currentGen = discoveryFilterGeneration
+        let localPort = listenPort
+        let localToken = pairingInstanceToken
+        let localDid = localDeviceIdPrefix
+
+        for candidate in rawCandidates {
+            let cacheKey = "\(candidate.id)|\(localPort)"
+            if candidateSelfCache[cacheKey] != nil || candidateVerifyingIDs.contains(cacheKey) {
+                continue
+            }
+            candidateVerifyingIDs.insert(cacheKey)
+            Task { [weak self] in
+                guard let self else { return }
+                let detailsResult = await self.discoveryBrowser.resolveDetails(candidate: candidate, timeoutSeconds: 1.5)
+                guard self.pairingModeActive, self.discoveryFilterGeneration == currentGen else { return }
+                self.candidateVerifyingIDs.remove(cacheKey)
+
+                let localIPs = self.localAllInterfaceIPs()
+                switch detailsResult {
+                case .success(let resolved):
+                    let isSelf = LanDiscoveryBrowser.isSelfResolvedService(
+                        resolved,
+                        localIPs: localIPs,
+                        localPort: localPort,
+                        localInstanceToken: localToken,
+                        localDeviceIdPrefix: localDid
+                    )
+                    self.candidateSelfCache[cacheKey] = isSelf
+                    if isSelf {
+                        Self.writeLog(tag: "bonjour", "已自动过滤本机多网口 Bonjour 广播候选：name=\(candidate.displayName), iface=\(candidate.interfaceDescription)")
+                    }
+                case .failure:
+                    // 若解析超时，且名称与本机正在广播名称一致（含系统重名后缀），保守过滤避免闪现本机；
+                    // 若为其他名称，允许展示并在点击时再次做全地址自校验。
+                    if let pubName = self.pairingAdvertiser.publishedServiceName,
+                       candidate.displayName == pubName || candidate.displayName.hasPrefix("\(pubName) (") {
+                        self.candidateSelfCache[cacheKey] = true
+                    } else {
+                        self.candidateSelfCache[cacheKey] = false
+                    }
+                }
+                self.publishVerifiedRemoteCandidates()
+            }
+        }
+    }
+
+    private func publishVerifiedRemoteCandidates() {
+        let localPort = listenPort
+        let verified = latestRawCandidates.filter { candidate in
+            let cacheKey = "\(candidate.id)|\(localPort)"
+            return candidateSelfCache[cacheKey] == false
+        }
+        if discoveredCandidates != verified {
+            discoveredCandidates = verified
+        }
+    }
+
+    /// 解析 Bonjour 候选地址并向对端发起双向 TLS 1.3 + Matrix SAS 首次配对。
+    func connectToCandidate(_ candidate: DiscoveredCandidate) async {
+        guard pairingModeActive else {
+            runtimeNotice = "请先开启配对模式后再向局域网候选设备发起配对。"
+            return
+        }
+        runtimeNotice = "正在解析候选设备“\(candidate.displayName)”的局域网地址…"
+        let resolved = await discoveryBrowser.resolveDetails(candidate: candidate)
+        switch resolved {
+        case .success(let details):
+            if LanDiscoveryBrowser.isSelfResolvedService(
+                details,
+                localIPs: localAllInterfaceIPs(),
+                localPort: listenPort,
+                localInstanceToken: pairingInstanceToken,
+                localDeviceIdPrefix: localDeviceIdPrefix
+            ) {
+                let cacheKey = "\(candidate.id)|\(listenPort)"
+                candidateSelfCache[cacheKey] = true
+                publishVerifiedRemoteCandidates()
+                runtimeNotice = "该候选属于本机网络接口，已过滤。"
+                Self.writeLog(level: 2, tag: "bonjour", "拦截点击本机 Bonjour 候选：\(candidate.displayName)")
+                return
+            }
+            guard let endpoint = details.bestEndpoint else {
+                runtimeNotice = "无法解析候选设备“\(candidate.displayName)”：\(BonjourResolveError.noReachableAddress.localizedDescription)"
+                return
+            }
+            runtimeNotice = "已解析候选地址 \(endpoint.formatted)，正在发起双向 TLS 1.3 安全握手…"
+            await connectPairing(endpoint: endpoint)
+        case .failure(let error):
+            runtimeNotice = "无法解析候选设备“\(candidate.displayName)”：\(error.localizedDescription)"
+        }
+    }
+
+    private func localAllInterfaceIPs() -> Set<String> {
+        var ips: Set<String> = ["127.0.0.1", "::1", "0.0.0.0", "::"]
+        if case .loaded(let addresses) = networkInfo {
+            for item in addresses {
+                ips.insert(LanDiscoveryBrowser.normalizeIP(item.address))
+            }
+        }
+        let receiver = NetworkReceiver()
+        let context = Unmanaged.passUnretained(receiver).toOpaque()
+        let code = withExtendedLifetime(receiver) {
+            dropcat_network_addresses(receiveNetworkAddress, context)
+        }
+        if code == 0 {
+            for item in receiver.addresses {
+                ips.insert(LanDiscoveryBrowser.normalizeIP(item.address))
+            }
+        }
+        return ips
+    }
+
+    private func isSelfEndpoint(_ endpoint: ManualEndpoint) -> Bool {
+        guard listenPort > 0, endpoint.port == listenPort else {
+            return false
+        }
+        let host = LanDiscoveryBrowser.normalizeIP(endpoint.host)
+        if LanDiscoveryBrowser.isLoopbackOrUnspecifiedHost(host) {
+            return true
+        }
+        return localAllInterfaceIPs().contains(host)
+    }
+
+    /// 在配对模式下向指定端点发起首次双向 TLS 1.3 + SAS 配对连接。
+    @discardableResult
+    func connectPairing(endpoint: ManualEndpoint, databaseURL: URL? = nil) async -> Bool {
+        guard pairingModeActive else {
+            runtimeNotice = "当前未开启配对模式，已阻止发起未授权首次配对。"
+            return false
+        }
+        guard listenPort > 0 else {
+            runtimeNotice = "局域网安全监听尚未启动，请等待初始化完成或检查本机身份状态。"
+            return false
+        }
+        if isSelfEndpoint(endpoint) {
+            runtimeNotice = "该地址指向本机设备（\(endpoint.formatted)），不能与自己配对。"
+            Self.writeLog(level: 2, tag: "pairing", "已拦截指向本机监听端口的自配对请求：\(endpoint.formatted)")
+            return false
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ipPort = endpoint.formatted
+        let code = await Task.detached(priority: .userInitiated) { () -> Int32 in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.connectPairing(path: path.path, ipPort: ipPort)
+            } catch {
+                return -2
+            }
+        }.value
+
+        switch code {
+        case 0:
+            runtimeNotice = "已向 \(ipPort) 发起双向 TLS 1.3 配对握手，请等待双端短码确认…"
+            await syncRuntimeSnapshot(databaseURL: targetURL)
+            return true
+        case -1:
+            runtimeNotice = "无法发起配对：目标地址无效或本机未处于有效配对模式。"
+            return false
+        default:
+            runtimeNotice = "无法发起配对：当前已有进行中的配对或局域网运行时未就绪。"
+            return false
+        }
+    }
+
+    /// 对已配对设备发起固定 SPKI 双向 TLS 1.3 重连；未指定端点时回退到最近已知地址。
+    @discardableResult
+    func connectPaired(deviceId: String, endpoint: ManualEndpoint? = nil, databaseURL: URL? = nil) async -> Bool {
+        guard listenPort > 0 else {
+            runtimeNotice = "局域网安全监听尚未启动，无法连接已配对设备。"
+            return false
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ipPort = endpoint?.formatted
+        let code = await Task.detached(priority: .userInitiated) { () -> Int32 in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.connectPaired(path: path.path, deviceId: deviceId, ipPort: ipPort)
+            } catch {
+                return -2
+            }
+        }.value
+
+        switch code {
+        case 0:
+            runtimeNotice = "正在对已配对设备发起双向 TLS 1.3 公钥认证连接…"
+            startConnectWatchdog(deviceId: deviceId, databaseURL: targetURL)
+            await syncRuntimeSnapshot(databaseURL: targetURL)
+            return true
+        case -1:
+            runtimeNotice = "无法连接：该设备尚未完成有效配对，或缺少有效的目标地址。"
+            return false
+        default:
+            runtimeNotice = "发起已配对设备连接失败，请确认对端在线且网络可达。"
+            return false
+        }
+    }
+
+    /// 关闭“接收文件前确认”时，把仍在等待确认的请求自动接收到默认目录。
+    private func autoAcceptPendingOffersIfConfigured(_ offers: [PendingFileOffer]? = nil) {
+        guard !appSettings.fileTransferPrompt else { return }
+        for offer in offers ?? pendingFileOffers where !autoAcceptingOfferIds.contains(offer.requestId) {
+            autoAcceptingOfferIds.insert(offer.requestId)
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.acceptFileOffer(requestId: offer.requestId)
+            }
+        }
+    }
+
+    /// 手动重连的看门狗：若数秒内仍未认证在线，清除“正在连接”状态并给出可操作提示，
+    /// 避免对端已解除配对或网络不可达时界面一直停在连接中。
+    private func startConnectWatchdog(deviceId: String, databaseURL: URL?) {
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard !self.onlineDeviceIDs.contains(deviceId) else { return }
+            self.runtimeNotice = "连接失败：对端无响应或网络不可达；若对端已解除本机的配对，请重新配对。"
+            await self.syncRuntimeSnapshot(databaseURL: databaseURL)
+        }
+    }
+
+    func confirmActivePairing() async -> Bool {
+        let attemptId = activePairing.attemptId
+        guard attemptId != 0 else { return false }
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) {
+            handle.confirmPairing(attemptId: attemptId)
+        }.value
+        await syncRuntimeSnapshot(databaseURL: activeDatabaseURL)
+        return ok
+    }
+
+    func rejectActivePairing() async -> Bool {
+        let attemptId = activePairing.attemptId
+        guard attemptId != 0 else {
+            await clearActivePairing()
+            return false
+        }
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) {
+            handle.rejectPairing(attemptId: attemptId)
+        }.value
+        await syncRuntimeSnapshot(databaseURL: activeDatabaseURL)
+        return ok
+    }
+
+    func clearActivePairing() async {
+        let handle = coreHandle
+        await Task.detached(priority: .userInitiated) {
+            handle.clearPairing()
+        }.value
+        await syncRuntimeSnapshot(databaseURL: activeDatabaseURL)
+        if activePairing.phase == .completed || activePairing.phase == .failed || activePairing.phase == .commitUncertain {
+            activePairing = .idle
+        }
+    }
+
+    func unpairDevice(deviceId: String, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (ok, seq, refreshedHistory, refreshedSeq, refreshedPeers) = await Task.detached(priority: .userInitiated) {
+            () -> (Bool, UInt64?, DeviceHistoryState?, UInt64?, [OnlinePeerInfo]) in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                let (ok, seq) = handle.unpairDevice(path: path.path, deviceId: deviceId)
+                guard ok else { return (false, nil, nil, nil, []) }
+                let (hist, snapSeq) = handle.snapshot(path: path.path)
+                let peers = handle.onlineDevices()
+                return (true, seq, hist, snapSeq, peers)
+            } catch {
+                return (false, nil, nil, nil, [])
+            }
+        }.value
+
+        if ok {
+            if let refreshedHistory {
+                historyGeneration &+= 1
+                historyWorker?.cancel()
+                historyWorker = nil
+                deviceHistory = refreshedHistory
+            }
+            if let finalSeq = refreshedSeq ?? seq {
+                lastEventSequence = finalSeq
+            }
+            onlineDevices = refreshedPeers
+            runtimeNotice = "已解除该设备的配对授权并断开实时连接。"
+        }
+        return ok
+    }
+
+    func requestOpenChatFromNotification(peerId: String?) {
+        guard let peerId, !peerId.isEmpty else { return }
+        markConversationRead(peerId: peerId)
+        notificationTargetPeerId = peerId
+    }
+
+    func clearNotificationTargetPeerId() {
+        notificationTargetPeerId = nil
+    }
+
+    func markConversationRead(peerId: String) {
+        if let summary = conversationSummaries[peerId] {
+            lastReadIncomingCounts[peerId] = summary.incomingCount
+            lastNotifiedIncomingCounts[peerId] = summary.incomingCount
+        }
+        if unreadCounts[peerId] != nil {
+            unreadCounts.removeValue(forKey: peerId)
+        }
+        updateDockBadge()
+    }
+
+    private func displayNameForPeer(_ peerId: String) -> String {
+        if case .loaded(let devices) = deviceHistory,
+           let dev = devices.first(where: { $0.id == peerId }) {
+            if let note = dev.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                return note
+            }
+            return dev.name
+        }
+        if let online = onlineDevices.first(where: { $0.deviceId == peerId }) {
+            return online.displayName
+        }
+        return "抛猫设备"
+    }
+
+    private func applyConversationSummaries(_ summaries: [DeviceConversationSummary]) {
+        var nextMap: [String: DeviceConversationSummary] = [:]
+        for item in summaries {
+            nextMap[item.deviceId] = item
+        }
+        if conversationSummaries != nextMap {
+            conversationSummaries = nextMap
+        }
+
+        if !summariesInitialized {
+            // 首次加载时把已有历史消息初始化为已读，避免重启后老历史误报未读红点。
+            for item in summaries {
+                lastReadIncomingCounts[item.deviceId] = item.incomingCount
+                lastNotifiedIncomingCounts[item.deviceId] = item.incomingCount
+            }
+            summariesInitialized = true
+            updateDockBadge()
+            return
+        }
+
+        var nextUnread = unreadCounts
+        // 清理已清空记录的设备
+        for peerId in Array(nextUnread.keys) {
+            if nextMap[peerId] == nil {
+                nextUnread.removeValue(forKey: peerId)
+                lastReadIncomingCounts[peerId] = 0
+                lastNotifiedIncomingCounts[peerId] = 0
+            }
+        }
+
+        for item in summaries {
+            let peerId = item.deviceId
+            let prevNotified = lastNotifiedIncomingCounts[peerId] ?? 0
+            // 若历史曾被清空导致计数变小，回正基线
+            if item.incomingCount < prevNotified {
+                lastNotifiedIncomingCounts[peerId] = item.incomingCount
+                lastReadIncomingCounts[peerId] = item.incomingCount
+                nextUnread.removeValue(forKey: peerId)
+                continue
+            }
+
+            if selectedChatPeerId == peerId {
+                lastReadIncomingCounts[peerId] = item.incomingCount
+                nextUnread.removeValue(forKey: peerId)
+            } else {
+                let readBase = lastReadIncomingCounts[peerId] ?? 0
+                let delta = item.incomingCount > readBase ? Int(item.incomingCount - readBase) : 0
+                if delta > 0 {
+                    nextUnread[peerId] = delta
+                } else {
+                    nextUnread.removeValue(forKey: peerId)
+                }
+            }
+
+            if item.incomingCount > prevNotified {
+                lastNotifiedIncomingCounts[peerId] = item.incomingCount
+                let peerName = displayNameForPeer(peerId)
+                let preview = item.latestPreview.isEmpty ? "收到新消息" : item.latestPreview
+                notifyIncomingMessage(peerId: peerId, peerName: peerName, preview: preview)
+            }
+        }
+
+        if unreadCounts != nextUnread {
+            unreadCounts = nextUnread
+        }
+        updateDockBadge()
+    }
+
+    private func notifyIncomingMessage(peerId: String, peerName: String, preview: String) {
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        guard !isRunningTests else { return }
+        if appSettings.messageNotifications {
+            playIncomingAlertSoundIfAllowed()
+            if !NSApp.isActive {
+                NSApp.requestUserAttention(.informationalRequest)
+            }
+            MacSystemIntegration.postLocalNotificationIfAuthorized(
+                title: "来自 \(peerName) 的新消息",
+                body: preview,
+                peerId: peerId
+            )
+        }
+    }
+
+    private func playIncomingAlertSoundIfAllowed() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        if let sound = NSSound(named: NSSound.Name("Glass")) {
+            sound.play()
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    private func updateDockBadge() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        let total = totalUnreadCount
+        NSApp.dockTile.badgeLabel = total > 0 ? (total > 99 ? "99+" : "\(total)") : nil
+    }
+
+    func openChat(peerId: String, databaseURL: URL? = nil) async {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        chatGeneration &+= 1
+        if selectedChatPeerId != peerId {
+            activeChatMessages = []
+            activeChatFiles = []
+            lastChatSequence = 0
+        }
+        selectedChatPeerId = peerId
+        chatErrorNotice = nil
+        markConversationRead(peerId: peerId)
+        await refreshActiveChatMessages(databaseURL: databaseURL)
+        markConversationRead(peerId: peerId)
+    }
+
+    func closeChat() {
+        chatGeneration &+= 1
+        selectedChatPeerId = nil
+        activeChatMessages = []
+        activeChatFiles = []
+        chatErrorNotice = nil
+        lastChatSequence = 0
+    }
+
+    func refreshActiveChatMessages(databaseURL: URL? = nil) async {
+        guard let peerId = selectedChatPeerId else { return }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let currentChatGen = chatGeneration
+        let handle = coreHandle
+        let result = await Task.detached(priority: .userInitiated) { () -> ([ChatMessage], [FileTransferItem], UInt64)? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                guard let (msgs, msgSeq) = handle.messages(path: path.path, peerId: peerId) else {
+                    return nil
+                }
+                let (files, fileSeq) = handle.files(path: path.path, peerId: peerId) ?? ([], msgSeq)
+                return (msgs, files, max(msgSeq, fileSeq))
+            } catch {
+                return nil
+            }
+        }.value
+
+        guard chatGeneration == currentChatGen,
+              selectedChatPeerId == peerId,
+              !Task.isCancelled else {
+            return
+        }
+        if let (messages, files, sequence) = result {
+            if activeChatMessages != messages {
+                activeChatMessages = messages
+            }
+            if activeChatFiles != files {
+                activeChatFiles = files
+            }
+            lastChatSequence = sequence
+        }
+    }
+
+    @discardableResult
+    func sendMessage(to peerId: String, text: String, databaseURL: URL? = nil) async -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard onlineDeviceIDs.contains(peerId) else {
+            chatErrorNotice = "对方当前离线，无法发送消息（不提供离线队列）。"
+            return nil
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let messageId = await Task.detached(priority: .userInitiated) { () -> String? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.sendMessage(path: path.path, peerId: peerId, text: trimmed)
+            } catch {
+                return nil
+            }
+        }.value
+
+        guard let messageId else {
+            chatErrorNotice = onlineDeviceIDs.contains(peerId)
+                ? "发送消息失败，请确认对方在线且双向认证连接正常后重试。"
+                : "对方当前离线，无法发送消息（不提供离线队列）。"
+            return nil
+        }
+
+        chatErrorNotice = nil
+        if selectedChatPeerId == peerId {
+            await refreshActiveChatMessages(databaseURL: targetURL)
+        }
+        return messageId
+    }
+
+    @discardableResult
+    func retryMessage(peerId: String, messageId: String, databaseURL: URL? = nil) async -> Bool {
+        guard onlineDeviceIDs.contains(peerId) else {
+            chatErrorNotice = "对方当前离线，无法发送消息（不提供离线队列）。"
+            return false
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.retryMessage(path: path.path, peerId: peerId, messageId: messageId)
+            } catch {
+                return false
+            }
+        }.value
+
+        if ok {
+            chatErrorNotice = nil
+        } else {
+            chatErrorNotice = "消息重试失败，请确认对方在线且该消息处于失败或结果未知状态。"
+        }
+        if selectedChatPeerId == peerId {
+            await refreshActiveChatMessages(databaseURL: targetURL)
+        }
+        return ok
+    }
+
+    @discardableResult
+    func clearHistory(peerId: String, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (ok, _) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64?) in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.clearHistory(path: path.path, peerId: peerId)
+            } catch {
+                return (false, nil)
+            }
+        }.value
+
+        if ok {
+            chatErrorNotice = nil
+            if selectedChatPeerId == peerId {
+                await refreshActiveChatMessages(databaseURL: targetURL)
+            }
+        } else {
+            chatErrorNotice = "清空本地聊天记录失败，请稍后重试。"
+        }
+        return ok
+    }
+
+    @discardableResult
+    func sendFiles(to peerId: String, fileURLs: [URL], databaseURL: URL? = nil) async -> String? {
+        guard !fileURLs.isEmpty else { return nil }
+        guard onlineDeviceIDs.contains(peerId) else {
+            chatErrorNotice = "对方当前离线，无法发送文件。"
+            return nil
+        }
+        for url in fileURLs {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                chatErrorNotice = "不支持传输文件夹（“\(url.lastPathComponent)”），请选择普通文件。"
+                return nil
+            }
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let filePaths = fileURLs.map(\.path)
+        let reqId = await Task.detached(priority: .userInitiated) { () -> String? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.sendFiles(path: path.path, peerId: peerId, filePaths: filePaths)
+            } catch {
+                return nil
+            }
+        }.value
+
+        guard let reqId else {
+            chatErrorNotice = "无法发起文件传输请求，请确认所选均为普通文件且对方处于在线状态。"
+            return nil
+        }
+        chatErrorNotice = nil
+        if selectedChatPeerId == peerId {
+            await refreshActiveChatMessages(databaseURL: targetURL)
+        }
+        return reqId
+    }
+
+    @discardableResult
+    func acceptFileOffer(requestId: String, saveDirectory: URL? = nil, databaseURL: URL? = nil) async -> Bool {
+        let targetDir = saveDirectory ?? effectiveDownloadDirectoryURL
+        do {
+            try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        } catch {
+            runtimeNotice = "保存目录不可用：\(error.localizedDescription)"
+            return false
+        }
+        let handle = coreHandle
+        let dirPath = targetDir.path
+        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+            handle.acceptFileOffer(requestId: requestId, saveDirectory: dirPath)
+        }.value
+        if ok {
+            pendingFileOffers.removeAll(where: { $0.requestId == requestId })
+            if selectedChatPeerId != nil {
+                await refreshActiveChatMessages(databaseURL: databaseURL)
+            }
+        } else {
+            runtimeNotice = "接收文件失败（可能空间不足或发送端已离线）。"
+        }
+        return ok
+    }
+
+    @discardableResult
+    func rejectFileOffer(requestId: String, databaseURL: URL? = nil) async -> Bool {
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+            handle.rejectFileOffer(requestId: requestId)
+        }.value
+        if ok {
+            pendingFileOffers.removeAll(where: { $0.requestId == requestId })
+            if selectedChatPeerId != nil {
+                await refreshActiveChatMessages(databaseURL: databaseURL)
+            }
+        }
+        return ok
+    }
+
+    func refreshSettings(databaseURL: URL? = nil) async {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let loaded = await Task.detached(priority: .userInitiated) { () -> AppSettingsModel? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.settings(path: path.path)
+            } catch {
+                return nil
+            }
+        }.value
+        if let loaded {
+            appSettings = loaded
+        }
+        autoAcceptPendingOffersIfConfigured()
+        if let (restoredURL, accessed) = MacSystemIntegration.restoreDirectoryBookmark() {
+            downloadDirectoryNotice = accessed ? "已恢复目录授权：\(restoredURL.path)" : "自定义目录授权已失效，请重新选择"
+        }
+        loginItemStatus = MacSystemIntegration.loginItemStatus()
+        notificationStatus = await MacSystemIntegration.notificationAuthorizationStatus()
+        if notificationStatus == .disabled,
+           appSettings.messageNotifications || appSettings.fileNotifications {
+            notificationStatus = await MacSystemIntegration.requestNotificationAuthorization()
+        }
+    }
+
+    @discardableResult
+    func saveSettings(_ newSettings: AppSettingsModel, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (ok, seq) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64?) in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.saveSettings(path: path.path, settings: newSettings)
+            } catch {
+                return (false, nil)
+            }
+        }.value
+        if ok {
+            appSettings = newSettings
+            if let seq {
+                lastEventSequence = seq
+            }
+        }
+        return ok
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool, databaseURL: URL? = nil) async {
+        let (ok, status) = MacSystemIntegration.setLoginItemEnabled(enabled)
+        loginItemStatus = status
+        var updated = appSettings
+        updated.launchAtLogin = ok && status == .enabled ? enabled : false
+        _ = await saveSettings(updated, databaseURL: databaseURL)
+    }
+
+    func requestNotificationPermission() async {
+        notificationStatus = await MacSystemIntegration.requestNotificationAuthorization()
+    }
+
+    func setCustomDownloadDirectory(_ url: URL?, databaseURL: URL? = nil) async {
+        var updated = appSettings
+        if let url {
+            let bookmarked = MacSystemIntegration.saveDirectoryBookmark(for: url)
+            updated.downloadDirectory = url.path
+            downloadDirectoryNotice = bookmarked ? "已授权保存目录：\(url.path)" : "已记录保存目录：\(url.path)"
+        } else {
+            updated.downloadDirectory = nil
+            downloadDirectoryNotice = nil
+        }
+        _ = await saveSettings(updated, databaseURL: databaseURL)
+    }
+
+    func refreshNetwork() {
+        networkGeneration &+= 1
+        let currentGeneration = networkGeneration
+        networkWorker?.cancel()
+        networkInfo = .loading
+        macInfo = .loading
+        hostname = nil
+        deviceName = nil
+        networkWorker = Task { [weak self] in
+            let (result, macs, name, computerName) = await Task.detached(priority: .userInitiated) { () -> (NetworkInfoState, NetworkMacState, String?, String?) in
+                let receiver = NetworkReceiver()
+                let context = Unmanaged.passUnretained(receiver).toOpaque()
+                let code = withExtendedLifetime(receiver) {
+                    dropcat_network_addresses(receiveNetworkAddress, context)
+                }
+                let macReceiver = MacReceiver()
+                let macContext = Unmanaged.passUnretained(macReceiver).toOpaque()
+                let macCode = withExtendedLifetime(macReceiver) {
+                    dropcat_network_macs(receiveMac, macContext)
+                }
+                let hostnameReceiver = HostnameReceiver()
+                let hostnameContext = Unmanaged.passUnretained(hostnameReceiver).toOpaque()
+                let hostnameCode = withExtendedLifetime(hostnameReceiver) {
+                    dropcat_system_hostname(receiveHostname, hostnameContext)
+                }
+                let computerName = SCDynamicStoreCopyComputerName(nil, nil) as String?
+                return (code == 0 ? .loaded(receiver.addresses) : .failed,
+                        macCode == 0 ? .loaded(macReceiver.interfaces) : .failed,
+                        hostnameCode == 0 ? hostnameReceiver.name : nil,
+                        computerName?.isEmpty == false ? computerName : nil)
+            }.value
+            guard let self, self.networkGeneration == currentGeneration, !Task.isCancelled else { return }
+            self.hostname = name
+            self.deviceName = computerName
+            self.macInfo = macs
+            self.networkInfo = result
+            self.networkWorker = nil
+            if self.listenPort > 0 {
+                let updatedName = self.effectiveDisplayName
+                let handle = self.coreHandle
+                Task.detached(priority: .utility) {
+                    handle.setDisplayName(updatedName)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        started = false
+        generation &+= 1
+        runtimeGeneration &+= 1
+        runtimePollTask?.cancel()
+        runtimePollTask = nil
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
+        autoStartTask?.cancel()
+        autoStartTask = nil
+        historyGeneration &+= 1
+        historyWorker?.cancel()
+        historyWorker = nil
+        deviceHistory = .loading
+        lastEventSequence = 0
+        identityGeneration &+= 1
+        identityWorker?.cancel()
+        identityWorker = nil
+        localIdentity = .loading
+        pairingTimerTask?.cancel()
+        pairingTimerTask = nil
+        bonjourEnabledForCurrentPairing = false
+        pairingAdvertiser.stop()
+        discoveryBrowser.stop()
+        pairingModeActive = false
+        pairingRemainingSeconds = 0
+        discoveredCandidates = []
+        discoveryStatus = .idle
+        scanPlanGeneration &+= 1
+        scanPlanWorker?.cancel()
+        scanPlanWorker = nil
+        discoveryScanPlan = .idle
+        networkGeneration &+= 1
+        worker?.cancel()
+        networkWorker?.cancel()
+        worker = nil
+        networkWorker = nil
+        // 必须先同步停止并 join 所有 Rust 后台线程，关闭核心句柄后，才释放外部签名器对象。
+        coreHandle.stopNetwork()
+        coreHandle.close()
+        retainedIdentityStore = nil
+        activeDatabaseURL = nil
+        listenPort = 0
+        activePairing = .idle
+        onlineDevices = []
+        runtimeNotice = nil
+        chatGeneration &+= 1
+        selectedChatPeerId = nil
+        activeChatMessages = []
+        activeChatFiles = []
+        pendingFileOffers = []
+        autoAcceptingOfferIds.removeAll()
+        conversationSummaries = [:]
+        unreadCounts = [:]
+        lastReadIncomingCounts = [:]
+        lastNotifiedIncomingCounts = [:]
+        summariesInitialized = false
+        updateDockBadge()
+        chatErrorNotice = nil
+        lastChatSequence = 0
+        status = nil
+        networkInfo = .loading
+        macInfo = .loading
+        hostname = nil
+        deviceName = nil
+    }
+
+    deinit {
+        historyWorker?.cancel()
+        identityWorker?.cancel()
+        pairingTimerTask?.cancel()
+        runtimePollTask?.cancel()
+        autoStartTask?.cancel()
+        scanPlanWorker?.cancel()
+        worker?.cancel()
+        networkWorker?.cancel()
+    }
+}

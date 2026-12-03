@@ -1,0 +1,2770 @@
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dropcat_storage::{
+    Conversation as StoredConversation, Device as StoredDevice, Direction as StoredDirection,
+    Error as StorageError, FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
+    MessageStatus as StoredMessageStatus, PairingState, Storage, Transfer as StoredTransfer,
+    TransferStatus as StoredTransferStatus,
+};
+
+use crate::lan_runtime::{ActivePairingSnapshot, LanRuntime, ACTIVE_PAIRING_PHASE_IDLE};
+use crate::pairing::{
+    PairingAbortReason, PairingCandidate, PairingPhase, PairingSession, PairingVerifier,
+    RateLimitConfig,
+};
+use crate::pairing_mode::MAX_PAIRING_DURATION;
+use crate::tls_identity::{CallbackExternalSigner, DropCatExternalSignFn, ExternalP256Signer};
+use crate::{CoreError, DeviceId, EventSequence};
+
+const EVENT_BUFFER_LIMIT: usize = 64;
+
+/// 跨 FFI 传递的配对持久化状态码；不代表当前连接已通过身份认证。
+pub const PAIRING_STATE_NONE: u8 = 0;
+pub const PAIRING_STATE_PENDING_CONFIRMATION: u8 = 1;
+pub const PAIRING_STATE_COMMIT_UNCERTAIN: u8 = 2;
+pub const PAIRING_STATE_AVAILABLE: u8 = 3;
+
+/// 跨 FFI 传递的消息方向与状态码。
+pub const MSG_DIRECTION_INCOMING: u8 = 0;
+pub const MSG_DIRECTION_OUTGOING: u8 = 1;
+
+pub const MSG_STATUS_PENDING: u8 = 0;
+pub const MSG_STATUS_ACKNOWLEDGED: u8 = 1;
+pub const MSG_STATUS_FAILED: u8 = 2;
+pub const MSG_STATUS_UNKNOWN: u8 = 3;
+pub const MSG_STATUS_RECEIVED: u8 = 4;
+
+/// 跨 FFI 传递的文件传输状态码。
+pub const TRANSFER_STATUS_PENDING: u8 = 0;
+pub const TRANSFER_STATUS_ACCEPTED: u8 = 1;
+pub const TRANSFER_STATUS_TRANSFERRING: u8 = 2;
+pub const TRANSFER_STATUS_COMPLETED: u8 = 3;
+pub const TRANSFER_STATUS_FAILED: u8 = 4;
+pub const TRANSFER_STATUS_REJECTED: u8 = 5;
+
+pub fn transfer_status_code(status: StoredTransferStatus) -> u8 {
+    match status {
+        StoredTransferStatus::Pending => TRANSFER_STATUS_PENDING,
+        StoredTransferStatus::Accepted => TRANSFER_STATUS_ACCEPTED,
+        StoredTransferStatus::Transferring => TRANSFER_STATUS_TRANSFERRING,
+        StoredTransferStatus::Completed => TRANSFER_STATUS_COMPLETED,
+        StoredTransferStatus::Failed => TRANSFER_STATUS_FAILED,
+        StoredTransferStatus::Rejected => TRANSFER_STATUS_REJECTED,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileTransferRecord {
+    pub file_id: String,
+    pub request_id: String,
+    pub direction: StoredDirection,
+    pub name: String,
+    pub size: u64,
+    pub bytes_transferred: u64,
+    pub status: StoredTransferStatus,
+    pub local_path: Option<String>,
+    pub digest: Option<String>,
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversationSummary {
+    pub device_id: String,
+    pub latest_preview: String,
+    pub latest_timestamp_ms: i64,
+    pub latest_is_incoming: bool,
+    pub incoming_count: u64,
+}
+
+pub fn message_direction_code(direction: StoredDirection) -> u8 {
+    match direction {
+        StoredDirection::Incoming => MSG_DIRECTION_INCOMING,
+        StoredDirection::Outgoing => MSG_DIRECTION_OUTGOING,
+    }
+}
+
+pub fn message_status_code(status: StoredMessageStatus) -> u8 {
+    match status {
+        StoredMessageStatus::Pending => MSG_STATUS_PENDING,
+        StoredMessageStatus::Acknowledged => MSG_STATUS_ACKNOWLEDGED,
+        StoredMessageStatus::Failed => MSG_STATUS_FAILED,
+        StoredMessageStatus::Unknown => MSG_STATUS_UNKNOWN,
+        StoredMessageStatus::Received => MSG_STATUS_RECEIVED,
+    }
+}
+
+pub fn pairing_state_code(state: PairingState) -> u8 {
+    match state {
+        PairingState::None => PAIRING_STATE_NONE,
+        PairingState::PendingConfirmation => PAIRING_STATE_PENDING_CONFIRMATION,
+        PairingState::CommitUncertain => PAIRING_STATE_COMMIT_UNCERTAIN,
+        PairingState::Available => PAIRING_STATE_AVAILABLE,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PollResult {
+    UpToDate {
+        current: EventSequence,
+    },
+    Changed {
+        current: EventSequence,
+    },
+    /// 订阅方落后于事件缓冲窗口或核心已重启，必须重新读取完整快照。
+    ResyncRequired {
+        current: EventSequence,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredDeviceSnapshot {
+    pub sequence: EventSequence,
+    pub devices: Vec<StoredDevice>,
+}
+
+struct ServiceState {
+    storage: Storage,
+    sequence: u64,
+    event_sequences: VecDeque<u64>,
+    pairing_session: PairingSession,
+}
+
+impl ServiceState {
+    fn record_change(&mut self) -> EventSequence {
+        self.sequence = self.sequence.saturating_add(1);
+        if self.event_sequences.len() >= EVENT_BUFFER_LIMIT {
+            self.event_sequences.pop_front();
+        }
+        self.event_sequences.push_back(self.sequence);
+        EventSequence(self.sequence)
+    }
+
+    fn poll(&self, last_seen: EventSequence) -> PollResult {
+        let current = EventSequence(self.sequence);
+        if last_seen.0 == self.sequence {
+            return PollResult::UpToDate { current };
+        }
+        if last_seen.0 > self.sequence {
+            // 核心重启导致序号回退，必须拉取完整快照。
+            return PollResult::ResyncRequired { current };
+        }
+        match self.event_sequences.front().copied() {
+            Some(oldest) if last_seen.0 + 1 >= oldest => PollResult::Changed { current },
+            _ => PollResult::ResyncRequired { current },
+        }
+    }
+}
+
+/// 应用级核心服务：串行管理唯一的 SQLite 存储连接并维护单调事件序号。
+pub struct CoreService {
+    state: Mutex<ServiceState>,
+}
+
+impl CoreService {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let storage = Storage::open(path)?;
+        Ok(Self::from_storage(storage))
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let storage = Storage::open_in_memory()?;
+        Ok(Self::from_storage(storage))
+    }
+
+    fn from_storage(storage: Storage) -> Self {
+        Self {
+            state: Mutex::new(ServiceState {
+                storage,
+                sequence: 0,
+                event_sequences: VecDeque::with_capacity(EVENT_BUFFER_LIMIT),
+                pairing_session: PairingSession::new(
+                    RateLimitConfig::default(),
+                    Duration::from_secs(30),
+                ),
+            }),
+        }
+    }
+
+    /// 进入配对模式（使用单调时钟计时，不受系统时间调整影响）。
+    pub fn enter_pairing_mode(
+        &self,
+        duration: Duration,
+    ) -> Result<(EventSequence, Duration), CoreError> {
+        if duration.is_zero() || duration > MAX_PAIRING_DURATION {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let now = Instant::now();
+        guard
+            .pairing_session
+            .enter_pairing_mode(now, duration)
+            .map_err(|_| CoreError::InvalidInput)?;
+        let remaining = guard.pairing_session.pairing_mode_remaining(now);
+        let seq = guard.record_change();
+        Ok((seq, remaining))
+    }
+
+    /// 立即退出配对模式，停止接受未知设备配对入口。
+    pub fn exit_pairing_mode(&self) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let state = &mut *guard;
+        state.pairing_session.exit_pairing_mode(&state.storage);
+        Ok(state.record_change())
+    }
+
+    /// 查询当前配对模式是否仍在单调有效期内及剩余时长；到期自动清理。
+    pub fn pairing_mode_status(&self) -> Result<(bool, Duration), CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let now = Instant::now();
+        let state = &mut *guard;
+        if state.pairing_session.is_pairing_mode_active(now) {
+            Ok((true, state.pairing_session.pairing_mode_remaining(now)))
+        } else {
+            state.pairing_session.exit_pairing_mode(&state.storage);
+            Ok((false, Duration::ZERO))
+        }
+    }
+
+    pub fn is_pairing_mode_active_now(&self) -> bool {
+        self.pairing_mode_status()
+            .map(|(active, _)| active)
+            .unwrap_or(false)
+    }
+
+    pub fn begin_pairing_attempt(
+        &self,
+        candidate: PairingCandidate,
+    ) -> Result<(u64, EventSequence), PairingAbortReason> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PairingAbortReason::StorageFailed)?;
+        let now = Instant::now();
+        let state = &mut *guard;
+        let attempt_id = state
+            .pairing_session
+            .begin_attempt(now, candidate, &state.storage)?;
+        let seq = state.record_change();
+        Ok((attempt_id, seq))
+    }
+
+    pub fn confirm_pairing_local(
+        &self,
+        attempt_id: u64,
+    ) -> Result<(PairingPhase, EventSequence), PairingAbortReason> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PairingAbortReason::StorageFailed)?;
+        let now = Instant::now();
+        let state = &mut *guard;
+        let phase = state
+            .pairing_session
+            .confirm_local(now, attempt_id, &state.storage)?
+            .clone();
+        let seq = state.record_change();
+        Ok((phase, seq))
+    }
+
+    pub fn receive_pairing_peer_confirmation(
+        &self,
+        attempt_id: u64,
+        proof: &[u8],
+        verifier: &dyn PairingVerifier,
+    ) -> Result<(PairingPhase, EventSequence), PairingAbortReason> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PairingAbortReason::StorageFailed)?;
+        let now = Instant::now();
+        let state = &mut *guard;
+        let phase = state
+            .pairing_session
+            .receive_peer_confirmation(now, attempt_id, proof, verifier, &state.storage)?
+            .clone();
+        let seq = state.record_change();
+        Ok((phase, seq))
+    }
+
+    pub fn receive_pairing_peer_commit_ack(
+        &self,
+        attempt_id: u64,
+        ack: &[u8],
+        verifier: &dyn PairingVerifier,
+    ) -> Result<(PairingPhase, EventSequence), PairingAbortReason> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PairingAbortReason::StorageFailed)?;
+        let now = Instant::now();
+        let state = &mut *guard;
+        let phase = state
+            .pairing_session
+            .receive_peer_commit_ack(now, attempt_id, ack, verifier, &state.storage)?
+            .clone();
+        let seq = state.record_change();
+        Ok((phase, seq))
+    }
+
+    pub fn fail_pairing_attempt(
+        &self,
+        attempt_id: u64,
+        reason: PairingAbortReason,
+    ) -> Result<(PairingPhase, EventSequence), PairingAbortReason> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PairingAbortReason::StorageFailed)?;
+        let state = &mut *guard;
+        let phase = state
+            .pairing_session
+            .fail_attempt(attempt_id, reason, &state.storage)?
+            .clone();
+        let seq = state.record_change();
+        Ok((phase, seq))
+    }
+
+    pub fn discard_incomplete_pairing(&self, peer_id: &DeviceId) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        PairingSession::discard_incomplete(&guard.storage, peer_id)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    pub fn device_snapshot(&self) -> Result<StoredDeviceSnapshot, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let devices = guard
+            .storage
+            .devices()
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(StoredDeviceSnapshot {
+            sequence: EventSequence(guard.sequence),
+            devices,
+        })
+    }
+
+    pub fn update_device_note(
+        &self,
+        device_id: &str,
+        note: Option<String>,
+    ) -> Result<EventSequence, CoreError> {
+        if device_id.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(mut device) = guard
+            .storage
+            .device(device_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        device.note = note.filter(|value| !value.is_empty());
+        guard
+            .storage
+            .save_device(&device)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    pub fn poll_changes(&self, last_seen: EventSequence) -> Result<PollResult, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.poll(last_seen))
+    }
+
+    /// 判断指定规范化 SPKI 是否属于本地已持久化的 `Available` 设备。
+    pub fn is_available_peer_spki(&self, spki: &[u8]) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        let Ok(devices) = guard.storage.devices() else {
+            return false;
+        };
+        devices.iter().any(|dev| {
+            dev.pairing_state == PairingState::Available && dev.public_key.as_slice() == spki
+        })
+    }
+
+    /// 判断该公钥是否为本机曾经配对、随后被主动解除的设备（用于只在握手内送达“已解除配对”通知）。
+    pub fn is_revoked_peer_spki(&self, spki: &[u8]) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        let Ok(devices) = guard.storage.devices() else {
+            return false;
+        };
+        devices.iter().any(|dev| {
+            dev.pairing_state == PairingState::None && dev.public_key.as_slice() == spki
+        })
+    }
+
+    /// 读取指定设备的持久化记录。
+    pub fn stored_device(&self, device_id: &str) -> Result<Option<StoredDevice>, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        guard
+            .storage
+            .device(device_id)
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    /// 解除指定设备的配对关系（保留聊天与文件历史记录）。
+    pub fn unpair_device(&self, device_id: &str) -> Result<EventSequence, CoreError> {
+        if device_id.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        guard
+            .storage
+            .unpair_device(device_id)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 在对端已通过双向 TLS 认证后更新其展示名与最后已知地址（不改变配对信任状态）。
+    pub fn update_authenticated_peer_endpoint(
+        &self,
+        device_id: &str,
+        display_name: &str,
+        address: Option<String>,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(mut device) = guard
+            .storage
+            .device(device_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        if device.pairing_state != PairingState::Available {
+            return Err(CoreError::IdentityVerificationFailed);
+        }
+        if !display_name.is_empty() {
+            device.name = display_name.to_owned();
+        }
+        if address.is_some() {
+            device.last_known_address = address;
+        }
+        guard
+            .storage
+            .save_device(&device)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 递增事件序号，通知订阅方拉取最新状态（如在线状态或活跃配对弹窗变化）。
+    pub fn notify_change(&self) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    fn ensure_conversation_locked(
+        storage: &mut Storage,
+        peer_id: &str,
+        now_ms: i64,
+    ) -> Result<String, CoreError> {
+        if let Some(existing) = storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        {
+            return Ok(existing.id);
+        }
+        let conv_id = format!("conv:{peer_id}");
+        storage
+            .create_conversation(&StoredConversation {
+                id: conv_id.clone(),
+                device_id: peer_id.to_owned(),
+                created_at: now_ms,
+            })
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(conv_id)
+    }
+
+    /// 持久化一条待发送的出站文本消息（状态为 Pending），不假装已送达。
+    pub fn prepare_outgoing_message(
+        &self,
+        sender_id: &str,
+        peer_id: &str,
+        message_id: &str,
+        text: &str,
+        created_at_ms: i64,
+    ) -> Result<(StoredMessage, EventSequence), CoreError> {
+        if text.is_empty() || text.len() > crate::wire::MAX_MESSAGE_TEXT_BYTES {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let conv_id = Self::ensure_conversation_locked(&mut guard.storage, peer_id, created_at_ms)?;
+        let msg = StoredMessage {
+            sender_id: sender_id.to_owned(),
+            id: message_id.to_owned(),
+            conversation_id: conv_id,
+            direction: StoredDirection::Outgoing,
+            text: text.to_owned(),
+            status: StoredMessageStatus::Pending,
+            created_at: created_at_ms,
+        };
+        guard
+            .storage
+            .insert_message(&msg)
+            .map_err(|_| CoreError::Unavailable)?;
+        let seq = guard.record_change();
+        Ok((msg, seq))
+    }
+
+    /// 取出一条处于 Failed/Unknown 状态的原出站消息并切回 Pending，保持原 message_id 与内容以便幂等重试。
+    pub fn prepare_retry_message(
+        &self,
+        sender_id: &str,
+        peer_id: &str,
+        message_id: &str,
+    ) -> Result<(StoredMessage, EventSequence), CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        let messages = guard
+            .storage
+            .messages(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        let Some(mut msg) = messages.into_iter().find(|m| {
+            m.sender_id == sender_id
+                && m.id == message_id
+                && m.direction == StoredDirection::Outgoing
+        }) else {
+            return Err(CoreError::InvalidInput);
+        };
+        if !matches!(
+            msg.status,
+            StoredMessageStatus::Failed | StoredMessageStatus::Unknown
+        ) {
+            return Err(CoreError::InvalidInput);
+        }
+        guard
+            .storage
+            .set_message_status(sender_id, message_id, StoredMessageStatus::Pending)
+            .map_err(|_| CoreError::Unavailable)?;
+        msg.status = StoredMessageStatus::Pending;
+        let seq = guard.record_change();
+        Ok((msg, seq))
+    }
+
+    /// 先将收到的已认证消息持久化到 SQLite（按 sender_id + message_id 幂等去重）；
+    /// 只有返回 `Ok` 后调用方才可向对端回传确认帧。
+    pub fn record_incoming_message(
+        &self,
+        peer_id: &str,
+        message_id: &str,
+        text: &str,
+        created_at_ms: i64,
+    ) -> Result<(InsertMessage, EventSequence), CoreError> {
+        if text.is_empty() || text.len() > crate::wire::MAX_MESSAGE_TEXT_BYTES {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let conv_id = Self::ensure_conversation_locked(&mut guard.storage, peer_id, created_at_ms)?;
+        let msg = StoredMessage {
+            sender_id: peer_id.to_owned(),
+            id: message_id.to_owned(),
+            conversation_id: conv_id,
+            direction: StoredDirection::Incoming,
+            text: text.to_owned(),
+            status: StoredMessageStatus::Received,
+            created_at: created_at_ms,
+        };
+        match guard.storage.insert_message(&msg) {
+            Ok(outcome) => {
+                let seq = if outcome == InsertMessage::Inserted {
+                    guard.record_change()
+                } else {
+                    EventSequence(guard.sequence)
+                };
+                Ok((outcome, seq))
+            }
+            Err(StorageError::MessageConflict) => Err(CoreError::InvalidInput),
+            Err(_) => Err(CoreError::Unavailable),
+        }
+    }
+
+    /// 更新出站消息状态（如收到对端 ACK 后转为 Acknowledged，或发送失败转为 Failed）。
+    pub fn mark_outgoing_message_status(
+        &self,
+        sender_id: &str,
+        message_id: &str,
+        status: StoredMessageStatus,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        match guard.storage.set_message_status(sender_id, message_id, status) {
+            Ok(()) => Ok(guard.record_change()),
+            Err(StorageError::MessageAlreadyAcknowledged) => Ok(EventSequence(guard.sequence)),
+            Err(StorageError::NotFound) => Err(CoreError::InvalidInput),
+            Err(_) => Err(CoreError::Unavailable),
+        }
+    }
+
+    /// 连接断开时，将该会话中所有尚未收到对端确认的 Pending 出站消息标记为 Unknown（结果未知，可安全重试）。
+    pub fn mark_pending_messages_unknown(
+        &self,
+        sender_id: &str,
+        peer_id: &str,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(EventSequence(guard.sequence));
+        };
+        let messages = guard
+            .storage
+            .messages(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        let mut changed = false;
+        for msg in messages {
+            if msg.sender_id == sender_id
+                && msg.direction == StoredDirection::Outgoing
+                && msg.status == StoredMessageStatus::Pending
+                && guard
+                    .storage
+                    .set_message_status(sender_id, &msg.id, StoredMessageStatus::Unknown)
+                    .is_ok()
+            {
+                changed = true;
+            }
+        }
+        Ok(if changed {
+            guard.record_change()
+        } else {
+            EventSequence(guard.sequence)
+        })
+    }
+
+    /// 读取指定设备的历史文字消息列表（离线只读时也可完整展示）。
+    pub fn messages_for_peer(&self, peer_id: &str) -> Result<(Vec<StoredMessage>, EventSequence), CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let seq = EventSequence(guard.sequence);
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok((Vec::new(), seq));
+        };
+        let messages = guard
+            .storage
+            .messages(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok((messages, seq))
+    }
+
+    /// 清除指定设备的聊天和文件记录（仅删 SQLite 记录，绝不删除磁盘中已接收文件）。
+    pub fn clear_peer_history(&self, peer_id: &str) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(EventSequence(guard.sequence));
+        };
+        guard
+            .storage
+            .clear_history(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 原子创建一条文件记录及其初始传输记录。
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_file_record(
+        &self,
+        peer_id: &str,
+        file_id: &str,
+        request_id: &str,
+        direction: StoredDirection,
+        name: &str,
+        size: u64,
+        local_path: Option<String>,
+        status: StoredTransferStatus,
+        now_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        let size_i64 = i64::try_from(size).map_err(|_| CoreError::InvalidInput)?;
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let conv_id = Self::ensure_conversation_locked(&mut guard.storage, peer_id, now_ms)?;
+        let file = StoredFileRecord {
+            id: file_id.to_owned(),
+            conversation_id: conv_id,
+            request_id: request_id.to_owned(),
+            direction,
+            name: name.to_owned(),
+            size: size_i64,
+            digest: None,
+            local_path,
+            created_at: now_ms,
+        };
+        let transfer = StoredTransfer {
+            id: format!("tx:{file_id}"),
+            file_id: file_id.to_owned(),
+            status,
+            bytes_transferred: 0,
+            updated_at: now_ms,
+            error: None,
+        };
+        guard
+            .storage
+            .create_file_transfer(&file, &transfer)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 更新指定文件的传输状态与已传字节进度。
+    pub fn update_file_transfer(
+        &self,
+        file_id: &str,
+        status: StoredTransferStatus,
+        bytes_transferred: u64,
+        error: Option<String>,
+        now_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        let bytes_i64 = i64::try_from(bytes_transferred).map_err(|_| CoreError::InvalidInput)?;
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let transfer = StoredTransfer {
+            id: format!("tx:{file_id}"),
+            file_id: file_id.to_owned(),
+            status,
+            bytes_transferred: bytes_i64,
+            updated_at: now_ms,
+            error,
+        };
+        guard
+            .storage
+            .update_transfer(&transfer)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 标记文件传输完成并持久化最终落盘路径（不覆盖重命名后的实际路径）及 SHA-256 摘要。
+    pub fn complete_file_transfer(
+        &self,
+        file_id: &str,
+        local_path: Option<&str>,
+        digest: Option<&str>,
+        total_bytes: u64,
+        now_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        let bytes_i64 = i64::try_from(total_bytes).map_err(|_| CoreError::InvalidInput)?;
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        if local_path.is_some() || digest.is_some() {
+            guard
+                .storage
+                .update_file_location(file_id, local_path, digest)
+                .map_err(|_| CoreError::Unavailable)?;
+        }
+        guard
+            .storage
+            .update_transfer(&StoredTransfer {
+                id: format!("tx:{file_id}"),
+                file_id: file_id.to_owned(),
+                status: StoredTransferStatus::Completed,
+                bytes_transferred: bytes_i64,
+                updated_at: now_ms,
+                error: None,
+            })
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 读取指定设备的文件传输记录及最新进度。
+    pub fn files_for_peer(
+        &self,
+        peer_id: &str,
+    ) -> Result<(Vec<FileTransferRecord>, EventSequence), CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let seq = EventSequence(guard.sequence);
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok((Vec::new(), seq));
+        };
+        let files = guard
+            .storage
+            .files(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
+            let transfers = guard
+                .storage
+                .transfers(&f.id)
+                .map_err(|_| CoreError::Unavailable)?;
+            let latest = transfers.into_iter().last();
+            let (status, bytes_transferred, error) = match latest {
+                Some(tx) => (
+                    tx.status,
+                    u64::try_from(tx.bytes_transferred).unwrap_or(0),
+                    tx.error,
+                ),
+                None => (StoredTransferStatus::Pending, 0, None),
+            };
+            out.push(FileTransferRecord {
+                file_id: f.id,
+                request_id: f.request_id,
+                direction: f.direction,
+                name: f.name,
+                size: u64::try_from(f.size).unwrap_or(0),
+                bytes_transferred,
+                status,
+                local_path: f.local_path,
+                digest: f.digest,
+                error,
+                created_at: f.created_at,
+            });
+        }
+        Ok((out, seq))
+    }
+
+    /// 汇总每个历史设备的最近一条消息/文件预览、时间及入站消息总数（用于设备列表展示预览与未读红点）。
+    pub fn conversation_summaries(&self) -> Result<Vec<ConversationSummary>, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let devices = guard
+            .storage
+            .devices()
+            .map_err(|_| CoreError::Unavailable)?;
+        let mut summaries = Vec::with_capacity(devices.len());
+        for dev in devices {
+            let Some(conv) = guard
+                .storage
+                .conversation_for_device(&dev.id)
+                .map_err(|_| CoreError::Unavailable)?
+            else {
+                continue;
+            };
+            let messages = guard
+                .storage
+                .messages(&conv.id)
+                .map_err(|_| CoreError::Unavailable)?;
+            let files = guard
+                .storage
+                .files(&conv.id)
+                .map_err(|_| CoreError::Unavailable)?;
+
+            let mut incoming_count = 0u64;
+            let mut latest_ts = 0i64;
+            let mut latest_preview = String::new();
+            let mut latest_is_incoming = false;
+
+            for m in &messages {
+                if m.direction == StoredDirection::Incoming {
+                    incoming_count = incoming_count.saturating_add(1);
+                }
+                if m.created_at >= latest_ts {
+                    latest_ts = m.created_at;
+                    latest_preview = format_preview_text(&m.text);
+                    latest_is_incoming = m.direction == StoredDirection::Incoming;
+                }
+            }
+            for f in &files {
+                if f.direction == StoredDirection::Incoming {
+                    incoming_count = incoming_count.saturating_add(1);
+                }
+                if f.created_at >= latest_ts {
+                    latest_ts = f.created_at;
+                    latest_preview = format_preview_text(&format!("[文件] {}", f.name));
+                    latest_is_incoming = f.direction == StoredDirection::Incoming;
+                }
+            }
+
+            if latest_ts > 0 || incoming_count > 0 {
+                summaries.push(ConversationSummary {
+                    device_id: dev.id,
+                    latest_preview,
+                    latest_timestamp_ms: latest_ts,
+                    latest_is_incoming,
+                    incoming_count,
+                });
+            }
+        }
+        Ok(summaries)
+    }
+
+    /// 供测试或受控模块在持锁上下文中直接访问底层存储。
+    pub fn with_storage<T>(
+        &self,
+        f: impl FnOnce(&mut Storage) -> Result<T, StorageError>,
+        mutates_state: bool,
+    ) -> Result<(T, EventSequence), StorageError> {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("CoreService mutex should not be poisoned");
+        let value = f(&mut guard.storage)?;
+        let seq = if mutates_state {
+            guard.record_change()
+        } else {
+            EventSequence(guard.sequence)
+        };
+        Ok((value, seq))
+    }
+}
+
+fn format_preview_text(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = single_line.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= 48 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 跨 FFI 暴露的不透明核心句柄；必须由 `dropcat_core_destroy` 释放。
+pub struct DropCatCoreHandle {
+    service: Arc<CoreService>,
+    runtime: Mutex<Option<Arc<LanRuntime>>>,
+}
+
+/// 打开数据库并创建应用级核心实例；打开失败或遇到较新数据库版本时返回 NULL。
+///
+/// # Safety
+/// `path` 必须指向调用期间有效的 NUL 结尾 UTF-8 字符串。返回非空指针的所有权
+/// 移交给调用方，调用方必须在不再有并发调用后调用 `dropcat_core_destroy` 释放。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_create(path: *const c_char) -> *mut DropCatCoreHandle {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(path) = CStr::from_ptr(path).to_str() else {
+        return std::ptr::null_mut();
+    };
+    if path.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let Ok(service) = CoreService::open(path) else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(DropCatCoreHandle {
+        service: Arc::new(service),
+        runtime: Mutex::new(None),
+    }))
+}
+
+/// 释放由 `dropcat_core_create` 创建的核心句柄；传入 NULL 时安全无操作。
+///
+/// # Safety
+/// `handle` 必须为 NULL 或由 `dropcat_core_create` 返回且尚未释放的有效指针，
+/// 且释放期间不得有任何其他线程正在使用该句柄。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_destroy(handle: *mut DropCatCoreHandle) {
+    if !handle.is_null() {
+        let boxed = Box::from_raw(handle);
+        if let Ok(mut guard) = boxed.runtime.lock() {
+            if let Some(rt) = guard.take() {
+                rt.stop();
+            }
+        }
+        drop(boxed);
+    }
+}
+
+/// 读取当前设备快照及对应事件序号；字符串指针仅在同步回调期间有效。
+/// 不会在持有内部锁时调用回调；任一字段转换失败时不会触发部分回调。
+/// 返回 0 成功，-1 参数无效，-2 存储或内部错误，-3 字段包含 NUL。
+///
+/// # Safety
+/// `handle`、`callback` 和可选的 `out_sequence` 在本次调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_snapshot_devices(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, *const c_char, u8),
+    >,
+    context: *mut c_void,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let Ok(snapshot) = handle.service.device_snapshot() else {
+        return -2;
+    };
+    let rows: Result<Vec<_>, _> = snapshot
+        .devices
+        .into_iter()
+        .map(|device| {
+            Ok((
+                CString::new(device.id)?,
+                CString::new(device.name)?,
+                CString::new(device.note.unwrap_or_default())?,
+                CString::new(device.last_known_address.unwrap_or_default())?,
+                pairing_state_code(device.pairing_state),
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    if !out_sequence.is_null() {
+        *out_sequence = snapshot.sequence.0;
+    }
+    for (id, name, note, address, state) in rows {
+        callback(
+            context,
+            id.as_ptr(),
+            name.as_ptr(),
+            note.as_ptr(),
+            address.as_ptr(),
+            state,
+        );
+    }
+    0
+}
+
+/// 更新已存在设备的备注并递增事件序号；`note` 为 NULL 或空串表示清除备注。
+/// 返回 0 成功，-1 参数无效或设备不存在，-2 数据库失败。
+///
+/// # Safety
+/// `handle` 与 `device_id` 必须有效；`note` 可为 NULL，非空时须指向 UTF-8 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_update_device_note(
+    handle: *const DropCatCoreHandle,
+    device_id: *const c_char,
+    note: *const c_char,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if device_id.is_null() {
+        return -1;
+    }
+    let Ok(device_id) = CStr::from_ptr(device_id).to_str() else {
+        return -1;
+    };
+    let note_value = if note.is_null() {
+        None
+    } else {
+        let Ok(text) = CStr::from_ptr(note).to_str() else {
+            return -1;
+        };
+        Some(text.to_owned())
+    };
+    match handle.service.update_device_note(device_id, note_value) {
+        Ok(seq) => {
+            if !out_sequence.is_null() {
+                *out_sequence = seq.0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 查询自 `last_seen_sequence` 以来是否发生状态变更或事件断档。
+/// 返回 0 无变化，1 有增量变更，2 需重拉全量快照（断档或重启），-1 参数无效，-2 内部错误。
+///
+/// # Safety
+/// `handle` 必须有效，`out_current_sequence` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_poll_changes(
+    handle: *const DropCatCoreHandle,
+    last_seen_sequence: u64,
+    out_current_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    match handle
+        .service
+        .poll_changes(EventSequence(last_seen_sequence))
+    {
+        Ok(PollResult::UpToDate { current }) => {
+            if !out_current_sequence.is_null() {
+                *out_current_sequence = current.0;
+            }
+            0
+        }
+        Ok(PollResult::Changed { current }) => {
+            if !out_current_sequence.is_null() {
+                *out_current_sequence = current.0;
+            }
+            1
+        }
+        Ok(PollResult::ResyncRequired { current }) => {
+            if !out_current_sequence.is_null() {
+                *out_current_sequence = current.0;
+            }
+            2
+        }
+        Err(_) => -2,
+    }
+}
+
+/// 进入配对模式，使用单调时钟计时；超过最大时长或为 0 时拒绝并返回 -1。
+///
+/// # Safety
+/// `handle` 必须有效；输出指针可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_enter_pairing_mode(
+    handle: *const DropCatCoreHandle,
+    duration_secs: u64,
+    out_remaining_ms: *mut u64,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    match handle
+        .service
+        .enter_pairing_mode(Duration::from_secs(duration_secs))
+    {
+        Ok((seq, remaining)) => {
+            if !out_remaining_ms.is_null() {
+                *out_remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            }
+            if !out_sequence.is_null() {
+                *out_sequence = seq.0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 立即退出配对模式并递增事件序号。
+///
+/// # Safety
+/// `handle` 必须有效；`out_sequence` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_exit_pairing_mode(
+    handle: *const DropCatCoreHandle,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if let Ok(guard) = handle.runtime.lock() {
+        if let Some(rt) = guard.as_ref() {
+            rt.abort_active_pairing_due_to_mode_exit();
+        }
+    }
+    match handle.service.exit_pairing_mode() {
+        Ok(seq) => {
+            if !out_sequence.is_null() {
+                *out_sequence = seq.0;
+            }
+            0
+        }
+        Err(_) => -2,
+    }
+}
+
+fn current_runtime(handle: &DropCatCoreHandle) -> Option<Arc<LanRuntime>> {
+    handle.runtime.lock().ok().and_then(|g| g.clone())
+}
+
+fn parse_device_id_hex(hex: &str) -> Result<DeviceId, CoreError> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err(CoreError::InvalidInput);
+    }
+    let mut bytes = [0u8; 32];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| CoreError::InvalidInput)?;
+        bytes[idx] = u8::from_str_radix(s, 16).map_err(|_| CoreError::InvalidInput)?;
+    }
+    Ok(DeviceId::from_fingerprint(bytes))
+}
+
+/// 启动局域网双向 TLS 1.3 传输运行时；`local_spki` 与 `sign_fn` 对应当前设备长期密钥，
+/// 在调用 `dropcat_core_stop_network` 或 `dropcat_core_destroy` 前 `sign_ctx` 必须保持有效。
+/// 返回 0 成功，-1 参数或密钥无效，-2 端口绑定或运行时启动失败。
+///
+/// # Safety
+/// `handle`、`local_spki`、`display_name` 与 `sign_fn` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_start_network(
+    handle: *const DropCatCoreHandle,
+    local_spki: *const u8,
+    local_spki_len: usize,
+    sign_fn: Option<DropCatExternalSignFn>,
+    sign_ctx: *mut c_void,
+    display_name: *const c_char,
+    preferred_port: u16,
+    out_bound_port: *mut u16,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(sign_fn) = sign_fn else {
+        return -1;
+    };
+    if local_spki.is_null() || local_spki_len == 0 || display_name.is_null() {
+        return -1;
+    }
+    let Ok(name) = CStr::from_ptr(display_name).to_str() else {
+        return -1;
+    };
+    let spki = std::slice::from_raw_parts(local_spki, local_spki_len).to_vec();
+    let signer: Arc<dyn ExternalP256Signer> =
+        Arc::new(CallbackExternalSigner::new(spki, sign_fn, sign_ctx));
+
+    let Ok(mut guard) = handle.runtime.lock() else {
+        return -2;
+    };
+    if let Some(prev) = guard.take() {
+        prev.stop();
+    }
+    let rt = match LanRuntime::start(
+        Arc::clone(&handle.service),
+        signer,
+        name.to_owned(),
+        preferred_port,
+    ) {
+        Ok(rt) => rt,
+        Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => return -1,
+        Err(_) => return -2,
+    };
+    if !out_bound_port.is_null() {
+        *out_bound_port = rt.listen_port();
+    }
+    *guard = Some(rt);
+    0
+}
+
+/// 停止局域网传输运行时并同步等待所有后台线程退出（保证外部签名回调不再被调用）。
+///
+/// # Safety
+/// `handle` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_stop_network(handle: *const DropCatCoreHandle) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Ok(mut guard) = handle.runtime.lock() else {
+        return -2;
+    };
+    if let Some(rt) = guard.take() {
+        rt.stop();
+    }
+    0
+}
+
+/// 查询当前实际绑定的监听端口；未启动运行时返回 `*out_port = 0`。
+///
+/// # Safety
+/// `handle` 与 `out_port` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_network_port(
+    handle: *const DropCatCoreHandle,
+    out_port: *mut u16,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if out_port.is_null() {
+        return -1;
+    }
+    *out_port = current_runtime(handle)
+        .map(|rt| rt.listen_port())
+        .unwrap_or(0);
+    0
+}
+
+/// 更新本机广播展示名称（仅用于显示，不代表可信身份）。
+///
+/// # Safety
+/// `handle` 与 `display_name` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_set_display_name(
+    handle: *const DropCatCoreHandle,
+    display_name: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if display_name.is_null() {
+        return -1;
+    }
+    let Ok(name) = CStr::from_ptr(display_name).to_str() else {
+        return -1;
+    };
+    if let Some(rt) = current_runtime(handle) {
+        rt.set_display_name(name.to_owned());
+    }
+    0
+}
+
+/// 在有效配对模式下，对目标 `ip_port` 发起真实双向 TLS 1.3 + SAS 首次配对。
+/// 返回 0 表示已发起后台连接，-1 参数无效或未处于配对模式，-2 网络未启动或当前已有配对在进行。
+///
+/// # Safety
+/// `handle` 与 `ip_port` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_connect_pairing(
+    handle: *const DropCatCoreHandle,
+    ip_port: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if ip_port.is_null() {
+        return -1;
+    }
+    let Ok(addr_str) = CStr::from_ptr(ip_port).to_str() else {
+        return -1;
+    };
+    let Ok(addr) = addr_str.trim().parse::<std::net::SocketAddr>() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.connect_pairing(addr) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 对已配对设备发起固定 SPKI 双向 TLS 1.3 重连；`ip_port` 为 NULL 或空串时回退到最近记录地址。
+///
+/// # Safety
+/// `handle` 与 `device_id` 必须有效；`ip_port` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_connect_paired(
+    handle: *const DropCatCoreHandle,
+    device_id: *const c_char,
+    ip_port: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if device_id.is_null() {
+        return -1;
+    }
+    let Ok(id_str) = CStr::from_ptr(device_id).to_str() else {
+        return -1;
+    };
+    let Ok(peer_id) = parse_device_id_hex(id_str) else {
+        return -1;
+    };
+    let explicit_addr = if ip_port.is_null() {
+        None
+    } else {
+        let Ok(s) = CStr::from_ptr(ip_port).to_str() else {
+            return -1;
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let Ok(parsed) = trimmed.parse::<std::net::SocketAddr>() else {
+                return -1;
+            };
+            Some(parsed)
+        }
+    };
+    let target_addr = match explicit_addr {
+        Some(addr) => addr,
+        None => {
+            let Ok(Some(dev)) = handle.service.stored_device(id_str) else {
+                return -1;
+            };
+            let Some(last) = dev.last_known_address else {
+                return -1;
+            };
+            let Ok(parsed) = last.parse::<std::net::SocketAddr>() else {
+                return -1;
+            };
+            parsed
+        }
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.connect_paired(peer_id, target_addr) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 同步读取当前活跃配对交互快照；字符串指针仅在同步回调期间有效。
+///
+/// # Safety
+/// `handle` 与 `callback` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_active_pairing(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(
+            *mut c_void,
+            u8,
+            u64,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            u8,
+            u8,
+            *const c_char,
+        ),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let snap = current_runtime(handle)
+        .map(|rt| rt.active_pairing_snapshot())
+        .unwrap_or(ActivePairingSnapshot {
+            phase: ACTIVE_PAIRING_PHASE_IDLE,
+            ..ActivePairingSnapshot::default()
+        });
+    let Ok(peer_id) = CString::new(snap.peer_id) else {
+        return -3;
+    };
+    let Ok(peer_name) = CString::new(snap.peer_name) else {
+        return -3;
+    };
+    let Ok(peer_address) = CString::new(snap.peer_address) else {
+        return -3;
+    };
+    let Ok(sas_code) = CString::new(snap.sas_code) else {
+        return -3;
+    };
+    let Ok(detail) = CString::new(snap.detail) else {
+        return -3;
+    };
+    callback(
+        context,
+        snap.phase,
+        snap.attempt_id,
+        peer_id.as_ptr(),
+        peer_name.as_ptr(),
+        peer_address.as_ptr(),
+        sas_code.as_ptr(),
+        u8::from(snap.local_confirmed),
+        u8::from(snap.peer_confirmed),
+        detail.as_ptr(),
+    );
+    0
+}
+
+/// 用户确认当前活跃配对短码一致。
+///
+/// # Safety
+/// `handle` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_confirm_pairing(
+    handle: *const DropCatCoreHandle,
+    attempt_id: u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.confirm_active_pairing(attempt_id) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 用户拒绝或取消当前活跃配对。
+///
+/// # Safety
+/// `handle` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_reject_pairing(
+    handle: *const DropCatCoreHandle,
+    attempt_id: u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.reject_active_pairing(attempt_id) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 清理已结束（完成或失败）的活跃配对提示快照，使界面回到空闲态。
+///
+/// # Safety
+/// `handle` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_clear_pairing(handle: *const DropCatCoreHandle) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if let Some(rt) = current_runtime(handle) {
+        rt.clear_finished_pairing_snapshot();
+    }
+    0
+}
+
+/// 同步读取当前已通过双向 TLS 1.3 身份认证的在线设备列表。
+///
+/// # Safety
+/// `handle` 与 `callback` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_online_devices(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let peers = current_runtime(handle)
+        .map(|rt| rt.online_peers())
+        .unwrap_or_default();
+    let rows: Result<Vec<_>, _> = peers
+        .into_iter()
+        .map(|p| {
+            Ok((
+                CString::new(p.device_id)?,
+                CString::new(p.display_name)?,
+                CString::new(p.address)?,
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    for (id, name, addr) in rows {
+        callback(context, id.as_ptr(), name.as_ptr(), addr.as_ptr());
+    }
+    0
+}
+
+/// 解除对指定设备的配对授权：若当前在线则立即断开并拒绝后续重连，同时保留本地记录为未配对状态。
+///
+/// # Safety
+/// `handle`、`device_id` 必须有效；`out_sequence` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_unpair_device(
+    handle: *const DropCatCoreHandle,
+    device_id: *const c_char,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if device_id.is_null() {
+        return -1;
+    }
+    let Ok(id_str) = CStr::from_ptr(device_id).to_str() else {
+        return -1;
+    };
+    let result = if let Some(rt) = current_runtime(handle) {
+        rt.disconnect_and_unpair(id_str)
+    } else {
+        handle.service.unpair_device(id_str)
+    };
+    match result {
+        Ok(seq) => {
+            if !out_sequence.is_null() {
+                *out_sequence = seq.0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 向已认证在线设备发送经每连接 AEAD 二次加密的文字消息；离线设备拒绝发送（返回 -2）。
+/// `out_message_id_buf` 可选，非空时写入以 NUL 结尾的 32 位十六进制消息 ID（缓冲区至少 33 字节）。
+///
+/// # Safety
+/// `handle`、`peer_id`、`text` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_send_message(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    text: *const c_char,
+    out_message_id_buf: *mut c_char,
+    out_message_id_cap: usize,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() || text.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok(text_str) = CStr::from_ptr(text).to_str() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.send_text_message(peer_str, text_str) {
+        Ok(msg_id) => {
+            if !out_message_id_buf.is_null() && out_message_id_cap > msg_id.len() {
+                let bytes = msg_id.as_bytes();
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out_message_id_buf.cast::<u8>(),
+                    bytes.len(),
+                );
+                *out_message_id_buf.add(bytes.len()) = 0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 对处于 Failed 或 Unknown 状态的出站消息沿用原 `message_id` 发起幂等重试。
+///
+/// # Safety
+/// `handle`、`peer_id`、`message_id` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_retry_message(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    message_id: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() || message_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok(msg_id_str) = CStr::from_ptr(message_id).to_str() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.retry_text_message(peer_str, msg_id_str) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 同步读取指定设备的历史文字消息列表（离线状态下同样可只读展示）。
+/// 字符串指针仅在同步回调期间有效。
+///
+/// # Safety
+/// `handle`、`peer_id`、`callback` 必须有效；`out_sequence` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_messages(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    callback: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            u8,
+            *const c_char,
+            u8,
+            i64,
+        ),
+    >,
+    context: *mut c_void,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    if peer_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok((messages, seq)) = handle.service.messages_for_peer(peer_str) else {
+        return -2;
+    };
+    let rows: Result<Vec<_>, _> = messages
+        .into_iter()
+        .map(|m| {
+            Ok((
+                CString::new(m.sender_id)?,
+                CString::new(m.id)?,
+                message_direction_code(m.direction),
+                CString::new(m.text)?,
+                message_status_code(m.status),
+                m.created_at,
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    if !out_sequence.is_null() {
+        *out_sequence = seq.0;
+    }
+    for (sender_id, id, direction, text, status, created_at) in rows {
+        callback(
+            context,
+            sender_id.as_ptr(),
+            id.as_ptr(),
+            direction,
+            text.as_ptr(),
+            status,
+            created_at,
+        );
+    }
+    0
+}
+
+/// 清除指定设备的本地消息与文件记录（仅删除 SQLite 记录，不删除磁盘上已保存的文件）。
+///
+/// # Safety
+/// `handle`、`peer_id` 必须有效；`out_sequence` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_clear_history(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    match handle.service.clear_peer_history(peer_str) {
+        Ok(seq) => {
+            if !out_sequence.is_null() {
+                *out_sequence = seq.0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 向已认证在线设备发送多文件接收请求；`paths` 为 NUL 结尾的本地文件 UTF-8 路径数组。
+/// 任一路径为目录、符号链接或不存在时整批拒绝并返回 -1。确认前绝不发送文件内容。
+///
+/// # Safety
+/// `handle`、`peer_id` 与 `paths[0..path_count]` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_send_files(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    paths: *const *const c_char,
+    path_count: usize,
+    out_request_id_buf: *mut c_char,
+    out_request_id_cap: usize,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() || paths.is_null() || path_count == 0 {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let path_ptrs = std::slice::from_raw_parts(paths, path_count);
+    let mut path_bufs = Vec::with_capacity(path_count);
+    for &p in path_ptrs {
+        if p.is_null() {
+            return -1;
+        }
+        let Ok(s) = CStr::from_ptr(p).to_str() else {
+            return -1;
+        };
+        if s.is_empty() {
+            return -1;
+        }
+        path_bufs.push(std::path::PathBuf::from(s));
+    }
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.send_files(peer_str, path_bufs) {
+        Ok(req_id) => {
+            if !out_request_id_buf.is_null() && out_request_id_cap > req_id.len() {
+                let bytes = req_id.as_bytes();
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out_request_id_buf.cast::<u8>(),
+                    bytes.len(),
+                );
+                *out_request_id_buf.add(bytes.len()) = 0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 同步读取当前所有待确认的入站文件请求列表（逐文件通过回调返回，`request_id` 相同者属于同一次批量请求）。
+///
+/// # Safety
+/// `handle` 与 `callback` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_pending_file_offers(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            u64,
+        ),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let offers = current_runtime(handle)
+        .map(|rt| rt.pending_file_offers())
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for offer in offers {
+        let Ok(req_c) = CString::new(offer.request_id) else {
+            return -3;
+        };
+        let Ok(peer_id_c) = CString::new(offer.peer_id) else {
+            return -3;
+        };
+        let Ok(peer_name_c) = CString::new(offer.peer_name) else {
+            return -3;
+        };
+        for f in offer.files {
+            let Ok(fid_c) = CString::new(f.file_id) else {
+                return -3;
+            };
+            let Ok(name_c) = CString::new(f.name) else {
+                return -3;
+            };
+            rows.push((
+                req_c.clone(),
+                peer_id_c.clone(),
+                peer_name_c.clone(),
+                fid_c,
+                name_c,
+                f.size,
+            ));
+        }
+    }
+    for (req_c, peer_id_c, peer_name_c, fid_c, name_c, size) in rows {
+        callback(
+            context,
+            req_c.as_ptr(),
+            peer_id_c.as_ptr(),
+            peer_name_c.as_ptr(),
+            fid_c.as_ptr(),
+            name_c.as_ptr(),
+            size,
+        );
+    }
+    0
+}
+
+/// 同意接收整批文件请求，并将落盘目录绑定为 `save_dir`。
+///
+/// # Safety
+/// `handle`、`request_id`、`save_dir` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_accept_file_offer(
+    handle: *const DropCatCoreHandle,
+    request_id: *const c_char,
+    save_dir: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if request_id.is_null() || save_dir.is_null() {
+        return -1;
+    }
+    let Ok(req_str) = CStr::from_ptr(request_id).to_str() else {
+        return -1;
+    };
+    let Ok(dir_str) = CStr::from_ptr(save_dir).to_str() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.accept_file_offer(req_str, std::path::Path::new(dir_str)) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 拒绝整批文件接收请求。
+///
+/// # Safety
+/// `handle` 与 `request_id` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_reject_file_offer(
+    handle: *const DropCatCoreHandle,
+    request_id: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if request_id.is_null() {
+        return -1;
+    }
+    let Ok(req_str) = CStr::from_ptr(request_id).to_str() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.reject_file_offer(req_str) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 同步读取指定设备的文件传输记录与实时进度；字符串指针仅在同步回调期间有效。
+///
+/// # Safety
+/// `handle`、`peer_id`、`callback` 必须有效；`out_sequence` 可选。
+#[allow(clippy::type_complexity)]
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_files(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    callback: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            u8,
+            *const c_char,
+            u64,
+            u64,
+            u8,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            i64,
+        ),
+    >,
+    context: *mut c_void,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    if peer_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok((files, seq)) = handle.service.files_for_peer(peer_str) else {
+        return -2;
+    };
+    let rows: Result<Vec<_>, _> = files
+        .into_iter()
+        .map(|f| {
+            Ok((
+                CString::new(f.file_id)?,
+                CString::new(f.request_id)?,
+                message_direction_code(f.direction),
+                CString::new(f.name)?,
+                f.size,
+                f.bytes_transferred,
+                transfer_status_code(f.status),
+                CString::new(f.local_path.unwrap_or_default())?,
+                CString::new(f.digest.unwrap_or_default())?,
+                CString::new(f.error.unwrap_or_default())?,
+                f.created_at,
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    if !out_sequence.is_null() {
+        *out_sequence = seq.0;
+    }
+    for (
+        fid,
+        rid,
+        dir,
+        name,
+        size,
+        bytes_tx,
+        status,
+        local_path,
+        digest,
+        error,
+        created_at,
+    ) in rows
+    {
+        callback(
+            context,
+            fid.as_ptr(),
+            rid.as_ptr(),
+            dir,
+            name.as_ptr(),
+            size,
+            bytes_tx,
+            status,
+            local_path.as_ptr(),
+            digest.as_ptr(),
+            error.as_ptr(),
+            created_at,
+        );
+    }
+    0
+}
+
+/// 同步读取每个设备的最近一条消息/文件预览、时间及入站消息数（用于设备列表预览与未读红点）。
+///
+/// # Safety
+/// `handle` 与 `callback` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_conversation_summaries(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, i64, u8, u64),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let Ok(summaries) = handle.service.conversation_summaries() else {
+        return -2;
+    };
+    let rows: Result<Vec<_>, _> = summaries
+        .into_iter()
+        .map(|s| {
+            Ok((
+                CString::new(s.device_id)?,
+                CString::new(s.latest_preview)?,
+                s.latest_timestamp_ms,
+                u8::from(s.latest_is_incoming),
+                s.incoming_count,
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    for (dev_id, preview, ts, is_inc, count) in rows {
+        callback(context, dev_id.as_ptr(), preview.as_ptr(), ts, is_inc, count);
+    }
+    0
+}
+
+/// 读取当前持久化的应用设置（默认保存目录、通知开关、开机启动、关闭窗口后台驻留）。
+///
+/// # Safety
+/// `handle` 与 `callback` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_settings(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, u8, u8, u8, u8, u8),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let Ok((settings, _)) = handle.service.with_storage(|s| s.settings(), false) else {
+        return -2;
+    };
+    let Ok(device_name_c) = CString::new(settings.device_name.unwrap_or_default()) else {
+        return -3;
+    };
+    let Ok(dir_c) = CString::new(settings.download_directory.unwrap_or_default()) else {
+        return -3;
+    };
+    callback(
+        context,
+        device_name_c.as_ptr(),
+        dir_c.as_ptr(),
+        u8::from(settings.pairing_notifications),
+        u8::from(settings.file_notifications),
+        u8::from(settings.message_notifications),
+        u8::from(settings.launch_at_login),
+        u8::from(settings.background_on_close),
+        u8::from(settings.file_transfer_prompt),
+    );
+    0
+}
+
+/// 持久化更新应用设置并递增事件序号。
+///
+/// # Safety
+/// `handle` 必须有效；`device_name` 与 `download_directory` 可为 NULL 或空串（表示使用系统默认）。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_save_settings(
+    handle: *const DropCatCoreHandle,
+    device_name: *const c_char,
+    download_directory: *const c_char,
+    pairing_notifications: u8,
+    file_notifications: u8,
+    message_notifications: u8,
+    launch_at_login: u8,
+    background_on_close: u8,
+    file_transfer_prompt: u8,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let opt_str = |ptr: *const c_char| -> Result<Option<String>, ()> {
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let s = CStr::from_ptr(ptr).to_str().map_err(|_| ())?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_owned()))
+        }
+    };
+    let Ok(device_name) = opt_str(device_name) else {
+        return -1;
+    };
+    let Ok(download_directory) = opt_str(download_directory) else {
+        return -1;
+    };
+    let new_settings = dropcat_storage::Settings {
+        device_name: device_name.clone(),
+        download_directory,
+        pairing_notifications: pairing_notifications != 0,
+        file_notifications: file_notifications != 0,
+        message_notifications: message_notifications != 0,
+        launch_at_login: launch_at_login != 0,
+        background_on_close: background_on_close != 0,
+        file_transfer_prompt: file_transfer_prompt != 0,
+    };
+    let Ok((_, seq)) = handle
+        .service
+        .with_storage(|s| s.save_settings(&new_settings), true)
+    else {
+        return -2;
+    };
+    if let Some(name) = device_name {
+        if let Some(rt) = current_runtime(handle) {
+            rt.set_display_name(name);
+        }
+    }
+    if !out_sequence.is_null() {
+        *out_sequence = seq.0;
+    }
+    0
+}
+
+/// 初始化全局诊断日志文件（按安全边界绝不记录私钥、会话密钥或消息/文件明文）。
+/// 返回 0 成功，-1 参数无效，-2 创建或打开日志文件失败。
+///
+/// # Safety
+/// `path` 必须指向有效的 NUL 结尾 UTF-8 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_init_log(path: *const c_char) -> i32 {
+    if path.is_null() {
+        return -1;
+    }
+    let Ok(path_str) = CStr::from_ptr(path).to_str() else {
+        return -1;
+    };
+    if path_str.trim().is_empty() {
+        return -1;
+    }
+    match crate::diag_log::init_log_file(path_str) {
+        Ok(()) => 0,
+        Err(_) => -2,
+    }
+}
+
+/// 写入一条结构化诊断日志（供平台层 Swift/Tauri 与 Rust 核心共享同一份日志文件）。
+/// `level`: 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR。
+///
+/// # Safety
+/// `tag` 与 `message` 必须指向有效的 NUL 结尾 UTF-8 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_write_log(
+    level: u8,
+    tag: *const c_char,
+    message: *const c_char,
+) -> i32 {
+    if tag.is_null() || message.is_null() {
+        return -1;
+    }
+    let Ok(tag_str) = CStr::from_ptr(tag).to_str() else {
+        return -1;
+    };
+    let Ok(msg_str) = CStr::from_ptr(message).to_str() else {
+        return -1;
+    };
+    crate::diag_log::log_message(crate::diag_log::LogLevel::from_code(level), tag_str, msg_str);
+    0
+}
+
+/// 查询当前配对模式状态（`*out_active = 1` 表示有效，`*out_remaining_ms` 为剩余毫秒）。
+///
+/// # Safety
+/// `handle` 必须有效；输出指针可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_pairing_mode_status(
+    handle: *const DropCatCoreHandle,
+    out_active: *mut u8,
+    out_remaining_ms: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    match handle.service.pairing_mode_status() {
+        Ok((active, remaining)) => {
+            if !out_active.is_null() {
+                *out_active = u8::from(active);
+            }
+            if !out_remaining_ms.is_null() {
+                *out_remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            }
+            0
+        }
+        Err(_) => -2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_tracks_sequence_and_signals_resync_on_gap_or_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("service.sqlite");
+        let service = CoreService::open(&db).unwrap();
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-1".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Mac Studio".into(),
+                        note: None,
+                        last_known_address: Some("192.168.1.9:7777".into()),
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+
+        let snap = service.device_snapshot().unwrap();
+        assert_eq!(snap.sequence, EventSequence(1));
+        assert_eq!(snap.devices.len(), 1);
+        assert_eq!(
+            service.poll_changes(snap.sequence).unwrap(),
+            PollResult::UpToDate {
+                current: EventSequence(1)
+            }
+        );
+
+        let seq2 = service
+            .update_device_note("peer-1", Some("办公机".into()))
+            .unwrap();
+        assert_eq!(seq2, EventSequence(2));
+        assert_eq!(
+            service.poll_changes(EventSequence(1)).unwrap(),
+            PollResult::Changed {
+                current: EventSequence(2)
+            }
+        );
+
+        // 超过缓冲窗口后，旧序号触发 ResyncRequired。
+        for i in 0..(EVENT_BUFFER_LIMIT + 5) {
+            service
+                .update_device_note("peer-1", Some(format!("备注-{i}")))
+                .unwrap();
+        }
+        assert!(matches!(
+            service.poll_changes(EventSequence(1)).unwrap(),
+            PollResult::ResyncRequired { .. }
+        ));
+
+        // 模拟重启：新实例序号归零，调用方持旧序号会收到 ResyncRequired。
+        drop(service);
+        let restarted = CoreService::open(&db).unwrap();
+        assert_eq!(
+            restarted.poll_changes(EventSequence(10)).unwrap(),
+            PollResult::ResyncRequired {
+                current: EventSequence(0)
+            }
+        );
+        let restored = restarted.device_snapshot().unwrap();
+        assert_eq!(restored.devices.len(), 1);
+        assert_eq!(
+            restored.devices[0].note.as_deref(),
+            Some(format!("备注-{}", EVENT_BUFFER_LIMIT + 4).as_str())
+        );
+    }
+
+    #[test]
+    fn ffi_handle_lifecycle_snapshot_and_note_update() {
+        extern "C" fn collect(
+            context: *mut c_void,
+            id: *const c_char,
+            name: *const c_char,
+            note: *const c_char,
+            address: *const c_char,
+            state: u8,
+        ) {
+            let rows = unsafe { &mut *(context as *mut Vec<(String, String, String, String, u8)>) };
+            let copy = |ptr| unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            rows.push((copy(id), copy(name), copy(note), copy(address), state));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ffi.sqlite");
+        let store = Storage::open(&db).unwrap();
+        store
+            .save_device(&StoredDevice {
+                id: "peer-a".into(),
+                public_key: vec![9; 32],
+                name: "MacBook".into(),
+                note: None,
+                last_known_address: Some("10.0.0.5:8080".into()),
+                pairing_state: PairingState::None,
+            })
+            .unwrap();
+        store
+            .update_pairing_state("peer-a", PairingState::PendingConfirmation)
+            .unwrap();
+        store
+            .update_pairing_state("peer-a", PairingState::CommitUncertain)
+            .unwrap();
+        drop(store);
+
+        let db_c = CString::new(db.to_str().unwrap()).unwrap();
+        let handle = unsafe { dropcat_core_create(db_c.as_ptr()) };
+        assert!(!handle.is_null());
+
+        let mut seq = 99u64;
+        let mut rows: Vec<(String, String, String, String, u8)> = Vec::new();
+        let code = unsafe {
+            dropcat_core_snapshot_devices(
+                handle,
+                Some(collect),
+                (&mut rows as *mut Vec<_>).cast(),
+                &mut seq,
+            )
+        };
+        assert_eq!(code, 0);
+        assert_eq!(seq, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "peer-a");
+        assert_eq!(rows[0].4, PAIRING_STATE_COMMIT_UNCERTAIN);
+
+        let peer_c = CString::new("peer-a").unwrap();
+        let note_c = CString::new("主力机").unwrap();
+        let mut updated_seq = 0u64;
+        assert_eq!(
+            unsafe {
+                dropcat_core_update_device_note(
+                    handle,
+                    peer_c.as_ptr(),
+                    note_c.as_ptr(),
+                    &mut updated_seq,
+                )
+            },
+            0
+        );
+        assert_eq!(updated_seq, 1);
+
+        let mut current = 0u64;
+        assert_eq!(
+            unsafe { dropcat_core_poll_changes(handle, 0, &mut current) },
+            1
+        );
+        assert_eq!(current, 1);
+        assert_eq!(
+            unsafe { dropcat_core_poll_changes(handle, 1, &mut current) },
+            0
+        );
+        assert_eq!(
+            unsafe { dropcat_core_poll_changes(handle, 99, &mut current) },
+            2
+        );
+
+        // 验证配对模式 FFI 控制：拒绝非法时长、正常开启并读取剩余时间、立即退出后失效。
+        let mut active = 1u8;
+        let mut remaining_ms = 99u64;
+        assert_eq!(
+            unsafe { dropcat_core_pairing_mode_status(handle, &mut active, &mut remaining_ms) },
+            0
+        );
+        assert_eq!(active, 0);
+        assert_eq!(remaining_ms, 0);
+
+        assert_eq!(
+            unsafe { dropcat_core_enter_pairing_mode(handle, 0, &mut remaining_ms, &mut updated_seq) },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                dropcat_core_enter_pairing_mode(handle, 9999, &mut remaining_ms, &mut updated_seq)
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                dropcat_core_enter_pairing_mode(handle, 120, &mut remaining_ms, &mut updated_seq)
+            },
+            0
+        );
+        assert!(remaining_ms > 100_000 && remaining_ms <= 120_000);
+        assert_eq!(updated_seq, 2);
+
+        assert_eq!(
+            unsafe { dropcat_core_pairing_mode_status(handle, &mut active, &mut remaining_ms) },
+            0
+        );
+        assert_eq!(active, 1);
+        assert!(remaining_ms > 0);
+
+        assert_eq!(
+            unsafe { dropcat_core_exit_pairing_mode(handle, &mut updated_seq) },
+            0
+        );
+        assert_eq!(updated_seq, 3);
+        assert_eq!(
+            unsafe { dropcat_core_pairing_mode_status(handle, &mut active, &mut remaining_ms) },
+            0
+        );
+        assert_eq!(active, 0);
+        assert_eq!(remaining_ms, 0);
+
+        unsafe { dropcat_core_destroy(handle) };
+        unsafe { dropcat_core_destroy(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn ffi_two_handles_start_network_pair_reconnect_and_unpair() {
+        use crate::lan_runtime::{
+            ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION, ACTIVE_PAIRING_PHASE_COMPLETED,
+        };
+        use crate::tls_identity::tests::TestExternalP256Signer;
+
+        extern "C" fn sign_with_test_signer(
+            ctx: *mut c_void,
+            msg: *const u8,
+            msg_len: usize,
+            out_sig: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32 {
+            let signer = unsafe { &*(ctx as *const TestExternalP256Signer) };
+            let data = unsafe { std::slice::from_raw_parts(msg, msg_len) };
+            let Ok(sig) = signer.sign_sha256_der(data) else {
+                return -2;
+            };
+            if sig.len() > out_cap {
+                return -2;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(sig.as_ptr(), out_sig, sig.len());
+                *out_len = sig.len();
+            }
+            0
+        }
+
+        #[derive(Default)]
+        struct FfiPairingSnap {
+            phase: u8,
+            attempt_id: u64,
+            peer_id: String,
+            sas_code: String,
+        }
+
+        extern "C" fn collect_pairing(
+            ctx: *mut c_void,
+            phase: u8,
+            attempt_id: u64,
+            peer_id: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+            sas_code: *const c_char,
+            _: u8,
+            _: u8,
+            _: *const c_char,
+        ) {
+            let out = unsafe { &mut *(ctx as *mut FfiPairingSnap) };
+            out.phase = phase;
+            out.attempt_id = attempt_id;
+            out.peer_id = unsafe { CStr::from_ptr(peer_id) }.to_str().unwrap().into();
+            out.sas_code = unsafe { CStr::from_ptr(sas_code) }.to_str().unwrap().into();
+        }
+
+        extern "C" fn collect_online(
+            ctx: *mut c_void,
+            id: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+        ) {
+            let list = unsafe { &mut *(ctx as *mut Vec<String>) };
+            list.push(unsafe { CStr::from_ptr(id) }.to_str().unwrap().into());
+        }
+
+        let read_pairing = |h: *const DropCatCoreHandle| {
+            let mut snap = FfiPairingSnap::default();
+            assert_eq!(
+                unsafe {
+                    dropcat_core_active_pairing(
+                        h,
+                        Some(collect_pairing),
+                        (&mut snap as *mut FfiPairingSnap).cast(),
+                    )
+                },
+                0
+            );
+            snap
+        };
+
+        let read_online = |h: *const DropCatCoreHandle| {
+            let mut list: Vec<String> = Vec::new();
+            assert_eq!(
+                unsafe {
+                    dropcat_core_online_devices(
+                        h,
+                        Some(collect_online),
+                        (&mut list as *mut Vec<String>).cast(),
+                    )
+                },
+                0
+            );
+            list
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_a = CString::new(dir.path().join("a.sqlite").to_str().unwrap()).unwrap();
+        let db_b = CString::new(dir.path().join("b.sqlite").to_str().unwrap()).unwrap();
+
+        let h_a = unsafe { dropcat_core_create(db_a.as_ptr()) };
+        let h_b = unsafe { dropcat_core_create(db_b.as_ptr()) };
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+        let name_a = CString::new("Mac A").unwrap();
+        let name_b = CString::new("Mac B").unwrap();
+
+        let mut port_a = 0u16;
+        let mut port_b = 0u16;
+        assert_eq!(
+            unsafe {
+                dropcat_core_start_network(
+                    h_a,
+                    signer_a.spki_der().as_ptr(),
+                    signer_a.spki_der().len(),
+                    Some(sign_with_test_signer),
+                    Arc::as_ptr(&signer_a).cast_mut().cast(),
+                    name_a.as_ptr(),
+                    0,
+                    &mut port_a,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                dropcat_core_start_network(
+                    h_b,
+                    signer_b.spki_der().as_ptr(),
+                    signer_b.spki_der().len(),
+                    Some(sign_with_test_signer),
+                    Arc::as_ptr(&signer_b).cast_mut().cast(),
+                    name_b.as_ptr(),
+                    0,
+                    &mut port_b,
+                )
+            },
+            0
+        );
+        assert!(port_a > 0 && port_b > 0);
+
+        assert_eq!(
+            unsafe {
+                dropcat_core_enter_pairing_mode(h_a, 60, std::ptr::null_mut(), std::ptr::null_mut())
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                dropcat_core_enter_pairing_mode(h_b, 60, std::ptr::null_mut(), std::ptr::null_mut())
+            },
+            0
+        );
+        let addr_b = CString::new(format!("127.0.0.1:{port_b}")).unwrap();
+        assert_eq!(unsafe { dropcat_core_connect_pairing(h_a, addr_b.as_ptr()) }, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if read_pairing(h_a).phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && read_pairing(h_b).phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let snap_a = read_pairing(h_a);
+        let snap_b = read_pairing(h_b);
+        assert_eq!(snap_a.phase, ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION);
+        assert_eq!(snap_b.phase, ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION);
+        assert_eq!(snap_a.sas_code, snap_b.sas_code);
+
+        assert_eq!(
+            unsafe { dropcat_core_confirm_pairing(h_a, snap_a.attempt_id) },
+            0
+        );
+        assert_eq!(
+            unsafe { dropcat_core_confirm_pairing(h_b, snap_b.attempt_id) },
+            0
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if read_pairing(h_a).phase == ACTIVE_PAIRING_PHASE_COMPLETED
+                && read_pairing(h_b).phase == ACTIVE_PAIRING_PHASE_COMPLETED
+                && read_online(h_a).len() == 1
+                && read_online(h_b).len() == 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read_online(h_a), vec![snap_a.peer_id.clone()]);
+        assert_eq!(read_online(h_b), vec![snap_b.peer_id.clone()]);
+
+        let peer_a_c = CString::new(snap_b.peer_id).unwrap();
+        assert_eq!(
+            unsafe { dropcat_core_unpair_device(h_b, peer_a_c.as_ptr(), std::ptr::null_mut()) },
+            0
+        );
+        assert!(read_online(h_b).is_empty());
+
+        assert_eq!(unsafe { dropcat_core_stop_network(h_a) }, 0);
+        assert_eq!(unsafe { dropcat_core_stop_network(h_b) }, 0);
+        unsafe { dropcat_core_destroy(h_a) };
+        unsafe { dropcat_core_destroy(h_b) };
+    }
+
+    #[test]
+    fn conversation_summaries_track_latest_message_and_incoming_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("summary.sqlite");
+        let service = CoreService::open(&db).unwrap();
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-1".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Mac Studio".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+
+        service
+            .record_incoming_message("peer-1", "m1", "第一条入站消息\n换行", 1000)
+            .unwrap();
+        service
+            .prepare_outgoing_message("self", "peer-1", "m2", "第二条出站回复", 2000)
+            .unwrap();
+        service
+            .create_file_record(
+                "peer-1",
+                "f1",
+                "req1",
+                StoredDirection::Incoming,
+                "photo.png",
+                512,
+                None,
+                StoredTransferStatus::Completed,
+                3000,
+            )
+            .unwrap();
+
+        let summaries = service.conversation_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].device_id, "peer-1");
+        assert_eq!(summaries[0].latest_preview, "[文件] photo.png");
+        assert_eq!(summaries[0].latest_timestamp_ms, 3000);
+        assert!(summaries[0].latest_is_incoming);
+        // 1 incoming message + 1 incoming file
+        assert_eq!(summaries[0].incoming_count, 2);
+    }
+}

@@ -1,0 +1,390 @@
+#ifndef DROPCAT_CORE_H
+#define DROPCAT_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// 与 Rust 的 CoreStatus 保持一致，所有字段均按值传递。
+typedef struct {
+    uint16_t protocol_major;
+    uint16_t protocol_minor;
+    uint8_t available;
+} DropCatCoreStatus;
+
+// 不透明的应用级核心句柄，由 dropcat_core_create 创建并由 dropcat_core_destroy 释放。
+typedef struct DropCatCoreHandle DropCatCoreHandle;
+
+// 持久化配对状态码；均不代表当前连接已通过身份认证。
+enum {
+    DROPCAT_PAIRING_STATE_NONE = 0,
+    DROPCAT_PAIRING_STATE_PENDING_CONFIRMATION = 1,
+    DROPCAT_PAIRING_STATE_COMMIT_UNCERTAIN = 2,
+    DROPCAT_PAIRING_STATE_AVAILABLE = 3,
+};
+
+DropCatCoreStatus dropcat_core_status(void);
+// 同步调用一次；函数返回后不会再使用回调和上下文。
+int32_t dropcat_core_status_event(void (*callback)(void *context, DropCatCoreStatus status), void *context);
+
+// 主机名仅作展示，不代表设备身份；指针只在同步回调期间有效。
+int32_t dropcat_system_hostname(void (*callback)(void *context, const char *name), void *context);
+
+// MAC 为空字符串表示不可用；接口和地址均只在同步回调期间有效。
+int32_t dropcat_network_macs(void (*callback)(void *context, const char *name, const char *mac), void *context);
+
+// 字符串只在同步回调期间有效，失败时不产生回调。
+int32_t dropcat_network_addresses(
+    void (*callback)(void *context, const char *name, const char *address, uint8_t prefix, uint8_t loopback),
+    void *context
+);
+
+// 同步读取本地历史记录；各字符串只在本次回调期间有效，不代表已验证的身份。
+// 返回 0 表示成功，-1 参数无效，-2 数据库错误，-3 字段包含 NUL。
+int32_t dropcat_history_devices(
+    const char *path,
+    void (*callback)(void *context, const char *id, const char *name, const char *note, const char *address),
+    void *context
+);
+
+// 打开数据库并创建串行管理存储的应用级核心句柄；失败或版本不支持时返回 NULL。
+DropCatCoreHandle *dropcat_core_create(const char *path);
+// 释放核心句柄；传入 NULL 安全无操作。释放期间不得有其他线程并发使用该句柄。
+void dropcat_core_destroy(DropCatCoreHandle *handle);
+
+// 读取完整设备快照及当前事件序号；字符串指针仅在同步回调期间有效。
+// 返回 0 成功，-1 参数无效，-2 存储或内部错误，-3 字段包含 NUL。
+int32_t dropcat_core_snapshot_devices(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *id, const char *name, const char *note, const char *address, uint8_t pairing_state),
+    void *context,
+    uint64_t *out_sequence
+);
+
+// 更新已存在设备的备注并递增事件序号；note 为 NULL 或空串表示清空备注。
+int32_t dropcat_core_update_device_note(
+    const DropCatCoreHandle *handle,
+    const char *device_id,
+    const char *note,
+    uint64_t *out_sequence
+);
+
+// 查询事件序号变更状态：0 无变化，1 有增量变更，2 事件断档或已重启需重拉全量快照，负数为错误。
+int32_t dropcat_core_poll_changes(
+    const DropCatCoreHandle *handle,
+    uint64_t last_seen_sequence,
+    uint64_t *out_current_sequence
+);
+
+// 进入配对模式（单调时钟计时）；duration_secs 须在 1..=600 秒之间，否则返回 -1。
+int32_t dropcat_core_enter_pairing_mode(
+    const DropCatCoreHandle *handle,
+    uint64_t duration_secs,
+    uint64_t *out_remaining_ms,
+    uint64_t *out_sequence
+);
+
+// 立即退出配对模式并递增事件序号。
+int32_t dropcat_core_exit_pairing_mode(
+    const DropCatCoreHandle *handle,
+    uint64_t *out_sequence
+);
+
+// 查询配对模式状态（*out_active 为 1 表示仍在有效期内，*out_remaining_ms 为剩余毫秒）。
+int32_t dropcat_core_pairing_mode_status(
+    const DropCatCoreHandle *handle,
+    uint8_t *out_active,
+    uint64_t *out_remaining_ms
+);
+
+// 同步回传受限 IPv4 多网卡发现扫描计划摘要，不发送任何网络探测。
+int32_t dropcat_discovery_scan_plan(
+    void (*callback)(
+        void *context,
+        const char *interface_name,
+        const char *local_ip,
+        uint8_t original_prefix,
+        uint8_t effective_prefix,
+        uint8_t subnet_restricted,
+        uint32_t planned_count,
+        uint32_t dropped_by_budget
+    ),
+    void *context,
+    uint32_t *out_total_targets,
+    uint32_t *out_skipped_interfaces,
+    uint32_t *out_max_concurrency,
+    uint32_t *out_max_probes_per_second
+);
+
+// 外部 ECDSA-SHA256 DER 签名回调（私钥不离开平台安全存储）。返回 0 表示成功。
+typedef int32_t (*DropCatExternalSignFn)(
+    void *context,
+    const uint8_t *msg,
+    size_t msg_len,
+    uint8_t *out_sig,
+    size_t out_cap,
+    size_t *out_len
+);
+
+// 原型验证：使用两把外部 Keychain P-256 私钥完成双向 TLS 1.3 固定 SPKI 认证、
+// TLS exporter 消息层 AEAD 双向传输及冒用拦截测试。返回 0 表示通过。
+int32_t dropcat_tls_prototype_verify_keychain_handshake(
+    const uint8_t *spki_a,
+    size_t spki_a_len,
+    DropCatExternalSignFn sign_a,
+    void *ctx_a,
+    const uint8_t *spki_b,
+    size_t spki_b_len,
+    DropCatExternalSignFn sign_b,
+    void *ctx_b
+);
+
+// 活跃配对交互阶段码。
+enum {
+    DROPCAT_ACTIVE_PAIRING_IDLE = 0,
+    DROPCAT_ACTIVE_PAIRING_HANDSHAKING = 1,
+    DROPCAT_ACTIVE_PAIRING_AWAITING_CONFIRMATION = 2,
+    DROPCAT_ACTIVE_PAIRING_COMMIT_UNCERTAIN = 3,
+    DROPCAT_ACTIVE_PAIRING_COMPLETED = 4,
+    DROPCAT_ACTIVE_PAIRING_FAILED = 5,
+};
+
+// 启动局域网双向 TLS 1.3 传输监听与客户端运行时。
+// sign_ctx 必须在调用 dropcat_core_stop_network 或 dropcat_core_destroy 完成前始终有效。
+int32_t dropcat_core_start_network(
+    const DropCatCoreHandle *handle,
+    const uint8_t *local_spki,
+    size_t local_spki_len,
+    DropCatExternalSignFn sign_fn,
+    void *sign_ctx,
+    const char *display_name,
+    uint16_t preferred_port,
+    uint16_t *out_bound_port
+);
+
+// 停止局域网传输运行时并同步等待后台线程退出。
+int32_t dropcat_core_stop_network(const DropCatCoreHandle *handle);
+
+// 查询当前监听端口；未启动时返回 *out_port = 0。
+int32_t dropcat_core_network_port(const DropCatCoreHandle *handle, uint16_t *out_port);
+
+// 更新对端展示的本机名称（仅作展示，不代表设备身份）。
+int32_t dropcat_core_set_display_name(const DropCatCoreHandle *handle, const char *display_name);
+
+// 在配对模式下向指定 "IP:端口" 发起首次双向 TLS + SAS 配对连接。
+int32_t dropcat_core_connect_pairing(const DropCatCoreHandle *handle, const char *ip_port);
+
+// 对已配对设备发起固定 SPKI 双向 TLS 重连；ip_port 为 NULL 或空串时使用最近已知地址。
+int32_t dropcat_core_connect_paired(
+    const DropCatCoreHandle *handle,
+    const char *device_id,
+    const char *ip_port
+);
+
+// 同步读取当前活跃配对交互快照；字符串指针仅在回调期间有效。
+int32_t dropcat_core_active_pairing(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        uint8_t phase,
+        uint64_t attempt_id,
+        const char *peer_id,
+        const char *peer_name,
+        const char *peer_address,
+        const char *sas_code,
+        uint8_t local_confirmed,
+        uint8_t peer_confirmed,
+        const char *detail
+    ),
+    void *context
+);
+
+// 确认或拒绝/取消当前活跃配对，以及清理已结束的配对提示快照。
+int32_t dropcat_core_confirm_pairing(const DropCatCoreHandle *handle, uint64_t attempt_id);
+int32_t dropcat_core_reject_pairing(const DropCatCoreHandle *handle, uint64_t attempt_id);
+int32_t dropcat_core_clear_pairing(const DropCatCoreHandle *handle);
+
+// 同步读取当前已通过双向 TLS 1.3 认证的在线设备列表；字符串指针仅在回调期间有效。
+int32_t dropcat_core_online_devices(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *device_id, const char *display_name, const char *address),
+    void *context
+);
+
+// 解除配对授权：立即断开在线会话并保留本地记录为未配对状态。
+int32_t dropcat_core_unpair_device(
+    const DropCatCoreHandle *handle,
+    const char *device_id,
+    uint64_t *out_sequence
+);
+
+// 消息方向与持久化状态码。
+enum {
+    DROPCAT_MSG_DIRECTION_INCOMING = 0,
+    DROPCAT_MSG_DIRECTION_OUTGOING = 1,
+};
+
+enum {
+    DROPCAT_MSG_STATUS_PENDING = 0,
+    DROPCAT_MSG_STATUS_ACKNOWLEDGED = 1,
+    DROPCAT_MSG_STATUS_FAILED = 2,
+    DROPCAT_MSG_STATUS_UNKNOWN = 3,
+    DROPCAT_MSG_STATUS_RECEIVED = 4,
+};
+
+// 向已认证在线设备发送经每连接 AEAD 二次加密的文字消息；离线设备拒绝发送并返回 -2。
+int32_t dropcat_core_send_message(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *text,
+    char *out_message_id_buf,
+    size_t out_message_id_cap
+);
+
+// 对 Failed 或 Unknown 状态的出站消息沿用原 message_id 发起幂等重试。
+int32_t dropcat_core_retry_message(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *message_id
+);
+
+// 同步读取指定设备的历史文字消息列表（离线只读可用）；字符串指针仅在回调期间有效。
+int32_t dropcat_core_messages(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    void (*callback)(
+        void *context,
+        const char *sender_id,
+        const char *message_id,
+        uint8_t direction,
+        const char *text,
+        uint8_t status,
+        int64_t created_at_ms
+    ),
+    void *context,
+    uint64_t *out_sequence
+);
+
+// 清除指定设备的本地消息与文件记录（不删除磁盘文件）。
+int32_t dropcat_core_clear_history(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    uint64_t *out_sequence
+);
+
+// 文件传输状态码。
+enum {
+    DROPCAT_TRANSFER_PENDING = 0,
+    DROPCAT_TRANSFER_ACCEPTED = 1,
+    DROPCAT_TRANSFER_TRANSFERRING = 2,
+    DROPCAT_TRANSFER_COMPLETED = 3,
+    DROPCAT_TRANSFER_FAILED = 4,
+    DROPCAT_TRANSFER_REJECTED = 5,
+};
+
+// 向已认证在线设备发送多文件接收请求；遇到目录、符号链接或不存在文件时整批拒绝。
+int32_t dropcat_core_send_files(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *const *paths,
+    size_t path_count,
+    char *out_request_id_buf,
+    size_t out_request_id_cap
+);
+
+// 同步读取待用户确认的入站文件请求列表。
+int32_t dropcat_core_pending_file_offers(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        const char *request_id,
+        const char *peer_id,
+        const char *peer_name,
+        const char *file_id,
+        const char *file_name,
+        uint64_t file_size
+    ),
+    void *context
+);
+
+// 同意或拒绝整批文件接收请求。
+int32_t dropcat_core_accept_file_offer(
+    const DropCatCoreHandle *handle,
+    const char *request_id,
+    const char *save_dir
+);
+int32_t dropcat_core_reject_file_offer(
+    const DropCatCoreHandle *handle,
+    const char *request_id
+);
+
+// 同步读取指定设备的文件传输记录与进度。
+int32_t dropcat_core_files(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    void (*callback)(
+        void *context,
+        const char *file_id,
+        const char *request_id,
+        uint8_t direction,
+        const char *file_name,
+        uint64_t total_bytes,
+        uint64_t transferred_bytes,
+        uint8_t status,
+        const char *local_path,
+        const char *digest,
+        const char *error,
+        int64_t created_at_ms
+    ),
+    void *context,
+    uint64_t *out_sequence
+);
+
+// 同步读取各设备最近一条消息/文件摘要、时间戳与入站条数（用于设备列表预览与未读红点）。
+int32_t dropcat_core_conversation_summaries(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        const char *device_id,
+        const char *latest_preview,
+        int64_t latest_timestamp_ms,
+        uint8_t latest_is_incoming,
+        uint64_t incoming_count
+    ),
+    void *context
+);
+
+// 读取与保存持久化应用设置。
+int32_t dropcat_core_settings(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        const char *device_name,
+        const char *download_directory,
+        uint8_t pairing_notifications,
+        uint8_t file_notifications,
+        uint8_t message_notifications,
+        uint8_t launch_at_login,
+        uint8_t background_on_close,
+        uint8_t file_transfer_prompt
+    ),
+    void *context
+);
+
+int32_t dropcat_core_save_settings(
+    const DropCatCoreHandle *handle,
+    const char *device_name,
+    const char *download_directory,
+    uint8_t pairing_notifications,
+    uint8_t file_notifications,
+    uint8_t message_notifications,
+    uint8_t launch_at_login,
+    uint8_t background_on_close,
+    uint8_t file_transfer_prompt,
+    uint64_t *out_sequence
+);
+
+// 初始化诊断日志文件并写入脱敏日志（level: 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR）。
+int32_t dropcat_core_init_log(const char *path);
+int32_t dropcat_core_write_log(uint8_t level, const char *tag, const char *message);
+
+#endif

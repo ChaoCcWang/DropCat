@@ -1,0 +1,3624 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use dropcat_storage::{
+    Direction as StoredDirection, MessageStatus as StoredMessageStatus, PairingState,
+    TransferStatus as StoredTransferStatus,
+};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, Connection, ConnectionCommon, ServerConnection};
+use sha2::{Digest, Sha256};
+
+use crate::crypto_session::{EncryptedMessageFrame, MessageCryptoSession, SessionRole};
+use crate::diag_log::{log_info, log_warn, short_id};
+use crate::file_transfer::{
+    available_disk_space, canonicalize_save_dir, sanitize_file_name,
+    validate_outgoing_regular_file, StagedFileReceiver,
+};
+use crate::pairing::{PairingAbortReason, PairingCandidate, PairingPhase};
+use crate::sas_pairing::{EstablishedPairingSas, InitiatorSas, PairingChannelBinding, ResponderSas};
+use crate::service::CoreService;
+use crate::tls_identity::{
+    build_client_config, build_dynamic_server_config, derive_message_session_from_tls_auto_salt,
+    export_tls_secret, extract_authenticated_peer, validate_p256_spki, ExternalP256Signer,
+    PeerCertPolicy, TLS_PAIRING_EXPORTER_LABEL,
+};
+use crate::wire::{
+    encode_frame, try_decode_buffered, FileOfferEntry, WireFrame, MAX_FILES_PER_OFFER,
+    MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
+};
+use crate::{CoreError, DeviceId, MessageId, PROTOCOL_VERSION};
+
+pub const DEFAULT_LISTEN_PORT: u16 = 47890;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const IO_POLL_SLICE: Duration = Duration::from_millis(40);
+const FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
+const PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 256 * 1024;
+const AUTO_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// 连续重连失败的退避上限；对端长期离线或已解除配对时避免每 5 秒无限重试。
+const AUTO_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+pub const ACTIVE_PAIRING_PHASE_IDLE: u8 = 0;
+pub const ACTIVE_PAIRING_PHASE_HANDSHAKING: u8 = 1;
+pub const ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION: u8 = 2;
+pub const ACTIVE_PAIRING_PHASE_COMMIT_UNCERTAIN: u8 = 3;
+pub const ACTIVE_PAIRING_PHASE_COMPLETED: u8 = 4;
+pub const ACTIVE_PAIRING_PHASE_FAILED: u8 = 5;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivePairingSnapshot {
+    pub phase: u8,
+    pub attempt_id: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_address: String,
+    pub sas_code: String,
+    pub local_confirmed: bool,
+    pub peer_confirmed: bool,
+    pub detail: String,
+}
+
+impl Default for ActivePairingSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: ACTIVE_PAIRING_PHASE_IDLE,
+            attempt_id: 0,
+            peer_id: String::new(),
+            peer_name: String::new(),
+            peer_address: String::new(),
+            sas_code: String::new(),
+            local_confirmed: false,
+            peer_confirmed: false,
+            detail: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnlinePeerSnapshot {
+    pub device_id: String,
+    pub display_name: String,
+    pub address: String,
+}
+
+enum PairingControlCmd {
+    ConfirmLocal,
+    RejectLocal(u8),
+}
+
+struct ActivePairingControl {
+    conn_id: u64,
+    attempt_id: u64,
+    #[allow(dead_code)]
+    peer_id: DeviceId,
+    #[allow(dead_code)]
+    sas: Arc<EstablishedPairingSas>,
+    cmd_tx: mpsc::Sender<PairingControlCmd>,
+}
+
+#[derive(Default)]
+struct ActivePairingStore {
+    snapshot: ActivePairingSnapshot,
+    control: Option<ActivePairingControl>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingFileOfferItem {
+    pub file_id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingFileOfferSnapshot {
+    pub request_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub files: Vec<PendingFileOfferItem>,
+}
+
+struct PendingIncomingOffer {
+    request_id_bytes: [u8; 16],
+    peer_id: String,
+    peer_name: String,
+    files: Vec<FileOfferEntry>,
+    expires_at: Instant,
+}
+
+struct ActiveIncomingFile {
+    peer_id: String,
+    save_dir: PathBuf,
+    safe_name: String,
+    expected_size: u64,
+    receiver: Option<StagedFileReceiver>,
+    last_persisted_bytes: u64,
+}
+
+struct OutgoingFileItem {
+    file_id: [u8; 16],
+    file_id_hex: String,
+    path: PathBuf,
+    size: u64,
+}
+
+struct OutgoingFileRequest {
+    peer_id: String,
+    files: Vec<OutgoingFileItem>,
+    started: bool,
+}
+
+#[derive(Default)]
+struct FileTransferStore {
+    pending_offers: HashMap<String, PendingIncomingOffer>,
+    /// key: (request_id_hex, file_id_hex)
+    active_incoming: HashMap<(String, String), ActiveIncomingFile>,
+    outgoing_requests: HashMap<String, OutgoingFileRequest>,
+}
+
+struct OnlinePeerEntry {
+    conn_id: u64,
+    display_name: String,
+    remote_addr: String,
+    outgoing: mpsc::Sender<WireFrame>,
+    crypto: Arc<Mutex<MessageCryptoSession>>,
+}
+
+/// 局域网安全传输运行时：管理统一 TCP/TLS 1.3 监听端口、首次配对通道、已配对重连与在线状态。
+pub struct LanRuntime {
+    service: Arc<CoreService>,
+    local_signer: Arc<dyn ExternalP256Signer>,
+    local_id: DeviceId,
+    local_spki: Vec<u8>,
+    local_name: Mutex<String>,
+    listen_port: u16,
+    shutdown: Arc<AtomicBool>,
+    next_conn_id: AtomicU64,
+    listener_thread: Mutex<Option<JoinHandle<()>>>,
+    reconnect_thread: Mutex<Option<JoinHandle<()>>>,
+    reconnect_inflight: Arc<Mutex<HashSet<String>>>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    pairing: Arc<Mutex<ActivePairingStore>>,
+    online_peers: Arc<Mutex<HashMap<String, OnlinePeerEntry>>>,
+    file_transfers: Arc<Mutex<FileTransferStore>>,
+}
+
+impl LanRuntime {
+    pub fn start(
+        service: Arc<CoreService>,
+        local_signer: Arc<dyn ExternalP256Signer>,
+        display_name: String,
+        preferred_port: u16,
+    ) -> Result<Arc<Self>, CoreError> {
+        let local_spki = local_signer.spki_der().to_vec();
+        validate_p256_spki(&local_spki)?;
+        let local_id = crate::tls_identity::device_id_from_p256_spki(&local_spki)?;
+        let clean_name = if display_name.trim().is_empty() {
+            "抛猫设备".to_owned()
+        } else {
+            display_name.trim().to_owned()
+        };
+
+        let listener = bind_listener(preferred_port).map_err(|_| CoreError::Unavailable)?;
+        let listen_port = listener
+            .local_addr()
+            .map_err(|_| CoreError::Unavailable)?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| CoreError::Unavailable)?;
+
+        let runtime = Arc::new(Self {
+            service,
+            local_signer,
+            local_id,
+            local_spki,
+            local_name: Mutex::new(clean_name),
+            listen_port,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            next_conn_id: AtomicU64::new(1),
+            listener_thread: Mutex::new(None),
+            reconnect_thread: Mutex::new(None),
+            reconnect_inflight: Arc::new(Mutex::new(HashSet::new())),
+            workers: Arc::new(Mutex::new(Vec::new())),
+            pairing: Arc::new(Mutex::new(ActivePairingStore::default())),
+            online_peers: Arc::new(Mutex::new(HashMap::new())),
+            file_transfers: Arc::new(Mutex::new(FileTransferStore::default())),
+        });
+
+        let accept_rt = Arc::clone(&runtime);
+        let handle = thread::Builder::new()
+            .name("dropcat-lan-accept".into())
+            .spawn(move || accept_loop(&accept_rt, listener))
+            .map_err(|_| CoreError::Unavailable)?;
+
+        *runtime
+            .listener_thread
+            .lock()
+            .expect("listener_thread mutex") = Some(handle);
+
+        // 启动上线周知与自动重连线程：启动后立即向所有已配对历史设备发起固定 SPKI 重连。
+        let reconnect_rt = Arc::clone(&runtime);
+        let reconnect_handle = thread::Builder::new()
+            .name("dropcat-lan-reconnect".into())
+            .spawn(move || auto_reconnect_loop(&reconnect_rt))
+            .map_err(|_| CoreError::Unavailable)?;
+        *runtime
+            .reconnect_thread
+            .lock()
+            .expect("reconnect_thread mutex") = Some(reconnect_handle);
+
+        log_info(
+            "lan",
+            format!(
+                "局域网 TLS 1.3 运行时已启动：port={}, local_id={}",
+                listen_port,
+                short_id(&local_id.to_string())
+            ),
+        );
+        Ok(runtime)
+    }
+
+    pub fn listen_port(&self) -> u16 {
+        self.listen_port
+    }
+
+    pub fn local_device_id(&self) -> DeviceId {
+        self.local_id
+    }
+
+    pub fn set_display_name(&self, name: String) {
+        if let Ok(mut guard) = self.local_name.lock() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                *guard = trimmed.to_owned();
+            }
+        }
+    }
+
+    fn display_name(&self) -> String {
+        self.local_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "抛猫设备".to_owned())
+    }
+
+    /// 停止监听与全部工作线程，并同步 join；返回后保证不再触发任何外部签名回调。
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.pairing.lock() {
+            guard.control = None;
+        }
+        if let Ok(mut peers) = self.online_peers.lock() {
+            peers.clear();
+        }
+        if let Ok(mut ft) = self.file_transfers.lock() {
+            ft.pending_offers.clear();
+            ft.active_incoming.clear();
+            ft.outgoing_requests.clear();
+        }
+        if let Ok(mut guard) = self.listener_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Ok(mut guard) = self.reconnect_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+        log_info("lan", format!("局域网运行时已停止：port={}", self.listen_port));
+        loop {
+            let batch = {
+                let Ok(mut workers) = self.workers.lock() else {
+                    break;
+                };
+                std::mem::take(&mut *workers)
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for handle in batch {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub fn active_pairing_snapshot(&self) -> ActivePairingSnapshot {
+        self.pairing
+            .lock()
+            .map(|g| g.snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_finished_pairing_snapshot(&self) {
+        if let Ok(mut guard) = self.pairing.lock() {
+            if matches!(
+                guard.snapshot.phase,
+                ACTIVE_PAIRING_PHASE_COMPLETED | ACTIVE_PAIRING_PHASE_FAILED
+            ) {
+                guard.snapshot = ActivePairingSnapshot::default();
+                let _ = self.service.notify_change();
+            }
+        }
+    }
+
+    pub fn abort_active_pairing_due_to_mode_exit(&self) {
+        if let Ok(guard) = self.pairing.lock() {
+            if let Some(ctrl) = guard.control.as_ref() {
+                let _ = ctrl.cmd_tx.send(PairingControlCmd::RejectLocal(2));
+            }
+        }
+    }
+
+    /// 发起首次配对（要求本地处于有效配对模式）。
+    pub fn connect_pairing(self: &Arc<Self>, addr: SocketAddr) -> Result<(), CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        if !self.service.is_pairing_mode_active_now() {
+            return Err(CoreError::InvalidInput);
+        }
+        {
+            let mut guard = self.pairing.lock().map_err(|_| CoreError::Unavailable)?;
+            if matches!(
+                guard.snapshot.phase,
+                ACTIVE_PAIRING_PHASE_HANDSHAKING
+                    | ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                    | ACTIVE_PAIRING_PHASE_COMMIT_UNCERTAIN
+            ) || guard.control.is_some()
+            {
+                return Err(CoreError::InvalidInput);
+            }
+            guard.snapshot = ActivePairingSnapshot {
+                phase: ACTIVE_PAIRING_PHASE_HANDSHAKING,
+                attempt_id: 0,
+                peer_id: String::new(),
+                peer_name: String::new(),
+                peer_address: addr.to_string(),
+                sas_code: String::new(),
+                local_confirmed: false,
+                peer_confirmed: false,
+                detail: "正在建立安全配对通道…".into(),
+            };
+        }
+        let _ = self.service.notify_change();
+
+        let rt = Arc::clone(self);
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        self.spawn_worker("dropcat-pair-out", move || {
+            run_outbound_pairing(&rt, conn_id, addr);
+        })
+    }
+
+    /// 本地用户确认短码一致。
+    pub fn confirm_active_pairing(&self, attempt_id: u64) -> Result<(), CoreError> {
+        let guard = self.pairing.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(ctrl) = guard.control.as_ref() else {
+            return Err(CoreError::InvalidInput);
+        };
+        if ctrl.attempt_id != attempt_id {
+            return Err(CoreError::InvalidInput);
+        }
+        ctrl.cmd_tx
+            .send(PairingControlCmd::ConfirmLocal)
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    /// 本地用户拒绝或取消本次配对。
+    pub fn reject_active_pairing(&self, attempt_id: u64) -> Result<(), CoreError> {
+        let guard = self.pairing.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(ctrl) = guard.control.as_ref() else {
+            return Err(CoreError::InvalidInput);
+        };
+        if ctrl.attempt_id != attempt_id {
+            return Err(CoreError::InvalidInput);
+        }
+        ctrl.cmd_tx
+            .send(PairingControlCmd::RejectLocal(1))
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    /// 向已配对（`Available`）设备发起严格固定 SPKI 的双向 TLS 1.3 重连。
+    pub fn connect_paired(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        addr: SocketAddr,
+    ) -> Result<(), CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        let peer_id_str = peer_id.to_string();
+        let Some(stored) = self.service.stored_device(&peer_id_str)? else {
+            return Err(CoreError::InvalidInput);
+        };
+        if stored.pairing_state != PairingState::Available {
+            return Err(CoreError::IdentityVerificationFailed);
+        }
+        let expected_spki = stored.public_key;
+        validate_p256_spki(&expected_spki)?;
+
+        // 同一设备同一时刻只保留一次出站尝试（自动重连与手动点击共用），
+        // 避免多个线程并发握手叠加系统钥匙串授权弹窗导致界面看似卡死。
+        let acquired = self
+            .reconnect_inflight
+            .lock()
+            .map(|mut set| set.insert(peer_id_str.clone()))
+            .unwrap_or(false);
+        if !acquired {
+            log_info(
+                "lan",
+                format!(
+                    "已存在进行中的重连尝试，忽略重复请求：peer={}",
+                    short_id(&peer_id_str)
+                ),
+            );
+            return Ok(());
+        }
+
+        let rt = Arc::clone(self);
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = self.spawn_worker("dropcat-paired-out", move || {
+            struct InflightGuard {
+                set: Arc<Mutex<HashSet<String>>>,
+                key: String,
+            }
+            impl Drop for InflightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut guard) = self.set.lock() {
+                        guard.remove(&self.key);
+                    }
+                }
+            }
+            let _guard = InflightGuard {
+                set: Arc::clone(&rt.reconnect_inflight),
+                key: peer_id_str,
+            };
+            run_outbound_paired(&rt, conn_id, peer_id, expected_spki, addr);
+        }) {
+            if let Ok(mut set) = self.reconnect_inflight.lock() {
+                set.remove(&peer_id.to_string());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn online_peers(&self) -> Vec<OnlinePeerSnapshot> {
+        let Ok(guard) = self.online_peers.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<_> = guard
+            .iter()
+            .map(|(id, entry)| OnlinePeerSnapshot {
+                device_id: id.clone(),
+                display_name: entry.display_name.clone(),
+                address: entry.remote_addr.clone(),
+            })
+            .collect();
+        items.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        items
+    }
+
+    pub fn disconnect_and_unpair(&self, peer_id: &str) -> Result<crate::EventSequence, CoreError> {
+        // 对端在线时先送出“已解除配对”通知，让对方立即同步解除（保留历史），再断开连接。
+        let notified = if let Ok(peers) = self.online_peers.lock() {
+            peers
+                .get(peer_id)
+                .map(|entry| {
+                    entry
+                        .outgoing
+                        .send(WireFrame::PairingRevoked { reason_code: 1 })
+                        .is_ok()
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if notified {
+            // 给会话线程一个轮询周期把通知写出，再移除在线记录。
+            thread::sleep(Duration::from_millis(150));
+        }
+        if let Ok(mut guard) = self.online_peers.lock() {
+            guard.remove(peer_id);
+        }
+        let _ = self
+            .service
+            .mark_pending_messages_unknown(&self.local_id.to_string(), peer_id);
+        self.service.unpair_device(peer_id)
+    }
+
+    /// 向已认证在线设备发送经每连接 AEAD 二次加密的文字消息；离线设备直接拒绝（不提供离线队列）。
+    /// 返回生成的 32 位十六进制 `message_id`。
+    pub fn send_text_message(&self, peer_id: &str, text: &str) -> Result<String, CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        if text.is_empty() || text.len() > MAX_MESSAGE_TEXT_BYTES {
+            return Err(CoreError::InvalidInput);
+        }
+        let (outgoing, crypto) = {
+            let guard = self.online_peers.lock().map_err(|_| CoreError::Unavailable)?;
+            let Some(entry) = guard.get(peer_id) else {
+                return Err(CoreError::Unavailable);
+            };
+            (entry.outgoing.clone(), Arc::clone(&entry.crypto))
+        };
+
+        let msg_id_bytes = generate_message_id_bytes()?;
+        let msg_id_hex = hex_encode_16(&msg_id_bytes);
+        let created_at_ms = current_unix_millis();
+        let sender_hex = self.local_id.to_string();
+
+        self.service.prepare_outgoing_message(
+            &sender_hex,
+            peer_id,
+            &msg_id_hex,
+            text,
+            created_at_ms,
+        )?;
+
+        let plain = encode_message_plaintext(created_at_ms, text)?;
+        let send_result = {
+            let mut session = crypto.lock().map_err(|_| CoreError::Unavailable)?;
+            session
+                .encrypt(MessageId(msg_id_bytes), &plain)
+                .map_err(|_| CoreError::Unavailable)
+                .and_then(|enc| {
+                    outgoing
+                        .send(WireFrame::MessageEncrypted {
+                            seq: enc.seq,
+                            message_id: enc.message_id.0,
+                            ciphertext: enc.ciphertext,
+                        })
+                        .map_err(|_| CoreError::Unavailable)
+                })
+        };
+
+        if let Err(err) = send_result {
+            let _ = self.service.mark_outgoing_message_status(
+                &sender_hex,
+                &msg_id_hex,
+                StoredMessageStatus::Failed,
+            );
+            return Err(err);
+        }
+        Ok(msg_id_hex)
+    }
+
+    /// 对处于 Failed/Unknown 状态的历史出站消息沿用原 `message_id` 发起幂等重试；
+    /// 始终在当前连接加密上下文中分配全新单调序号与 nonce，绝不复用旧 nonce。
+    pub fn retry_text_message(&self, peer_id: &str, message_id_hex: &str) -> Result<(), CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        let msg_id_bytes = parse_message_id_hex(message_id_hex)?;
+        let (outgoing, crypto) = {
+            let guard = self.online_peers.lock().map_err(|_| CoreError::Unavailable)?;
+            let Some(entry) = guard.get(peer_id) else {
+                return Err(CoreError::Unavailable);
+            };
+            (entry.outgoing.clone(), Arc::clone(&entry.crypto))
+        };
+
+        let sender_hex = self.local_id.to_string();
+        let (msg, _) = self
+            .service
+            .prepare_retry_message(&sender_hex, peer_id, message_id_hex)?;
+
+        let plain = encode_message_plaintext(msg.created_at, &msg.text)?;
+        let send_result = {
+            let mut session = crypto.lock().map_err(|_| CoreError::Unavailable)?;
+            session
+                .encrypt(MessageId(msg_id_bytes), &plain)
+                .map_err(|_| CoreError::Unavailable)
+                .and_then(|enc| {
+                    outgoing
+                        .send(WireFrame::MessageEncrypted {
+                            seq: enc.seq,
+                            message_id: enc.message_id.0,
+                            ciphertext: enc.ciphertext,
+                        })
+                        .map_err(|_| CoreError::Unavailable)
+                })
+        };
+
+        if let Err(err) = send_result {
+            let _ = self.service.mark_outgoing_message_status(
+                &sender_hex,
+                message_id_hex,
+                StoredMessageStatus::Failed,
+            );
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 发起多文件接收请求：校验全部路径为合法普通文件（拒绝目录和符号链接），
+    /// 仅发送包含文件名和大小的 FileOffer；在接收端显式确认前绝不读取或发送任何文件内容。
+    pub fn send_files(
+        self: &Arc<Self>,
+        peer_id: &str,
+        paths: Vec<PathBuf>,
+    ) -> Result<String, CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        if paths.is_empty() || paths.len() > MAX_FILES_PER_OFFER {
+            return Err(CoreError::InvalidInput);
+        }
+        let outgoing = {
+            let guard = self.online_peers.lock().map_err(|_| CoreError::Unavailable)?;
+            let Some(entry) = guard.get(peer_id) else {
+                return Err(CoreError::Unavailable);
+            };
+            entry.outgoing.clone()
+        };
+
+        let request_id_bytes = generate_message_id_bytes()?;
+        let request_id_hex = hex_encode_16(&request_id_bytes);
+        let now_ms = current_unix_millis();
+
+        let mut offer_entries = Vec::with_capacity(paths.len());
+        let mut req_items = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (safe_name, size) =
+                validate_outgoing_regular_file(&path).map_err(|_| CoreError::InvalidInput)?;
+            let file_id = generate_message_id_bytes()?;
+            let file_id_hex = hex_encode_16(&file_id);
+            offer_entries.push(FileOfferEntry {
+                file_id,
+                name: safe_name,
+                size,
+            });
+            req_items.push(OutgoingFileItem {
+                file_id,
+                file_id_hex,
+                path,
+                size,
+            });
+        }
+
+        for (entry, item) in offer_entries.iter().zip(req_items.iter()) {
+            self.service.create_file_record(
+                peer_id,
+                &item.file_id_hex,
+                &request_id_hex,
+                StoredDirection::Outgoing,
+                &entry.name,
+                entry.size,
+                Some(item.path.to_string_lossy().into_owned()),
+                StoredTransferStatus::Pending,
+                now_ms,
+            )?;
+        }
+
+        {
+            let mut ft = self
+                .file_transfers
+                .lock()
+                .map_err(|_| CoreError::Unavailable)?;
+            ft.outgoing_requests.insert(
+                request_id_hex.clone(),
+                OutgoingFileRequest {
+                    peer_id: peer_id.to_owned(),
+                    files: req_items,
+                    started: false,
+                },
+            );
+        }
+
+        if outgoing
+            .send(WireFrame::FileOffer {
+                request_id: request_id_bytes,
+                files: offer_entries,
+            })
+            .is_err()
+        {
+            if let Ok(mut ft) = self.file_transfers.lock() {
+                if let Some(req) = ft.outgoing_requests.remove(&request_id_hex) {
+                    let ts = current_unix_millis();
+                    for item in req.files {
+                        let _ = self.service.update_file_transfer(
+                            &item.file_id_hex,
+                            StoredTransferStatus::Failed,
+                            0,
+                            Some("连接已断开".into()),
+                            ts,
+                        );
+                    }
+                }
+            }
+            return Err(CoreError::Unavailable);
+        }
+
+        Ok(request_id_hex)
+    }
+
+    /// 获取当前所有尚未确认的入站文件接收请求快照。
+    pub fn pending_file_offers(&self) -> Vec<PendingFileOfferSnapshot> {
+        let Ok(ft) = self.file_transfers.lock() else {
+            return Vec::new();
+        };
+        let mut list: Vec<_> = ft
+            .pending_offers
+            .iter()
+            .map(|(req_id, offer)| PendingFileOfferSnapshot {
+                request_id: req_id.clone(),
+                peer_id: offer.peer_id.clone(),
+                peer_name: offer.peer_name.clone(),
+                files: offer
+                    .files
+                    .iter()
+                    .map(|f| PendingFileOfferItem {
+                        file_id: hex_encode_16(&f.file_id),
+                        name: f.name.clone(),
+                        size: f.size,
+                    })
+                    .collect(),
+            })
+            .collect();
+        list.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        list
+    }
+
+    /// 接收端用户确认接收整批文件请求，指定保存目录并开放该批次文件的流式接收权限。
+    pub fn accept_file_offer(&self, request_id_hex: &str, save_dir: &Path) -> Result<(), CoreError> {
+        let canonical_dir = canonicalize_save_dir(save_dir).map_err(|_| CoreError::InvalidInput)?;
+        let offer = {
+            let mut ft = self
+                .file_transfers
+                .lock()
+                .map_err(|_| CoreError::Unavailable)?;
+            ft.pending_offers
+                .remove(request_id_hex)
+                .ok_or(CoreError::InvalidInput)?
+        };
+
+        let outgoing = {
+            let peers = self.online_peers.lock().map_err(|_| CoreError::Unavailable)?;
+            peers.get(&offer.peer_id).map(|e| e.outgoing.clone())
+        };
+        let Some(outgoing) = outgoing else {
+            let now = current_unix_millis();
+            for f in &offer.files {
+                let _ = self.service.update_file_transfer(
+                    &hex_encode_16(&f.file_id),
+                    StoredTransferStatus::Failed,
+                    0,
+                    Some("发送端已离线".into()),
+                    now,
+                );
+            }
+            return Err(CoreError::Unavailable);
+        };
+
+        let total_required: u64 = offer
+            .files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size))
+            .saturating_add(1024 * 1024);
+        let avail = available_disk_space(&canonical_dir).map_err(|_| CoreError::Unavailable)?;
+        if avail < total_required {
+            let now = current_unix_millis();
+            for f in &offer.files {
+                let _ = self.service.update_file_transfer(
+                    &hex_encode_16(&f.file_id),
+                    StoredTransferStatus::Failed,
+                    0,
+                    Some("磁盘剩余空间不足".into()),
+                    now,
+                );
+            }
+            let _ = outgoing.send(WireFrame::FileOfferResponse {
+                request_id: offer.request_id_bytes,
+                accepted: false,
+                reason_code: 3,
+            });
+            return Err(CoreError::Unavailable);
+        }
+
+        let now = current_unix_millis();
+        {
+            let mut ft = self
+                .file_transfers
+                .lock()
+                .map_err(|_| CoreError::Unavailable)?;
+            for f in &offer.files {
+                let fid_hex = hex_encode_16(&f.file_id);
+                let _ = self.service.update_file_transfer(
+                    &fid_hex,
+                    StoredTransferStatus::Accepted,
+                    0,
+                    None,
+                    now,
+                );
+                ft.active_incoming.insert(
+                    (request_id_hex.to_owned(), fid_hex),
+                    ActiveIncomingFile {
+                        peer_id: offer.peer_id.clone(),
+                        save_dir: canonical_dir.clone(),
+                        safe_name: f.name.clone(),
+                        expected_size: f.size,
+                        receiver: None,
+                        last_persisted_bytes: 0,
+                    },
+                );
+            }
+        }
+
+        let _ = outgoing.send(WireFrame::FileOfferResponse {
+            request_id: offer.request_id_bytes,
+            accepted: true,
+            reason_code: 0,
+        });
+        let _ = self.service.notify_change();
+        Ok(())
+    }
+
+    /// 接收端用户拒绝整批文件请求。
+    pub fn reject_file_offer(&self, request_id_hex: &str) -> Result<(), CoreError> {
+        let offer = {
+            let mut ft = self
+                .file_transfers
+                .lock()
+                .map_err(|_| CoreError::Unavailable)?;
+            ft.pending_offers
+                .remove(request_id_hex)
+                .ok_or(CoreError::InvalidInput)?
+        };
+        let now = current_unix_millis();
+        for f in &offer.files {
+            let _ = self.service.update_file_transfer(
+                &hex_encode_16(&f.file_id),
+                StoredTransferStatus::Rejected,
+                0,
+                Some("接收方已拒绝".into()),
+                now,
+            );
+        }
+        if let Ok(peers) = self.online_peers.lock() {
+            if let Some(entry) = peers.get(&offer.peer_id) {
+                let _ = entry.outgoing.send(WireFrame::FileOfferResponse {
+                    request_id: offer.request_id_bytes,
+                    accepted: false,
+                    reason_code: 1,
+                });
+            }
+        }
+        let _ = self.service.notify_change();
+        Ok(())
+    }
+
+    fn spawn_worker<F>(&self, name: &str, f: F) -> Result<(), CoreError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        let handle = thread::Builder::new()
+            .name(name.into())
+            .spawn(f)
+            .map_err(|_| CoreError::Unavailable)?;
+        let Ok(mut workers) = self.workers.lock() else {
+            return Err(CoreError::Unavailable);
+        };
+        workers.retain(|h| !h.is_finished());
+        workers.push(handle);
+        Ok(())
+    }
+}
+
+impl Drop for LanRuntime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn bind_listener(preferred_port: u16) -> io::Result<TcpListener> {
+    if preferred_port != 0 {
+        match TcpListener::bind(("0.0.0.0", preferred_port)) {
+            Ok(listener) => return Ok(listener),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {}
+            Err(err) => return Err(err),
+        }
+    }
+    TcpListener::bind(("0.0.0.0", 0))
+}
+
+fn accept_loop(rt: &Arc<LanRuntime>, listener: TcpListener) {
+    while !rt.shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, peer_addr)) => {
+                let conn_id = rt.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                let worker_rt = Arc::clone(rt);
+                let _ = rt.spawn_worker("dropcat-lan-in", move || {
+                    run_inbound_connection(&worker_rt, conn_id, stream, peer_addr);
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => {
+                if rt.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// 终端上线后立即并周期性周知原已配对设备，自动发起固定 SPKI 双向 TLS 1.3 重连刷新在线状态。
+fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
+    let mut last_attempt: HashMap<String, Instant> = HashMap::new();
+    // 连续失败次数用于指数退避：5s → 10s → 20s → 40s → 60s 封顶，避免对端长期离线/被解除配对时无休止重试。
+    let mut failure_counts: HashMap<String, u32> = HashMap::new();
+    // 刚启动时仅等待极短时间让监听线程进入就绪态，随即立刻周知全部历史已配对设备。
+    let mut first_pass = true;
+    while !rt.shutdown.load(Ordering::SeqCst) {
+        if !first_pass {
+            for _ in 0..10 {
+                if rt.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        } else {
+            first_pass = false;
+            thread::sleep(Duration::from_millis(80));
+            if rt.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+
+        let Ok(snapshot) = rt.service.device_snapshot() else {
+            continue;
+        };
+        let now = Instant::now();
+        for dev in snapshot.devices {
+            if rt.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if dev.pairing_state != PairingState::Available {
+                failure_counts.remove(&dev.id);
+                last_attempt.remove(&dev.id);
+                continue;
+            }
+            let Some(addr_str) = dev.last_known_address.as_deref() else {
+                continue;
+            };
+            let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+                continue;
+            };
+            let Ok(peer_id) = parse_device_id_hex_local(&dev.id) else {
+                continue;
+            };
+            let already_online = rt
+                .online_peers
+                .lock()
+                .map(|g| g.contains_key(&dev.id))
+                .unwrap_or(false);
+            if already_online {
+                last_attempt.remove(&dev.id);
+                failure_counts.remove(&dev.id);
+                continue;
+            }
+            let retry_delay = reconnect_backoff(failure_counts.get(&dev.id).copied().unwrap_or(0));
+            if let Some(prev) = last_attempt.get(&dev.id) {
+                if now.duration_since(*prev) < retry_delay {
+                    continue;
+                }
+            }
+            let acquired = rt
+                .reconnect_inflight
+                .lock()
+                .map(|mut set| set.insert(dev.id.clone()))
+                .unwrap_or(false);
+            if !acquired {
+                continue;
+            }
+            last_attempt.insert(dev.id.clone(), now);
+            *failure_counts.entry(dev.id.clone()).or_insert(0) += 1;
+            let peer_key = dev.id.clone();
+            let spki = dev.public_key.clone();
+            let worker_rt = Arc::clone(rt);
+            let conn_id = rt.next_conn_id.fetch_add(1, Ordering::Relaxed);
+            log_info(
+                "lan",
+                format!(
+                    "自动周知并重连已配对设备：peer={}, addr={addr}",
+                    short_id(&peer_key)
+                ),
+            );
+            if rt
+                .spawn_worker("dropcat-auto-reconn", move || {
+                    struct InflightGuard {
+                        set: Arc<Mutex<HashSet<String>>>,
+                        key: String,
+                    }
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut guard) = self.set.lock() {
+                                guard.remove(&self.key);
+                            }
+                        }
+                    }
+                    let _guard = InflightGuard {
+                        set: Arc::clone(&worker_rt.reconnect_inflight),
+                        key: peer_key,
+                    };
+                    run_outbound_paired(&worker_rt, conn_id, peer_id, spki, addr);
+                })
+                .is_err()
+            {
+                if let Ok(mut set) = rt.reconnect_inflight.lock() {
+                    set.remove(&dev.id);
+                }
+            }
+        }
+    }
+}
+
+fn reconnect_backoff(consecutive_failures: u32) -> Duration {
+    let factor = 1u32 << consecutive_failures.min(4);
+    (AUTO_RECONNECT_RETRY_INTERVAL * factor).min(AUTO_RECONNECT_MAX_BACKOFF)
+}
+
+fn parse_device_id_hex_local(hex: &str) -> Result<DeviceId, CoreError> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err(CoreError::InvalidInput);
+    }
+    let mut bytes = [0u8; 32];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| CoreError::InvalidInput)?;
+        bytes[idx] = u8::from_str_radix(s, 16).map_err(|_| CoreError::InvalidInput)?;
+    }
+    Ok(DeviceId::from_fingerprint(bytes))
+}
+
+fn configure_stream(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(IO_POLL_SLICE))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    Ok(())
+}
+
+fn complete_tls_handshake<C>(
+    stream: &mut TcpStream,
+    conn: &mut ConnectionCommon<C>,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    while conn.is_handshaking() {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "运行时正在停止"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS 1.3 握手超时"));
+        }
+        while conn.wants_write() {
+            conn.write_tls(stream)?;
+        }
+        match conn.read_tls(stream) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "握手期间对端断开",
+                ));
+            }
+            Ok(_) => {
+                conn.process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    while conn.wants_write() {
+        conn.write_tls(stream)?;
+    }
+    Ok(())
+}
+
+struct FramedTlsTransport {
+    stream: TcpStream,
+    conn: Connection,
+    plain_buf: Vec<u8>,
+}
+
+impl FramedTlsTransport {
+    fn new(stream: TcpStream, conn: Connection) -> Self {
+        Self {
+            stream,
+            conn,
+            plain_buf: Vec::new(),
+        }
+    }
+
+    fn write_encoded_flushing(&mut self, mut data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        while !data.is_empty() {
+            let written = self.conn.writer().write(data)?;
+            data = &data[written..];
+            while self.conn.wants_write() {
+                self.conn.write_tls(&mut self.stream)?;
+            }
+            if written == 0 && !self.conn.wants_write() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "TLS 写入缓冲无法继续推进",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_now(&mut self, frame: &WireFrame) -> io::Result<()> {
+        let encoded = encode_frame(frame)?;
+        self.write_encoded_flushing(&encoded)
+    }
+
+    fn recv_until(&mut self, timeout: Duration, shutdown: &AtomicBool) -> io::Result<WireFrame> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some((_, frame)) = try_decode_buffered(&mut self.plain_buf)? {
+                return Ok(frame);
+            }
+            if shutdown.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "运行时正在停止"));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "等待控制帧超时"));
+            }
+            if !self.step_read()? {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "对端已关闭"));
+            }
+        }
+    }
+
+    fn poll_once(
+        &mut self,
+        incoming: &mut Vec<WireFrame>,
+        outgoing_rx: Option<&mpsc::Receiver<WireFrame>>,
+    ) -> io::Result<bool> {
+        if let Some(rx) = outgoing_rx {
+            // 每次轮询最多刷出 8 帧，避免大文件连续发送饿死入站读取与取消控制帧。
+            for _ in 0..8 {
+                let Ok(frame) = rx.try_recv() else {
+                    break;
+                };
+                let encoded = encode_frame(&frame)?;
+                self.write_encoded_flushing(&encoded)?;
+            }
+        }
+        while self.conn.wants_write() {
+            self.conn.write_tls(&mut self.stream)?;
+        }
+        let open = self.step_read()?;
+        while let Some((_, frame)) = try_decode_buffered(&mut self.plain_buf)? {
+            incoming.push(frame);
+        }
+        Ok(open)
+    }
+
+    fn step_read(&mut self) -> io::Result<bool> {
+        match self.conn.read_tls(&mut self.stream) {
+            Ok(0) => return Ok(false),
+            Ok(_) => {
+                self.conn
+                    .process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+            }
+            Err(e) => return Err(e),
+        }
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.conn.reader().read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => self.plain_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn set_pairing_failed(rt: &LanRuntime, conn_id: u64, detail: impl Into<String>) {
+    let detail_str = detail.into();
+    log_warn("pairing", format!("配对失败(conn={conn_id})：{detail_str}"));
+    if let Ok(mut guard) = rt.pairing.lock() {
+        let should_clear_ctrl = guard.control.as_ref().is_some_and(|c| c.conn_id == conn_id);
+        if should_clear_ctrl {
+            guard.control = None;
+        }
+        if guard.snapshot.phase != ACTIVE_PAIRING_PHASE_COMPLETED
+            && guard.snapshot.phase != ACTIVE_PAIRING_PHASE_COMMIT_UNCERTAIN
+        {
+            guard.snapshot.phase = ACTIVE_PAIRING_PHASE_FAILED;
+            guard.snapshot.detail = detail_str;
+        }
+    }
+    let _ = rt.service.notify_change();
+}
+
+fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addr: SocketAddr) {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+        set_pairing_failed(rt, conn_id, format!("无法连接到 {addr}"));
+        return;
+    };
+    if configure_stream(&stream).is_err() {
+        set_pairing_failed(rt, conn_id, "配置网络连接失败");
+        return;
+    }
+    let Ok(client_cfg) = build_client_config(
+        Arc::clone(&rt.local_signer),
+        PeerCertPolicy::PairingModeUnverifiedPeer,
+    ) else {
+        set_pairing_failed(rt, conn_id, "无法初始化 TLS 客户端身份配置");
+        return;
+    };
+    let Ok(server_name) = ServerName::try_from("dropcat.local") else {
+        set_pairing_failed(rt, conn_id, "TLS 主机标识配置无效");
+        return;
+    };
+    let Ok(mut conn) = ClientConnection::new(client_cfg, server_name) else {
+        set_pairing_failed(rt, conn_id, "无法创建 TLS 连接");
+        return;
+    };
+    if complete_tls_handshake(&mut stream, &mut conn, &rt.shutdown).is_err() {
+        set_pairing_failed(rt, conn_id, "双向 TLS 1.3 握手失败或被对端拒绝");
+        return;
+    }
+
+    let Ok((peer_id, peer_spki)) = extract_authenticated_peer(conn.peer_certificates()) else {
+        set_pairing_failed(rt, conn_id, "对端设备身份公钥无效");
+        return;
+    };
+    if peer_id == rt.local_id || peer_spki == rt.local_spki {
+        set_pairing_failed(rt, conn_id, "不能与本机相同设备身份配对");
+        return;
+    }
+    let Ok(exporter) = export_tls_secret(&conn, TLS_PAIRING_EXPORTER_LABEL, b"pairing") else {
+        set_pairing_failed(rt, conn_id, "无法导出配对通道绑定密钥");
+        return;
+    };
+
+    let mut transport = FramedTlsTransport::new(stream, conn.into());
+    if transport
+        .send_now(&WireFrame::PairingHello {
+            display_name: rt.display_name(),
+            listen_port: rt.listen_port,
+        })
+        .is_err()
+    {
+        set_pairing_failed(rt, conn_id, "发送配对握手信息失败");
+        return;
+    }
+
+    let (peer_name, peer_listen_port) =
+        match transport.recv_until(HANDSHAKE_TIMEOUT, &rt.shutdown) {
+            Ok(WireFrame::PairingHello {
+                display_name,
+                listen_port,
+            }) => (display_name, listen_port),
+            Ok(WireFrame::PairingAbort { .. }) => {
+                set_pairing_failed(rt, conn_id, "对端未处于配对模式或拒绝了配对请求");
+                return;
+            }
+            _ => {
+                set_pairing_failed(rt, conn_id, "对端未返回有效的配对握手响应");
+                return;
+            }
+        };
+
+    let commitment = match transport.recv_until(HANDSHAKE_TIMEOUT, &rt.shutdown) {
+        Ok(WireFrame::PairingCommitment { commitment }) => commitment,
+        Ok(WireFrame::PairingAbort { .. }) => {
+            set_pairing_failed(rt, conn_id, "对端拒绝了配对请求");
+            return;
+        }
+        _ => {
+            set_pairing_failed(rt, conn_id, "未收到对端 SAS 承诺");
+            return;
+        }
+    };
+
+    let binding = PairingChannelBinding {
+        protocol_version: PROTOCOL_VERSION,
+        initiator_id: rt.local_id,
+        responder_id: peer_id,
+        tls_exporter_secret: exporter,
+    };
+    let Ok(initiator_sas) = InitiatorSas::new(binding, commitment) else {
+        set_pairing_failed(rt, conn_id, "配对通道身份绑定失败");
+        return;
+    };
+    if transport
+        .send_now(&WireFrame::PairingInitiatorPub {
+            ephemeral_pub: initiator_sas.public_key_bytes(),
+        })
+        .is_err()
+    {
+        set_pairing_failed(rt, conn_id, "发送临时 SAS 公钥失败");
+        return;
+    }
+
+    let responder_pub = match transport.recv_until(HANDSHAKE_TIMEOUT, &rt.shutdown) {
+        Ok(WireFrame::PairingResponderPub { ephemeral_pub }) => ephemeral_pub,
+        _ => {
+            set_pairing_failed(rt, conn_id, "未收到对端临时 SAS 公钥");
+            return;
+        }
+    };
+    let Ok(est_sas) = initiator_sas.finish(responder_pub) else {
+        set_pairing_failed(rt, conn_id, "SAS 承诺校验失败，可能存在中间人篡改");
+        return;
+    };
+
+    let reconnect_port = if peer_listen_port != 0 {
+        peer_listen_port
+    } else {
+        addr.port()
+    };
+    let peer_addr = SocketAddr::new(addr.ip(), reconnect_port);
+    let sas = Arc::new(est_sas);
+
+    let (succeeded, _) = drive_pairing_confirmation_loop(
+        rt,
+        conn_id,
+        &mut transport,
+        peer_id,
+        peer_spki,
+        peer_name,
+        peer_addr.to_string(),
+        sas,
+    );
+    if succeeded {
+        let _ = rt.connect_paired(peer_id, peer_addr);
+    }
+}
+
+fn run_inbound_connection(
+    rt: &Arc<LanRuntime>,
+    conn_id: u64,
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+) {
+    if configure_stream(&stream).is_err() {
+        return;
+    }
+    let service_for_verifier = Arc::clone(&rt.service);
+    let Ok(server_cfg) = build_dynamic_server_config(
+        Arc::clone(&rt.local_signer),
+        move |spki| {
+            service_for_verifier.is_available_peer_spki(spki)
+                || service_for_verifier.is_pairing_mode_active_now()
+                // 曾经配对后被本机主动解除的设备：允许完成握手，仅用于送达“已解除配对”通知。
+                || service_for_verifier.is_revoked_peer_spki(spki)
+        },
+    ) else {
+        return;
+    };
+    let Ok(mut conn) = ServerConnection::new(server_cfg) else {
+        return;
+    };
+    if complete_tls_handshake(&mut stream, &mut conn, &rt.shutdown).is_err() {
+        log_warn(
+            "lan",
+            format!(
+                "入站连接双向 TLS 1.3 握手失败或被拒绝：来自 {peer_addr}（对端可能未与本机配对或已解除配对）"
+            ),
+        );
+        return;
+    }
+    let Ok((peer_id, peer_spki)) = extract_authenticated_peer(conn.peer_certificates()) else {
+        return;
+    };
+    if peer_id == rt.local_id || peer_spki == rt.local_spki {
+        return;
+    }
+
+    let pairing_exporter = export_tls_secret(&conn, TLS_PAIRING_EXPORTER_LABEL, b"pairing");
+    let message_crypto = derive_message_session_from_tls_auto_salt(
+        &conn,
+        SessionRole::Server,
+        PROTOCOL_VERSION,
+        &peer_id,
+        &rt.local_id,
+    );
+    let mut transport = FramedTlsTransport::new(stream, conn.into());
+
+    let Ok(first_frame) = transport.recv_until(HANDSHAKE_TIMEOUT, &rt.shutdown) else {
+        return;
+    };
+    match first_frame {
+        WireFrame::PairingHello {
+            display_name,
+            listen_port,
+        } => {
+            if !rt.service.is_pairing_mode_active_now()
+                || rt.service.is_available_peer_spki(&peer_spki)
+            {
+                let _ = transport.send_now(&WireFrame::PairingAbort { reason_code: 2 });
+                return;
+            }
+            let Ok(exporter) = pairing_exporter else {
+                let _ = transport.send_now(&WireFrame::PairingAbort { reason_code: 3 });
+                return;
+            };
+            {
+                let Ok(mut guard) = rt.pairing.lock() else {
+                    return;
+                };
+                if matches!(
+                    guard.snapshot.phase,
+                    ACTIVE_PAIRING_PHASE_HANDSHAKING
+                        | ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                        | ACTIVE_PAIRING_PHASE_COMMIT_UNCERTAIN
+                ) || guard.control.is_some()
+                {
+                    let _ = transport.send_now(&WireFrame::PairingAbort { reason_code: 4 });
+                    return;
+                }
+                guard.snapshot = ActivePairingSnapshot {
+                    phase: ACTIVE_PAIRING_PHASE_HANDSHAKING,
+                    attempt_id: 0,
+                    peer_id: peer_id.to_string(),
+                    peer_name: display_name.clone(),
+                    peer_address: peer_addr.to_string(),
+                    sas_code: String::new(),
+                    local_confirmed: false,
+                    peer_confirmed: false,
+                    detail: "收到配对请求，正在建立安全核对码…".into(),
+                };
+            }
+            let _ = rt.service.notify_change();
+
+            let binding = PairingChannelBinding {
+                protocol_version: PROTOCOL_VERSION,
+                initiator_id: peer_id,
+                responder_id: rt.local_id,
+                tls_exporter_secret: exporter,
+            };
+            let Ok(responder_sas) = ResponderSas::new(binding) else {
+                set_pairing_failed(rt, conn_id, "配对身份绑定失败");
+                return;
+            };
+            if transport
+                .send_now(&WireFrame::PairingHello {
+                    display_name: rt.display_name(),
+                    listen_port: rt.listen_port,
+                })
+                .is_err()
+                || transport
+                    .send_now(&WireFrame::PairingCommitment {
+                        commitment: responder_sas.commitment(),
+                    })
+                    .is_err()
+            {
+                set_pairing_failed(rt, conn_id, "发送配对承诺失败");
+                return;
+            }
+
+            let init_pub = match transport.recv_until(HANDSHAKE_TIMEOUT, &rt.shutdown) {
+                Ok(WireFrame::PairingInitiatorPub { ephemeral_pub }) => ephemeral_pub,
+                _ => {
+                    set_pairing_failed(rt, conn_id, "未收到发起方临时 SAS 公钥");
+                    return;
+                }
+            };
+            let Ok((est_sas, responder_pub)) = responder_sas.finish(init_pub) else {
+                set_pairing_failed(rt, conn_id, "对端 SAS 临时公钥无效");
+                return;
+            };
+            if transport
+                .send_now(&WireFrame::PairingResponderPub {
+                    ephemeral_pub: responder_pub,
+                })
+                .is_err()
+            {
+                set_pairing_failed(rt, conn_id, "发送响应方临时 SAS 公钥失败");
+                return;
+            }
+
+            let reconnect_port = if listen_port != 0 {
+                listen_port
+            } else {
+                peer_addr.port()
+            };
+            let canonical_addr = SocketAddr::new(peer_addr.ip(), reconnect_port).to_string();
+            let _ = drive_pairing_confirmation_loop(
+                rt,
+                conn_id,
+                &mut transport,
+                peer_id,
+                peer_spki,
+                display_name,
+                canonical_addr,
+                Arc::new(est_sas),
+            );
+        }
+        WireFrame::SessionHello {
+            display_name,
+            listen_port,
+        } => {
+            // 已被本机主动解除配对的历史设备发起自动重连时，只回送“配对已中断”通知后关闭，
+            // 不建立会话、不接受任何消息或文件。
+            if !rt.service.is_available_peer_spki(&peer_spki)
+                && rt.service.is_revoked_peer_spki(&peer_spki)
+            {
+                let _ = transport.send_now(&WireFrame::PairingRevoked { reason_code: 1 });
+                log_info(
+                    "lan",
+                    format!(
+                        "已向已解除配对的历史设备发送配对中断通知：peer={}",
+                        short_id(&peer_id.to_string())
+                    ),
+                );
+                return;
+            }
+            // 严格验证该连接使用的确为本地持久化的 Available SPKI，绝不允许配对模式临时连接冒充。
+            if !rt.service.is_available_peer_spki(&peer_spki) {
+                return;
+            }
+            let Ok(crypto) = message_crypto else {
+                return;
+            };
+            if transport
+                .send_now(&WireFrame::SessionHello {
+                    display_name: rt.display_name(),
+                    listen_port: rt.listen_port,
+                })
+                .is_err()
+            {
+                return;
+            }
+            let port = if listen_port != 0 {
+                listen_port
+            } else {
+                peer_addr.port()
+            };
+            // 入站会话地址以本次 TLS 认证连接实际到达的本机网口所对应的对端源 IP 为准，
+            // 端口取对端声明的标准监听端口，确保设备列表展示配对成功的那一个网口地址。
+            let session_addr = SocketAddr::new(peer_addr.ip(), port);
+            run_authenticated_session_loop(
+                rt,
+                conn_id,
+                peer_id,
+                display_name,
+                session_addr,
+                crypto,
+                &mut transport,
+                false,
+            );
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_pairing_confirmation_loop(
+    rt: &Arc<LanRuntime>,
+    conn_id: u64,
+    transport: &mut FramedTlsTransport,
+    peer_id: DeviceId,
+    peer_spki: Vec<u8>,
+    peer_name: String,
+    peer_address: String,
+    sas: Arc<EstablishedPairingSas>,
+) -> (bool, String) {
+    let sas_code = sas.formatted_code();
+    let candidate = PairingCandidate {
+        peer_id,
+        peer_public_key: peer_spki,
+        display_name: peer_name.clone(),
+        address: Some(peer_address.clone()),
+        sas_display: sas_code.clone(),
+    };
+    let attempt_id = match rt.service.begin_pairing_attempt(candidate) {
+        Ok((id, _)) => id,
+        Err(reason) => {
+            let msg = describe_abort_reason(reason);
+            let _ = transport.send_now(&WireFrame::PairingAbort { reason_code: 5 });
+            set_pairing_failed(rt, conn_id, &msg);
+            return (false, msg);
+        }
+    };
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PairingControlCmd>();
+    {
+        let Ok(mut guard) = rt.pairing.lock() else {
+            return (false, "内部状态不可用".into());
+        };
+        guard.snapshot = ActivePairingSnapshot {
+            phase: ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION,
+            attempt_id,
+            peer_id: peer_id.to_string(),
+            peer_name: peer_name.clone(),
+            peer_address: peer_address.clone(),
+            sas_code: sas_code.clone(),
+            local_confirmed: false,
+            peer_confirmed: false,
+            detail: "请核对双端配对短码是否完全一致".into(),
+        };
+        guard.control = Some(ActivePairingControl {
+            conn_id,
+            attempt_id,
+            peer_id,
+            sas: Arc::clone(&sas),
+            cmd_tx,
+        });
+    }
+    let _ = rt.service.notify_change();
+
+    let verifier = sas.verifier_for_attempt(attempt_id);
+    let mut incoming = Vec::new();
+    let mut completed = false;
+    let mut commit_uncertain = false;
+    let mut ack_sent = false;
+    let mut finish_grace_deadline: Option<Instant> = None;
+    let attempt_deadline = Instant::now() + Duration::from_secs(30);
+
+    loop {
+        if rt.shutdown.load(Ordering::SeqCst) {
+            let _ = rt
+                .service
+                .fail_pairing_attempt(attempt_id, PairingAbortReason::UserCancelled);
+            set_pairing_failed(rt, conn_id, "应用正在退出，已取消配对");
+            break;
+        }
+        if let Some(grace) = finish_grace_deadline {
+            if Instant::now() >= grace {
+                break;
+            }
+        } else if Instant::now() >= attempt_deadline {
+            let _ = rt
+                .service
+                .fail_pairing_attempt(attempt_id, PairingAbortReason::Timeout);
+            let _ = transport.send_now(&WireFrame::PairingAbort { reason_code: 6 });
+            if commit_uncertain {
+                mark_pairing_uncertain(rt, conn_id, "配对提交超时，状态不确定，请重新配对或恢复");
+            } else {
+                set_pairing_failed(rt, conn_id, "配对确认已超时");
+            }
+            break;
+        }
+
+        // 处理本地 UI 指令。
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                PairingControlCmd::ConfirmLocal => {
+                    if let Ok((phase, _)) = rt.service.confirm_pairing_local(attempt_id) {
+                        let proof: [u8; 32] = match sas.local_confirmation_proof().try_into() {
+                            Ok(arr) => arr,
+                            Err(_) => break,
+                        };
+                        let _ = transport.send_now(&WireFrame::PairingConfirm { proof });
+                        update_pairing_phase_snapshot(rt, conn_id, &phase, &mut commit_uncertain);
+                        if matches!(phase, PairingPhase::CommitUncertain { .. }) && !ack_sent {
+                            if let Ok(ack) = sas.local_commit_ack().try_into() {
+                                let _ = transport.send_now(&WireFrame::PairingCommitAck { ack });
+                                ack_sent = true;
+                            }
+                        }
+                    }
+                }
+                PairingControlCmd::RejectLocal(code) => {
+                    let _ = rt
+                        .service
+                        .fail_pairing_attempt(attempt_id, PairingAbortReason::UserRejected);
+                    let _ = transport.send_now(&WireFrame::PairingAbort { reason_code: code });
+                    set_pairing_failed(rt, conn_id, "已取消本次配对");
+                    return (false, "已取消本次配对".into());
+                }
+            }
+        }
+
+        incoming.clear();
+        match transport.poll_once(&mut incoming, None) {
+            Ok(false) => {
+                if completed {
+                    break;
+                }
+                let _ = rt
+                    .service
+                    .fail_pairing_attempt(attempt_id, PairingAbortReason::Disconnected);
+                if commit_uncertain {
+                    mark_pairing_uncertain(rt, conn_id, "连接断开，配对提交结果不确定");
+                } else {
+                    set_pairing_failed(rt, conn_id, "对端已断开配对连接");
+                }
+                break;
+            }
+            Ok(true) => {}
+            Err(_) => {
+                if completed {
+                    break;
+                }
+                let _ = rt
+                    .service
+                    .fail_pairing_attempt(attempt_id, PairingAbortReason::Disconnected);
+                if commit_uncertain {
+                    mark_pairing_uncertain(rt, conn_id, "连接异常中断，配对提交结果不确定");
+                } else {
+                    set_pairing_failed(rt, conn_id, "配对连接通信异常");
+                }
+                break;
+            }
+        }
+
+        for frame in incoming.drain(..) {
+            match frame {
+                WireFrame::PairingConfirm { proof } => {
+                    match rt
+                        .service
+                        .receive_pairing_peer_confirmation(attempt_id, &proof, &verifier)
+                    {
+                        Ok((phase, _)) => {
+                            update_pairing_phase_snapshot(
+                                rt,
+                                conn_id,
+                                &phase,
+                                &mut commit_uncertain,
+                            );
+                            if matches!(phase, PairingPhase::CommitUncertain { .. }) && !ack_sent {
+                                if let Ok(ack) = sas.local_commit_ack().try_into() {
+                                    let _ =
+                                        transport.send_now(&WireFrame::PairingCommitAck { ack });
+                                    ack_sent = true;
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            let _ =
+                                transport.send_now(&WireFrame::PairingAbort { reason_code: 7 });
+                            set_pairing_failed(rt, conn_id, describe_abort_reason(reason));
+                            return (false, describe_abort_reason(reason));
+                        }
+                    }
+                }
+                WireFrame::PairingCommitAck { ack } => {
+                    match rt
+                        .service
+                        .receive_pairing_peer_commit_ack(attempt_id, &ack, &verifier)
+                    {
+                        Ok((PairingPhase::Available { .. }, _)) => {
+                            completed = true;
+                            if let Ok(mut guard) = rt.pairing.lock() {
+                                if guard.control.as_ref().is_some_and(|c| c.conn_id == conn_id) {
+                                    guard.control = None;
+                                }
+                                guard.snapshot.phase = ACTIVE_PAIRING_PHASE_COMPLETED;
+                                guard.snapshot.local_confirmed = true;
+                                guard.snapshot.peer_confirmed = true;
+                                guard.snapshot.detail = "双方已完成确认并建立可信配对".into();
+                            }
+                            let _ = rt.service.notify_change();
+                            // 短暂留窗确保对端收到己方 CommitAck 后再结束临时通道。
+                            finish_grace_deadline = Some(Instant::now() + Duration::from_millis(250));
+                        }
+                        Ok(_) => {}
+                        Err(reason) => {
+                            mark_pairing_uncertain(rt, conn_id, describe_abort_reason(reason));
+                            return (false, describe_abort_reason(reason));
+                        }
+                    }
+                }
+                WireFrame::PairingAbort { .. } => {
+                    if !completed {
+                        let _ = rt
+                            .service
+                            .fail_pairing_attempt(attempt_id, PairingAbortReason::PeerRejected);
+                        if commit_uncertain {
+                            mark_pairing_uncertain(rt, conn_id, "对端中止，提交状态不确定");
+                        } else {
+                            set_pairing_failed(rt, conn_id, "对端已拒绝或取消配对");
+                        }
+                    }
+                    return (completed, "对端中止".into());
+                }
+                _ => {
+                    if !completed {
+                        let _ = rt
+                            .service
+                            .fail_pairing_attempt(attempt_id, PairingAbortReason::InvalidAttempt);
+                        set_pairing_failed(rt, conn_id, "收到非法的配对控制帧");
+                        return (false, "收到非法的配对控制帧".into());
+                    }
+                }
+            }
+        }
+    }
+
+    (completed, String::new())
+}
+
+fn update_pairing_phase_snapshot(
+    rt: &LanRuntime,
+    conn_id: u64,
+    phase: &PairingPhase,
+    commit_uncertain: &mut bool,
+) {
+    if let Ok(mut guard) = rt.pairing.lock() {
+        if guard.control.as_ref().is_some_and(|c| c.conn_id != conn_id) {
+            return;
+        }
+        match phase {
+            PairingPhase::AwaitingConfirmation {
+                local_confirmed,
+                peer_confirmed,
+                ..
+            } => {
+                guard.snapshot.phase = ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION;
+                guard.snapshot.local_confirmed = *local_confirmed;
+                guard.snapshot.peer_confirmed = *peer_confirmed;
+                guard.snapshot.detail = if *local_confirmed && !*peer_confirmed {
+                    "本机已确认，等待对方点击确认…".into()
+                } else if !*local_confirmed && *peer_confirmed {
+                    "对方已确认，请核对短码后点击确认".into()
+                } else {
+                    "请核对双端配对短码是否完全一致".into()
+                };
+            }
+            PairingPhase::CommitUncertain { .. } => {
+                *commit_uncertain = true;
+                guard.snapshot.phase = ACTIVE_PAIRING_PHASE_COMMIT_UNCERTAIN;
+                guard.snapshot.local_confirmed = true;
+                guard.snapshot.peer_confirmed = true;
+                guard.snapshot.detail = "双方均已确认，正在交换持久化完成确认…".into();
+            }
+            _ => {}
+        }
+    }
+    let _ = rt.service.notify_change();
+}
+
+fn mark_pairing_uncertain(rt: &LanRuntime, conn_id: u64, detail: impl Into<String>) {
+    if let Ok(mut guard) = rt.pairing.lock() {
+        if guard.control.as_ref().is_some_and(|c| c.conn_id == conn_id) {
+            guard.control = None;
+        }
+        guard.snapshot.phase = ACTIVE_PAIRING_PHASE_COMMIT_UNCERTAIN;
+        guard.snapshot.detail = detail.into();
+    }
+    let _ = rt.service.notify_change();
+}
+
+fn run_outbound_paired(
+    rt: &Arc<LanRuntime>,
+    conn_id: u64,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
+    addr: SocketAddr,
+) {
+    let peer_key = peer_id.to_string();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+        log_warn(
+            "lan",
+            format!(
+                "重连已配对设备失败：TCP 不可达 peer={}, addr={addr}（对端可能离线或已解除配对）",
+                short_id(&peer_key)
+            ),
+        );
+        return;
+    };
+    if configure_stream(&stream).is_err() {
+        log_warn("lan", "重连失败：无法配置 TCP 连接");
+        return;
+    }
+    let Ok(client_cfg) = build_client_config(
+        Arc::clone(&rt.local_signer),
+        PeerCertPolicy::ExactSpki(expected_spki),
+    ) else {
+        log_warn("lan", "重连失败：无法构建固定 SPKI 的 TLS 客户端配置");
+        return;
+    };
+    let Ok(server_name) = ServerName::try_from("dropcat.local") else {
+        return;
+    };
+    let Ok(mut conn) = ClientConnection::new(client_cfg, server_name) else {
+        return;
+    };
+    if let Err(err) = complete_tls_handshake(&mut stream, &mut conn, &rt.shutdown) {
+        log_warn(
+            "lan",
+            format!(
+                "重连已配对设备失败：双向 TLS 1.3 握手未通过 peer={}, addr={addr}，原因：{err}（对端可能已解除本机配对或网络被拦截）",
+                short_id(&peer_key)
+            ),
+        );
+        return;
+    }
+    let Ok((seen_id, _)) = extract_authenticated_peer(conn.peer_certificates()) else {
+        log_warn("lan", "重连失败：无法读取对端证书身份");
+        return;
+    };
+    if seen_id != peer_id {
+        log_warn(
+            "lan",
+            format!(
+                "重连失败：对端证书身份不匹配（期望 {}）",
+                short_id(&peer_key)
+            ),
+        );
+        return;
+    }
+    let Ok(crypto) = derive_message_session_from_tls_auto_salt(
+        &conn,
+        SessionRole::Client,
+        PROTOCOL_VERSION,
+        &rt.local_id,
+        &peer_id,
+    ) else {
+        log_warn("lan", "重连失败：无法从 TLS 导出消息会话密钥");
+        return;
+    };
+
+    let mut transport = FramedTlsTransport::new(stream, conn.into());
+    if transport
+        .send_now(&WireFrame::SessionHello {
+            display_name: rt.display_name(),
+            listen_port: rt.listen_port,
+        })
+        .is_err()
+    {
+        log_warn("lan", "重连失败：发送会话握手信息失败");
+        return;
+    }
+    let Ok(first_frame) = transport.recv_until(HANDSHAKE_TIMEOUT, &rt.shutdown) else {
+        log_warn("lan", "重连失败：未收到对端会话握手响应");
+        return;
+    };
+    let (peer_name, listen_port) = match first_frame {
+        WireFrame::SessionHello {
+            display_name,
+            listen_port,
+        } => (display_name, listen_port),
+        WireFrame::PairingRevoked { .. } => {
+            // 对端已主动解除配对：本机同步解除信任并保留历史消息与文件。
+            let _ = rt.service.unpair_device(&peer_key);
+            log_info(
+                "lan",
+                format!(
+                    "对端已解除配对，本机同步解除并保留历史：peer={}",
+                    short_id(&peer_key)
+                ),
+            );
+            return;
+        }
+        _ => {
+            log_warn("lan", "重连失败：对端未返回有效会话握手响应");
+            return;
+        }
+    };
+
+    let port = if listen_port != 0 {
+        listen_port
+    } else {
+        addr.port()
+    };
+    // 会话成功地址以实际拨通并完成双向认证的网口为准（而非任意广播地址），
+    // 同时用对端声明的监听端口作为后续主动重连的标准地址。
+    let session_addr = SocketAddr::new(addr.ip(), port);
+    run_authenticated_session_loop(
+        rt,
+        conn_id,
+        peer_id,
+        peer_name,
+        session_addr,
+        crypto,
+        &mut transport,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_authenticated_session_loop(
+    rt: &Arc<LanRuntime>,
+    conn_id: u64,
+    peer_id: DeviceId,
+    peer_name: String,
+    session_addr: SocketAddr,
+    crypto: MessageCryptoSession,
+    transport: &mut FramedTlsTransport,
+    is_outbound: bool,
+) {
+    let peer_key = peer_id.to_string();
+    let local_key = rt.local_id.to_string();
+    // 设备列表展示与持久化的地址必须来自这条已完成双向 TLS 认证的连接网口。
+    let session_addr_str = session_addr.to_string();
+    let _ = rt.service.update_authenticated_peer_endpoint(
+        &peer_key,
+        &peer_name,
+        Some(session_addr_str.clone()),
+    );
+    let (tx, rx) = mpsc::channel::<WireFrame>();
+    let shared_crypto = Arc::new(Mutex::new(crypto));
+    {
+        let Ok(mut peers) = rt.online_peers.lock() else {
+            return;
+        };
+        // 防双端同时互连震荡：若已存在活跃连接且当前为字典序较大一方的重复出站连接，安静退出保留既有通道。
+        if peers.contains_key(&peer_key) && is_outbound && local_key > peer_key {
+            log_info(
+                "lan",
+                format!(
+                    "检测到同时互连，保留已有稳定通道并释放重复出站连接：peer={}",
+                    short_id(&peer_key)
+                ),
+            );
+            return;
+        }
+        peers.insert(
+            peer_key.clone(),
+            OnlinePeerEntry {
+                conn_id,
+                display_name: peer_name.clone(),
+                remote_addr: session_addr_str.clone(),
+                outgoing: tx.clone(),
+                crypto: Arc::clone(&shared_crypto),
+            },
+        );
+    }
+    log_info(
+        "lan",
+        format!(
+            "已认证设备上线：peer={}, name={}, addr={}, outbound={is_outbound}",
+            short_id(&peer_key),
+            peer_name,
+            session_addr_str
+        ),
+    );
+    let _ = rt.service.notify_change();
+
+    let mut incoming = Vec::new();
+    let mut last_ping = Instant::now();
+    let mut ping_seq = 1u64;
+    let mut peer_revoked = false;
+
+    loop {
+        if rt.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        // 检查该会话是否已被解除配对或被新连接替换。
+        let still_current = rt
+            .online_peers
+            .lock()
+            .map(|g| g.get(&peer_key).is_some_and(|e| e.conn_id == conn_id))
+            .unwrap_or(false);
+        if !still_current {
+            break;
+        }
+
+        if last_ping.elapsed() >= KEEPALIVE_INTERVAL {
+            let _ = tx.send(WireFrame::Ping { nonce: ping_seq });
+            ping_seq = ping_seq.saturating_add(1);
+            last_ping = Instant::now();
+        }
+        expire_stale_file_offers(rt, &peer_key, &tx);
+
+        incoming.clear();
+        match transport.poll_once(&mut incoming, Some(&rx)) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => break,
+        }
+
+        let mut protocol_error = false;
+        for frame in incoming.drain(..) {
+            match frame {
+                WireFrame::Ping { nonce } => {
+                    let _ = tx.send(WireFrame::Pong { nonce });
+                }
+                WireFrame::Pong { .. } => {}
+                WireFrame::MessageEncrypted {
+                    seq,
+                    message_id,
+                    ciphertext,
+                } => {
+                    let decrypted = {
+                        let Ok(mut session) = shared_crypto.lock() else {
+                            protocol_error = true;
+                            break;
+                        };
+                        session.decrypt(&EncryptedMessageFrame {
+                            seq,
+                            message_id: MessageId(message_id),
+                            ciphertext,
+                        })
+                    };
+                    let Ok(plain) = decrypted else {
+                        // AEAD 验签失败或重放包：立即拒绝并断开该连接。
+                        protocol_error = true;
+                        break;
+                    };
+                    let Ok((created_at_ms, text)) = decode_message_plaintext(&plain) else {
+                        protocol_error = true;
+                        break;
+                    };
+                    let msg_id_hex = hex_encode_16(&message_id);
+                    // 先持久化到 SQLite，成功（新增或幂等重复）后才回传 MessageAck。
+                    if rt
+                        .service
+                        .record_incoming_message(&peer_key, &msg_id_hex, &text, created_at_ms)
+                        .is_ok()
+                    {
+                        let _ = tx.send(WireFrame::MessageAck { message_id });
+                    }
+                }
+                WireFrame::MessageAck { message_id } => {
+                    let msg_id_hex = hex_encode_16(&message_id);
+                    let _ = rt.service.mark_outgoing_message_status(
+                        &local_key,
+                        &msg_id_hex,
+                        StoredMessageStatus::Acknowledged,
+                    );
+                }
+                WireFrame::FileOffer { request_id, files } => {
+                    handle_incoming_file_offer(rt, &peer_key, &peer_name, request_id, files, &tx);
+                }
+                WireFrame::FileOfferResponse {
+                    request_id,
+                    accepted,
+                    reason_code,
+                } => {
+                    handle_file_offer_response(
+                        rt,
+                        &peer_key,
+                        request_id,
+                        accepted,
+                        reason_code,
+                        &tx,
+                    );
+                }
+                WireFrame::FileChunk {
+                    request_id,
+                    file_id,
+                    data,
+                } => {
+                    handle_incoming_file_chunk(rt, &peer_key, request_id, file_id, &data, &tx);
+                }
+                WireFrame::FileComplete {
+                    request_id,
+                    file_id,
+                    sha256,
+                } => {
+                    handle_incoming_file_complete(rt, &peer_key, request_id, file_id, sha256, &tx);
+                }
+                WireFrame::FileResult {
+                    request_id,
+                    file_id,
+                    ok,
+                    error,
+                } => {
+                    handle_outgoing_file_result(rt, &peer_key, request_id, file_id, ok, error);
+                }
+                WireFrame::FileProgress {
+                    request_id,
+                    file_id,
+                    transferred,
+                } => {
+                    handle_outgoing_file_progress(rt, &peer_key, request_id, file_id, transferred);
+                }
+                WireFrame::FileCancel { request_id, reason } => {
+                    handle_file_cancel(rt, &peer_key, request_id, reason);
+                }
+                WireFrame::PairingRevoked { .. } => {
+                    // 对端主动解除配对：立即在本地同步解除（保留历史），随后断开当前会话。
+                    let _ = rt.service.unpair_device(&peer_key);
+                    log_info(
+                        "lan",
+                        format!(
+                            "对端已解除配对，本机同步解除并保留历史：peer={}",
+                            short_id(&peer_key)
+                        ),
+                    );
+                    peer_revoked = true;
+                }
+                _ => {}
+            }
+        }
+        if protocol_error {
+            break;
+        }
+        if peer_revoked {
+            break;
+        }
+    }
+
+    let was_current = if let Ok(mut peers) = rt.online_peers.lock() {
+        if peers.get(&peer_key).is_some_and(|e| e.conn_id == conn_id) {
+            peers.remove(&peer_key);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if was_current {
+        log_info("lan", format!("已认证设备下线：peer={}", short_id(&peer_key)));
+        // 连接断开后，该会话所有未收到 ACK 的 Pending 出站消息标记为 Unknown（结果未知）。
+        let _ = rt
+            .service
+            .mark_pending_messages_unknown(&local_key, &peer_key);
+        cleanup_peer_file_transfers_on_disconnect(rt, &peer_key);
+    }
+    let _ = rt.service.notify_change();
+}
+
+fn expire_stale_file_offers(rt: &LanRuntime, peer_key: &str, tx: &mpsc::Sender<WireFrame>) {
+    let now_instant = Instant::now();
+    let expired: Vec<PendingIncomingOffer> = {
+        let Ok(mut ft) = rt.file_transfers.lock() else {
+            return;
+        };
+        let keys: Vec<String> = ft
+            .pending_offers
+            .iter()
+            .filter(|(_, o)| o.peer_id == peer_key && now_instant >= o.expires_at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| ft.pending_offers.remove(&k))
+            .collect()
+    };
+    if expired.is_empty() {
+        return;
+    }
+    let now_ms = current_unix_millis();
+    for offer in expired {
+        for f in &offer.files {
+            let _ = rt.service.update_file_transfer(
+                &hex_encode_16(&f.file_id),
+                StoredTransferStatus::Rejected,
+                0,
+                Some("等待确认已超时".into()),
+                now_ms,
+            );
+        }
+        let _ = tx.send(WireFrame::FileOfferResponse {
+            request_id: offer.request_id_bytes,
+            accepted: false,
+            reason_code: 2,
+        });
+    }
+    let _ = rt.service.notify_change();
+}
+
+fn handle_incoming_file_offer(
+    rt: &LanRuntime,
+    peer_key: &str,
+    peer_name: &str,
+    request_id: [u8; 16],
+    files: Vec<FileOfferEntry>,
+    tx: &mpsc::Sender<WireFrame>,
+) {
+    if files.is_empty() || files.len() > MAX_FILES_PER_OFFER {
+        let _ = tx.send(WireFrame::FileOfferResponse {
+            request_id,
+            accepted: false,
+            reason_code: 4,
+        });
+        return;
+    }
+    // 严格校验全部文件名（拒绝路径穿越、分隔符、控制字符、保留名），任一项不合法整批拒收。
+    let mut sanitized = Vec::with_capacity(files.len());
+    for entry in files {
+        let Ok(safe_name) = sanitize_file_name(&entry.name) else {
+            let _ = tx.send(WireFrame::FileOfferResponse {
+                request_id,
+                accepted: false,
+                reason_code: 4,
+            });
+            return;
+        };
+        sanitized.push(FileOfferEntry {
+            file_id: entry.file_id,
+            name: safe_name,
+            size: entry.size,
+        });
+    }
+
+    let req_hex = hex_encode_16(&request_id);
+    let now_ms = current_unix_millis();
+    for f in &sanitized {
+        let _ = rt.service.create_file_record(
+            peer_key,
+            &hex_encode_16(&f.file_id),
+            &req_hex,
+            StoredDirection::Incoming,
+            &f.name,
+            f.size,
+            None,
+            StoredTransferStatus::Pending,
+            now_ms,
+        );
+    }
+
+    if let Ok(mut ft) = rt.file_transfers.lock() {
+        ft.pending_offers.insert(
+            req_hex,
+            PendingIncomingOffer {
+                request_id_bytes: request_id,
+                peer_id: peer_key.to_owned(),
+                peer_name: peer_name.to_owned(),
+                files: sanitized,
+                expires_at: Instant::now() + FILE_OFFER_TIMEOUT,
+            },
+        );
+    }
+    let _ = rt.service.notify_change();
+}
+
+fn handle_file_offer_response(
+    rt: &Arc<LanRuntime>,
+    peer_key: &str,
+    request_id: [u8; 16],
+    accepted: bool,
+    reason_code: u8,
+    tx: &mpsc::Sender<WireFrame>,
+) {
+    let req_hex = hex_encode_16(&request_id);
+    if !accepted {
+        let removed = rt
+            .file_transfers
+            .lock()
+            .ok()
+            .and_then(|mut ft| {
+                if ft
+                    .outgoing_requests
+                    .get(&req_hex)
+                    .is_some_and(|r| r.peer_id == peer_key)
+                {
+                    ft.outgoing_requests.remove(&req_hex)
+                } else {
+                    None
+                }
+            });
+        if let Some(req) = removed {
+            let now_ms = current_unix_millis();
+            let reason = match reason_code {
+                1 => "对方已拒绝接收文件",
+                2 => "对方确认超时",
+                3 => "对方磁盘剩余空间不足",
+                4 => "文件请求校验未通过",
+                _ => "对方未接受文件请求",
+            };
+            let status = if reason_code == 3 || reason_code == 4 {
+                StoredTransferStatus::Failed
+            } else {
+                StoredTransferStatus::Rejected
+            };
+            for item in req.files {
+                let _ = rt.service.update_file_transfer(
+                    &item.file_id_hex,
+                    status,
+                    0,
+                    Some(reason.into()),
+                    now_ms,
+                );
+            }
+            let _ = rt.service.notify_change();
+        }
+        return;
+    }
+
+    // 接收方已显式同意：提取文件列表并启动后台流式发送线程。
+    let items_to_send: Option<Vec<OutgoingFileItem>> = {
+        let Ok(mut ft) = rt.file_transfers.lock() else {
+            return;
+        };
+        let Some(req) = ft.outgoing_requests.get_mut(&req_hex) else {
+            return;
+        };
+        if req.peer_id != peer_key || req.started {
+            return;
+        }
+        req.started = true;
+        Some(
+            req.files
+                .iter()
+                .map(|f| OutgoingFileItem {
+                    file_id: f.file_id,
+                    file_id_hex: f.file_id_hex.clone(),
+                    path: f.path.clone(),
+                    size: f.size,
+                })
+                .collect(),
+        )
+    };
+    let Some(items) = items_to_send else {
+        return;
+    };
+    let now_ms = current_unix_millis();
+    for item in &items {
+        let _ = rt.service.update_file_transfer(
+            &item.file_id_hex,
+            StoredTransferStatus::Accepted,
+            0,
+            None,
+            now_ms,
+        );
+    }
+
+    let rt_send = Arc::clone(rt);
+    let tx_send = tx.clone();
+    let _ = rt.spawn_worker("dropcat-file-send", move || {
+        stream_outgoing_files(&rt_send, request_id, items, tx_send);
+    });
+}
+
+fn stream_outgoing_files(
+    rt: &LanRuntime,
+    request_id: [u8; 16],
+    items: Vec<OutgoingFileItem>,
+    tx: mpsc::Sender<WireFrame>,
+) {
+    let mut buf = vec![0u8; MAX_FILE_CHUNK_BYTES];
+    for item in items {
+        if rt.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(mut file) = File::open(&item.path) else {
+            let _ = rt.service.update_file_transfer(
+                &item.file_id_hex,
+                StoredTransferStatus::Failed,
+                0,
+                Some("无法读取源文件".into()),
+                current_unix_millis(),
+            );
+            let _ = tx.send(WireFrame::FileCancel {
+                request_id,
+                reason: "发送方无法读取源文件".into(),
+            });
+            return;
+        };
+
+        let _ = rt.service.update_file_transfer(
+            &item.file_id_hex,
+            StoredTransferStatus::Transferring,
+            0,
+            None,
+            current_unix_millis(),
+        );
+        let mut hasher = Sha256::new();
+        let mut sent = 0u64;
+        loop {
+            if rt.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = rt.service.update_file_transfer(
+                        &item.file_id_hex,
+                        StoredTransferStatus::Failed,
+                        sent,
+                        Some("读取源文件失败".into()),
+                        current_unix_millis(),
+                    );
+                    let _ = tx.send(WireFrame::FileCancel {
+                        request_id,
+                        reason: "发送方读取文件中断".into(),
+                    });
+                    return;
+                }
+            };
+            hasher.update(&buf[..n]);
+            if tx
+                .send(WireFrame::FileChunk {
+                    request_id,
+                    file_id: item.file_id,
+                    data: buf[..n].to_vec(),
+                })
+                .is_err()
+            {
+                let _ = rt.service.update_file_transfer(
+                    &item.file_id_hex,
+                    StoredTransferStatus::Failed,
+                    sent,
+                    Some("传输连接已断开".into()),
+                    current_unix_millis(),
+                );
+                return;
+            }
+            sent = sent.saturating_add(n as u64);
+            // 发送端不按“已写入本地队列”更新进度：真实进度以接收端 FileProgress 回报为准。
+        }
+
+        let digest: [u8; 32] = hasher.finalize().into();
+        if tx
+            .send(WireFrame::FileComplete {
+                request_id,
+                file_id: item.file_id,
+                sha256: digest,
+            })
+            .is_err()
+        {
+            let _ = rt.service.update_file_transfer(
+                &item.file_id_hex,
+                StoredTransferStatus::Failed,
+                sent,
+                Some("传输连接已断开".into()),
+                current_unix_millis(),
+            );
+            return;
+        }
+    }
+}
+
+fn handle_incoming_file_chunk(
+    rt: &LanRuntime,
+    peer_key: &str,
+    request_id: [u8; 16],
+    file_id: [u8; 16],
+    data: &[u8],
+    tx: &mpsc::Sender<WireFrame>,
+) {
+    let key = (hex_encode_16(&request_id), hex_encode_16(&file_id));
+    let mut failed_error: Option<String> = None;
+    let mut progress_update: Option<u64> = None;
+
+    if let Ok(mut ft) = rt.file_transfers.lock() {
+        let Some(active) = ft.active_incoming.get_mut(&key) else {
+            // 未经接收确认的文件数据块：直接忽略并回报拒绝，绝不写盘！
+            let _ = tx.send(WireFrame::FileResult {
+                request_id,
+                file_id,
+                ok: false,
+                error: "未授权的文件数据块".into(),
+            });
+            return;
+        };
+        if active.peer_id != peer_key {
+            return;
+        }
+        if active.receiver.is_none() {
+            match StagedFileReceiver::create(
+                &active.save_dir,
+                &active.safe_name,
+                active.expected_size,
+                &key.1,
+            ) {
+                Ok(r) => active.receiver = Some(r),
+                Err(err) => {
+                    failed_error = Some(err.to_string());
+                }
+            }
+        }
+        if failed_error.is_none() {
+            if let Some(receiver) = active.receiver.as_mut() {
+                match receiver.write_chunk(data) {
+                    Ok(written) => {
+                        if written.saturating_sub(active.last_persisted_bytes)
+                            >= PROGRESS_PERSIST_INTERVAL_BYTES
+                            || written == active.expected_size
+                        {
+                            active.last_persisted_bytes = written;
+                            progress_update = Some(written);
+                        }
+                    }
+                    Err(err) => {
+                        failed_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        if failed_error.is_some() {
+            // 移除即触发 StagedFileReceiver::drop 自动删除临时文件。
+            ft.active_incoming.remove(&key);
+        }
+    }
+
+    if let Some(err_msg) = failed_error {
+        let _ = rt.service.update_file_transfer(
+            &key.1,
+            StoredTransferStatus::Failed,
+            0,
+            Some(err_msg.clone()),
+            current_unix_millis(),
+        );
+        let _ = tx.send(WireFrame::FileResult {
+            request_id,
+            file_id,
+            ok: false,
+            error: err_msg,
+        });
+    } else if let Some(written) = progress_update {
+        let _ = rt.service.update_file_transfer(
+            &key.1,
+            StoredTransferStatus::Transferring,
+            written,
+            None,
+            current_unix_millis(),
+        );
+        // 回报真实已落盘字节数，让发送端展示与实际接收一致的进度。
+        let _ = tx.send(WireFrame::FileProgress {
+            request_id,
+            file_id,
+            transferred: written,
+        });
+    }
+}
+
+fn handle_incoming_file_complete(
+    rt: &LanRuntime,
+    peer_key: &str,
+    request_id: [u8; 16],
+    file_id: [u8; 16],
+    sha256: [u8; 32],
+    tx: &mpsc::Sender<WireFrame>,
+) {
+    let key = (hex_encode_16(&request_id), hex_encode_16(&file_id));
+    let active = rt.file_transfers.lock().ok().and_then(|mut ft| {
+        if ft
+            .active_incoming
+            .get(&key)
+            .is_some_and(|a| a.peer_id == peer_key)
+        {
+            ft.active_incoming.remove(&key)
+        } else {
+            None
+        }
+    });
+    let Some(mut active) = active else {
+        let _ = tx.send(WireFrame::FileResult {
+            request_id,
+            file_id,
+            ok: false,
+            error: "未授权的文件完成帧".into(),
+        });
+        return;
+    };
+
+    // 支持 0 字节文件（直接收到 FileComplete 时懒创建空临时文件）。
+    let receiver = match active.receiver.take() {
+        Some(r) => r,
+        None => match StagedFileReceiver::create(
+            &active.save_dir,
+            &active.safe_name,
+            active.expected_size,
+            &key.1,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = rt.service.update_file_transfer(
+                    &key.1,
+                    StoredTransferStatus::Failed,
+                    0,
+                    Some(msg.clone()),
+                    current_unix_millis(),
+                );
+                let _ = tx.send(WireFrame::FileResult {
+                    request_id,
+                    file_id,
+                    ok: false,
+                    error: msg,
+                });
+                return;
+            }
+        },
+    };
+
+    let expected_hex = hex_encode_32_bytes(&sha256);
+    match receiver.finalize_and_commit(&expected_hex) {
+        Ok((final_path, actual_hex)) => {
+            let final_str = final_path.to_string_lossy().into_owned();
+            let _ = rt.service.complete_file_transfer(
+                &key.1,
+                Some(&final_str),
+                Some(&actual_hex),
+                active.expected_size,
+                current_unix_millis(),
+            );
+            let _ = tx.send(WireFrame::FileResult {
+                request_id,
+                file_id,
+                ok: true,
+                error: String::new(),
+            });
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let _ = rt.service.update_file_transfer(
+                &key.1,
+                StoredTransferStatus::Failed,
+                0,
+                Some(msg.clone()),
+                current_unix_millis(),
+            );
+            let _ = tx.send(WireFrame::FileResult {
+                request_id,
+                file_id,
+                ok: false,
+                error: msg,
+            });
+        }
+    }
+}
+
+fn handle_outgoing_file_progress(
+    rt: &LanRuntime,
+    peer_key: &str,
+    request_id: [u8; 16],
+    file_id: [u8; 16],
+    transferred: u64,
+) {
+    let req_hex = hex_encode_16(&request_id);
+    let fid_hex = hex_encode_16(&file_id);
+    let mut file_size = 0u64;
+    let mut matched = false;
+    if let Ok(ft) = rt.file_transfers.lock() {
+        if let Some(req) = ft.outgoing_requests.get(&req_hex) {
+            if req.peer_id == peer_key {
+                if let Some(item) = req.files.iter().find(|f| f.file_id_hex == fid_hex) {
+                    file_size = item.size;
+                    matched = true;
+                }
+            }
+        }
+    }
+    if !matched {
+        return;
+    }
+    let _ = rt.service.update_file_transfer(
+        &fid_hex,
+        StoredTransferStatus::Transferring,
+        transferred.min(file_size),
+        None,
+        current_unix_millis(),
+    );
+}
+
+fn handle_outgoing_file_result(
+    rt: &LanRuntime,
+    peer_key: &str,
+    request_id: [u8; 16],
+    file_id: [u8; 16],
+    ok: bool,
+    error: String,
+) {
+    let req_hex = hex_encode_16(&request_id);
+    let fid_hex = hex_encode_16(&file_id);
+    let mut file_size = 0u64;
+    let mut matched = false;
+    if let Ok(mut ft) = rt.file_transfers.lock() {
+        if let Some(req) = ft.outgoing_requests.get_mut(&req_hex) {
+            if req.peer_id == peer_key {
+                if let Some(pos) = req.files.iter().position(|f| f.file_id_hex == fid_hex) {
+                    file_size = req.files[pos].size;
+                    req.files.remove(pos);
+                    matched = true;
+                }
+                if req.files.is_empty() {
+                    ft.outgoing_requests.remove(&req_hex);
+                }
+            }
+        }
+    }
+    if !matched {
+        return;
+    }
+    let now_ms = current_unix_millis();
+    if ok {
+        let _ = rt
+            .service
+            .complete_file_transfer(&fid_hex, None, None, file_size, now_ms);
+    } else {
+        let _ = rt.service.update_file_transfer(
+            &fid_hex,
+            StoredTransferStatus::Failed,
+            0,
+            Some(if error.is_empty() {
+                "对方校验或写入失败".into()
+            } else {
+                error
+            }),
+            now_ms,
+        );
+    }
+}
+
+fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, request_id: [u8; 16], reason: String) {
+    let req_hex = hex_encode_16(&request_id);
+    let now_ms = current_unix_millis();
+    let err_text = if reason.is_empty() {
+        "对方取消了文件传输".into()
+    } else {
+        reason
+    };
+    if let Ok(mut ft) = rt.file_transfers.lock() {
+        if ft
+            .pending_offers
+            .get(&req_hex)
+            .is_some_and(|o| o.peer_id == peer_key)
+        {
+            if let Some(offer) = ft.pending_offers.remove(&req_hex) {
+                for f in offer.files {
+                    let _ = rt.service.update_file_transfer(
+                        &hex_encode_16(&f.file_id),
+                        StoredTransferStatus::Failed,
+                        0,
+                        Some(err_text.clone()),
+                        now_ms,
+                    );
+                }
+            }
+        }
+        let keys: Vec<(String, String)> = ft
+            .active_incoming
+            .iter()
+            .filter(|((r, _), a)| r == &req_hex && a.peer_id == peer_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            // Drop 自动删除未完成的临时文件。
+            ft.active_incoming.remove(&k);
+            let _ = rt.service.update_file_transfer(
+                &k.1,
+                StoredTransferStatus::Failed,
+                0,
+                Some(err_text.clone()),
+                now_ms,
+            );
+        }
+    }
+}
+
+fn cleanup_peer_file_transfers_on_disconnect(rt: &LanRuntime, peer_key: &str) {
+    let now_ms = current_unix_millis();
+    let Ok(mut ft) = rt.file_transfers.lock() else {
+        return;
+    };
+    let offer_keys: Vec<String> = ft
+        .pending_offers
+        .iter()
+        .filter(|(_, o)| o.peer_id == peer_key)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in offer_keys {
+        if let Some(offer) = ft.pending_offers.remove(&k) {
+            for f in offer.files {
+                let _ = rt.service.update_file_transfer(
+                    &hex_encode_16(&f.file_id),
+                    StoredTransferStatus::Failed,
+                    0,
+                    Some("连接已断开".into()),
+                    now_ms,
+                );
+            }
+        }
+    }
+
+    let in_keys: Vec<(String, String)> = ft
+        .active_incoming
+        .iter()
+        .filter(|(_, a)| a.peer_id == peer_key)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in in_keys {
+        ft.active_incoming.remove(&k);
+        let _ = rt.service.update_file_transfer(
+            &k.1,
+            StoredTransferStatus::Failed,
+            0,
+            Some("连接已断开，已清理未完成临时文件".into()),
+            now_ms,
+        );
+    }
+
+    let out_keys: Vec<String> = ft
+        .outgoing_requests
+        .iter()
+        .filter(|(_, r)| r.peer_id == peer_key)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in out_keys {
+        if let Some(req) = ft.outgoing_requests.remove(&k) {
+            for item in req.files {
+                let _ = rt.service.update_file_transfer(
+                    &item.file_id_hex,
+                    StoredTransferStatus::Failed,
+                    0,
+                    Some("连接已断开".into()),
+                    now_ms,
+                );
+            }
+        }
+    }
+}
+
+fn hex_encode_32_bytes(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn current_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn generate_message_id_bytes() -> Result<[u8; 16], CoreError> {
+    let mut bytes = [0u8; 16];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| CoreError::Unavailable)?;
+    Ok(bytes)
+}
+
+fn hex_encode_16(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn parse_message_id_hex(hex: &str) -> Result<[u8; 16], CoreError> {
+    if hex.len() != 32 || !hex.is_ascii() {
+        return Err(CoreError::InvalidInput);
+    }
+    let mut bytes = [0u8; 16];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| CoreError::InvalidInput)?;
+        bytes[idx] = u8::from_str_radix(s, 16).map_err(|_| CoreError::InvalidInput)?;
+    }
+    Ok(bytes)
+}
+
+fn encode_message_plaintext(created_at_ms: i64, text: &str) -> Result<Vec<u8>, CoreError> {
+    let text_bytes = text.as_bytes();
+    if text_bytes.is_empty() || text_bytes.len() > MAX_MESSAGE_TEXT_BYTES {
+        return Err(CoreError::InvalidInput);
+    }
+    let mut out = Vec::with_capacity(8 + text_bytes.len());
+    out.extend_from_slice(&created_at_ms.to_be_bytes());
+    out.extend_from_slice(text_bytes);
+    Ok(out)
+}
+
+fn decode_message_plaintext(plain: &[u8]) -> Result<(i64, String), CoreError> {
+    if plain.len() < 9 || plain.len() - 8 > MAX_MESSAGE_TEXT_BYTES {
+        return Err(CoreError::InvalidInput);
+    }
+    let created_at_ms = i64::from_be_bytes(
+        plain[0..8]
+            .try_into()
+            .map_err(|_| CoreError::InvalidInput)?,
+    );
+    let text = std::str::from_utf8(&plain[8..])
+        .map_err(|_| CoreError::InvalidInput)?
+        .to_owned();
+    if text.is_empty() {
+        return Err(CoreError::InvalidInput);
+    }
+    Ok((created_at_ms, text))
+}
+
+fn describe_abort_reason(reason: PairingAbortReason) -> String {
+    match reason {
+        PairingAbortReason::PairingModeInactive => "配对模式未开启或已过期".into(),
+        PairingAbortReason::RateLimited => "配对请求过于频繁，请稍后再试".into(),
+        PairingAbortReason::AttemptInProgress => "当前已有配对正在进行".into(),
+        PairingAbortReason::InvalidAttempt => "配对尝试状态无效".into(),
+        PairingAbortReason::UserRejected => "已拒绝本次配对".into(),
+        PairingAbortReason::UserCancelled => "已取消本次配对".into(),
+        PairingAbortReason::PeerRejected => "对端拒绝了配对".into(),
+        PairingAbortReason::PeerCancelled => "对端取消了配对".into(),
+        PairingAbortReason::SasMismatch => "配对短码不一致".into(),
+        PairingAbortReason::InvalidProof => "对端安全确认校验失败".into(),
+        PairingAbortReason::Timeout => "配对确认已超时".into(),
+        PairingAbortReason::Disconnected => "配对连接已断开".into(),
+        PairingAbortReason::StorageFailed => "本地保存配对状态失败".into(),
+        PairingAbortReason::IdentityConflict => "设备身份公钥与历史记录冲突，已拦截".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls_identity::tests::TestExternalP256Signer;
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        cond()
+    }
+
+    #[test]
+    fn real_tcp_two_mac_pairing_then_pinned_reconnect_and_unpair() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+        let signer_mallory = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "Mac A".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+
+        // 1. 未开启配对模式时，B 的动态服务端直接拒绝未知设备 A。
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_FAILED
+        }));
+        assert!(svc_a.device_snapshot().unwrap().devices.is_empty());
+        assert!(svc_b.device_snapshot().unwrap().devices.is_empty());
+        rt_a.clear_finished_pairing_snapshot();
+
+        // 2. 双方开启配对模式，经真实 TCP + TLS 1.3 + Matrix SAS 核对短码并双方确认。
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+
+        let snap_a = rt_a.active_pairing_snapshot();
+        let snap_b = rt_b.active_pairing_snapshot();
+        assert!(!snap_a.sas_code.is_empty());
+        assert_eq!(snap_a.sas_code, snap_b.sas_code);
+        assert_eq!(snap_a.peer_id, rt_b.local_device_id().to_string());
+        assert_eq!(snap_b.peer_id, rt_a.local_device_id().to_string());
+
+        // 单侧确认绝不推进到 Available。
+        rt_a.confirm_active_pairing(snap_a.attempt_id).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            rt_b.active_pairing_snapshot().peer_confirmed
+        }));
+        assert_eq!(
+            svc_a.device_snapshot().unwrap().devices[0].pairing_state,
+            PairingState::PendingConfirmation
+        );
+        assert_eq!(
+            svc_b.device_snapshot().unwrap().devices[0].pairing_state,
+            PairingState::PendingConfirmation
+        );
+
+        // 对方也确认 -> 双方通过 CommitUncertain + CommitAck 进入 Available 并自动建立固定 mTLS 在线连接。
+        rt_b.confirm_active_pairing(snap_b.attempt_id).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+                && rt_b.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+        }));
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().len() == 1 && rt_b.online_peers().len() == 1
+        }));
+
+        let id_a = rt_a.local_device_id();
+        let id_b = rt_b.local_device_id();
+        rt_a.stop();
+        rt_b.stop();
+
+        // 3. 重启后不开启配对模式：仅凭持久化数据库和原身份私钥完成固定 SPKI mTLS 重连。
+        let svc_a2 = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b2 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let rt_a2 = LanRuntime::start(Arc::clone(&svc_a2), signer_a, "Mac A".into(), 0).unwrap();
+        let rt_b2 = LanRuntime::start(Arc::clone(&svc_b2), signer_b, "Mac B".into(), 0).unwrap();
+        let addr_b2: SocketAddr = format!("127.0.0.1:{}", rt_b2.listen_port()).parse().unwrap();
+
+        rt_a2.connect_paired(id_b, addr_b2).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a2.online_peers().len() == 1 && rt_b2.online_peers().len() == 1
+        }));
+
+        // 4. 攻击者 Mallory（不在双方已配对列表中，且 B 未处于配对模式）无法连接 B。
+        let dir_m = tempfile::tempdir().unwrap();
+        let svc_m = Arc::new(CoreService::open(dir_m.path().join("m.sqlite")).unwrap());
+        let rt_m = LanRuntime::start(svc_m, signer_mallory, "Mallory".into(), 0).unwrap();
+        assert!(rt_m.connect_paired(id_b, addr_b2).is_err());
+        rt_m.service.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_m.connect_pairing(addr_b2).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_m.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_FAILED
+        }));
+        assert_eq!(rt_b2.online_peers().len(), 1);
+
+        // 5. B 解除配对 A 后，在线会话立即断开，且 A 收到解除通知后同步解除（保留历史）。
+        rt_b2.disconnect_and_unpair(&id_a.to_string()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            rt_b2.online_peers().is_empty()
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            svc_a2
+                .stored_device(&id_b.to_string())
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.pairing_state == PairingState::None)
+        }));
+        assert!(rt_a2.online_peers().is_empty());
+        assert_eq!(
+            svc_b2
+                .stored_device(&id_a.to_string())
+                .unwrap()
+                .unwrap()
+                .pairing_state,
+            PairingState::None
+        );
+
+        // 6. 双方信任已解除后，A 再次发起固定 SPKI 重连必须直接失败（不再视为已配对设备），且不卡死。
+        let start = Instant::now();
+        assert!(rt_a2.connect_paired(id_b, addr_b2).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(rt_a2.online_peers().is_empty());
+        assert!(rt_b2.online_peers().is_empty());
+
+        rt_a2.stop();
+        rt_b2.stop();
+        rt_m.stop();
+    }
+
+    #[test]
+    fn real_tcp_reject_pairing_leaves_both_devices_unpaired() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(Arc::clone(&svc_a), signer_a, "Mac A".into(), 0).unwrap();
+        let rt_b = LanRuntime::start(Arc::clone(&svc_b), signer_b, "Mac B".into(), 0).unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+
+        // B 拒绝配对：双方必须中止且不得将设备标记为 Available。
+        rt_b.reject_active_pairing(rt_b.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_FAILED
+                && rt_b.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_FAILED
+        }));
+        assert!(rt_a.online_peers().is_empty());
+        assert!(rt_b.online_peers().is_empty());
+        assert_ne!(
+            svc_a.device_snapshot().unwrap().devices[0].pairing_state,
+            PairingState::Available
+        );
+        assert_ne!(
+            svc_b.device_snapshot().unwrap().devices[0].pairing_state,
+            PairingState::Available
+        );
+
+        rt_a.stop();
+        rt_b.stop();
+    }
+
+    #[test]
+    fn real_tcp_encrypted_messages_ack_offline_reject_unknown_and_idempotent_retry() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "Mac A".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+
+        // 配对并建立在线双向 TLS 1.3 会话。
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+        rt_a.confirm_active_pairing(rt_a.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        rt_b.confirm_active_pairing(rt_b.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().len() == 1 && rt_b.online_peers().len() == 1
+        }));
+
+        let id_a = rt_a.local_device_id().to_string();
+        let id_b = rt_b.local_device_id().to_string();
+
+        // 1. 双向发送 AEAD 二次加密文字消息：接收端持久化后回传 ACK，发件端变为 Acknowledged。
+        let msg_ab = rt_a.send_text_message(&id_b, "你好，抛猫 Mac B！").unwrap();
+        let msg_ba = rt_b.send_text_message(&id_a, "收到，抛猫 Mac A！").unwrap();
+
+        assert!(wait_until(Duration::from_secs(4), || {
+            let msgs_a = svc_a.messages_for_peer(&id_b).unwrap().0;
+            let msgs_b = svc_b.messages_for_peer(&id_a).unwrap().0;
+            msgs_a
+                .iter()
+                .any(|m| m.id == msg_ab && m.status == StoredMessageStatus::Acknowledged)
+                && msgs_a
+                    .iter()
+                    .any(|m| m.id == msg_ba && m.status == StoredMessageStatus::Received)
+                && msgs_b
+                    .iter()
+                    .any(|m| m.id == msg_ba && m.status == StoredMessageStatus::Acknowledged)
+                && msgs_b
+                    .iter()
+                    .any(|m| m.id == msg_ab && m.status == StoredMessageStatus::Received)
+        }));
+
+        // 2. 模拟一条未确认 Pending 消息在断线时自动变为 Unknown；同时验证离线绝不允许发送新消息。
+        let pending_id = hex_encode_16(&[0x42; 16]);
+        svc_a
+            .prepare_outgoing_message(&id_a, &id_b, &pending_id, "断线重发测试", 1_700_000_000_000)
+            .unwrap();
+        // 先让 B 已经收到同一条消息（模拟 ACK 丢失），随后断线，验证重发幂等去重不产生重复记录！
+        svc_b
+            .record_incoming_message(&id_a, &pending_id, "断线重发测试", 1_700_000_000_000)
+            .unwrap();
+
+        rt_b.stop();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_a.online_peers().is_empty()
+        }));
+        // 离线期间不允许发送（无离线队列）。
+        assert!(rt_a.send_text_message(&id_b, "离线消息应被拒绝").is_err());
+        // 原 Pending 消息已自动标为 Unknown（断线清理在会话线程中异步完成）。
+        assert!(wait_until(Duration::from_secs(2), || {
+            svc_a
+                .messages_for_peer(&id_b)
+                .unwrap()
+                .0
+                .iter()
+                .any(|m| m.id == pending_id && m.status == StoredMessageStatus::Unknown)
+        }));
+
+        // 3. B 重启并重连后，A 用原 message_id 幂等重试：新连接用新密钥/新 nonce 发送，
+        //    B 按 (sender_id, message_id) 幂等去重并回传 ACK，A 变为 Acknowledged，B 仅保留 1 条记录。
+        let rt_b2 = LanRuntime::start(Arc::clone(&svc_b), signer_b, "Mac B".into(), 0).unwrap();
+        let addr_b2: SocketAddr = format!("127.0.0.1:{}", rt_b2.listen_port()).parse().unwrap();
+        rt_a.connect_paired(rt_b2.local_device_id(), addr_b2).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().len() == 1 && rt_b2.online_peers().len() == 1
+        }));
+
+        rt_a.retry_text_message(&id_b, &pending_id).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            svc_a
+                .messages_for_peer(&id_b)
+                .unwrap()
+                .0
+                .iter()
+                .any(|m| m.id == pending_id && m.status == StoredMessageStatus::Acknowledged)
+        }));
+        let count_on_b = svc_b
+            .messages_for_peer(&id_a)
+            .unwrap()
+            .0
+            .iter()
+            .filter(|m| m.id == pending_id)
+            .count();
+        assert_eq!(count_on_b, 1);
+
+        // 4. 篡改密文注入会触发 AEAD 验签失败并立即断开恶意连接。
+        {
+            let guard = rt_a.online_peers.lock().unwrap();
+            let entry = guard.get(&id_b).unwrap();
+            let _ = entry.outgoing.send(WireFrame::MessageEncrypted {
+                seq: 999,
+                message_id: [0x99; 16],
+                ciphertext: vec![0xde; 48],
+            });
+        }
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_b2.online_peers().is_empty()
+        }));
+
+        // 5. 清除历史后本地消息为空。
+        svc_a.clear_peer_history(&id_b).unwrap();
+        assert!(svc_a.messages_for_peer(&id_b).unwrap().0.is_empty());
+
+        rt_a.stop();
+        rt_b2.stop();
+    }
+
+    #[test]
+    fn real_tcp_multi_file_transfer_confirm_auto_rename_reject_and_path_traversal_block() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let save_dir_b = dir_b.path().join("downloads");
+        std::fs::create_dir(&save_dir_b).unwrap();
+
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(Arc::clone(&svc_a), signer_a, "Mac A".into(), 0).unwrap();
+        let rt_b = LanRuntime::start(Arc::clone(&svc_b), signer_b, "Mac B".into(), 0).unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+
+        // 配对并上线。
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+        rt_a.confirm_active_pairing(rt_a.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        rt_b.confirm_active_pairing(rt_b.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().len() == 1 && rt_b.online_peers().len() == 1
+        }));
+
+        let id_a = rt_a.local_device_id().to_string();
+        let id_b = rt_b.local_device_id().to_string();
+
+        // 1. 发送目录必须直接被拒绝。
+        assert!(rt_a.send_files(&id_b, vec![dir_a.path().to_path_buf()]).is_err());
+
+        // 2. 准备 2 个普通文件（包含一个 > 100 KiB 分块流式文件 + 一个 0 字节空文件），且目标目录已存在同名文件。
+        let file1 = dir_a.path().join("report.pdf");
+        let payload1: Vec<u8> = (0..(130 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file1, &payload1).unwrap();
+        let file2 = dir_a.path().join("empty.txt");
+        std::fs::write(&file2, b"").unwrap();
+
+        // 预先在接收目录放入同名 report.pdf，验证绝不覆盖，自动保存为 report (1).pdf。
+        std::fs::write(save_dir_b.join("report.pdf"), b"existing-original-file").unwrap();
+
+        let req_id = rt_a
+            .send_files(&id_b, vec![file1.clone(), file2.clone()])
+            .unwrap();
+
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_b.pending_file_offers().len() == 1
+        }));
+        let offers = rt_b.pending_file_offers();
+        assert_eq!(offers[0].request_id, req_id);
+        assert_eq!(offers[0].files.len(), 2);
+        // 确认前绝不向接收目录写入任何新文件或临时文件。
+        assert!(!save_dir_b.join("report (1).pdf").exists());
+        assert!(!save_dir_b.join("empty.txt").exists());
+
+        // 接收方同意整个列表并指定保存目录。
+        rt_b.accept_file_offer(&req_id, &save_dir_b).unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(6), || {
+                let a_files = svc_a.files_for_peer(&id_b).unwrap().0;
+                let b_files = svc_b.files_for_peer(&id_a).unwrap().0;
+                a_files.len() == 2
+                    && b_files.len() == 2
+                    && a_files
+                        .iter()
+                        .all(|f| f.status == StoredTransferStatus::Completed)
+                    && b_files
+                        .iter()
+                        .all(|f| f.status == StoredTransferStatus::Completed)
+            }),
+            "a_files={:?}, b_files={:?}",
+            svc_a.files_for_peer(&id_b).unwrap().0,
+            svc_b.files_for_peer(&id_a).unwrap().0
+        );
+
+        // 验证原文件未被覆盖，新文件自动重命名为 report (1).pdf 且字节完全一致，空文件落盘成功。
+        assert_eq!(
+            std::fs::read(save_dir_b.join("report.pdf")).unwrap(),
+            b"existing-original-file"
+        );
+        assert_eq!(
+            std::fs::read(save_dir_b.join("report (1).pdf")).unwrap(),
+            payload1
+        );
+        assert_eq!(std::fs::read(save_dir_b.join("empty.txt")).unwrap(), b"");
+
+        // 3. 接收方拒绝请求：双方均变为 Rejected 且不写入任何文件。
+        let file3 = dir_a.path().join("reject-me.txt");
+        std::fs::write(&file3, b"do not save").unwrap();
+        let req2 = rt_a.send_files(&id_b, vec![file3]).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_b.pending_file_offers()
+                .iter()
+                .any(|o| o.request_id == req2)
+        }));
+        rt_b.reject_file_offer(&req2).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            svc_a
+                .files_for_peer(&id_b)
+                .unwrap()
+                .0
+                .iter()
+                .any(|f| f.request_id == req2 && f.status == StoredTransferStatus::Rejected)
+        }));
+        assert!(!save_dir_b.join("reject-me.txt").exists());
+
+        // 4. 恶意对端发送路径穿越文件名 `../escape.txt`：接收端立即自动拒收，绝不进入待确认列表。
+        {
+            let guard = rt_a.online_peers.lock().unwrap();
+            let entry = guard.get(&id_b).unwrap();
+            let _ = entry.outgoing.send(WireFrame::FileOffer {
+                request_id: [0xee; 16],
+                files: vec![FileOfferEntry {
+                    file_id: [0xef; 16],
+                    name: "../escape.txt".into(),
+                    size: 10,
+                }],
+            });
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(rt_b.pending_file_offers().is_empty());
+
+        // 5. 清除历史记录绝不删除磁盘上已经保存的接收文件！
+        svc_b.clear_peer_history(&id_a).unwrap();
+        assert!(svc_b.files_for_peer(&id_a).unwrap().0.is_empty());
+        assert!(save_dir_b.join("report (1).pdf").exists());
+
+        rt_a.stop();
+        rt_b.stop();
+    }
+
+    #[test]
+    fn real_tcp_restart_auto_notifies_and_reconnects_paired_peer() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "Mac A".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+        rt_a.confirm_active_pairing(rt_a.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        rt_b.confirm_active_pairing(rt_b.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().len() == 1 && rt_b.online_peers().len() == 1
+        }));
+
+        // B 退出后 A 立刻感知离线。
+        rt_b.stop();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_a.online_peers().is_empty()
+        }));
+
+        // B 重新启动（使用全新动态端口、无配对模式、不调用任何人工重连）：
+        // B 启动后自动周知原已配对的 A，双方自动刷新为已认证在线！
+        let svc_b2 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let rt_b2 = LanRuntime::start(
+            svc_b2,
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().len() == 1 && rt_b2.online_peers().len() == 1
+        }));
+        let id_a = rt_a.local_device_id();
+        let id_b = rt_b.local_device_id();
+
+        // 离线场景：B 离线时 A 主动解除配对；B 重启后自动重连，A 在握手内回送“配对已中断”，
+        // B 同步解除（保留历史）并停止重试。
+        rt_b2.stop();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_a.online_peers().is_empty()
+        }));
+        rt_a.disconnect_and_unpair(&id_b.to_string()).unwrap();
+
+        let svc_b3 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let rt_b3 = LanRuntime::start(
+            svc_b3,
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(8), || {
+            rt_b3
+                .service
+                .stored_device(&id_a.to_string())
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.pairing_state == PairingState::None)
+        }));
+        assert!(rt_b3.online_peers().is_empty());
+        assert!(rt_a.online_peers().is_empty());
+
+        rt_a.stop();
+        rt_b3.stop();
+    }
+}
+

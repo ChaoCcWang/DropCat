@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- 圆形裁剪路径，让猫爪小臂干净贴合圆形轮廓内缘 -->
+    <clipPath id="circleClip">
+      <circle cx="512" cy="512" r="420"/>
+    </clipPath>
+  </defs>
+
+  <!-- 纯色暖鹅黄圆形背景（100% 不透明，无半透明渐变） -->
+  <circle cx="512" cy="512" r="420" fill="#FFE36E" fill-opacity="1"/>
+
+  <!-- 主体：白色简笔画猫爪（从左下俏皮伸出举爪，裁剪于圆内） -->
+  <g clip-path="url(#circleClip)">
+    <g transform="translate(456, 560) rotate(24) scale(1.06)">
+      <!-- 胖嘟嘟纯白猫爪轮廓与统一粗圆简笔画描边（C1 顺滑曲线） -->
+      <path d="
+        M -162 480
+        C -160 350, -154 230, -154 130
+        C -154 50, -199 -50, -194 -105
+        A 58 58 0 0 1 -114 -164
+        A 62 62 0 0 1 0 -196
+        A 62 62 0 0 1 114 -164
+        A 58 58 0 0 1 194 -105
+        C 199 -50, 154 50, 154 130
+        C 154 230, 160 350, 162 480
+        Z
+      " fill="#FFFFFF" stroke="#3A2E28" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- 俏皮短弧指缝线 -->
+      <path d="M -114 -164 Q -103 -148, -96 -136" fill="none" stroke="#3A2E28" stroke-width="21" stroke-linecap="round"/>
+      <path d="M 0 -196 Q 0 -178, 0 -164" fill="none" stroke="#3A2E28" stroke-width="21" stroke-linecap="round"/>
+      <path d="M 114 -164 Q 103 -148, 96 -136" fill="none" stroke="#3A2E28" stroke-width="21" stroke-linecap="round"/>
+
+      <!-- 极简淡粉橘色小肉垫点缀（保持白色猫爪主体纯净醒目） -->
+      <ellipse cx="-132" cy="-94" rx="23" ry="27" transform="rotate(-24 -132 -94)" fill="#FFA8A3"/>
+      <ellipse cx="-49" cy="-140" rx="24" ry="29" transform="rotate(-8 -49 -140)" fill="#FFA8A3"/>
+      <ellipse cx="49" cy="-140" rx="24" ry="29" transform="rotate(8 49 -140)" fill="#FFA8A3"/>
+      <ellipse cx="132" cy="-94" rx="23" ry="27" transform="rotate(24 132 -94)" fill="#FFA8A3"/>
+
+      <!-- 掌心胖圆猫爪主肉垫 -->
+      <path d="
+        M 0 -66
+        C 38 -66, 60 -42, 76 -16
+        C 92 10, 86 48, 54 56
+        C 34 62, 18 46, 0 46
+        C -18 46, -34 62, -54 56
+        C -86 48, -92 10, -76 -16
+        C -60 -42, -38 -66, 0 -66
+        Z
+      " fill="#FFA8A3"/>
+    </g>
+  </g>
+
+  <!-- 圆形外缘简笔画深暖棕描边（盖在裁剪边缘之上，收口利落干净） -->
+  <circle cx="512" cy="512" r="420" fill="none" stroke="#3A2E28" stroke-width="22"/>
+
+  <!-- 右上角绿色简笔画加号（无白色贴纸底边，统一圆润手绘描边） -->
+  <g transform="translate(784, 240)">
+    <path d="
+      M -34 -74
+      A 34 34 0 0 1 34 -74
+      L 34 -42
+      Q 34 -34 42 -34
+      L 74 -34
+      A 34 34 0 0 1 74 34
+      L 42 34
+      Q 34 34 34 42
+      L 34 74
+      A 34 34 0 0 1 -34 74
+      L -34 42
+      Q -34 34 -42 34
+      L -74 34
+      A 34 34 0 0 1 -74 -34
+      L -42 -34
+      Q -34 -34 -34 -42
+      Z
+    " fill="#34C759" fill-opacity="1" stroke="#3A2E28" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

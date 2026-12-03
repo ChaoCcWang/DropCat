@@ -1,0 +1,1022 @@
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use dropcat_core::diag_log::{init_log_file, log_info, log_warn};
+use dropcat_core::lan_runtime::{
+    ActivePairingSnapshot, LanRuntime, OnlinePeerSnapshot, DEFAULT_LISTEN_PORT,
+};
+use dropcat_core::network_info::{build_discovery_scan_schedule, DiscoveryScanBudget};
+use dropcat_core::service::CoreService;
+use dropcat_core::{DeviceId, PROTOCOL_VERSION};
+use dropcat_storage::{
+    Direction as StoredDirection, MessageStatus as StoredMessageStatus, PairingState,
+    Settings as StoredSettings, TransferStatus as StoredTransferStatus,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::discovery::{collect_local_ips, normalize_ip, DiscoveredCandidateDto, LanDiscoveryManager};
+use crate::identity::{
+    default_protection_backend, IdentitySnapshot, KeyProtectionBackend, WindowsIdentityStore,
+};
+use crate::platform::{
+    default_download_dir, default_log_file_path, firewall_hint_text, query_login_item_status,
+    set_login_item_enabled, LoginItemStatusDto,
+};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ActivePairingDto {
+    pub phase: u8,
+    pub attempt_id: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_address: String,
+    pub sas_code: String,
+    pub local_confirmed: bool,
+    pub peer_confirmed: bool,
+    pub detail: String,
+}
+
+impl From<ActivePairingSnapshot> for ActivePairingDto {
+    fn from(s: ActivePairingSnapshot) -> Self {
+        Self {
+            phase: s.phase,
+            attempt_id: s.attempt_id,
+            peer_id: s.peer_id,
+            peer_name: s.peer_name,
+            peer_address: s.peer_address,
+            sas_code: s.sas_code,
+            local_confirmed: s.local_confirmed,
+            peer_confirmed: s.peer_confirmed,
+            detail: s.detail,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OnlinePeerDto {
+    pub device_id: String,
+    pub display_name: String,
+    pub address: String,
+}
+
+impl From<OnlinePeerSnapshot> for OnlinePeerDto {
+    fn from(p: OnlinePeerSnapshot) -> Self {
+        Self {
+            device_id: p.device_id,
+            display_name: p.display_name,
+            address: p.address,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PendingOfferFileDto {
+    pub file_id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PendingFileOfferDto {
+    pub request_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub total_bytes: u64,
+    pub files: Vec<PendingOfferFileDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AppSnapshotDto {
+    pub protocol_major: u16,
+    pub protocol_minor: u16,
+    pub listen_port: u16,
+    pub identity: IdentitySnapshot,
+    pub pairing_mode_active: bool,
+    pub pairing_remaining_seconds: u64,
+    pub active_pairing: ActivePairingDto,
+    pub online_devices: Vec<OnlinePeerDto>,
+    pub pending_file_offers: Vec<PendingFileOfferDto>,
+    pub log_file_path: String,
+    pub default_download_dir: String,
+    pub effective_download_dir: String,
+    pub login_item_status: LoginItemStatusDto,
+    pub firewall_hint: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceDto {
+    pub id: String,
+    pub name: String,
+    pub note: Option<String>,
+    pub last_known_address: Option<String>,
+    pub pairing_state: String,
+    pub latest_preview: Option<String>,
+    pub latest_timestamp_ms: i64,
+    pub latest_is_incoming: bool,
+    pub incoming_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChatMessageDto {
+    pub sender_id: String,
+    pub message_id: String,
+    pub direction: String,
+    pub text: String,
+    pub status: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileTransferDto {
+    pub file_id: String,
+    pub request_id: String,
+    pub direction: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub status: String,
+    pub local_path: Option<String>,
+    pub digest: Option<String>,
+    pub error: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettingsDto {
+    pub device_name: Option<String>,
+    pub download_directory: Option<String>,
+    pub pairing_notifications: bool,
+    pub file_notifications: bool,
+    pub message_notifications: bool,
+    pub launch_at_login: bool,
+    pub background_on_close: bool,
+    pub file_transfer_prompt: bool,
+}
+
+impl From<StoredSettings> for SettingsDto {
+    fn from(s: StoredSettings) -> Self {
+        Self {
+            device_name: s.device_name,
+            download_directory: s.download_directory,
+            pairing_notifications: s.pairing_notifications,
+            file_notifications: s.file_notifications,
+            message_notifications: s.message_notifications,
+            launch_at_login: s.launch_at_login,
+            background_on_close: s.background_on_close,
+            file_transfer_prompt: s.file_transfer_prompt,
+        }
+    }
+}
+
+impl From<SettingsDto> for StoredSettings {
+    fn from(s: SettingsDto) -> Self {
+        Self {
+            device_name: s.device_name.and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() { None } else { Some(t.to_owned()) }
+            }),
+            download_directory: s.download_directory.and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() { None } else { Some(t.to_owned()) }
+            }),
+            pairing_notifications: s.pairing_notifications,
+            file_notifications: s.file_notifications,
+            message_notifications: s.message_notifications,
+            launch_at_login: s.launch_at_login,
+            background_on_close: s.background_on_close,
+            file_transfer_prompt: s.file_transfer_prompt,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PairingModeDto {
+    pub active: bool,
+    pub remaining_seconds: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiscoveryInterfaceDto {
+    pub interface_name: String,
+    pub local_ip: String,
+    pub original_prefix: u8,
+    pub effective_prefix: u8,
+    pub subnet_restricted: bool,
+    pub planned_count: u32,
+    pub dropped_by_budget: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiscoveryScanPlanDto {
+    pub interfaces: Vec<DiscoveryInterfaceDto>,
+    pub total_targets: u32,
+    pub skipped_interfaces: u32,
+    pub max_concurrency: u32,
+    pub max_probes_per_second: u32,
+}
+
+/// 应用级核心状态（独立于前端窗口生命周期，窗口关闭后台驻留托盘时保持运行）。
+pub struct AppState {
+    data_dir: PathBuf,
+    log_file_path: PathBuf,
+    service: Arc<CoreService>,
+    identity_store: WindowsIdentityStore,
+    identity_snapshot: Mutex<IdentitySnapshot>,
+    runtime: Mutex<Option<Arc<LanRuntime>>>,
+    discovery: LanDiscoveryManager,
+    preferred_port: u16,
+    enable_mdns: bool,
+}
+
+impl AppState {
+    pub fn initialize_default() -> Result<Arc<Self>, String> {
+        let data_dir = crate::platform::default_data_dir();
+        let log_path = default_log_file_path(&data_dir);
+        let _ = init_log_file(&log_path);
+        log_info(
+            "win",
+            format!("抛猫 Windows 应用初始化：data_dir={}", data_dir.display()),
+        );
+        Self::initialize_with(
+            data_dir,
+            default_protection_backend(),
+            DEFAULT_LISTEN_PORT,
+            true,
+        )
+    }
+
+    pub fn initialize_with(
+        data_dir: PathBuf,
+        protection_backend: Arc<dyn KeyProtectionBackend>,
+        preferred_port: u16,
+        enable_mdns: bool,
+    ) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建应用数据目录：{e}"))?;
+        let log_file_path = default_log_file_path(&data_dir);
+        let db_path = data_dir.join("history.sqlite");
+        let service = Arc::new(
+            CoreService::open(&db_path).map_err(|_| "无法打开本地数据库（可能版本不兼容或路径不可写）".to_owned())?,
+        );
+        let identity_store = WindowsIdentityStore::new(&data_dir, protection_backend);
+        let loaded = identity_store.load_or_initialize();
+        let display_name = resolve_display_name(&service);
+
+        let runtime = if let Some(signer) = loaded.signer {
+            match LanRuntime::start(Arc::clone(&service), signer, display_name, preferred_port) {
+                Ok(rt) => Some(rt),
+                Err(_) => {
+                    log_warn("win", "无法启动局域网 TLS 1.3 监听运行时");
+                    None
+                }
+            }
+        } else {
+            log_warn(
+                "win",
+                format!("设备长期身份不可用：{}", loaded.snapshot.detail),
+            );
+            None
+        };
+
+        Ok(Arc::new(Self {
+            data_dir,
+            log_file_path,
+            service,
+            identity_store,
+            identity_snapshot: Mutex::new(loaded.snapshot),
+            runtime: Mutex::new(runtime),
+            discovery: LanDiscoveryManager::new(),
+            preferred_port,
+            enable_mdns,
+        }))
+    }
+
+    pub fn current_sequence(&self) -> u64 {
+        self.service
+            .device_snapshot()
+            .map(|s| s.sequence.0)
+            .unwrap_or(0)
+    }
+
+    pub fn listen_port(&self) -> u16 {
+        self.current_runtime().map(|r| r.listen_port()).unwrap_or(0)
+    }
+
+    pub fn background_on_close(&self) -> bool {
+        self.get_settings().background_on_close
+    }
+
+    pub fn shutdown(&self) {
+        self.discovery.stop();
+        if let Ok(mut guard) = self.runtime.lock() {
+            if let Some(rt) = guard.take() {
+                rt.stop();
+            }
+        }
+        let _ = self.service.exit_pairing_mode();
+        log_info("win", "抛猫 Windows 应用已完成核心资源释放");
+    }
+
+    fn current_runtime(&self) -> Option<Arc<LanRuntime>> {
+        self.runtime.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn app_snapshot(&self) -> AppSnapshotDto {
+        let (pairing_active, remaining_dur) = self
+            .service
+            .pairing_mode_status()
+            .unwrap_or((false, Duration::ZERO));
+        if !pairing_active {
+            self.discovery.stop();
+        }
+        let remaining_seconds = remaining_dur.as_millis().div_ceil(1000) as u64;
+        let rt = self.current_runtime();
+        let listen_port = rt.as_ref().map(|r| r.listen_port()).unwrap_or(0);
+        let active_pairing = rt
+            .as_ref()
+            .map(|r| r.active_pairing_snapshot())
+            .unwrap_or_default()
+            .into();
+        let online_devices = rt
+            .as_ref()
+            .map(|r| {
+                r.online_peers()
+                    .into_iter()
+                    .map(OnlinePeerDto::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pending_file_offers = rt
+            .as_ref()
+            .map(|r| {
+                r.pending_file_offers()
+                    .into_iter()
+                    .map(|offer| {
+                        let total_bytes =
+                            offer.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+                        PendingFileOfferDto {
+                            request_id: offer.request_id,
+                            peer_id: offer.peer_id,
+                            peer_name: offer.peer_name,
+                            total_bytes,
+                            files: offer
+                                .files
+                                .into_iter()
+                                .map(|f| PendingOfferFileDto {
+                                    file_id: f.file_id,
+                                    name: f.name,
+                                    size: f.size,
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let identity = self
+            .identity_snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(IdentitySnapshot {
+                status: "failed".into(),
+                device_id: None,
+                protection_level: "unknown".into(),
+                detail: "身份状态锁不可用".into(),
+            });
+        let default_dl = default_download_dir();
+        let effective_dl = self.effective_download_dir();
+
+        AppSnapshotDto {
+            protocol_major: PROTOCOL_VERSION.major,
+            protocol_minor: PROTOCOL_VERSION.minor,
+            listen_port,
+            identity,
+            pairing_mode_active: pairing_active,
+            pairing_remaining_seconds: remaining_seconds,
+            active_pairing,
+            online_devices,
+            pending_file_offers,
+            log_file_path: self.log_file_path.display().to_string(),
+            default_download_dir: default_dl.display().to_string(),
+            effective_download_dir: effective_dl.display().to_string(),
+            login_item_status: query_login_item_status(),
+            firewall_hint: firewall_hint_text(),
+        }
+    }
+
+    pub fn effective_download_dir(&self) -> PathBuf {
+        let settings = self.get_settings();
+        if let Some(custom) = settings.download_directory {
+            let path = PathBuf::from(&custom);
+            if path.is_dir() {
+                return path;
+            }
+        }
+        default_download_dir()
+    }
+
+    pub fn reset_identity(&self) -> IdentitySnapshot {
+        self.discovery.stop();
+        if let Ok(mut guard) = self.runtime.lock() {
+            if let Some(prev) = guard.take() {
+                prev.stop();
+            }
+        }
+        let loaded = self.identity_store.reset_identity();
+        if let Ok(mut snap) = self.identity_snapshot.lock() {
+            *snap = loaded.snapshot.clone();
+        }
+        if let Some(signer) = loaded.signer {
+            let name = resolve_display_name(&self.service);
+            if let Ok(rt) =
+                LanRuntime::start(Arc::clone(&self.service), signer, name, self.preferred_port)
+            {
+                if let Ok(mut guard) = self.runtime.lock() {
+                    *guard = Some(rt);
+                }
+            }
+        }
+        let _ = self.service.notify_change();
+        loaded.snapshot
+    }
+
+    pub fn devices_snapshot(&self) -> Result<Vec<DeviceDto>, String> {
+        let snap = self
+            .service
+            .device_snapshot()
+            .map_err(|e| e.to_string())?;
+        let summary_map: std::collections::HashMap<_, _> = self
+            .service
+            .conversation_summaries()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.device_id.clone(), s))
+            .collect();
+        Ok(snap
+            .devices
+            .into_iter()
+            .map(|d| {
+                let summary = summary_map.get(&d.id);
+                DeviceDto {
+                    id: d.id,
+                    name: d.name,
+                    note: d.note,
+                    last_known_address: d.last_known_address,
+                    pairing_state: pairing_state_str(d.pairing_state).to_owned(),
+                    latest_preview: summary
+                        .map(|s| s.latest_preview.clone())
+                        .filter(|p| !p.is_empty()),
+                    latest_timestamp_ms: summary.map(|s| s.latest_timestamp_ms).unwrap_or(0),
+                    latest_is_incoming: summary.map(|s| s.latest_is_incoming).unwrap_or(false),
+                    incoming_count: summary.map(|s| s.incoming_count).unwrap_or(0),
+                }
+            })
+            .collect())
+    }
+
+    pub fn update_device_note(&self, device_id: &str, note: Option<String>) -> Result<bool, String> {
+        self.service
+            .update_device_note(device_id, note)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn unpair_device(&self, device_id: &str) -> Result<bool, String> {
+        if let Some(rt) = self.current_runtime() {
+            rt.disconnect_and_unpair(device_id)
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.service
+                .unpair_device(device_id)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(true)
+    }
+
+    pub fn connect_paired(&self, device_id: &str, ip_port: Option<&str>) -> Result<bool, String> {
+        let peer_id = parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
+        let addr_str = match ip_port.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => explicit.to_owned(),
+            None => self
+                .service
+                .stored_device(device_id)
+                .map_err(|e| e.to_string())?
+                .and_then(|d| d.last_known_address)
+                .ok_or_else(|| "该设备缺少最近已知地址".to_owned())?,
+        };
+        let addr: SocketAddr = addr_str
+            .parse()
+            .map_err(|_| "目标地址格式无效".to_owned())?;
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网安全运行时尚未启动".to_owned())?;
+        rt.connect_paired(peer_id, addr).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn enter_pairing_mode(&self, duration_secs: u64) -> Result<PairingModeDto, String> {
+        let (_, remaining) = self
+            .service
+            .enter_pairing_mode(Duration::from_secs(duration_secs))
+            .map_err(|_| "配对模式时长须在 1 至 600 秒之间".to_owned())?;
+        let secs = remaining.as_millis().div_ceil(1000) as u64;
+        if self.enable_mdns {
+            let port = self.listen_port();
+            let name = resolve_display_name(&self.service);
+            let did_prefix = self
+                .identity_snapshot
+                .lock()
+                .ok()
+                .and_then(|g| g.device_id.as_ref().map(|id| id.chars().take(16).collect()));
+            let token = generate_session_token();
+            self.discovery.start(&name, port, token, did_prefix);
+        }
+        Ok(PairingModeDto {
+            active: true,
+            remaining_seconds: secs,
+        })
+    }
+
+    pub fn exit_pairing_mode(&self) -> Result<bool, String> {
+        self.discovery.stop();
+        if let Some(rt) = self.current_runtime() {
+            rt.abort_active_pairing_due_to_mode_exit();
+        }
+        self.service
+            .exit_pairing_mode()
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn discovered_candidates(&self) -> Vec<DiscoveredCandidateDto> {
+        let active = self
+            .service
+            .pairing_mode_status()
+            .map(|(a, _)| a)
+            .unwrap_or(false);
+        if !active {
+            self.discovery.stop();
+            return Vec::new();
+        }
+        self.discovery.candidates()
+    }
+
+    pub fn discovery_scan_plan(&self) -> Result<DiscoveryScanPlanDto, String> {
+        let addrs =
+            dropcat_core::network_info::network_addresses().map_err(|e| e.to_string())?;
+        let schedule = build_discovery_scan_schedule(&addrs, &DiscoveryScanBudget::default())
+            .map_err(|e| e.to_string())?;
+        Ok(DiscoveryScanPlanDto {
+            interfaces: schedule
+                .interfaces
+                .into_iter()
+                .map(|i| DiscoveryInterfaceDto {
+                    interface_name: i.interface_name,
+                    local_ip: i.local_address.to_string(),
+                    original_prefix: i.original_prefix,
+                    effective_prefix: i.effective_prefix,
+                    subnet_restricted: i.subnet_restricted,
+                    planned_count: i.planned_count as u32,
+                    dropped_by_budget: i.dropped_by_budget as u32,
+                })
+                .collect(),
+            total_targets: schedule.targets.len() as u32,
+            skipped_interfaces: schedule.skipped_interfaces as u32,
+            max_concurrency: schedule.budget.max_concurrency as u32,
+            max_probes_per_second: schedule.budget.max_probes_per_second as u32,
+        })
+    }
+
+    pub fn connect_pairing(&self, host: &str, port: u16) -> Result<bool, String> {
+        let clean_host = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if clean_host.is_empty() || port == 0 {
+            return Err("请输入有效的 IP 地址和端口（1–65535）。".into());
+        }
+        let ip: IpAddr = clean_host
+            .parse()
+            .map_err(|_| "请输入有效的 IPv4 或 IPv6 地址（不支持未经验证的域名）。".to_owned())?;
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网安全运行时尚未启动，请检查设备身份状态。".to_owned())?;
+        if !self.service.is_pairing_mode_active_now() {
+            return Err("请先开启配对模式后再发起首次配对。".into());
+        }
+        // 多网口本机自配对拦截：任何指向本机网口 IP + 本机监听端口的地址直接拒绝。
+        let listen_port = rt.listen_port();
+        if listen_port > 0 && port == listen_port {
+            let local_ips = collect_local_ips();
+            let norm = normalize_ip(&ip.to_string());
+            if ip.is_loopback() || ip.is_unspecified() || local_ips.contains(&norm) {
+                log_warn(
+                    "pairing",
+                    format!("已拦截指向本机监听端口的自配对请求：{ip}:{port}"),
+                );
+                return Err(format!(
+                    "该地址指向本机设备（{ip}:{port}），不能与自己配对。"
+                ));
+            }
+        }
+        rt.connect_pairing(SocketAddr::new(ip, port))
+            .map_err(|_| "无法发起配对连接（当前可能已有配对正在进行）。".to_owned())?;
+        Ok(true)
+    }
+
+    pub fn confirm_pairing(&self, attempt_id: u64) -> Result<bool, String> {
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动".to_owned())?;
+        rt.confirm_active_pairing(attempt_id)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn reject_pairing(&self, attempt_id: u64) -> Result<bool, String> {
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动".to_owned())?;
+        rt.reject_active_pairing(attempt_id)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn clear_pairing(&self) -> bool {
+        if let Some(rt) = self.current_runtime() {
+            rt.clear_finished_pairing_snapshot();
+        }
+        true
+    }
+
+    pub fn messages_list(&self, peer_id: &str) -> Result<Vec<ChatMessageDto>, String> {
+        let (msgs, _) = self
+            .service
+            .messages_for_peer(peer_id)
+            .map_err(|e| e.to_string())?;
+        Ok(msgs
+            .into_iter()
+            .map(|m| ChatMessageDto {
+                sender_id: m.sender_id,
+                message_id: m.id,
+                direction: direction_str(m.direction).to_owned(),
+                text: m.text,
+                status: message_status_str(m.status).to_owned(),
+                created_at_ms: m.created_at,
+            })
+            .collect())
+    }
+
+    pub fn send_message(&self, peer_id: &str, text: &str) -> Result<String, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("消息内容不能为空。".into());
+        }
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.send_text_message(peer_id, trimmed)
+            .map_err(|_| "对方当前离线或未完成认证，无法发送消息（不提供离线队列）。".to_owned())
+    }
+
+    pub fn retry_message(&self, peer_id: &str, message_id: &str) -> Result<bool, String> {
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.retry_text_message(peer_id, message_id)
+            .map_err(|_| "消息重试失败，请确认对方在线且该消息处于失败或结果未知状态。".to_owned())?;
+        Ok(true)
+    }
+
+    pub fn clear_history(&self, peer_id: &str) -> Result<bool, String> {
+        self.service
+            .clear_peer_history(peer_id)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn files_list(&self, peer_id: &str) -> Result<Vec<FileTransferDto>, String> {
+        let (files, _) = self
+            .service
+            .files_for_peer(peer_id)
+            .map_err(|e| e.to_string())?;
+        Ok(files
+            .into_iter()
+            .map(|f| FileTransferDto {
+                file_id: f.file_id,
+                request_id: f.request_id,
+                direction: direction_str(f.direction).to_owned(),
+                name: f.name,
+                total_bytes: f.size,
+                transferred_bytes: f.bytes_transferred,
+                status: transfer_status_str(f.status).to_owned(),
+                local_path: f.local_path,
+                digest: f.digest,
+                error: f.error,
+                created_at_ms: f.created_at,
+            })
+            .collect())
+    }
+
+    pub fn send_files(&self, peer_id: &str, paths: Vec<String>) -> Result<String, String> {
+        if paths.is_empty() {
+            return Err("请选择至少一个普通文件。".into());
+        }
+        let mut path_bufs = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let pb = PathBuf::from(&raw);
+            if pb.is_dir() {
+                let name = pb
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&raw);
+                return Err(format!("不支持传输文件夹（“{name}”），请选择普通文件。"));
+            }
+            path_bufs.push(pb);
+        }
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.send_files(peer_id, path_bufs)
+            .map_err(|_| "无法发起文件传输请求，请确认所选均为普通文件且对方在线。".to_owned())
+    }
+
+    pub fn accept_file_offer(
+        &self,
+        request_id: &str,
+        save_dir: Option<&str>,
+    ) -> Result<bool, String> {
+        let dir = match save_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => PathBuf::from(custom),
+            None => self.effective_download_dir(),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法准备保存目录：{e}"))?;
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.accept_file_offer(request_id, &dir)
+            .map_err(|_| "接受文件请求失败（可能磁盘空间不足、目录不可写或发送端已离线）。".to_owned())?;
+        Ok(true)
+    }
+
+    pub fn reject_file_offer(&self, request_id: &str) -> Result<bool, String> {
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.reject_file_offer(request_id)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn get_settings(&self) -> SettingsDto {
+        self.service
+            .with_storage(|s| s.settings(), false)
+            .map(|(settings, _)| SettingsDto::from(settings))
+            .unwrap_or_else(|_| SettingsDto::from(StoredSettings::default()))
+    }
+
+    pub fn save_settings(&self, settings: SettingsDto) -> Result<bool, String> {
+        let stored = StoredSettings::from(settings);
+        let custom_name = stored.device_name.clone();
+        self.service
+            .with_storage(|s| s.save_settings(&stored), true)
+            .map_err(|e| format!("保存设置失败：{e}"))?;
+        if let Some(rt) = self.current_runtime() {
+            let effective = custom_name.unwrap_or_else(|| resolve_display_name(&self.service));
+            rt.set_display_name(effective);
+        }
+        Ok(true)
+    }
+
+    pub fn set_launch_at_login(&self, enabled: bool) -> Result<LoginItemStatusDto, String> {
+        let status = set_login_item_enabled(enabled);
+        let mut settings = self.get_settings();
+        settings.launch_at_login = status.state == "enabled";
+        self.save_settings(settings)?;
+        Ok(status)
+    }
+
+    #[allow(dead_code)]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+}
+
+fn resolve_display_name(service: &CoreService) -> String {
+    if let Ok((settings, _)) = service.with_storage(|s| s.settings(), false) {
+        if let Some(custom) = settings.device_name {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    dropcat_core::network_info::system_hostname()
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "抛猫 Windows".into())
+}
+
+fn parse_device_id_hex(hex: &str) -> Option<DeviceId> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        bytes[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(DeviceId::from_fingerprint(bytes))
+}
+
+fn generate_session_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:016x}", (nanos as u64) ^ (std::process::id() as u64).rotate_left(17))
+}
+
+fn pairing_state_str(state: PairingState) -> &'static str {
+    match state {
+        PairingState::None => "none",
+        PairingState::PendingConfirmation => "pending_confirmation",
+        PairingState::CommitUncertain => "commit_uncertain",
+        PairingState::Available => "available",
+    }
+}
+
+fn direction_str(direction: StoredDirection) -> &'static str {
+    match direction {
+        StoredDirection::Incoming => "incoming",
+        StoredDirection::Outgoing => "outgoing",
+    }
+}
+
+fn message_status_str(status: StoredMessageStatus) -> &'static str {
+    match status {
+        StoredMessageStatus::Pending => "pending",
+        StoredMessageStatus::Acknowledged => "acknowledged",
+        StoredMessageStatus::Failed => "failed",
+        StoredMessageStatus::Unknown => "unknown",
+        StoredMessageStatus::Received => "received",
+    }
+}
+
+fn transfer_status_str(status: StoredTransferStatus) -> &'static str {
+    match status {
+        StoredTransferStatus::Pending => "pending",
+        StoredTransferStatus::Accepted => "accepted",
+        StoredTransferStatus::Transferring => "transferring",
+        StoredTransferStatus::Completed => "completed",
+        StoredTransferStatus::Failed => "failed",
+        StoredTransferStatus::Rejected => "rejected",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::HostDevProtectionBackend;
+    use std::time::Instant;
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cond()
+    }
+
+    #[test]
+    fn windows_two_instances_pair_message_transfer_files_block_self_and_auto_reconnect() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dl_b = dir_b.path().join("downloads");
+        std::fs::create_dir(&dl_b).unwrap();
+
+        let state_a = AppState::initialize_with(
+            dir_a.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+        let state_b = AppState::initialize_with(
+            dir_b.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+
+        let snap_a0 = state_a.app_snapshot();
+        let snap_b0 = state_b.app_snapshot();
+        assert_eq!(snap_a0.identity.status, "ready");
+        assert_eq!(snap_b0.identity.status, "ready");
+        let id_a = snap_a0.identity.device_id.clone().unwrap();
+        let id_b = snap_b0.identity.device_id.clone().unwrap();
+        assert_ne!(id_a, id_b);
+
+        // 1. 开启配对模式并拦截自连（127.0.0.1 及本机非回环网口）
+        state_a.enter_pairing_mode(60).unwrap();
+        state_b.enter_pairing_mode(60).unwrap();
+        assert!(state_a.connect_pairing("127.0.0.1", state_a.listen_port()).is_err());
+
+        // 2. 真实双向 TLS 1.3 + SAS 配对
+        state_a.connect_pairing("127.0.0.1", state_b.listen_port()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            state_a.app_snapshot().active_pairing.phase == 2
+                && state_b.app_snapshot().active_pairing.phase == 2
+        }));
+        let p_a = state_a.app_snapshot().active_pairing;
+        let p_b = state_b.app_snapshot().active_pairing;
+        assert_eq!(p_a.sas_code, p_b.sas_code);
+        state_a.confirm_pairing(p_a.attempt_id).unwrap();
+        state_b.confirm_pairing(p_b.attempt_id).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            state_a.app_snapshot().online_devices.len() == 1
+                && state_b.app_snapshot().online_devices.len() == 1
+        }));
+
+        // 3. 加密消息收发与确认
+        let msg_id = state_a.send_message(&id_b, "你好，抛猫 Windows！").unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            state_a
+                .messages_list(&id_b)
+                .unwrap()
+                .iter()
+                .any(|m| m.message_id == msg_id && m.status == "acknowledged")
+                && state_b
+                    .messages_list(&id_a)
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.message_id == msg_id && m.status == "received")
+        }));
+
+        // 4. 多文件传输（拒绝目录、统一确认、同名不覆盖自动重命名）
+        assert!(state_a
+            .send_files(&id_b, vec![dir_a.path().display().to_string()])
+            .is_err());
+
+        let src_file = dir_a.path().join("doc.txt");
+        std::fs::write(&src_file, b"hello windows dropcat").unwrap();
+        std::fs::write(dl_b.join("doc.txt"), b"existing").unwrap();
+        let req_id = state_a
+            .send_files(&id_b, vec![src_file.display().to_string()])
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            state_b
+                .app_snapshot()
+                .pending_file_offers
+                .iter()
+                .any(|o| o.request_id == req_id)
+        }));
+        state_b
+            .accept_file_offer(&req_id, Some(&dl_b.display().to_string()))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            state_a
+                .files_list(&id_b)
+                .unwrap()
+                .iter()
+                .all(|f| f.status == "completed")
+                && state_b
+                    .files_list(&id_a)
+                    .unwrap()
+                    .iter()
+                    .all(|f| f.status == "completed")
+        }));
+        assert_eq!(std::fs::read(dl_b.join("doc.txt")).unwrap(), b"existing");
+        assert_eq!(
+            std::fs::read(dl_b.join("doc (1).txt")).unwrap(),
+            b"hello windows dropcat"
+        );
+
+        // 5. B 重启上线自动周知 A 刷新在线状态
+        state_b.shutdown();
+        assert!(wait_until(Duration::from_secs(4), || {
+            state_a.app_snapshot().online_devices.is_empty()
+        }));
+        let state_b2 = AppState::initialize_with(
+            dir_b.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            state_a.app_snapshot().online_devices.len() == 1
+                && state_b2.app_snapshot().online_devices.len() == 1
+        }));
+
+        state_a.shutdown();
+        state_b2.shutdown();
+    }
+}

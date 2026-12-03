@@ -1,0 +1,95 @@
+name: DropCat
+options:
+  minimumXcodeGenVersion: 2.38.0
+  deploymentTarget:
+    macOS: "13.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    ARCHS: "arm64 x86_64"
+    ONLY_ACTIVE_ARCH: NO
+targets:
+  DropCat:
+    type: application
+    platform: macOS
+    sources:
+      - DropCat
+    info:
+      path: DropCat/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleLocalizations:
+          - zh_CN
+        CFBundleDisplayName: 抛猫
+        CFBundleName: 抛猫
+        CFBundleIconFile: AppIcon
+        CFBundleIconName: AppIcon
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "4"
+        LSApplicationCategoryType: public.app-category.productivity
+        NSLocalNetworkUsageDescription: "抛猫（DropCat）需要访问本地网络，以在配对模式下发现局域网设备并建立安全连接。"
+        NSBonjourServices:
+          - _dropcat._tcp
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/DropCat/DropCatCore.h"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(DERIVED_FILE_DIR)/dropcat-core"
+        OTHER_LDFLAGS: "$(inherited) -ldropcat_core"
+        PRODUCT_BUNDLE_IDENTIFIER: com.dropcat.desktop
+        PRODUCT_NAME: DropCat
+    preBuildScripts:
+      - name: 编译 Rust 核心
+        basedOnDependencyAnalysis: false
+        script: |
+          #!/bin/bash
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+          manifest="$SRCROOT/../../crates/dropcat-core/Cargo.toml"
+          export CARGO_TARGET_DIR="$SRCROOT/../../crates/dropcat-core/target"
+          case "$CONFIGURATION" in
+            Release) cargo_profile=release ;;
+            *) cargo_profile=debug ;;
+          esac
+          output="$DERIVED_FILE_DIR/dropcat-core"
+          mkdir -p "$output"
+          libraries=()
+          for arch in $ARCHS; do
+            case "$arch" in
+              arm64) target=aarch64-apple-darwin ;;
+              x86_64) target=x86_64-apple-darwin ;;
+              *) printf '不支持的架构: %s\n' "$arch" >&2; exit 1 ;;
+            esac
+            if [ "$cargo_profile" = release ]; then
+              cargo build --locked --manifest-path "$manifest" --target "$target" --release
+            else
+              cargo build --locked --manifest-path "$manifest" --target "$target"
+            fi
+            libraries+=("$CARGO_TARGET_DIR/$target/$cargo_profile/libdropcat_core.a")
+          done
+          if [ "${#libraries[@]}" -eq 1 ]; then
+            cp "${libraries[0]}" "$output/libdropcat_core.a"
+          else
+            lipo -create "${libraries[@]}" -output "$output/libdropcat_core.a"
+          fi
+  DropCatTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - DropCatTests
+    dependencies:
+      - target: DropCat
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dropcat.desktop.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  DropCat:
+    build:
+      targets:
+        DropCat: all
+        DropCatTests: [test]
+    test:
+      targets:
+        - DropCatTests

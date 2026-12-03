@@ -1,0 +1,794 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  escapeHtml,
+  formatBytes,
+  formatDeviceTitle,
+  mergeChatTimeline,
+  mountApp,
+  renderFileBubble,
+  validateManualEndpoint,
+} from '../src/main.js';
+
+const flush = async () => {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+};
+
+// Minimal HTML tree double sufficient for testing mountApp's delegated events,
+// focus preservation, and rendered markup without browser dependencies.
+const voidTags = new Set(['input', 'br', 'hr', 'img', 'meta', 'link', 'path', 'circle', 'rect']);
+
+function decodeHtml(str) {
+  return String(str)
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+class FakeNode {
+  constructor(tag, ownerDocument) {
+    this.tagName = tag.toUpperCase();
+    this.ownerDocument = ownerDocument;
+    this.parentNode = null;
+    this.children = [];
+    this.attrs = new Map();
+    this.dataset = {};
+    this._text = '';
+    this._html = '';
+    this.listeners = new Map();
+    this.scrollTop = 0;
+    this.scrollHeight = 200;
+    this.clientHeight = 200;
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+  }
+
+  get id() { return this.attrs.get('id') || ''; }
+  set id(v) { this.setAttribute('id', v); }
+
+  get className() { return this.attrs.get('class') || ''; }
+  set className(v) { this.setAttribute('class', v); }
+
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this.children.map((c) => c.textContent).join('');
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v);
+  }
+
+  get innerHTML() {
+    if (this._html || !this.children.length) return this._html;
+    const serialize = (node) => {
+      if (node.tagName === '#TEXT') return escapeHtml(node._text);
+      const tag = node.tagName.toLowerCase();
+      const attrs = [...node.attrs.entries()].map(([k, v]) => (v === '' ? ` ${k}` : ` ${k}="${escapeHtml(v)}"`)).join('');
+      if (voidTags.has(tag)) return `<${tag}${attrs}>`;
+      return `<${tag}${attrs}>${node.children.map(serialize).join('')}</${tag}>`;
+    };
+    return this.children.map(serialize).join('');
+  }
+  set innerHTML(html) {
+    this._html = String(html);
+    this._text = '';
+    this.children = parseHtml(this._html, this, this.ownerDocument);
+  }
+
+  setAttribute(name, value) {
+    const str = String(value);
+    this.attrs.set(name, str);
+    if (name.startsWith('data-')) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this.dataset[camel] = str;
+    }
+    if (name === 'value') this.value = str;
+    if (name === 'disabled') this.disabled = true;
+    if (name === 'checked') this.checked = true;
+  }
+
+  getAttribute(name) { return this.attrs.get(name) ?? null; }
+
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+
+  removeEventListener(type, fn) {
+    this.listeners.get(type)?.delete(fn);
+  }
+
+  dispatch(type, extra = {}) {
+    let stopped = false;
+    let prevented = false;
+    const event = {
+      type,
+      target: this,
+      stopPropagation() { stopped = true; },
+      preventDefault() { prevented = true; },
+      get defaultPrevented() { return prevented; },
+      ...extra,
+    };
+    let cur = this;
+    while (cur && !stopped) {
+      for (const fn of [...(cur.listeners.get(type) ?? [])]) fn(event);
+      cur = cur.parentNode;
+    }
+    return event;
+  }
+
+  focus() {
+    this.ownerDocument.activeElement = this;
+  }
+
+  setSelectionRange() {}
+
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  matches(selector) {
+    return selector.split(',').some((part) => matchSimple(this, part.trim()));
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+function matchSimple(node, sel) {
+  if (!sel || node.tagName === '#TEXT') return false;
+  let rest = sel;
+  const tagMatch = rest.match(/^[a-zA-Z0-9]+/);
+  if (tagMatch) {
+    if (node.tagName !== tagMatch[0].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+  while (rest.length) {
+    const idM = rest.match(/^#([a-zA-Z0-9_-]+)/);
+    if (idM) {
+      if (node.id !== idM[1]) return false;
+      rest = rest.slice(idM[0].length);
+      continue;
+    }
+    const clsM = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+    if (clsM) {
+      const classes = node.className.split(/\s+/).filter(Boolean);
+      if (!classes.includes(clsM[1])) return false;
+      rest = rest.slice(clsM[0].length);
+      continue;
+    }
+    const attrM = rest.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/);
+    if (attrM) {
+      if (!node.attrs.has(attrM[1])) return false;
+      if (attrM[2] !== undefined && node.attrs.get(attrM[1]) !== attrM[2]) return false;
+      rest = rest.slice(attrM[0].length);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function parseHtml(html, parent, doc) {
+  const stack = [parent];
+  const rootChildren = [];
+  const tokenRe = /<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)((?:\s+[a-zA-Z0-9_-]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = tokenRe.exec(html))) {
+    const top = stack[stack.length - 1];
+    if (m[1]) {
+      const closingTag = m[1].toUpperCase();
+      for (let i = stack.length - 1; i > 0; i -= 1) {
+        if (stack[i].tagName === closingTag) {
+          stack.length = i;
+          break;
+        }
+      }
+    } else if (m[2]) {
+      const tag = m[2].toLowerCase();
+      const node = new FakeNode(tag, doc);
+      node.parentNode = top;
+      const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+      let a;
+      while ((a = attrRe.exec(m[3] || ''))) {
+        node.setAttribute(a[1], a[2] === undefined ? '' : decodeHtml(a[2]));
+      }
+      if (top === parent) rootChildren.push(node);
+      else top.children.push(node);
+      if (!m[4] && !voidTags.has(tag)) stack.push(node);
+    } else if (m[5]) {
+      const textNode = new FakeNode('#text', doc);
+      textNode._text = decodeHtml(m[5]);
+      textNode.parentNode = top;
+      if (top === parent) rootChildren.push(textNode);
+      else top.children.push(textNode);
+    }
+  }
+  return rootChildren;
+}
+
+function createHarness(overrides = {}) {
+  const doc = { activeElement: null };
+  const root = new FakeNode('div', doc);
+  root.id = 'app';
+
+  const windowListeners = new Map();
+  let nowMs = 1000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const win = {
+    performance: { now: () => nowMs },
+    advanceTime(ms) { nowMs += ms; },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); },
+    triggerBeforeUnload() {
+      for (const fn of [...(windowListeners.get('beforeunload') ?? [])]) fn();
+    },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) { timers.delete(id); },
+    get activeTimerCount() { return timers.size; },
+    tickTimers() { for (const { fn } of [...timers.values()]) fn(); },
+  };
+  win.notifications = [];
+  win.Notification = class {
+    constructor(title, options) { win.notifications.push({ title, body: options?.body }); }
+  };
+  win.Notification.permission = 'granted';
+
+  const eventHandlers = new Map();
+  const unlistened = [];
+  const listen = overrides.listen ?? (async (name, handler) => {
+    eventHandlers.set(name, handler);
+    return () => { unlistened.push(name); };
+  });
+
+  const calls = [];
+  const state = {
+    core: { protocol_major: 1, protocol_minor: 0, available: true },
+    snapshot: {
+      protocol_major: 1,
+      protocol_minor: 0,
+      listen_port: 47890,
+      identity: {
+        status: 'ready',
+        device_id: 'a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef',
+        protection_level: 'Windows DPAPI 用户级加密',
+        detail: '',
+      },
+      pairing_mode_active: false,
+      pairing_remaining_seconds: 0,
+      active_pairing: {
+        phase: 0, attempt_id: 0, peer_id: '', peer_name: '', peer_address: '',
+        sas_code: '', local_confirmed: false, peer_confirmed: false, detail: '',
+      },
+      online_devices: [{ device_id: 'dev-online', display_name: 'MacBook', address: '192.168.1.20:47890' }],
+      pending_file_offers: [],
+      log_file_path: 'C:\\Users\\Alice\\AppData\\Local\\DropCat\\logs\\dropcat.log',
+      default_download_dir: 'C:\\Users\\Alice\\Downloads',
+      effective_download_dir: 'C:\\Users\\Alice\\Downloads',
+      login_item_status: { state: 'disabled', label: '未启用（注册表 Run）' },
+      firewall_hint: '请在 Windows Defender 防火墙中允许抛猫使用专用网络。',
+    },
+    devices: [
+      { id: 'dev-online', name: 'MacBook', note: '客厅笔记本', last_known_address: '192.168.1.20:47890', pairing_state: 'available' },
+      { id: 'dev-offline', name: 'OfficePC', note: null, last_known_address: '192.168.1.30:47890', pairing_state: 'available' },
+      { id: 'dev-unauth', name: 'Unknown<script>', note: null, last_known_address: '192.168.1.99:47890', pairing_state: 'pending_confirmation' },
+    ],
+    candidates: [
+      { id: 'cand-1', display_name: 'StudioMac', interface_description: 'Wi-Fi', address: '192.168.1.44', port: 47890, source: 'mDNS' },
+    ],
+    scanPlan: {
+      interfaces: [{
+        interface_name: 'Wi-Fi', local_ip: '192.168.1.10', original_prefix: 24, effective_prefix: 24,
+        subnet_restricted: false, planned_count: 253, dropped_by_budget: 0,
+      }],
+      total_targets: 253, skipped_interfaces: 2, max_concurrency: 32, max_probes_per_second: 120,
+    },
+    messages: {
+      'dev-online': [
+        { sender_id: 'dev-online', message_id: 'm1', direction: 'incoming', text: 'Hello <b>XSS</b>', status: 'received', created_at_ms: 1000 },
+        { sender_id: 'self', message_id: 'm2', direction: 'outgoing', text: 'Reply', status: 'failed', created_at_ms: 3000 },
+      ],
+      'dev-offline': [
+        { sender_id: 'dev-offline', message_id: 'm3', direction: 'incoming', text: 'History msg', status: 'received', created_at_ms: 1500 },
+      ],
+    },
+    files: {
+      'dev-online': [
+        {
+          file_id: 'f1', request_id: 'r1', direction: 'incoming', name: 'report<img onerror=1>.pdf',
+          total_bytes: 2048, transferred_bytes: 1024, status: 'transferring',
+          local_path: 'C:\\Users\\Alice\\Downloads\\report.pdf', digest: '', error: null, created_at_ms: 2000,
+        },
+        {
+          file_id: 'f2', request_id: 'r2', direction: 'outgoing', name: 'photo.png',
+          total_bytes: 4000, transferred_bytes: 4000, status: 'completed',
+          local_path: 'C:\\Users\\Alice\\Pictures\\photo.png', digest: 'abc', error: null, created_at_ms: 4000,
+        },
+      ],
+      'dev-offline': [],
+    },
+    settings: {
+      device_name: '我的台式机',
+      download_directory: null,
+      pairing_notifications: true,
+      file_notifications: true,
+      message_notifications: false,
+      launch_at_login: false,
+      background_on_close: true,
+    },
+    networkAddresses: [{ interface_name: 'Wi-Fi', address: '192.168.1.10', prefix_length: 24, is_loopback: false }],
+    networkMacs: [{ interface_name: 'Wi-Fi', mac: 'AA:BB:CC:DD:EE:FF' }],
+    hostname: 'DESKTOP-TEST',
+  };
+
+  const invoke = overrides.invoke ?? (async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (overrides.handlers?.[cmd]) return overrides.handlers[cmd](args, state);
+    switch (cmd) {
+      case 'core_status': return structuredClone(state.core);
+      case 'app_snapshot': return structuredClone(state.snapshot);
+      case 'devices_snapshot': return structuredClone(state.devices);
+      case 'discovery_scan_plan': return structuredClone(state.scanPlan);
+      case 'discovered_candidates': return structuredClone(state.candidates);
+      case 'messages_list': return structuredClone(state.messages[args.peerId] ?? []);
+      case 'files_list': return structuredClone(state.files[args.peerId] ?? []);
+      case 'get_settings': return structuredClone(state.settings);
+      case 'save_settings': state.settings = structuredClone(args.settings); return true;
+      case 'set_launch_at_login':
+        state.snapshot.login_item_status = { state: args.enabled ? 'enabled' : 'disabled', label: args.enabled ? '已启用' : '未启用' };
+        return structuredClone(state.snapshot.login_item_status);
+      case 'network_addresses': return structuredClone(state.networkAddresses);
+      case 'network_macs': return structuredClone(state.networkMacs);
+      case 'system_hostname': return state.hostname;
+      case 'enter_pairing_mode':
+        state.snapshot.pairing_mode_active = true;
+        state.snapshot.pairing_remaining_seconds = args.durationSeconds;
+        return { active: true, remaining_seconds: args.durationSeconds };
+      case 'exit_pairing_mode':
+        state.snapshot.pairing_mode_active = false;
+        state.snapshot.pairing_remaining_seconds = 0;
+        return true;
+      case 'update_device_note': {
+        const dev = state.devices.find((d) => d.id === args.deviceId);
+        if (dev) dev.note = args.note;
+        return true;
+      }
+      case 'unpair_device':
+        state.devices = state.devices.filter((d) => d.id !== args.deviceId);
+        return true;
+      case 'connect_paired':
+      case 'connect_pairing':
+      case 'confirm_pairing':
+      case 'reject_pairing':
+      case 'clear_pairing':
+      case 'retry_message':
+      case 'clear_history':
+      case 'accept_file_offer':
+      case 'reject_file_offer':
+      case 'open_in_explorer':
+        return true;
+      case 'send_message':
+        return 'msg-new-1';
+      case 'send_files':
+        return 'req-new-1';
+      case 'pick_files':
+        return ['C:\\temp\\hello.txt'];
+      case 'pick_directory':
+        return 'D:\\DropCatInbox';
+      case 'reset_identity':
+        state.snapshot.identity = { status: 'ready', device_id: 'ff'.repeat(32), protection_level: 'Windows DPAPI 用户级加密', detail: '' };
+        return structuredClone(state.snapshot.identity);
+      default:
+        throw new Error(`Unexpected command: ${cmd}`);
+    }
+  });
+
+  const emit = (name, payload) => eventHandlers.get(name)?.({ payload });
+  const app = mountApp(root, { invoke, listen, window: win });
+  return { root, win, doc, state, calls, unlistened, emit, app };
+}
+
+test('pure helpers: formatDeviceTitle, formatBytes, escapeHtml, validateManualEndpoint, mergeChatTimeline', () => {
+  assert.equal(formatDeviceTitle({ name: 'MacBook', note: '书房' }), '书房 (MacBook)');
+  assert.equal(formatDeviceTitle({ name: 'MacBook', note: '  ' }), 'MacBook');
+  assert.equal(formatDeviceTitle({ name: 'MacBook', note: null }), 'MacBook');
+
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(-5), '0 B');
+  assert.equal(formatBytes(1500), '1.5 KB');
+  assert.equal(formatBytes(2_500_000), '2.5 MB');
+
+  assert.equal(escapeHtml(`<img src="x" onerror='alert(&)'>`), '&lt;img src=&quot;x&quot; onerror=&#39;alert(&amp;)&#39;&gt;');
+
+  assert.deepEqual(validateManualEndpoint('192.168.1.23', '47890'), { host: '192.168.1.23', port: 47890 });
+  assert.deepEqual(validateManualEndpoint('[fd00::1]', '8080'), { host: 'fd00::1', port: 8080 });
+  assert.ok(validateManualEndpoint('999.1.1.1', '47890').error);
+  assert.ok(validateManualEndpoint('example.com', '47890').error);
+  assert.ok(validateManualEndpoint('192.168.1.1', '0').error);
+  assert.ok(validateManualEndpoint('192.168.1.1', '70000').error);
+
+  const merged = mergeChatTimeline(
+    [{ sender_id: 'a', message_id: '2', created_at_ms: 300 }, { sender_id: 'a', message_id: '1', created_at_ms: 100 }],
+    [{ file_id: 'f1', created_at_ms: 200 }],
+  );
+  assert.deepEqual(merged.map((x) => x.key), ['msg:a:1', 'file:f1', 'msg:a:2']);
+});
+
+test('renderFileBubble renders progress bar, statuses, actions, and escapes XSS', () => {
+  const transferringHtml = renderFileBubble({
+    file_id: 'f1', direction: 'incoming', name: '<script>x</script>.zip',
+    total_bytes: 2000, transferred_bytes: 1000, status: 'transferring',
+    local_path: null, error: null, created_at_ms: 1000,
+  }, true);
+  assert.match(transferringHtml, /<progress class="file-progress" max="100" value="50"/);
+  assert.match(transferringHtml, /传输中 50%/);
+  assert.doesNotMatch(transferringHtml, /<script>/);
+  assert.match(transferringHtml, /&lt;script&gt;x&lt;\/script&gt;\.zip/);
+
+  const completedHtml = renderFileBubble({
+    file_id: 'f2', direction: 'incoming', name: 'ok.pdf',
+    total_bytes: 1000, transferred_bytes: 1000, status: 'completed',
+    local_path: 'C:\\Downloads\\ok.pdf', error: null, created_at_ms: 2000,
+  }, false);
+  assert.match(completedHtml, /完成/);
+  assert.match(completedHtml, /打开目录/);
+  assert.doesNotMatch(completedHtml, /<progress/);
+
+  const rejectedOnline = renderFileBubble({
+    file_id: 'f3', direction: 'outgoing', name: 'a.bin',
+    total_bytes: 500, transferred_bytes: 0, status: 'rejected',
+    local_path: 'C:\\a.bin', error: '对方拒绝接收', created_at_ms: 3000,
+  }, true);
+  assert.match(rejectedOnline, /拒绝/);
+  assert.match(rejectedOnline, /重新发送/);
+
+  const failedOffline = renderFileBubble({
+    file_id: 'f4', direction: 'outgoing', name: 'b.bin',
+    total_bytes: 500, transferred_bytes: 0, status: 'failed',
+    local_path: 'C:\\b.bin', error: '连接中断', created_at_ms: 4000,
+  }, false);
+  assert.match(failedOffline, /失败/);
+  assert.doesNotMatch(failedOffline, /重新发送/);
+});
+
+test('navigation flow (devices -> discovery -> chat -> settings), unauthenticated guard, and XSS escaping', async () => {
+  const h = createHarness();
+  // Even if an unauthenticated device appears in online_devices, UI must NOT treat it as online.
+  h.state.snapshot.online_devices.push({ device_id: 'dev-unauth', display_name: 'Unknown<script>', address: '192.168.1.99:47890' });
+  await h.app.ready;
+  await flush();
+
+  const body = h.root.querySelector('.page-scroll');
+  assert.match(body.innerHTML, /\+ 配对/);
+  assert.match(body.innerHTML, /客厅笔记本 \(MacBook\)/);
+  assert.doesNotMatch(body.innerHTML, /Unknown<script>/);
+  assert.match(body.innerHTML, /Unknown&lt;script&gt;/);
+
+  const unauthCard = h.root.querySelector('[data-device="dev-unauth"]');
+  assert.equal(unauthCard.className.includes('online'), false);
+  assert.doesNotMatch(unauthCard.innerHTML, /已认证在线/);
+
+  // Navigate devices -> discovery via "+ 配对"
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.page-host').dataset.page, 'discovery');
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /多网卡受限 IPv4 扫描范围/);
+
+  // Enter pairing mode & trigger candidate connect
+  h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
+  await flush();
+  assert.equal(h.win.activeTimerCount, 1);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /StudioMac/);
+  h.root.querySelector('button[data-action="candidate"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'connect_pairing' && c.args.host === '192.168.1.44' && c.args.port === 47890));
+
+  // Back to devices -> open online chat by clicking device card
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  await flush();
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.page-host').dataset.page, 'chat');
+  const chatHtml = h.root.querySelector('.page-scroll').innerHTML;
+  // Timeline is sorted: m1 (1000) -> f1 (2000) -> m2 (3000) -> f2 (4000)
+  assert.ok(chatHtml.indexOf('Hello &lt;b&gt;XSS&lt;/b&gt;') < chatHtml.indexOf('report&lt;img onerror=1&gt;.pdf'));
+  assert.ok(chatHtml.indexOf('report&lt;img onerror=1&gt;.pdf') < chatHtml.indexOf('Reply'));
+  assert.ok(chatHtml.indexOf('Reply') < chatHtml.indexOf('photo.png'));
+  assert.match(chatHtml, /<progress class="file-progress" max="100" value="50"/);
+
+  // Open file folder calls open_in_explorer
+  h.root.querySelector('button[data-action="open-file"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'open_in_explorer' && c.args.path === 'C:\\Users\\Alice\\Pictures\\photo.png'));
+
+  // File drop while online invokes send_files
+  h.emit('dropcat-file-drop', { paths: ['C:\\dropped\\demo.txt'] });
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'send_files' && c.args.peerId === 'dev-online' && c.args.paths[0] === 'C:\\dropped\\demo.txt'));
+
+  // Back to devices -> open offline chat -> read-only enforced
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  await flush();
+  h.root.querySelector('[data-device="dev-offline"]').dispatch('click');
+  await flush();
+  const offlineFooter = h.root.querySelector('.page-footer').innerHTML;
+  assert.match(offlineFooter, /设备当前离线，可浏览历史消息与文件/);
+  assert.equal(h.root.querySelector('#chat-text'), null);
+  const sendFilesCountBefore = h.calls.filter((c) => c.cmd === 'send_files').length;
+  h.emit('dropcat-file-drop', { paths: ['C:\\dropped\\blocked.txt'] });
+  await flush();
+  assert.equal(h.calls.filter((c) => c.cmd === 'send_files').length, sendFilesCountBefore);
+
+  // Back to devices -> open settings
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.page-host').dataset.page, 'settings');
+  const settingsHtml = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(settingsHtml, /Windows DPAPI 用户级加密/);
+  assert.match(settingsHtml, /DESKTOP-TEST/);
+  assert.match(settingsHtml, /抛猫（DropCat）/);
+  // Reset identity button must NOT be shown when identity.status === 'ready'
+  assert.doesNotMatch(settingsHtml, /重置身份/);
+
+  h.win.triggerBeforeUnload();
+});
+
+test('inline device note edit & inline unpair do not navigate into chat', async () => {
+  const h = createHarness();
+  await h.app.ready;
+  await flush();
+
+  h.root.querySelector('button[data-action="edit-note"][data-id="dev-online"]').dispatch('click');
+  assert.equal(h.root.querySelector('.page-host').dataset.page, 'devices');
+  const noteInput = h.root.querySelector('#device-note');
+  noteInput.value = '新备注';
+  noteInput.dispatch('input');
+  h.root.querySelector('form[data-form="note"]').dispatch('submit');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'update_device_note' && c.args.deviceId === 'dev-online' && c.args.note === '新备注'));
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /新备注 \(MacBook\)/);
+
+  h.root.querySelector('button[data-action="ask-unpair"][data-id="dev-offline"]').dispatch('click');
+  assert.equal(h.root.querySelector('.page-host').dataset.page, 'devices');
+  h.root.querySelector('button[data-action="unpair"][data-id="dev-offline"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'unpair_device' && c.args.deviceId === 'dev-offline'));
+
+  h.win.triggerBeforeUnload();
+});
+
+test('inline pairing panel and inline file offer panel render at top of main container without modals', async () => {
+  const h = createHarness();
+  h.state.snapshot.active_pairing = {
+    phase: 2,
+    attempt_id: 42,
+    peer_id: 'deadbeef'.repeat(8),
+    peer_name: 'Peer<Mac>',
+    peer_address: '192.168.1.50:47890',
+    sas_code: '4821',
+    local_confirmed: false,
+    peer_confirmed: true,
+    detail: '请核对短码',
+  };
+  await h.app.ready;
+  await flush();
+
+  const panelHost = h.root.querySelector('.inline-panel-host');
+  assert.match(panelHost.innerHTML, /核对双方配对短码/);
+  assert.match(panelHost.innerHTML, /4821/);
+  assert.match(panelHost.innerHTML, new RegExp('deadbeef'.repeat(8)));
+  assert.match(panelHost.innerHTML, /Peer&lt;Mac&gt;/);
+  assert.match(panelHost.innerHTML, /等待本机确认/);
+  assert.match(panelHost.innerHTML, /对方已确认/);
+
+  h.root.querySelector('button[data-action="confirm-pairing"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'confirm_pairing' && c.args.attemptId === 42));
+
+  // Switch to idle pairing with a pending file offer -> inline file offer renders
+  h.state.snapshot.active_pairing.phase = 0;
+  h.state.snapshot.pending_file_offers = [{
+    request_id: 'offer-7',
+    peer_id: 'dev-online',
+    peer_name: 'MacBook',
+    total_bytes: 4096,
+    files: [{ file_id: 'of-1', name: 'notes.txt', size: 4096 }],
+  }];
+  h.emit('dropcat-state-changed', { sequence: 2 });
+  await flush();
+
+  assert.match(panelHost.innerHTML, /收到文件传输请求/);
+  assert.match(panelHost.innerHTML, /notes\.txt/);
+  h.root.querySelector('button[data-action="pick-offer-dir"]').dispatch('click');
+  await flush();
+  assert.match(panelHost.innerHTML, /D:\\DropCatInbox/);
+  h.root.querySelector('button[data-action="accept-offer"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'accept_file_offer' && c.args.requestId === 'offer-7' && c.args.saveDir === 'D:\\DropCatInbox'));
+
+  h.win.triggerBeforeUnload();
+});
+
+test('disabling file transfer prompt auto-accepts incoming offers into the default directory', async () => {
+  const h = createHarness();
+  h.state.settings.file_transfer_prompt = false;
+  h.state.snapshot.pending_file_offers = [{
+    request_id: 'offer-auto-1',
+    peer_id: 'dev-online',
+    peer_name: 'MacBook',
+    total_bytes: 2048,
+    files: [{ file_id: 'of-a', name: 'auto.txt', size: 2048 }],
+  }];
+  await h.app.ready;
+  await flush();
+  await flush();
+
+  assert.ok(h.calls.some((c) => c.cmd === 'accept_file_offer'
+    && c.args.requestId === 'offer-auto-1'
+    && c.args.saveDir === h.state.snapshot.default_download_dir));
+
+  h.win.triggerBeforeUnload();
+});
+
+test('settings shows reset_identity button only when key_unavailable and handles manual self-endpoint error', async () => {
+  const h = createHarness({
+    handlers: {
+      connect_pairing: () => { throw '不能连接本机地址进行自我配对。'; },
+    },
+  });
+  h.state.snapshot.identity = {
+    status: 'key_unavailable',
+    device_id: '11'.repeat(32),
+    protection_level: 'Windows DPAPI 用户级加密',
+    detail: '无法解密本机私钥，需显式重置。',
+  };
+  await h.app.ready;
+  await flush();
+
+  // Check reset_identity flow in settings
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /重置身份/);
+  h.root.querySelector('button[data-action="ask-reset"]').dispatch('click');
+  h.root.querySelector('button[data-action="reset-identity"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'reset_identity'));
+
+  // Check manual connect backend Chinese error message
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="toggle-manual"]').dispatch('click');
+  const hostInput = h.root.querySelector('#manual-host');
+  hostInput.value = '127.0.0.1';
+  hostInput.dispatch('input');
+  h.root.querySelector('form[data-form="manual"]').dispatch('submit');
+  await flush();
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /不能连接本机地址进行自我配对/);
+
+  h.win.triggerBeforeUnload();
+});
+
+test('beforeunload releases all listeners, stops timers, and ignores late async responses', async () => {
+  let resolveListen;
+  let resolveSnapshot;
+  let unlistenCalls = 0;
+
+  const h = createHarness({
+    listen: (name) => {
+      if (name === 'core-status') {
+        return new Promise((resolve) => {
+          resolveListen = () => resolve(() => { unlistenCalls += 1; });
+        });
+      }
+      return Promise.resolve(() => { unlistenCalls += 1; });
+    },
+    invoke: (cmd) => {
+      if (cmd === 'app_snapshot') {
+        return new Promise((resolve) => { resolveSnapshot = resolve; });
+      }
+      if (cmd === 'core_status') return Promise.resolve({ protocol_major: 1, protocol_minor: 0, available: true });
+      if (cmd === 'devices_snapshot') return Promise.resolve([]);
+      return Promise.resolve(true);
+    },
+  });
+
+  await flush();
+  // Close while one listener registration is still pending
+  h.win.triggerBeforeUnload();
+  resolveListen();
+  await flush();
+
+  assert.equal(unlistenCalls, 3);
+  assert.equal(h.win.activeTimerCount, 0);
+  // Snapshot should not even have been applied after close
+  if (resolveSnapshot) {
+    resolveSnapshot({ protocol_major: 9, protocol_minor: 9, listen_port: 9999, online_devices: [], pending_file_offers: [] });
+    await flush();
+  }
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /9999/);
+});
+
+test('device list displays latest preview, unread red dot, system notification, and clears unread on open', async () => {
+  const h = createHarness();
+  h.state.settings.message_notifications = true;
+  h.state.devices[0].latest_preview = '早安，抛猫';
+  h.state.devices[0].latest_timestamp_ms = 1_700_000_000_000;
+  h.state.devices[0].incoming_count = 1;
+  await h.app.ready;
+  await flush();
+
+  let scrollHtml = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(scrollHtml, /早安，抛猫/);
+  // Initial baseline should not show unread badge
+  assert.doesNotMatch(scrollHtml, /unread-badge/);
+
+  // New incoming message arrives while on devices list
+  h.state.devices[0].latest_preview = '收到一条未读新消息';
+  h.state.devices[0].latest_timestamp_ms = 1_700_000_060_000;
+  h.state.devices[0].incoming_count = 2;
+  h.emit('dropcat-state-changed', { sequence: 10 });
+  await flush();
+
+  scrollHtml = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(scrollHtml, /unread-badge[^>]*>1</);
+  assert.match(scrollHtml, /收到一条未读新消息/);
+  // 新消息应发送系统通知，而不是页内横幅
+  assert.equal(h.root.querySelector('.inline-panel-host').innerHTML, '');
+  assert.equal(h.win.notifications.length, 1);
+  assert.match(h.win.notifications[0].title, /新消息/);
+  assert.match(h.win.notifications[0].body, /收到一条未读新消息/);
+
+  // Opening chat clears the unread badge
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  await flush();
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /unread-badge/);
+
+  h.win.triggerBeforeUnload();
+});
