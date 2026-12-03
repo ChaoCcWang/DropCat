@@ -269,7 +269,7 @@ final class AppUpdater: ObservableObject {
     nonisolated static func bundleShortVersion() -> String {
         let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "0.1.0" : trimmed
+        return trimmed.isEmpty ? "0.1.1" : trimmed
     }
 
     var availableRelease: AppReleaseInfo? {
