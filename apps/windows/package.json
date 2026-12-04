@@ -19,6 +19,6 @@
     "node": "^20.0.0 || >=22.0.0"
   },
   "dependencies": {
-    "@tauri-apps/api": "2.12.4"
+    "@tauri-apps/api": "2.13.0"
   }
 }

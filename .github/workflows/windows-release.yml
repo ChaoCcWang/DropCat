@@ -1,4 +1,4 @@
-name: Windows Build & Release (Portable)
+name: Windows Build & Release (NSIS)
 
 on:
   push:
@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   build-windows:
-    name: Build & Package Windows x64 (Portable EXE)
+    name: Build & Package Windows x64 (NSIS)
     runs-on: windows-latest
     timeout-minutes: 45
 
@@ -116,14 +116,13 @@ jobs:
           cargo test --locked --manifest-path crates/dropcat-storage/Cargo.toml
           cargo test --locked --manifest-path crates/dropcat-core/Cargo.toml
 
-      - name: Install Windows frontend dependencies, test, and build dist
+      - name: Install Windows frontend dependencies and run tests
         working-directory: apps/windows
         shell: bash
         run: |
           set -euo pipefail
           npm ci
           npm test
-          npm run build
 
       - name: Run Windows Tauri backend tests
         shell: bash
@@ -131,112 +130,92 @@ jobs:
           set -euo pipefail
           cargo test --locked --manifest-path apps/windows/src-tauri/Cargo.toml
 
-      - name: Build Windows portable release executable (no NSIS)
+      - name: Build Windows NSIS installer
+        working-directory: apps/windows
         shell: bash
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          # 仅同步 Tauri 配置中的展示版本号（供嵌入式资源与运行期版本号一致，不改动 Cargo.lock）。
+          # 同步 Tauri 配置中的版本号（用于 NSIS 安装器元数据与快捷方式版本，不修改 Cargo.lock）。
           node -e "
             const fs = require('fs');
-            const p = 'apps/windows/src-tauri/tauri.conf.json';
+            const p = 'src-tauri/tauri.conf.json';
             const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
             cfg.version = process.env.APP_VERSION;
             fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n');
           "
-          cargo build --locked --release \
-            --features tauri/custom-protocol \
-            --manifest-path apps/windows/src-tauri/Cargo.toml \
-            --target x86_64-pc-windows-msvc
+          npx tauri build \
+            --ci \
+            --target x86_64-pc-windows-msvc \
+            --bundles nsis \
+            -- --locked
 
-      - name: Package portable EXE, ZIP, and SHA-256 checksums
+      - name: Collect NSIS installer and generate SHA-256 checksums
         id: pkg
         shell: pwsh
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $srcExe = "apps\windows\src-tauri\target\x86_64-pc-windows-msvc\release\dropcat-windows.exe"
-          if (-not (Test-Path $srcExe)) {
-            throw "未找到编译产物：$srcExe"
+          $nsisDir = "apps\windows\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis"
+          $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "未在 $nsisDir 中找到 NSIS 安装包 (*-setup.exe)"
           }
 
           $distDir = "apps\windows\release-dist"
-          $stageDir = Join-Path $distDir "stage"
           if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
-          New-Item -ItemType Directory -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Path $distDir | Out-Null
 
-          $exeName = "DropCat-$($env:VERSION)-Windows-x64.exe"
-          $zipName = "DropCat-$($env:VERSION)-Windows-x64-portable.zip"
+          $setupName = "DropCat-$($env:VERSION)-Windows-x64-setup.exe"
           $sumsName = "SHA256SUMS-Windows-x64.txt"
 
-          $outExe = Join-Path $distDir $exeName
-          $outZip = Join-Path $distDir $zipName
+          $outSetup = Join-Path $distDir $setupName
           $outSums = Join-Path $distDir $sumsName
 
-          Copy-Item $srcExe $outExe
-          Copy-Item $srcExe (Join-Path $stageDir "DropCat.exe")
+          Copy-Item $installer.FullName $outSetup
 
-          @"
-          抛猫（DropCat）Windows x64 便携版（v$($env:VERSION)）
-
-          使用说明：
-          1. 双击 DropCat.exe 即可直接运行，无需安装（不依赖 NSIS 安装器）。
-          2. 依赖 Windows 系统内置的 Microsoft Edge WebView2 Runtime（Windows 11 默认自带；旧版 Windows 10 如提示缺失，可从微软官网安装 Evergreen WebView2 Runtime）。
-          3. 首次启动若弹出 Windows 防火墙提示，请勾选允许在“专有网络”通信，以确保局域网发现与传输正常。
-          "@ | Set-Content -Path (Join-Path $stageDir "README-Windows.txt") -Encoding UTF8
-
-          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $outZip -Force
-          Remove-Item -Recurse -Force $stageDir
-
-          $exeHash = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $zipHash = (Get-FileHash -Path $outZip -Algorithm SHA256).Hash.ToLowerInvariant()
-          @(
-            "$exeHash  $exeName"
-            "$zipHash  $zipName"
-          ) | Set-Content -Path $outSums -Encoding ASCII
+          $setupHash = (Get-FileHash -Path $outSetup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  $setupName" | Set-Content -Path $outSums -Encoding ASCII
 
           Get-Content $outSums
           Get-ChildItem $distDir | Format-Table Name, Length
 
-          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_name=$setupName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "sums_name=$sumsName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Upload Windows build artifacts
+      - name: Upload Windows NSIS build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: DropCat-${{ steps.meta.outputs.version }}-Windows-x64-portable
+          name: DropCat-${{ steps.meta.outputs.version }}-Windows-x64-nsis
           retention-days: 30
           path: |
-            apps/windows/release-dist/${{ steps.pkg.outputs.exe_name }}
-            apps/windows/release-dist/${{ steps.pkg.outputs.zip_name }}
+            apps/windows/release-dist/${{ steps.pkg.outputs.setup_name }}
             apps/windows/release-dist/${{ steps.pkg.outputs.sums_name }}
 
-      - name: Publish Windows assets to GitHub Release
+      - name: Publish Windows NSIS installer to GitHub Release
         if: steps.meta.outputs.create_release == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
-          EXE: apps/windows/release-dist/${{ steps.pkg.outputs.exe_name }}
-          ZIP: apps/windows/release-dist/${{ steps.pkg.outputs.zip_name }}
+          SETUP: apps/windows/release-dist/${{ steps.pkg.outputs.setup_name }}
           SUMS: apps/windows/release-dist/${{ steps.pkg.outputs.sums_name }}
         run: |
           set -euo pipefail
           # 与 macOS 工作流并发发布同一 tag 时，先尝试直接上传；不存在则创建 Release，
           # 若创建与 macOS 并发冲突则回退为上传 --clobber，避免互相覆盖 macOS 的 SHA256SUMS.txt / latest.json。
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${EXE}" "${ZIP}" "${SUMS}" --clobber
+            gh release upload "${TAG}" "${SETUP}" "${SUMS}" --clobber
           else
             CREATE_ARGS=(--title "抛猫 ${TAG}" --generate-notes)
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               CREATE_ARGS+=(--prerelease)
             fi
-            if ! gh release create "${TAG}" "${EXE}" "${ZIP}" "${SUMS}" "${CREATE_ARGS[@]}"; then
-              gh release upload "${TAG}" "${EXE}" "${ZIP}" "${SUMS}" --clobber
+            if ! gh release create "${TAG}" "${SETUP}" "${SUMS}" "${CREATE_ARGS[@]}"; then
+              gh release upload "${TAG}" "${SETUP}" "${SUMS}" --clobber
             fi
           fi
 
@@ -244,8 +223,8 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### 抛猫（DropCat）Windows x64 便携版打包完成"
+            echo "### 抛猫（DropCat）Windows x64 NSIS 安装包打包完成"
             echo "- 版本：\`${{ steps.meta.outputs.version }}\`"
-            echo "- 形态：便携绿色版（无 NSIS 安装器，内嵌前端静态资源与图标）"
-            echo "- 产物：\`${{ steps.pkg.outputs.exe_name }}\` / \`${{ steps.pkg.outputs.zip_name }}\` / \`${{ steps.pkg.outputs.sums_name }}\`"
+            echo "- 形态：NSIS 中文安装器（快捷方式名：\`抛猫\`，主程序：\`DropCat.exe\`）"
+            echo "- 产物：\`${{ steps.pkg.outputs.setup_name }}\` / \`${{ steps.pkg.outputs.sums_name }}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
