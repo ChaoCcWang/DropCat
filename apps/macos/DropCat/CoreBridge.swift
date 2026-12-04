@@ -86,6 +86,16 @@ struct HistoricalDevice: Equatable, Identifiable {
         self.address = address
         self.pairingState = pairingState
     }
+
+    /// 展示用地址：AWDL 桥接持久化的回环地址在重启后已不可直连，改写为「AWDL 点对点（上次连接）」。
+    var displayAddress: String? {
+        guard let address else { return nil }
+        return AwdlAddressRewriter.rewriteStoredAddress(address)
+    }
+
+    var isAwdlStoredAddress: Bool {
+        AwdlAddressRewriter.isLoopbackEndpoint(address)
+    }
 }
 
 enum DeviceHistoryState: Equatable {
@@ -1169,6 +1179,8 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var loginItemStatus: SystemCapabilityStatus = .disabled
     @Published private(set) var notificationStatus: SystemCapabilityStatus = .disabled
     @Published private(set) var downloadDirectoryNotice: String?
+    @Published private(set) var awdlP2PEnabled: Bool
+    @Published private(set) var awdlState: AwdlTransportState = .idle
 
     var totalUnreadCount: Int {
         unreadCounts.values.reduce(0, +)
@@ -1181,6 +1193,12 @@ final class CoreBridge: ObservableObject {
     private let coreHandle = SerialCoreHandle()
     private let discoveryBrowser = LanDiscoveryBrowser()
     private let pairingAdvertiser = LanPairingAdvertiser()
+    private let awdlPreferences: AwdlPreferenceStore
+    private let awdlController: AwdlTransportControlling
+    private let pairingConnectOverride: ((ManualEndpoint) async -> Bool)?
+    private let bonjourResolveOverride: ((DiscoveredCandidate) async -> Result<ResolvedBonjourService, BonjourResolveError>)?
+    private var awdlReconnectCoordinator: AwdlReconnectCoordinator!
+    private var latestAwdlPeers: [AwdlDiscoveredPeer] = []
     /// 在 Rust 局域网运行时激活期间保持强引用，仅在 stopNetwork() / close() 同步返回后释放。
     private var retainedIdentityStore: DeviceIdentityStore?
     private var activeDatabaseURL: URL?
@@ -1220,6 +1238,125 @@ final class CoreBridge: ObservableObject {
     private var networkGeneration: UInt64 = 0
     private var worker: Task<Void, Never>?
     private var networkWorker: Task<Void, Never>?
+
+    init(
+        awdlPreferences: AwdlPreferenceStore = AwdlPreferenceStore(),
+        awdlController: AwdlTransportControlling? = nil,
+        pairingConnectOverride: ((ManualEndpoint) async -> Bool)? = nil,
+        bonjourResolveOverride: ((DiscoveredCandidate) async -> Result<ResolvedBonjourService, BonjourResolveError>)? = nil
+    ) {
+        self.awdlPreferences = awdlPreferences
+        let initialEnabled = awdlPreferences.isEnabled
+        self.awdlP2PEnabled = initialEnabled
+        self.awdlController = awdlController ?? AwdlTransportController()
+        self.pairingConnectOverride = pairingConnectOverride
+        self.bonjourResolveOverride = bonjourResolveOverride
+        self.awdlState = initialEnabled ? .idle : .disabled
+
+        self.awdlReconnectCoordinator = AwdlReconnectCoordinator { [weak self] deviceId, peer in
+            guard let self else { return false }
+            return await self.connectPairedViaAwdl(deviceId: deviceId, peer: peer)
+        }
+        self.awdlReconnectCoordinator.setEnabled(initialEnabled)
+
+        self.awdlController.onStateChanged = { [weak self] newState in
+            guard let self else { return }
+            self.awdlState = newState
+            Self.writeLog(tag: "awdl", "AWDL 状态变更：\(newState.shortLabel)")
+        }
+        self.awdlController.onPeersChanged = { [weak self] peers in
+            guard let self else { return }
+            self.latestAwdlPeers = peers
+            if self.pairingModeActive {
+                self.publishVerifiedRemoteCandidates()
+            }
+            if self.listenPort > 0 && self.awdlP2PEnabled {
+                Task { [weak self] in
+                    await self?.evaluateAwdlAutoReconnect()
+                }
+            }
+        }
+    }
+
+    private var hasAvailablePairedDevices: Bool {
+        if case .loaded(let devices) = deviceHistory {
+            return devices.contains(where: { $0.pairingState == .available })
+        }
+        return false
+    }
+
+    private var availablePairedDevices: [HistoricalDevice] {
+        if case .loaded(let devices) = deviceHistory {
+            return devices.filter { $0.pairingState == .available }
+        }
+        return []
+    }
+
+    /// 切换「AWDL 点对点直连」用户开关并持久化到 macOS UserDefaults，立即生效无需重启。
+    func setAwdlP2PEnabled(_ enabled: Bool) {
+        awdlPreferences.isEnabled = enabled
+        awdlP2PEnabled = enabled
+        awdlReconnectCoordinator.setEnabled(enabled)
+        if !enabled {
+            latestAwdlPeers = []
+            if pairingModeActive {
+                publishVerifiedRemoteCandidates()
+            }
+        }
+        syncAwdlTransportContext()
+        Self.writeLog(tag: "awdl", "用户切换 AWDL 点对点直连开关：enabled=\(enabled)")
+    }
+
+    private func syncAwdlTransportContext() {
+        awdlController.updateContext(
+            enabled: awdlP2PEnabled,
+            pairingModeActive: pairingModeActive,
+            displayName: effectiveDisplayName,
+            instanceToken: pairingInstanceToken,
+            hasPairedDevices: hasAvailablePairedDevices
+        )
+        awdlState = awdlController.state
+    }
+
+    private func evaluateAwdlAutoReconnect() async {
+        guard awdlP2PEnabled, listenPort > 0 else { return }
+        _ = await awdlReconnectCoordinator.evaluate(
+            pairedDevices: availablePairedDevices,
+            onlineDeviceIds: onlineDeviceIDs,
+            discoveredPeers: latestAwdlPeers
+        )
+    }
+
+    private func connectPairedViaAwdl(deviceId: String, peer: AwdlDiscoveredPeer) async -> Bool {
+        guard awdlP2PEnabled, listenPort > 0 else { return false }
+        let bridgeResult = awdlController.prepareOutboundBridge(
+            to: peer.endpoint.endpoint,
+            peerKey: "paired:\(deviceId)"
+        )
+        switch bridgeResult {
+        case .success(let bridgeEndpoint):
+            Self.writeLog(tag: "awdl", "通过 AWDL 桥接重连已配对设备：port=\(bridgeEndpoint.port)")
+            return await connectPaired(deviceId: deviceId, endpoint: bridgeEndpoint)
+        case .failure(let error):
+            Self.writeLog(level: 2, tag: "awdl", "准备 AWDL 重连桥接失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// 按完整设备 ID 的前 16 位十六进制前缀匹配 AWDL 发现列表中的对端。
+    nonisolated static func matchingAwdlPeer(deviceId: String, in peers: [AwdlDiscoveredPeer]) -> AwdlDiscoveredPeer? {
+        guard let prefix = AwdlAdvertiseMode.sanitizeDeviceIdPrefix(String(deviceId.prefix(16))) else {
+            return nil
+        }
+        return peers.first {
+            AwdlAdvertiseMode.sanitizeDeviceIdPrefix($0.txtDeviceIdPrefix) == prefix
+        }
+    }
+
+    private func storedDeviceIsAwdlOnly(deviceId: String) -> Bool {
+        guard case .loaded(let devices) = deviceHistory else { return false }
+        return devices.first(where: { $0.id == deviceId })?.isAwdlStoredAddress == true
+    }
 
     private var effectiveDisplayName: String {
         if let custom = appSettings.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
@@ -1400,6 +1537,8 @@ final class CoreBridge: ObservableObject {
 
         listenPort = port
         runtimeNotice = nil
+        awdlController.start(rustListenPort: port, localDeviceIdPrefix: localDeviceIdPrefix)
+        syncAwdlTransportContext()
         if pairingModeActive && bonjourEnabledForCurrentPairing {
             pairingAdvertiser.start(
                 displayName: effectiveDisplayName,
@@ -1439,12 +1578,32 @@ final class CoreBridge: ObservableObject {
             return (handle.activePairing(), handle.onlineDevices(), handle.pendingFileOffers(), summaryList)
         }.value
         guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
-        if activePairing != pairing {
-            activePairing = pairing
+        let rewrittenPairing = ActivePairingState(
+            phase: pairing.phase,
+            attemptId: pairing.attemptId,
+            peerId: pairing.peerId,
+            peerName: pairing.peerName,
+            peerAddress: awdlController.rewriteAddressIfBridged(pairing.peerAddress),
+            sasCode: pairing.sasCode,
+            localConfirmed: pairing.localConfirmed,
+            peerConfirmed: pairing.peerConfirmed,
+            detail: pairing.detail
+        )
+        let rewrittenPeers = peers.map { peer in
+            OnlinePeerInfo(
+                deviceId: peer.deviceId,
+                displayName: peer.displayName,
+                address: awdlController.rewriteAddressIfBridged(peer.address)
+            )
         }
-        if onlineDevices != peers {
-            onlineDevices = peers
+        if activePairing != rewrittenPairing {
+            activePairing = rewrittenPairing
         }
+        if onlineDevices != rewrittenPeers {
+            onlineDevices = rewrittenPeers
+        }
+        syncAwdlTransportContext()
+        await evaluateAwdlAutoReconnect()
         if let summaries {
             applyConversationSummaries(summaries)
         }
@@ -1545,6 +1704,7 @@ final class CoreBridge: ObservableObject {
                 self.lastEventSequence = sequence
             }
             self.historyWorker = nil
+            self.syncAwdlTransportContext()
         }
     }
 
@@ -1738,6 +1898,9 @@ final class CoreBridge: ObservableObject {
             discoveryStatus = .browsing
         }
 
+        syncAwdlTransportContext()
+        publishVerifiedRemoteCandidates()
+
         pairingTimerTask?.cancel()
         pairingTimerTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -1752,17 +1915,23 @@ final class CoreBridge: ObservableObject {
         return true
     }
 
-    /// 立即退出配对模式，停止 Bonjour 发现与广播并清空所有未授信未知候选。
+    /// 立即退出配对模式，停止 Bonjour 与 AWDL 配对发现/广播并清空所有未授信未知候选。
     func exitPairingMode(databaseURL: URL? = nil) async {
         pairingTimerTask?.cancel()
         pairingTimerTask = nil
         bonjourEnabledForCurrentPairing = false
+        pairingInstanceToken = nil
+        discoveryFilterGeneration &+= 1
+        latestRawCandidates = []
+        candidateSelfCache = [:]
+        candidateVerifyingIDs = []
         pairingAdvertiser.stop()
         discoveryBrowser.stop()
         pairingModeActive = false
         pairingRemainingSeconds = 0
         discoveredCandidates = []
         discoveryStatus = .idle
+        syncAwdlTransportContext()
 
         let targetURL = databaseURL ?? activeDatabaseURL
         let handle = coreHandle
@@ -1808,6 +1977,7 @@ final class CoreBridge: ObservableObject {
             pairingRemainingSeconds = 0
             discoveredCandidates = []
             discoveryStatus = .idle
+            syncAwdlTransportContext()
         }
     }
 
@@ -1863,23 +2033,93 @@ final class CoreBridge: ObservableObject {
 
     private func publishVerifiedRemoteCandidates() {
         let localPort = listenPort
-        let verified = latestRawCandidates.filter { candidate in
+        let verifiedBonjour = latestRawCandidates.filter { candidate in
             let cacheKey = "\(candidate.id)|\(localPort)"
             return candidateSelfCache[cacheKey] == false
         }
-        if discoveredCandidates != verified {
-            discoveredCandidates = verified
+        let awdlPairingCandidates: [DiscoveredCandidate]
+        if pairingModeActive && awdlP2PEnabled {
+            awdlPairingCandidates = latestAwdlPeers
+                .filter(\.isPairingAdvertised)
+                .map { $0.toDiscoveredCandidate() }
+        } else {
+            awdlPairingCandidates = []
+        }
+        let merged = CandidateMerger.merge(
+            bonjourCandidates: verifiedBonjour,
+            awdlCandidates: awdlPairingCandidates
+        )
+        if discoveredCandidates != merged {
+            discoveredCandidates = merged
         }
     }
 
-    /// 解析 Bonjour 候选地址并向对端发起双向 TLS 1.3 + Matrix SAS 首次配对。
+    /// 解析候选（AWDL 优先走出站桥接，Bonjour 走服务解析）并向对端发起双向 TLS 1.3 + Matrix SAS 首次配对。
     func connectToCandidate(_ candidate: DiscoveredCandidate) async {
         guard pairingModeActive else {
             runtimeNotice = "请先开启配对模式后再向局域网候选设备发起配对。"
             return
         }
+
+        if candidate.source == .awdl {
+            guard let awdlRef = candidate.awdlEndpoint else {
+                await fallbackOrFailAwdlCandidate(candidate, reason: "缺少 AWDL 端点信息。")
+                return
+            }
+            runtimeNotice = "正在通过 AWDL 点对点通道连接候选设备“\(candidate.displayName)”…"
+            switch awdlController.prepareOutboundBridge(to: awdlRef.endpoint, peerKey: candidate.id) {
+            case .success(let bridgeEndpoint):
+                Self.writeLog(tag: "awdl", "发起 AWDL 配对桥接：port=\(bridgeEndpoint.port)")
+                let ok: Bool
+                if let override = pairingConnectOverride {
+                    ok = await override(bridgeEndpoint)
+                } else {
+                    ok = await connectPairing(endpoint: bridgeEndpoint)
+                }
+                if ok {
+                    runtimeNotice = "已通过 AWDL 点对点发起双向 TLS 1.3 配对握手，请等待双端短码确认…"
+                    return
+                }
+                await fallbackOrFailAwdlCandidate(candidate, reason: "无法发起双向 TLS 1.3 握手。")
+            case .failure(let error):
+                Self.writeLog(level: 2, tag: "awdl", "AWDL 配对桥接失败：\(error.localizedDescription)")
+                await fallbackOrFailAwdlCandidate(candidate, reason: error.localizedDescription)
+            }
+            return
+        }
+
+        await connectViaBonjourCandidate(candidate)
+    }
+
+    private func fallbackOrFailAwdlCandidate(_ candidate: DiscoveredCandidate, reason: String) async {
+        if let fallback = candidate.fallbackBonjour {
+            runtimeNotice = "AWDL 连接失败（\(reason)），正在回退至局域网 Bonjour 地址…"
+            Self.writeLog(level: 2, tag: "awdl", "AWDL 失败，回退至 Bonjour：iface=\(fallback.interfaceDescription)")
+            let bonjourCandidate = DiscoveredCandidate(
+                id: "fallback|\(candidate.id)",
+                displayName: candidate.displayName,
+                interfaceDescription: fallback.interfaceDescription,
+                source: .bonjour,
+                serviceName: fallback.serviceName,
+                serviceType: fallback.serviceType,
+                serviceDomain: fallback.serviceDomain,
+                deviceIdPrefix: candidate.deviceIdPrefix,
+                instanceToken: candidate.instanceToken
+            )
+            await connectViaBonjourCandidate(bonjourCandidate)
+            return
+        }
+        runtimeNotice = "无法通过 AWDL 连接候选设备“\(candidate.displayName)”：\(reason) 可重试或改用手动 IP 连接。"
+    }
+
+    private func connectViaBonjourCandidate(_ candidate: DiscoveredCandidate) async {
         runtimeNotice = "正在解析候选设备“\(candidate.displayName)”的局域网地址…"
-        let resolved = await discoveryBrowser.resolveDetails(candidate: candidate)
+        let resolved: Result<ResolvedBonjourService, BonjourResolveError>
+        if let override = bonjourResolveOverride {
+            resolved = await override(candidate)
+        } else {
+            resolved = await discoveryBrowser.resolveDetails(candidate: candidate)
+        }
         switch resolved {
         case .success(let details):
             if LanDiscoveryBrowser.isSelfResolvedService(
@@ -1901,7 +2141,11 @@ final class CoreBridge: ObservableObject {
                 return
             }
             runtimeNotice = "已解析候选地址 \(endpoint.formatted)，正在发起双向 TLS 1.3 安全握手…"
-            await connectPairing(endpoint: endpoint)
+            if let override = pairingConnectOverride {
+                _ = await override(endpoint)
+            } else {
+                await connectPairing(endpoint: endpoint)
+            }
         case .failure(let error):
             runtimeNotice = "无法解析候选设备“\(candidate.displayName)”：\(error.localizedDescription)"
         }
@@ -1983,11 +2227,21 @@ final class CoreBridge: ObservableObject {
         }
     }
 
-    /// 对已配对设备发起固定 SPKI 双向 TLS 1.3 重连；未指定端点时回退到最近已知地址。
+    /// 对已配对设备发起固定 SPKI 双向 TLS 1.3 重连；未指定端点时优先使用已发现的 AWDL 对端，
+    /// 否则回退到最近已知地址。
     @discardableResult
     func connectPaired(deviceId: String, endpoint: ManualEndpoint? = nil, databaseURL: URL? = nil) async -> Bool {
         guard listenPort > 0 else {
             runtimeNotice = "局域网安全监听尚未启动，无法连接已配对设备。"
+            return false
+        }
+        if endpoint == nil, awdlP2PEnabled,
+           let peer = Self.matchingAwdlPeer(deviceId: deviceId, in: latestAwdlPeers) {
+            runtimeNotice = "正在通过 AWDL 点对点通道重连已配对设备…"
+            return await connectPairedViaAwdl(deviceId: deviceId, peer: peer)
+        }
+        if endpoint == nil, storedDeviceIsAwdlOnly(deviceId: deviceId) {
+            runtimeNotice = "该设备上次通过 AWDL 点对点连接，当前未发现其广播。请确认对端抛猫正在运行、Wi-Fi 已开启且 AWDL 点对点直连已启用。"
             return false
         }
         if let databaseURL {
@@ -2222,11 +2476,12 @@ final class CoreBridge: ObservableObject {
 
     private func notifyIncomingMessage(peerId: String, peerName: String, preview: String) {
         let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        guard !isRunningTests else { return }
+            || NSClassFromString("XCTestCase") != nil
+        guard !isRunningTests, let app = NSApp else { return }
         if appSettings.messageNotifications {
             playIncomingAlertSoundIfAllowed()
-            if !NSApp.isActive {
-                NSApp.requestUserAttention(.informationalRequest)
+            if !app.isActive {
+                app.requestUserAttention(.informationalRequest)
             }
             MacSystemIntegration.postLocalNotificationIfAuthorized(
                 title: "来自 \(peerName) 的新消息",
@@ -2237,7 +2492,8 @@ final class CoreBridge: ObservableObject {
     }
 
     private func playIncomingAlertSoundIfAllowed() {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              NSClassFromString("XCTestCase") == nil else { return }
         if let sound = NSSound(named: NSSound.Name("Glass")) {
             sound.play()
         } else {
@@ -2246,9 +2502,11 @@ final class CoreBridge: ObservableObject {
     }
 
     private func updateDockBadge() {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              NSClassFromString("XCTestCase") == nil,
+              let app = NSApp else { return }
         let total = totalUnreadCount
-        NSApp.dockTile.badgeLabel = total > 0 ? (total > 99 ? "99+" : "\(total)") : nil
+        app.dockTile.badgeLabel = total > 0 ? (total > 99 ? "99+" : "\(total)") : nil
     }
 
     func openChat(peerId: String, databaseURL: URL? = nil) async {
@@ -2635,8 +2893,16 @@ final class CoreBridge: ObservableObject {
         pairingTimerTask?.cancel()
         pairingTimerTask = nil
         bonjourEnabledForCurrentPairing = false
+        pairingInstanceToken = nil
+        latestRawCandidates = []
+        candidateSelfCache = [:]
+        candidateVerifyingIDs = []
+        latestAwdlPeers = []
         pairingAdvertiser.stop()
         discoveryBrowser.stop()
+        awdlReconnectCoordinator.reset()
+        awdlController.stop()
+        awdlState = awdlP2PEnabled ? .idle : .disabled
         pairingModeActive = false
         pairingRemainingSeconds = 0
         discoveredCandidates = []

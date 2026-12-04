@@ -436,6 +436,14 @@ impl LanRuntime {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(CoreError::Unavailable);
         }
+        // 指向本机自身监听端口的回环地址只可能来自桥接持久化，绝不能作为对端地址发起连接。
+        if addr.ip().is_loopback() && addr.port() == self.listen_port {
+            log_warn(
+                "lan",
+                format!("拒绝指向本机监听端口的回环重连地址：{addr}"),
+            );
+            return Err(CoreError::InvalidInput);
+        }
         let peer_id_str = peer_id.to_string();
         let Some(stored) = self.service.stored_device(&peer_id_str)? else {
             return Err(CoreError::InvalidInput);
@@ -1000,6 +1008,11 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
             let Ok(addr) = addr_str.parse::<SocketAddr>() else {
                 continue;
             };
+            // 回环地址只可能来自本机桥接（AWDL 等）。若端口恰为本机监听端口，说明是在拨向自己，
+            // 必须跳过；其余回环地址（同机双实例测试）保持原有行为。
+            if !is_usable_auto_reconnect_addr(addr, rt.listen_port) {
+                continue;
+            }
             let Ok(peer_id) = parse_device_id_hex_local(&dev.id) else {
                 continue;
             };
@@ -1072,6 +1085,16 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
 fn reconnect_backoff(consecutive_failures: u32) -> Duration {
     let factor = 1u32 << consecutive_failures.min(4);
     (AUTO_RECONNECT_RETRY_INTERVAL * factor).min(AUTO_RECONNECT_MAX_BACKOFF)
+}
+
+/// 判断持久化的最后已知地址是否可用于自动重连。
+/// AWDL 桥接会把本机回环地址持久化为最后已知地址；当该回环端口就是自身监听端口时，
+/// 自动重连会变成无意义的自连噪声，必须跳过。未指定地址同样不可用。
+fn is_usable_auto_reconnect_addr(addr: SocketAddr, local_listen_port: u16) -> bool {
+    if addr.ip().is_loopback() {
+        return addr.port() != local_listen_port;
+    }
+    !addr.ip().is_unspecified()
 }
 
 fn parse_device_id_hex_local(hex: &str) -> Result<DeviceId, CoreError> {
@@ -3650,6 +3673,34 @@ mod tests {
 
         rt_a.stop();
         rt_b3.stop();
+    }
+
+    #[test]
+    fn auto_reconnect_skips_loopback_pointing_at_own_listener() {
+        // AWDL 桥接配对后，双方通常都把最后已知地址持久化为 127.0.0.1:<对端监听端口>；
+        // 当对端监听端口与本机相同时，自动重连必须跳过，避免反复拨向自己。
+        let own_port: u16 = 47890;
+        assert!(!is_usable_auto_reconnect_addr(
+            format!("127.0.0.1:{own_port}").parse().unwrap(),
+            own_port
+        ));
+        assert!(!is_usable_auto_reconnect_addr(
+            format!("[::1]:{own_port}").parse().unwrap(),
+            own_port
+        ));
+        assert!(!is_usable_auto_reconnect_addr(
+            "0.0.0.0:47890".parse().unwrap(),
+            own_port
+        ));
+        // 同机不同端口的回环地址保持原行为（测试与本地桥接场景），普通局域网地址正常参与重连。
+        assert!(is_usable_auto_reconnect_addr(
+            "127.0.0.1:50000".parse().unwrap(),
+            own_port
+        ));
+        assert!(is_usable_auto_reconnect_addr(
+            "192.168.1.25:47890".parse().unwrap(),
+            own_port
+        ));
     }
 }
 

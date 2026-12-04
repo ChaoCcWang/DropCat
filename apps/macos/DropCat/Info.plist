@@ -26,7 +26,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.3</string>
+	<string>0.1.4</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleSupportedPlatforms</key>
@@ -34,7 +34,7 @@
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>10</string>
+	<string>11</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>LSHasLocalizedDisplayName</key>
@@ -48,8 +48,9 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_dropcat._tcp</string>
+		<string>_dropcat-awdl._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>抛猫（DropCat）需要访问本地网络，以在配对模式下发现局域网设备并建立安全连接。</string>
+	<string>抛猫（DropCat）需要访问本地网络，以在配对模式下发现局域网及点对点直连设备并建立安全连接。</string>
 </dict>
 </plist>

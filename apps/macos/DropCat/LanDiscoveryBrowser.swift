@@ -2,6 +2,33 @@ import Darwin
 import Foundation
 import Network
 
+/// 可跨线程传递且可比较的 AWDL `NWEndpoint` 封装。
+struct AwdlEndpointRef: Equatable, @unchecked Sendable {
+    let endpoint: NWEndpoint
+    let stableIdentifier: String
+
+    init(endpoint: NWEndpoint, stableIdentifier: String? = nil) {
+        self.endpoint = endpoint
+        if let stableIdentifier {
+            self.stableIdentifier = stableIdentifier
+        } else {
+            self.stableIdentifier = String(describing: endpoint)
+        }
+    }
+
+    static func == (lhs: AwdlEndpointRef, rhs: AwdlEndpointRef) -> Bool {
+        lhs.stableIdentifier == rhs.stableIdentifier
+    }
+}
+
+/// 当同一设备同时通过 AWDL 与基础 Wi-Fi Bonjour 被发现时，保留 Bonjour 信息以便 AWDL 失败时回退。
+struct BonjourFallbackInfo: Equatable, Sendable {
+    let serviceName: String
+    let serviceType: String
+    let serviceDomain: String
+    let interfaceDescription: String
+}
+
 /// 未经身份认证的局域网发现候选；展示名称、接口和地址均不构成设备身份，不可直接授信。
 struct DiscoveredCandidate: Equatable, Identifiable, Sendable {
     let id: String
@@ -12,6 +39,10 @@ struct DiscoveredCandidate: Equatable, Identifiable, Sendable {
     let serviceName: String?
     let serviceType: String?
     let serviceDomain: String?
+    let deviceIdPrefix: String?
+    let instanceToken: String?
+    let awdlEndpoint: AwdlEndpointRef?
+    let fallbackBonjour: BonjourFallbackInfo?
 
     init(
         id: String,
@@ -20,7 +51,11 @@ struct DiscoveredCandidate: Equatable, Identifiable, Sendable {
         source: DiscoverySource,
         serviceName: String? = nil,
         serviceType: String? = nil,
-        serviceDomain: String? = nil
+        serviceDomain: String? = nil,
+        deviceIdPrefix: String? = nil,
+        instanceToken: String? = nil,
+        awdlEndpoint: AwdlEndpointRef? = nil,
+        fallbackBonjour: BonjourFallbackInfo? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -29,9 +64,18 @@ struct DiscoveredCandidate: Equatable, Identifiable, Sendable {
         self.serviceName = serviceName
         self.serviceType = serviceType
         self.serviceDomain = serviceDomain
+        self.deviceIdPrefix = deviceIdPrefix
+        self.instanceToken = instanceToken
+        self.awdlEndpoint = awdlEndpoint
+        self.fallbackBonjour = fallbackBonjour
+    }
+
+    var subtitleDescription: String {
+        "\(source.rawValue) · \(interfaceDescription) · 未经身份认证"
     }
 
     enum DiscoverySource: String, Equatable, Sendable {
+        case awdl = "AWDL 点对点"
         case bonjour = "Bonjour/mDNS"
         case manual = "手动输入"
     }
@@ -381,7 +425,9 @@ final class LanDiscoveryBrowser {
                     source: .bonjour,
                     serviceName: name,
                     serviceType: type,
-                    serviceDomain: domain
+                    serviceDomain: domain,
+                    deviceIdPrefix: discoveredDid?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    instanceToken: discoveredToken?.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             }
             .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }

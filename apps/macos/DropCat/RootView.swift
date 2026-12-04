@@ -152,9 +152,12 @@ struct RootView: View {
                 DiscoveryView(
                     goBack: { page = .devices },
                     openManualConnect: { page = .manualConnect },
+                    openSettings: { page = .settings },
                     pairingModeActive: core.pairingModeActive,
                     pairingRemainingSeconds: core.pairingRemainingSeconds,
                     discoveryStatus: core.discoveryStatus,
+                    awdlP2PEnabled: core.awdlP2PEnabled,
+                    awdlState: core.awdlState,
                     candidates: core.discoveredCandidates,
                     scanPlan: core.discoveryScanPlan,
                     runtimeNotice: core.runtimeNotice,
@@ -195,6 +198,9 @@ struct RootView: View {
                     refreshIdentity: { core.refreshIdentity() },
                     refreshSettings: { Task { await core.refreshSettings() } },
                     saveSettings: { updated in Task { _ = await core.saveSettings(updated) } },
+                    awdlP2PEnabled: core.awdlP2PEnabled,
+                    awdlState: core.awdlState,
+                    setAwdlP2PEnabled: { enabled in core.setAwdlP2PEnabled(enabled) },
                     setLaunchAtLogin: { enabled in Task { await core.setLaunchAtLogin(enabled) } },
                     requestNotifications: { Task { await core.requestNotificationPermission() } },
                     setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
@@ -629,7 +635,7 @@ private struct DevicesView: View {
                                                         .font(.caption)
                                                         .foregroundColor(.secondary)
                                                 } else {
-                                                    Text(device.address.map { "最后已知地址：\($0)" } ?? "暂无已知地址")
+                                                    Text(device.displayAddress.map { "最后已知地址：\($0)" } ?? "暂无已知地址")
                                                         .font(.caption)
                                                         .foregroundColor(.secondary)
                                                 }
@@ -1385,9 +1391,12 @@ private struct IncomingFileOfferSheet: View {
 private struct DiscoveryView: View {
     let goBack: () -> Void
     let openManualConnect: () -> Void
+    let openSettings: () -> Void
     let pairingModeActive: Bool
     let pairingRemainingSeconds: Int
     let discoveryStatus: LanDiscoveryStatus
+    let awdlP2PEnabled: Bool
+    let awdlState: AwdlTransportState
     let candidates: [DiscoveredCandidate]
     let scanPlan: DiscoveryScanPlanState
     let runtimeNotice: String?
@@ -1462,7 +1471,40 @@ private struct DiscoveryView: View {
                     .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
                     .clipShape(RoundedRectangle(cornerRadius: 14))
 
-                    // Bonjour 候选设备列表（始终标记未授信）
+                    // AWDL 点对点状态提示（区分已关闭 / Wi-Fi 未开启 / 系统不支持 / 已就绪，绝不阻塞基础 Bonjour 与手动连接）
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: awdlStatusIcon)
+                            .foregroundColor(awdlStatusColor)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("AWDL 点对点直连")
+                                    .font(.callout.weight(.semibold))
+                                Text(awdlEffectiveState.shortLabel)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(awdlStatusColor.opacity(0.14))
+                                    .foregroundColor(awdlStatusColor)
+                                    .clipShape(Capsule())
+                            }
+                            Text(awdlEffectiveState.bannerMessage)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        if !awdlP2PEnabled {
+                            Button("前往设置", action: openSettings)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    // Bonjour 与 AWDL 候选设备列表（始终标记未授信）
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("局域网候选设备（未认证）")
@@ -1473,21 +1515,12 @@ private struct DiscoveryView: View {
                                 .foregroundColor(.secondary)
                         }
 
-                        switch discoveryStatus {
-                        case .idle:
+                        if !pairingModeActive {
                             Text("配对模式关闭时不会广播或发现未知设备。")
                                 .font(.callout)
                                 .foregroundColor(.secondary)
-                        case .browsing:
-                            if candidates.isEmpty {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text("正在通过 Bonjour（_dropcat._tcp）搜索同一局域网内处于配对模式的抛猫设备…")
-                                        .font(.callout)
-                                        .foregroundColor(.secondary)
-                                }
-                            } else {
+                        } else {
+                            if !candidates.isEmpty {
                                 ForEach(candidates) { candidate in
                                     Button {
                                         connectingCandidateId = candidate.id
@@ -1495,9 +1528,20 @@ private struct DiscoveryView: View {
                                     } label: {
                                         HStack {
                                             VStack(alignment: .leading, spacing: 3) {
-                                                Text(candidate.displayName)
-                                                    .font(.headline)
-                                                Text("\(candidate.source.rawValue) · \(candidate.interfaceDescription) · 未经身份认证")
+                                                HStack(spacing: 6) {
+                                                    Text(candidate.displayName)
+                                                        .font(.headline)
+                                                    if candidate.source == .awdl {
+                                                        Text("AWDL")
+                                                            .font(.caption2.weight(.semibold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(Color.accentColor.opacity(0.15))
+                                                            .foregroundColor(.accentColor)
+                                                            .clipShape(Capsule())
+                                                    }
+                                                }
+                                                Text(candidate.subtitleDescription)
                                                     .font(.caption)
                                                     .foregroundColor(.secondary)
                                             }
@@ -1520,26 +1564,39 @@ private struct DiscoveryView: View {
                                                     .clipShape(Capsule())
                                             }
                                         }
-                                            .padding(12)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .background(Color(nsColor: .textBackgroundColor))
-                                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 12)
-                                                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                                            )
+                                        .padding(12)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color(nsColor: .textBackgroundColor))
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12)
+                                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                        )
                                     }
                                     .buttonStyle(.plain)
                                 }
+                            } else {
+                                switch discoveryStatus {
+                                case .idle, .browsing:
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text(awdlP2PEnabled
+                                             ? "正在通过 AWDL 点对点与 Bonjour（_dropcat._tcp）搜索处于配对模式的抛猫设备…"
+                                             : "正在通过 Bonjour（_dropcat._tcp）搜索同一局域网内处于配对模式的抛猫设备…")
+                                            .font(.callout)
+                                            .foregroundColor(.secondary)
+                                    }
+                                case .waitingPermission(let message):
+                                    Text(message)
+                                        .font(.callout)
+                                        .foregroundColor(.orange)
+                                case .failed(let message):
+                                    Text(message)
+                                        .font(.callout)
+                                        .foregroundColor(.red)
+                                }
                             }
-                        case .waitingPermission(let message):
-                            Text(message)
-                                .font(.callout)
-                                .foregroundColor(.orange)
-                        case .failed(let message):
-                            Text(message)
-                                .font(.callout)
-                                .foregroundColor(.red)
                         }
 
                         if let runtimeNotice {
@@ -1617,6 +1674,34 @@ private struct DiscoveryView: View {
         }
         .onAppear {
             refreshScanPlan()
+        }
+    }
+
+    private var awdlEffectiveState: AwdlTransportState {
+        awdlP2PEnabled ? awdlState : .disabled
+    }
+
+    private var awdlStatusIcon: String {
+        switch awdlEffectiveState {
+        case .disabled:
+            return "wifi.slash"
+        case .idle:
+            return "dot.radiowaves.left.and.right"
+        case .listening, .connecting, .active:
+            return "antenna.radiowaves.left.and.right"
+        case .unavailable:
+            return "exclamationmark.triangle"
+        }
+    }
+
+    private var awdlStatusColor: Color {
+        switch awdlEffectiveState {
+        case .disabled, .idle:
+            return .secondary
+        case .listening, .connecting, .active:
+            return .accentColor
+        case .unavailable:
+            return .orange
         }
     }
 }
@@ -1983,6 +2068,9 @@ private struct SettingsView: View {
     let refreshIdentity: () -> Void
     let refreshSettings: () -> Void
     let saveSettings: (AppSettingsModel) -> Void
+    let awdlP2PEnabled: Bool
+    let awdlState: AwdlTransportState
+    let setAwdlP2PEnabled: (Bool) -> Void
     let setLaunchAtLogin: (Bool) -> Void
     let requestNotifications: () -> Void
     let setCustomDownloadDirectory: (URL?) -> Void
@@ -2082,6 +2170,35 @@ private struct SettingsView: View {
                         .padding(.vertical, 13)
                         NetworkSettingRow(state: networkInfo, refresh: refreshNetwork)
                         MacSettingRow(state: macInfo)
+                    }
+
+                    SettingsSection(title: "点对点直连") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .frame(width: 20)
+                                .foregroundColor(awdlP2PEnabled ? .accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("AWDL 点对点直连")
+                                Text("仅 Apple 设备可用，通过点对点 Wi-Fi 绕过接入点隔离直连，不经过任何中继服务器；部分企业网络或 MDM 策略可能限制 AWDL。关闭后立即停止广播与新建连接，进行中的传输保持至自然断开。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("当前状态：\((awdlP2PEnabled ? awdlState : .disabled).shortLabel)")
+                                    .font(.caption)
+                                    .foregroundColor(awdlP2PEnabled ? .secondary : .orange)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { awdlP2PEnabled },
+                                set: { setAwdlP2PEnabled($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
                     }
 
                     SettingsSection(title: "文件") {

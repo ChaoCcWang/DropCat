@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import XCTest
 @testable import DropCat
 
@@ -92,7 +93,82 @@ final class DiscoveryAndPairingModeTests: XCTestCase {
         let usage = appBundle.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription") as? String
         XCTAssertNotNil(usage)
         XCTAssertTrue(usage?.contains("抛猫") == true || usage?.contains("DropCat") == true)
+        XCTAssertTrue(usage?.contains("点对点直连") == true || usage?.contains("peer-to-peer") == true)
         let services = appBundle.object(forInfoDictionaryKey: "NSBonjourServices") as? [String]
-        XCTAssertEqual(services, ["_dropcat._tcp"])
+        XCTAssertEqual(services, ["_dropcat._tcp", "_dropcat-awdl._tcp"])
+    }
+
+    @MainActor
+    func testPairingModeLifecycleIntegratesAwdlAndClearsAwdlCandidatesOnExit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let dbURL = directory.appendingPathComponent("awdl-pairing-lifecycle.sqlite")
+
+        let suiteName = "com.dropcat.tests.lifecycle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AwdlTransportController(enableSystemNetwork: false)
+        controller.start(rustListenPort: 47890, localDeviceIdPrefix: "0123456789abcdef")
+
+        let bridge = CoreBridge(
+            awdlPreferences: AwdlPreferenceStore(userDefaults: defaults),
+            awdlController: controller
+        )
+        defer { bridge.stop() }
+
+        // 即使关闭 Bonjour 开关，进入配对模式仍启动 AWDL 配对广播
+        let entered = await bridge.enterPairingMode(durationSeconds: 120, databaseURL: dbURL, enableBonjour: false)
+        XCTAssertTrue(entered)
+        if case .pairing(_, let token, let did) = controller.currentAdvertiseMode {
+            XCTAssertFalse(token.isEmpty)
+            XCTAssertEqual(did, "0123456789abcdef")
+        } else {
+            XCTFail("期望 AWDL 进入配对广播模式，实际：\(controller.currentAdvertiseMode)")
+        }
+
+        // 模拟发现一台配对模式 AWDL 设备与一台仅存在性广播设备：仅前者进入配对候选列表
+        let pairingPeer = AwdlDiscoveredPeer(
+            id: "Mac-Peer|_dropcat-awdl._tcp|local.|awdl0",
+            displayName: "Mac-Peer",
+            endpoint: AwdlEndpointRef(endpoint: .service(name: "Mac-Peer", type: "_dropcat-awdl._tcp", domain: "local.", interface: nil), stableIdentifier: "awdl-peer-1"),
+            serviceName: "Mac-Peer",
+            serviceType: "_dropcat-awdl._tcp",
+            serviceDomain: "local.",
+            interfaceName: "awdl0",
+            txtInstanceToken: "remote-tok",
+            txtDeviceIdPrefix: "fedcba9876543210"
+        )
+        let presenceOnlyPeer = AwdlDiscoveredPeer(
+            id: "dropcat-aaaaaaaa|_dropcat-awdl._tcp|local.|awdl0",
+            displayName: "dropcat-aaaaaaaa",
+            endpoint: AwdlEndpointRef(endpoint: .service(name: "dropcat-aaaaaaaa", type: "_dropcat-awdl._tcp", domain: "local.", interface: nil), stableIdentifier: "awdl-peer-2"),
+            serviceName: "dropcat-aaaaaaaa",
+            serviceType: "_dropcat-awdl._tcp",
+            serviceDomain: "local.",
+            interfaceName: "awdl0",
+            txtInstanceToken: nil,
+            txtDeviceIdPrefix: "aaaaaaaaaaaaaaaa"
+        )
+        controller.onPeersChanged?([pairingPeer, presenceOnlyPeer])
+        XCTAssertEqual(bridge.discoveredCandidates.count, 1)
+        XCTAssertEqual(bridge.discoveredCandidates.first?.displayName, "Mac-Peer")
+        XCTAssertEqual(bridge.discoveredCandidates.first?.source, .awdl)
+
+        // 关闭 AWDL 开关后立即清空 AWDL 候选且控制器进入 disabled
+        bridge.setAwdlP2PEnabled(false)
+        XCTAssertTrue(bridge.discoveredCandidates.isEmpty)
+        XCTAssertEqual(controller.state, .disabled)
+
+        // 重新开启 AWDL 开关后恢复配对广播，退出配对模式后立刻停止广播并清空候选
+        bridge.setAwdlP2PEnabled(true)
+        XCTAssertEqual(controller.state, .listening)
+        controller.onPeersChanged?([pairingPeer])
+        XCTAssertEqual(bridge.discoveredCandidates.count, 1)
+
+        await bridge.exitPairingMode(databaseURL: dbURL)
+        XCTAssertEqual(controller.currentAdvertiseMode, .none)
+        XCTAssertTrue(bridge.discoveredCandidates.isEmpty)
     }
 }
