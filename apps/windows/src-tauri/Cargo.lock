@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "chacha20poly1305",
  "dropcat-storage",
@@ -912,14 +912,14 @@ dependencies = [
 
 [[package]]
 name = "dropcat-storage"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "dropcat-windows"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "dropcat-core",
  "dropcat-storage",
