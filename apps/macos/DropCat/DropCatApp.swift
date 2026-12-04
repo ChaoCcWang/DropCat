@@ -141,8 +141,36 @@ private struct DropCatMenuBarContent: View {
             appDelegate.showMainWindow(openWindow: openAction)
         }
         if let release = updater.availableRelease {
-            Button("发现新版本 v\(release.version)…") {
-                updater.openDownload(release)
+            switch updater.installState {
+            case .idle:
+                if release.canAutoInstall {
+                    Button("下载并安装 v\(release.version)…") {
+                        updater.startInstallation(release)
+                    }
+                }
+                Button("手动下载 v\(release.version)…") {
+                    updater.openDownload(release)
+                }
+            case .downloading(let received, let total):
+                let percent = total > 0 ? Int((Double(received) / Double(total) * 100).rounded()) : 0
+                Text(total > 0 ? "正在下载更新 \(percent)%…" : "正在下载更新…")
+                Button("取消下载") {
+                    updater.cancelInstallation()
+                }
+            case .verifying:
+                Text("正在校验更新安装包…")
+            case .installing:
+                Text("正在请求授权并安装更新…")
+            case .relaunching:
+                Text("安装完成，正在重新启动抛猫…")
+            case .failed(let message):
+                Text("更新失败：\(message)")
+                Button("重试安装") {
+                    updater.startInstallation(release)
+                }
+                Button("手动下载") {
+                    updater.openDownload(release)
+                }
             }
         } else {
             Button("检查更新…") {

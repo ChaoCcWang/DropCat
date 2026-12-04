@@ -207,10 +207,12 @@ jobs:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_INSTALLER_SIGN_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGN_IDENTITY }}
         run: |
           set -euo pipefail
           if [[ -z "${APPLE_CERTIFICATE_BASE64}" || -z "${APPLE_CERTIFICATE_PASSWORD}" || -z "${APPLE_SIGN_IDENTITY}" ]]; then
             echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "installer_signed=false" >> "${GITHUB_OUTPUT}"
             echo "未配置 Apple Developer ID 签名 Secrets，将使用 Ad-hoc 签名打包。"
             exit 0
           fi
@@ -246,15 +248,29 @@ jobs:
             security list-keychains -d user -s "${KEYCHAIN_PATH}"
           fi
 
-          security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
+          security find-identity -v -p basic "${KEYCHAIN_PATH}"
+
+          RESOLVED_INSTALLER_ID="${APPLE_INSTALLER_SIGN_IDENTITY}"
+          if [[ -z "${RESOLVED_INSTALLER_ID}" ]]; then
+            RESOLVED_INSTALLER_ID="$(security find-identity -v -p basic "${KEYCHAIN_PATH}" | sed -n 's/.*"\(Developer ID Installer:[^"]*\)".*/\1/p' | head -n 1 || true)"
+          fi
+
           echo "signed=true" >> "${GITHUB_OUTPUT}"
           echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+          if [[ -n "${RESOLVED_INSTALLER_ID}" ]]; then
+            echo "installer_signed=true" >> "${GITHUB_OUTPUT}"
+            echo "installer_identity=${RESOLVED_INSTALLER_ID}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "installer_signed=false" >> "${GITHUB_OUTPUT}"
+            echo "installer_identity=" >> "${GITHUB_OUTPUT}"
+          fi
 
-      - name: Sign and package DMG & ZIP
+      - name: Sign and package DMG, PKG & ZIP
         id: pkg
         working-directory: apps/macos
         env:
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          INSTALLER_IDENTITY: ${{ steps.cert.outputs.installer_identity }}
           VERSION: ${{ steps.meta.outputs.version }}
           ARCH: ${{ steps.meta.outputs.arch }}
           SIGNED: ${{ steps.cert.outputs.signed }}
@@ -278,8 +294,15 @@ jobs:
 
           ZIP_NAME="DropCat-${VERSION}-macOS-${ARCH}.zip"
           DMG_NAME="DropCat-${VERSION}-macOS-${ARCH}.dmg"
+          PKG_NAME="DropCat-${VERSION}-macOS-${ARCH}.pkg"
 
           ditto -c -k --sequesterRsrc --keepParent "${STAGE_DIR}/DropCat.app" "${DIST_DIR}/${ZIP_NAME}"
+
+          "${PWD}/scripts/build-pkg.sh" \
+            "${STAGE_DIR}/DropCat.app" \
+            "${DIST_DIR}/${PKG_NAME}" \
+            "${VERSION}" \
+            "${INSTALLER_IDENTITY}"
 
           mkdir -p "${DIST_DIR}/stage-dmg"
           ditto "${STAGE_DIR}/DropCat.app" "${DIST_DIR}/stage-dmg/DropCat.app"
@@ -296,9 +319,10 @@ jobs:
           {
             echo "zip_name=${ZIP_NAME}"
             echo "dmg_name=${DMG_NAME}"
+            echo "pkg_name=${PKG_NAME}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Notarize and staple DMG (optional)
+      - name: Notarize and staple DMG & PKG (optional)
         id: notarize
         if: steps.cert.outputs.signed == 'true'
         working-directory: apps/macos/dist
@@ -306,6 +330,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          INSTALLER_SIGNED: ${{ steps.cert.outputs.installer_signed }}
+          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          PKG_NAME: ${{ steps.pkg.outputs.pkg_name }}
         run: |
           set -euo pipefail
           if [[ -z "${APPLE_ID}" || -z "${APPLE_APP_SPECIFIC_PASSWORD}" || -z "${APPLE_TEAM_ID}" ]]; then
@@ -314,7 +341,6 @@ jobs:
             exit 0
           fi
 
-          DMG_NAME="${{ steps.pkg.outputs.dmg_name }}"
           xcrun notarytool submit "${DMG_NAME}" \
             --apple-id "${APPLE_ID}" \
             --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
@@ -322,6 +348,16 @@ jobs:
             --wait
           xcrun stapler staple "${DMG_NAME}"
           xcrun stapler validate "${DMG_NAME}"
+
+          if [[ "${INSTALLER_SIGNED}" == "true" ]]; then
+            xcrun notarytool submit "${PKG_NAME}" \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait
+            xcrun stapler staple "${PKG_NAME}"
+            xcrun stapler validate "${PKG_NAME}"
+          fi
           echo "notarized=true" >> "${GITHUB_OUTPUT}"
 
       - name: Generate SHA-256 checksums and latest.json manifest
@@ -331,19 +367,22 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          PKG_NAME: ${{ steps.pkg.outputs.pkg_name }}
           ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
         run: |
           set -euo pipefail
-          shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
+          shasum -a 256 "${DMG_NAME}" "${PKG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
           DMG_SHA256="$(shasum -a 256 "${DMG_NAME}" | awk '{print $1}')"
+          PKG_SHA256="$(shasum -a 256 "${PKG_NAME}" | awk '{print $1}')"
           ZIP_SHA256="$(shasum -a 256 "${ZIP_NAME}" | awk '{print $1}')"
           PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          export DMG_SHA256 ZIP_SHA256 PUBLISHED_AT
+          export DMG_SHA256 PKG_SHA256 ZIP_SHA256 PUBLISHED_AT
           python3 - <<'PY' > latest.json
           import json, os
           repo = os.environ["GITHUB_REPOSITORY"]
           tag = os.environ["TAG"]
           dmg = os.environ["DMG_NAME"]
+          pkg = os.environ["PKG_NAME"]
           zip_name = os.environ["ZIP_NAME"]
           payload = {
               "tag_name": tag,
@@ -354,6 +393,11 @@ jobs:
               "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
               "published_at": os.environ["PUBLISHED_AT"],
               "assets": [
+                  {
+                      "name": pkg,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{pkg}",
+                      "sha256": os.environ["PKG_SHA256"],
+                  },
                   {
                       "name": dmg,
                       "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{dmg}",
@@ -387,6 +431,7 @@ jobs:
           retention-days: 30
           path: |
             apps/macos/dist/${{ steps.pkg.outputs.dmg_name }}
+            apps/macos/dist/${{ steps.pkg.outputs.pkg_name }}
             apps/macos/dist/${{ steps.pkg.outputs.zip_name }}
             apps/macos/dist/SHA256SUMS.txt
             apps/macos/dist/latest.json
@@ -398,22 +443,23 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           DMG: apps/macos/dist/${{ steps.pkg.outputs.dmg_name }}
+          PKG: apps/macos/dist/${{ steps.pkg.outputs.pkg_name }}
           ZIP: apps/macos/dist/${{ steps.pkg.outputs.zip_name }}
           SUMS: apps/macos/dist/SHA256SUMS.txt
           MANIFEST: apps/macos/dist/latest.json
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${DMG}" "${ZIP}" "${SUMS}" "${MANIFEST}" --clobber
+            gh release upload "${TAG}" "${DMG}" "${PKG}" "${ZIP}" "${SUMS}" "${MANIFEST}" --clobber
           elif [[ "${IS_PRERELEASE}" == "true" ]]; then
             gh release create "${TAG}" \
-              "${DMG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
+              "${DMG}" "${PKG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
               --title "抛猫 ${TAG}" \
               --generate-notes \
               --prerelease
           else
             gh release create "${TAG}" \
-              "${DMG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
+              "${DMG}" "${PKG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
               --title "抛猫 ${TAG}" \
               --generate-notes
           fi
@@ -425,7 +471,8 @@ jobs:
             echo "### 抛猫（DropCat）macOS 打包完成"
             echo "- 版本：\`${{ steps.meta.outputs.version }}\` (Build \`${{ steps.meta.outputs.build_number }}\`)"
             echo "- 架构：\`${{ steps.meta.outputs.arch }}\`"
-            echo "- 签名模式：\`${{ steps.cert.outputs.signed == 'true' && 'Developer ID (Hardened Runtime)' || 'Ad-hoc（未配置签名 Secrets）' }}\`"
+            echo "- App 签名：\`${{ steps.cert.outputs.signed == 'true' && 'Developer ID Application (Hardened Runtime)' || 'Ad-hoc（未配置签名 Secrets）' }}\`"
+            echo "- PKG 签名：\`${{ steps.cert.outputs.installer_signed == 'true' && 'Developer ID Installer' || '未签名（未检测到 Installer 证书）' }}\`"
             echo "- 公证状态：\`${{ steps.notarize.outputs.notarized == 'true' && '已公证并 Stapled' || '未公证' }}\`"
-            echo "- 产物：\`${{ steps.pkg.outputs.dmg_name }}\` / \`${{ steps.pkg.outputs.zip_name }}\`"
+            echo "- 产物：\`${{ steps.pkg.outputs.pkg_name }}\` / \`${{ steps.pkg.outputs.dmg_name }}\` / \`${{ steps.pkg.outputs.zip_name }}\`"
           } >> "${GITHUB_STEP_SUMMARY}"

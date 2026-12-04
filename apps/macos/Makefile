@@ -2,12 +2,13 @@ PROJECT := DropCat.xcodeproj
 SCHEME := DropCat
 DERIVED_DATA ?= $(CURDIR)/.build
 DIST_DIR ?= $(CURDIR)/dist
-APP_VERSION ?= 0.1.2
+APP_VERSION ?= 0.1.3
 APP_BUNDLE_NAME := DropCat
 APP_DISPLAY_NAME := 抛猫
 SIGN_IDENTITY ?= "Developer ID Application: chao Wang (83UAUWR23C)"
+INSTALLER_SIGN_IDENTITY ?= "Developer ID Installer: chao Wang (83UAUWR23C)"
 
-.PHONY: generate build release test check-universal package-zip package-dmg package clean
+.PHONY: generate build release test check-universal package-zip package-dmg package-pkg package clean
 
 generate:
 	xcodegen generate --spec project.yml
@@ -48,8 +49,19 @@ package-dmg: release
 	hdiutil create -volname "$(APP_DISPLAY_NAME)" -srcfolder "$(DIST_DIR)/stage-dmg" -ov -format UDZO "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.dmg"
 	rm -rf "$(DIST_DIR)/stage-dmg"
 
-package: package-dmg package-zip
-	shasum -a 256 "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.dmg" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.zip" > "$(DIST_DIR)/SHA256SUMS.txt"
+package-pkg: release
+	mkdir -p "$(DIST_DIR)"
+	rm -rf "$(DIST_DIR)/stage-pkg" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.pkg"
+	mkdir -p "$(DIST_DIR)/stage-pkg"
+	ditto "$(DERIVED_DATA)/Build/Products/Release/DropCat.app" "$(DIST_DIR)/stage-pkg/$(APP_BUNDLE_NAME).app"
+	touch "$(DIST_DIR)/stage-pkg/$(APP_BUNDLE_NAME).app"
+	codesign --force --deep --sign $(SIGN_IDENTITY) --options runtime --timestamp "$(DIST_DIR)/stage-pkg/$(APP_BUNDLE_NAME).app"
+	codesign --verify --deep --strict "$(DIST_DIR)/stage-pkg/$(APP_BUNDLE_NAME).app"
+	"$(CURDIR)/scripts/build-pkg.sh" "$(DIST_DIR)/stage-pkg/$(APP_BUNDLE_NAME).app" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.pkg" "$(APP_VERSION)" $(INSTALLER_SIGN_IDENTITY)
+	rm -rf "$(DIST_DIR)/stage-pkg"
+
+package: package-dmg package-pkg package-zip
+	shasum -a 256 "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.dmg" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.pkg" "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.zip" > "$(DIST_DIR)/SHA256SUMS.txt"
 	ls -lh "$(DIST_DIR)"
 
 test: generate

@@ -105,6 +105,10 @@ struct RootView: View {
                         await core.updateDeviceNote(deviceId: deviceId, note: note)
                     },
                     updateBannerRelease: updater.visibleBannerRelease,
+                    updateInstallState: updater.installState,
+                    startUpdateInstall: { release in updater.startInstallation(release) },
+                    cancelUpdateInstall: { updater.cancelInstallation() },
+                    dismissUpdateInstallError: { updater.dismissInstallError() },
                     openUpdateDownload: { release in updater.openDownload(release) },
                     openUpdateDetails: { page = .settings },
                     dismissUpdateBanner: { version in updater.dismissBanner(for: version) }
@@ -196,7 +200,11 @@ struct RootView: View {
                     setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
                     appVersion: updater.currentVersion,
                     updateState: updater.state,
+                    updateInstallState: updater.installState,
                     checkForUpdates: { updater.checkForUpdatesManually() },
+                    startUpdateInstall: { release in updater.startInstallation(release) },
+                    cancelUpdateInstall: { updater.cancelInstallation() },
+                    dismissUpdateInstallError: { updater.dismissInstallError() },
                     openReleasePage: { url in updater.openReleasePage(url) },
                     openUpdateDownload: { release in updater.openDownload(release) }
                 )
@@ -233,6 +241,31 @@ private func formatCountdown(_ seconds: Int) -> String {
     return String(format: "%02d:%02d", minutes, secs)
 }
 
+private func formatByteSize(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+}
+
+private func updateInstallStatusText(_ state: UpdateInstallState) -> String? {
+    switch state {
+    case .idle:
+        return nil
+    case .downloading(let received, let total):
+        let percent = total > 0 ? Int((state.progressFraction * 100).rounded()) : 0
+        if total > 0 {
+            return "正在下载更新安装包 \(percent)%（\(formatByteSize(received)) / \(formatByteSize(total))）"
+        }
+        return "正在下载更新安装包…（已下载 \(formatByteSize(received))）"
+    case .verifying:
+        return "正在校验安装包完整性（SHA-256）与开发者签名…"
+    case .installing:
+        return "正在请求管理员授权并安装，如系统弹出密码框请输入本机管理员密码…"
+    case .relaunching:
+        return "安装完成，正在自动重新启动抛猫…"
+    case .failed(let message):
+        return message
+    }
+}
+
 private struct DevicesView: View {
     let openSettings: () -> Void
     let openDiscovery: () -> Void
@@ -255,6 +288,10 @@ private struct DevicesView: View {
     let unpairDevice: (String) -> Void
     let updateDeviceNote: (String, String?) async -> Bool
     let updateBannerRelease: AppReleaseInfo?
+    let updateInstallState: UpdateInstallState
+    let startUpdateInstall: (AppReleaseInfo) -> Void
+    let cancelUpdateInstall: () -> Void
+    let dismissUpdateInstallError: () -> Void
     let openUpdateDownload: (AppReleaseInfo) -> Void
     let openUpdateDetails: () -> Void
     let dismissUpdateBanner: (String) -> Void
@@ -350,39 +387,93 @@ private struct DevicesView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     if let release = updateBannerRelease {
-                        HStack(alignment: .center, spacing: 10) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .foregroundColor(.accentColor)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("发现新版本 v\(release.version)")
-                                    .font(.callout.weight(.semibold))
-                                Text("来自 GitHub Release，点击可下载最新安装包。")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .center, spacing: 10) {
+                                Image(systemName: updateInstallState == .idle ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
+                                    .foregroundColor(updateInstallState.isFailed ? .orange : .accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(updateInstallState == .idle ? "发现新版本 v\(release.version)" : "抛猫更新")
+                                        .font(.callout.weight(.semibold))
+                                    if let statusText = updateInstallStatusText(updateInstallState) {
+                                        Text(statusText)
+                                            .font(.caption)
+                                            .foregroundColor(updateInstallState.isFailed ? .red : .secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else {
+                                        Text(release.canAutoInstall
+                                             ? "可下载 .pkg 并自动完成安装，全程需要一次管理员授权。"
+                                             : "来自 GitHub Release，可手动下载最新安装包。")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+
+                                switch updateInstallState {
+                                case .idle:
+                                    if release.canAutoInstall {
+                                        Button("下载并安装") {
+                                            startUpdateInstall(release)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    }
+                                    Button("手动下载") {
+                                        openUpdateDownload(release)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    Button("详情", action: openUpdateDetails)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    Button {
+                                        dismissUpdateBanner(release.version)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("暂不提醒此版本")
+                                    .accessibilityLabel("暂不提醒此版本")
+                                case .downloading:
+                                    Button("取消下载", action: cancelUpdateInstall)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                case .verifying, .installing, .relaunching:
+                                    EmptyView()
+                                case .failed:
+                                    Button("重试") {
+                                        startUpdateInstall(release)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    Button("手动下载") {
+                                        openUpdateDownload(release)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    Button("忽略", action: dismissUpdateInstallError)
+                                        .buttonStyle(.plain)
+                                        .controlSize(.small)
+                                }
                             }
-                            Spacer(minLength: 4)
-                            Button("下载") {
-                                openUpdateDownload(release)
+
+                            if case .downloading = updateInstallState {
+                                ProgressView(value: updateInstallState.progressFraction)
+                                    .progressViewStyle(.linear)
+                                    .tint(.accentColor)
+                            } else if case .verifying = updateInstallState {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if case .installing = updateInstallState {
+                                ProgressView()
+                                    .controlSize(.small)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            Button("详情", action: openUpdateDetails)
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            Button {
-                                dismissUpdateBanner(release.version)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("暂不提醒此版本")
-                            .accessibilityLabel("暂不提醒此版本")
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.accentColor.opacity(0.08))
+                        .background((updateInstallState.isFailed ? Color.orange : Color.accentColor).opacity(0.08))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
@@ -1897,7 +1988,11 @@ private struct SettingsView: View {
     let setCustomDownloadDirectory: (URL?) -> Void
     let appVersion: String
     let updateState: UpdateCheckState
+    let updateInstallState: UpdateInstallState
     let checkForUpdates: () -> Void
+    let startUpdateInstall: (AppReleaseInfo) -> Void
+    let cancelUpdateInstall: () -> Void
+    let dismissUpdateInstallError: () -> Void
     let openReleasePage: (URL?) -> Void
     let openUpdateDownload: (AppReleaseInfo) -> Void
 
@@ -2221,12 +2316,49 @@ private struct SettingsView: View {
                                             .foregroundColor(.secondary)
                                             .lineLimit(4)
                                     }
+                                    if let statusText = updateInstallStatusText(updateInstallState) {
+                                        Text(statusText)
+                                            .font(.caption2)
+                                            .foregroundColor(updateInstallState.isFailed ? .red : .secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    if case .downloading = updateInstallState {
+                                        ProgressView(value: updateInstallState.progressFraction)
+                                            .progressViewStyle(.linear)
+                                            .tint(.accentColor)
+                                    }
                                     HStack(spacing: 8) {
-                                        Button("下载安装包") {
-                                            openUpdateDownload(release)
+                                        switch updateInstallState {
+                                        case .idle:
+                                            if release.canAutoInstall {
+                                                Button("下载并安装") {
+                                                    startUpdateInstall(release)
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.small)
+                                            }
+                                            Button("手动下载", action: { openUpdateDownload(release) })
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                        case .downloading:
+                                            Button("取消下载", action: cancelUpdateInstall)
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                        case .verifying, .installing, .relaunching:
+                                            EmptyView()
+                                        case .failed:
+                                            Button("重试") {
+                                                startUpdateInstall(release)
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                            Button("手动下载", action: { openUpdateDownload(release) })
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            Button("忽略", action: dismissUpdateInstallError)
+                                                .buttonStyle(.plain)
+                                                .controlSize(.small)
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
                                         Button("查看发布页") {
                                             openReleasePage(release.releasePageURL)
                                         }
