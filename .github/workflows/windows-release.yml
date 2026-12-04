@@ -1,0 +1,251 @@
+name: Windows Build & Release (Portable)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "应用版本号（例如 0.1.5；留空则读取 apps/windows/src-tauri/tauri.conf.json）"
+        required: false
+        default: ""
+        type: string
+      create_release:
+        description: "是否发布到 GitHub Release（仅当按 tag 或需要手动发版时勾选）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build & Package Windows x64 (Portable EXE)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 本仓库使用 SHA-256 Git 对象格式；原生 git clone 可自动协商 object-format=sha256，
+          # 避免 actions/checkout@v4 默认初始化 SHA-1 仓库导致 64 位 SHA fetch 失败。
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse HEAD
+
+      - name: Resolve version and release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+            CREATE_RELEASE="true"
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              VERSION="${INPUT_VERSION#v}"
+            else
+              VERSION="$(node -e "const c = require('./apps/windows/src-tauri/tauri.conf.json'); console.log(c.version);")"
+            fi
+            TAG_NAME="v${VERSION}"
+            if [[ "${INPUT_CREATE_RELEASE}" == "true" ]]; then
+              CREATE_RELEASE="true"
+            else
+              CREATE_RELEASE="false"
+            fi
+          fi
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::非法版本号格式：${VERSION}"
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG_NAME}"
+            echo "create_release=${CREATE_RELEASE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved version=${VERSION}, tag=${TAG_NAME}, create_release=${CREATE_RELEASE}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/windows/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/dropcat-storage -> target
+            crates/dropcat-core -> target
+            apps/windows/src-tauri -> target
+
+      - name: Run Rust storage and core unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path crates/dropcat-storage/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-core/Cargo.toml
+
+      - name: Install Windows frontend dependencies, test, and build dist
+        working-directory: apps/windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Windows Tauri backend tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path apps/windows/src-tauri/Cargo.toml
+
+      - name: Build Windows portable release executable (no NSIS)
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          # 仅同步 Tauri 配置中的展示版本号（供嵌入式资源与运行期版本号一致，不改动 Cargo.lock）。
+          node -e "
+            const fs = require('fs');
+            const p = 'apps/windows/src-tauri/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            cfg.version = process.env.APP_VERSION;
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n');
+          "
+          cargo build --locked --release \
+            --features tauri/custom-protocol \
+            --manifest-path apps/windows/src-tauri/Cargo.toml \
+            --target x86_64-pc-windows-msvc
+
+      - name: Package portable EXE, ZIP, and SHA-256 checksums
+        id: pkg
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $srcExe = "apps\windows\src-tauri\target\x86_64-pc-windows-msvc\release\dropcat-windows.exe"
+          if (-not (Test-Path $srcExe)) {
+            throw "未找到编译产物：$srcExe"
+          }
+
+          $distDir = "apps\windows\release-dist"
+          $stageDir = Join-Path $distDir "stage"
+          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          $exeName = "DropCat-$($env:VERSION)-Windows-x64.exe"
+          $zipName = "DropCat-$($env:VERSION)-Windows-x64-portable.zip"
+          $sumsName = "SHA256SUMS-Windows-x64.txt"
+
+          $outExe = Join-Path $distDir $exeName
+          $outZip = Join-Path $distDir $zipName
+          $outSums = Join-Path $distDir $sumsName
+
+          Copy-Item $srcExe $outExe
+          Copy-Item $srcExe (Join-Path $stageDir "DropCat.exe")
+
+          @"
+          抛猫（DropCat）Windows x64 便携版（v$($env:VERSION)）
+
+          使用说明：
+          1. 双击 DropCat.exe 即可直接运行，无需安装（不依赖 NSIS 安装器）。
+          2. 依赖 Windows 系统内置的 Microsoft Edge WebView2 Runtime（Windows 11 默认自带；旧版 Windows 10 如提示缺失，可从微软官网安装 Evergreen WebView2 Runtime）。
+          3. 首次启动若弹出 Windows 防火墙提示，请勾选允许在“专有网络”通信，以确保局域网发现与传输正常。
+          "@ | Set-Content -Path (Join-Path $stageDir "README-Windows.txt") -Encoding UTF8
+
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $outZip -Force
+          Remove-Item -Recurse -Force $stageDir
+
+          $exeHash = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $outZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$exeHash  $exeName"
+            "$zipHash  $zipName"
+          ) | Set-Content -Path $outSums -Encoding ASCII
+
+          Get-Content $outSums
+          Get-ChildItem $distDir | Format-Table Name, Length
+
+          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sums_name=$sumsName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DropCat-${{ steps.meta.outputs.version }}-Windows-x64-portable
+          retention-days: 30
+          path: |
+            apps/windows/release-dist/${{ steps.pkg.outputs.exe_name }}
+            apps/windows/release-dist/${{ steps.pkg.outputs.zip_name }}
+            apps/windows/release-dist/${{ steps.pkg.outputs.sums_name }}
+
+      - name: Publish Windows assets to GitHub Release
+        if: steps.meta.outputs.create_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          EXE: apps/windows/release-dist/${{ steps.pkg.outputs.exe_name }}
+          ZIP: apps/windows/release-dist/${{ steps.pkg.outputs.zip_name }}
+          SUMS: apps/windows/release-dist/${{ steps.pkg.outputs.sums_name }}
+        run: |
+          set -euo pipefail
+          # 与 macOS 工作流并发发布同一 tag 时，先尝试直接上传；不存在则创建 Release，
+          # 若创建与 macOS 并发冲突则回退为上传 --clobber，避免互相覆盖 macOS 的 SHA256SUMS.txt / latest.json。
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${EXE}" "${ZIP}" "${SUMS}" --clobber
+          else
+            CREATE_ARGS=(--title "抛猫 ${TAG}" --generate-notes)
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if ! gh release create "${TAG}" "${EXE}" "${ZIP}" "${SUMS}" "${CREATE_ARGS[@]}"; then
+              gh release upload "${TAG}" "${EXE}" "${ZIP}" "${SUMS}" --clobber
+            fi
+          fi
+
+      - name: Write job summary
+        shell: bash
+        run: |
+          {
+            echo "### 抛猫（DropCat）Windows x64 便携版打包完成"
+            echo "- 版本：\`${{ steps.meta.outputs.version }}\`"
+            echo "- 形态：便携绿色版（无 NSIS 安装器，内嵌前端静态资源与图标）"
+            echo "- 产物：\`${{ steps.pkg.outputs.exe_name }}\` / \`${{ steps.pkg.outputs.zip_name }}\` / \`${{ steps.pkg.outputs.sums_name }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

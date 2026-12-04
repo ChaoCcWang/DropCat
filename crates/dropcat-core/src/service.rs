@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dropcat_storage::{
-    Conversation as StoredConversation, Device as StoredDevice, Direction as StoredDirection,
-    Error as StorageError, FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
+    Conversation as StoredConversation, Device as StoredDevice, DeviceEndpoint,
+    Direction as StoredDirection, EndpointTransport, Error as StorageError,
+    FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
     MessageStatus as StoredMessageStatus, PairingState, Storage, Transfer as StoredTransfer,
     TransferStatus as StoredTransferStatus,
 };
@@ -18,6 +19,7 @@ use crate::pairing::{
 };
 use crate::pairing_mode::MAX_PAIRING_DURATION;
 use crate::tls_identity::{CallbackExternalSigner, DropCatExternalSignFn, ExternalP256Signer};
+use crate::transport::{ConnectIntent, TransportKind};
 use crate::{CoreError, DeviceId, EventSequence};
 
 const EVENT_BUFFER_LIMIT: usize = 64;
@@ -446,14 +448,71 @@ impl CoreService {
         if !display_name.is_empty() {
             device.name = display_name.to_owned();
         }
-        if address.is_some() {
-            device.last_known_address = address;
+        if let Some(addr_str) = address {
+            let is_loopback_or_unspec = addr_str
+                .parse::<std::net::SocketAddr>()
+                .map(|s| s.ip().is_loopback() || s.ip().is_unspecified())
+                .unwrap_or(false);
+            // 回环桥接地址不得覆盖已存在的真实局域网地址，避免重启后丢失直连地址。
+            let existing_is_real = device
+                .last_known_address
+                .as_deref()
+                .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                .map(|s| !s.ip().is_loopback() && !s.ip().is_unspecified())
+                .unwrap_or(false);
+            if !is_loopback_or_unspec || !existing_is_real {
+                device.last_known_address = Some(addr_str);
+            }
         }
         guard
             .storage
             .save_device(&device)
             .map_err(|_| CoreError::Unavailable)?;
         Ok(guard.record_change())
+    }
+
+    /// 持久化记录已配对设备的可用网口或通道提示（存储层自动拒绝回环与无效地址）。
+    pub fn upsert_device_endpoint(
+        &self,
+        device_id: &str,
+        transport_kind: EndpointTransport,
+        address: &str,
+        last_verified_ms: Option<i64>,
+        last_rtt_ms: Option<i64>,
+        updated_ms: i64,
+    ) -> Result<(), CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(dev) = guard
+            .storage
+            .device(device_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        if dev.pairing_state != PairingState::Available {
+            return Err(CoreError::IdentityVerificationFailed);
+        }
+        match guard.storage.upsert_device_endpoint(&DeviceEndpoint {
+            device_id: device_id.to_owned(),
+            transport_kind,
+            address: address.to_owned(),
+            last_verified_ms,
+            last_rtt_ms,
+            updated_ms,
+        }) {
+            Ok(()) => Ok(()),
+            Err(StorageError::InvalidEndpoint) => Err(CoreError::InvalidInput),
+            Err(_) => Err(CoreError::Unavailable),
+        }
+    }
+
+    /// 读取指定设备缓存的全部多路径端点（按通道优先级、验证时间与 RTT 排序）。
+    pub fn list_device_endpoints(&self, device_id: &str) -> Result<Vec<DeviceEndpoint>, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        guard
+            .storage
+            .list_device_endpoints(device_id)
+            .map_err(|_| CoreError::Unavailable)
     }
 
     /// 递增事件序号，通知订阅方拉取最新状态（如在线状态或活跃配对弹窗变化）。
@@ -1384,25 +1443,14 @@ pub unsafe extern "C" fn dropcat_core_connect_paired(
             Some(parsed)
         }
     };
-    let target_addr = match explicit_addr {
-        Some(addr) => addr,
-        None => {
-            let Ok(Some(dev)) = handle.service.stored_device(id_str) else {
-                return -1;
-            };
-            let Some(last) = dev.last_known_address else {
-                return -1;
-            };
-            let Ok(parsed) = last.parse::<std::net::SocketAddr>() else {
-                return -1;
-            };
-            parsed
-        }
-    };
     let Some(rt) = current_runtime(handle) else {
         return -2;
     };
-    match rt.connect_paired(peer_id, target_addr) {
+    let result = match explicit_addr {
+        Some(addr) => rt.connect_paired(peer_id, addr),
+        None => rt.connect_paired_auto(peer_id),
+    };
+    match result {
         Ok(()) => 0,
         Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => -1,
         Err(_) => -2,
@@ -1569,6 +1617,290 @@ pub unsafe extern "C" fn dropcat_core_online_devices(
         callback(context, id.as_ptr(), name.as_ptr(), addr.as_ptr());
     }
     0
+}
+
+/// 同步读取在线设备的通道元数据（含传输类型、手动锁定状态与是否存在活跃文件传输）。
+///
+/// # Safety
+/// `handle` 与 `callback` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_online_devices_ex(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            u8,
+            u8,
+            u8,
+        ),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let peers = current_runtime(handle)
+        .map(|rt| rt.online_peers())
+        .unwrap_or_default();
+    let rows: Result<Vec<_>, _> = peers
+        .into_iter()
+        .map(|p| {
+            Ok((
+                CString::new(p.device_id)?,
+                CString::new(p.display_name)?,
+                CString::new(p.address)?,
+                p.transport_kind.to_code(),
+                u8::from(p.manual_override),
+                u8::from(p.has_active_file_transfer),
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    for (id, name, addr, kind, manual, active_transfer) in rows {
+        callback(
+            context,
+            id.as_ptr(),
+            name.as_ptr(),
+            addr.as_ptr(),
+            kind,
+            manual,
+            active_transfer,
+        );
+    }
+    0
+}
+
+/// 登记本地回环桥接端口对应的真实传输类型（1=AWDL, 2=LAN, 3=Relay）。
+/// 返回 0 成功，-1 参数无效，-2 运行时未启动。
+///
+/// # Safety
+/// `handle` 必须有效；`peer_hint` 可为 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_register_loopback_transport(
+    handle: *const DropCatCoreHandle,
+    port: u16,
+    transport_kind: u8,
+    peer_hint: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if port == 0 {
+        return -1;
+    }
+    let Some(kind) = TransportKind::from_code(transport_kind) else {
+        return -1;
+    };
+    let hint = if peer_hint.is_null() {
+        None
+    } else {
+        let Ok(s) = CStr::from_ptr(peer_hint).to_str() else {
+            return -1;
+        };
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(s.trim().to_owned())
+        }
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    if rt.transport_registry().register(port, kind, hint) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// 注销本地回环桥接端口的传输类型登记。
+///
+/// # Safety
+/// `handle` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_unregister_loopback_transport(
+    handle: *const DropCatCoreHandle,
+    port: u16,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if port == 0 {
+        return -1;
+    }
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    rt.transport_registry().unregister(port);
+    0
+}
+
+/// 同步读取指定设备的当前通道与所有已验证/缓存备选路径；`rtt_ms < 0` 表示暂无延迟样本。
+///
+/// # Safety
+/// `handle`、`device_id` 与 `callback` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_peer_paths(
+    handle: *const DropCatCoreHandle,
+    device_id: *const c_char,
+    callback: Option<extern "C" fn(*mut c_void, u8, *const c_char, u8, i32, u8)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if device_id.is_null() {
+        return -1;
+    }
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let Ok(id_str) = CStr::from_ptr(device_id).to_str() else {
+        return -1;
+    };
+    if id_str.trim().is_empty() {
+        return -1;
+    }
+    let paths = if let Some(rt) = current_runtime(handle) {
+        rt.peer_paths(id_str)
+    } else {
+        handle
+            .service
+            .list_device_endpoints(id_str)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ep| crate::lan_runtime::PeerPathSnapshot {
+                transport_kind: match ep.transport_kind {
+                    EndpointTransport::Awdl => TransportKind::Awdl,
+                    EndpointTransport::Lan => TransportKind::Lan,
+                    EndpointTransport::Relay => TransportKind::Relay,
+                },
+                address: ep.address,
+                verified: ep.last_verified_ms.is_some(),
+                rtt_ms: ep.last_rtt_ms.and_then(|v| u32::try_from(v).ok()),
+                is_active: false,
+            })
+            .collect()
+    };
+    let rows: Result<Vec<_>, _> = paths
+        .into_iter()
+        .map(|p| {
+            let rtt = p
+                .rtt_ms
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(-1);
+            Ok((
+                p.transport_kind.to_code(),
+                CString::new(p.address)?,
+                u8::from(p.verified),
+                rtt,
+                u8::from(p.is_active),
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    for (kind, addr, verified, rtt, active) in rows {
+        callback(context, kind, addr.as_ptr(), verified, rtt, active);
+    }
+    0
+}
+
+/// 手动切换已配对设备的联通方式（仅当前会话生效）。
+/// 返回 0 成功发起切换，-1 参数无效或未配对，-2 运行时未启动或不可用。
+///
+/// # Safety
+/// `handle`、`device_id` 与 `ip_port` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_switch_peer_transport(
+    handle: *const DropCatCoreHandle,
+    device_id: *const c_char,
+    transport_kind: u8,
+    ip_port: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if device_id.is_null() || ip_port.is_null() {
+        return -1;
+    }
+    let Some(kind) = TransportKind::from_code(transport_kind) else {
+        return -1;
+    };
+    let Ok(id_str) = CStr::from_ptr(device_id).to_str() else {
+        return -1;
+    };
+    let Ok(peer_id) = parse_device_id_hex(id_str) else {
+        return -1;
+    };
+    let Ok(addr_str) = CStr::from_ptr(ip_port).to_str() else {
+        return -1;
+    };
+    let Ok(addr) = addr_str.trim().parse::<std::net::SocketAddr>() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    // 若调用方指定了 AWDL/Relay 且目标为回环端口，确保端口在 TransportRegistry 中已登记为该类型。
+    if matches!(kind, TransportKind::Awdl | TransportKind::Relay) && addr.ip().is_loopback() {
+        rt.transport_registry()
+            .register(addr.port(), kind, Some(id_str.to_owned()));
+    }
+    match rt.connect_paired_with_intent(peer_id, addr, ConnectIntent::ManualSwitch) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 按严格优先级（AWDL > LAN > Relay）向在线设备触发自动优选升级；
+/// 返回 1 已立即发起升级，0 被冷却/传输中/手动锁定/优先级跳过或延后，-1 参数无效，-2 运行时未启动。
+///
+/// # Safety
+/// `handle`、`device_id` 与 `ip_port` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_request_auto_upgrade(
+    handle: *const DropCatCoreHandle,
+    device_id: *const c_char,
+    ip_port: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if device_id.is_null() || ip_port.is_null() {
+        return -1;
+    }
+    let Ok(id_str) = CStr::from_ptr(device_id).to_str() else {
+        return -1;
+    };
+    let Ok(peer_id) = parse_device_id_hex(id_str) else {
+        return -1;
+    };
+    let Ok(addr_str) = CStr::from_ptr(ip_port).to_str() else {
+        return -1;
+    };
+    let Ok(addr) = addr_str.trim().parse::<std::net::SocketAddr>() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.request_auto_upgrade(peer_id, addr) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => -1,
+        Err(_) => -2,
+    }
 }
 
 /// 解除对指定设备的配对授权：若当前在线则立即断开并拒绝后续重连，同时保留本地记录为未配对状态。
@@ -2766,5 +3098,267 @@ mod tests {
         assert!(summaries[0].latest_is_incoming);
         // 1 incoming message + 1 incoming file
         assert_eq!(summaries[0].incoming_count, 2);
+    }
+
+    #[test]
+    fn ffi_multipath_register_snapshot_and_manual_switch() {
+        use crate::lan_runtime::{
+            ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION, ACTIVE_PAIRING_PHASE_COMPLETED,
+        };
+        use crate::tls_identity::tests::TestExternalP256Signer;
+
+        extern "C" fn sign_cb(
+            ctx: *mut c_void,
+            msg: *const u8,
+            msg_len: usize,
+            out_sig: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32 {
+            let signer = unsafe { &*(ctx as *const TestExternalP256Signer) };
+            let data = unsafe { std::slice::from_raw_parts(msg, msg_len) };
+            let Ok(sig) = signer.sign_sha256_der(data) else {
+                return -2;
+            };
+            if sig.len() > out_cap {
+                return -2;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(sig.as_ptr(), out_sig, sig.len());
+                *out_len = sig.len();
+            }
+            0
+        }
+
+        extern "C" fn collect_online_ex(
+            ctx: *mut c_void,
+            id: *const c_char,
+            _name: *const c_char,
+            addr: *const c_char,
+            kind: u8,
+            manual: u8,
+            active_ft: u8,
+        ) {
+            let out = unsafe { &mut *(ctx as *mut Vec<(String, String, u8, u8, u8)>) };
+            let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
+            let addr = unsafe { CStr::from_ptr(addr) }.to_string_lossy().into_owned();
+            out.push((id, addr, kind, manual, active_ft));
+        }
+
+        extern "C" fn collect_paths(
+            ctx: *mut c_void,
+            kind: u8,
+            addr: *const c_char,
+            verified: u8,
+            rtt_ms: i32,
+            is_active: u8,
+        ) {
+            let out = unsafe { &mut *(ctx as *mut Vec<(u8, String, u8, i32, u8)>) };
+            let addr = unsafe { CStr::from_ptr(addr) }.to_string_lossy().into_owned();
+            out.push((kind, addr, verified, rtt_ms, is_active));
+        }
+
+        extern "C" fn collect_pairing(
+            ctx: *mut c_void,
+            phase: u8,
+            attempt_id: u64,
+            peer_id: *const c_char,
+            _peer_name: *const c_char,
+            _peer_addr: *const c_char,
+            _sas: *const c_char,
+            _local_ok: u8,
+            _peer_ok: u8,
+            _detail: *const c_char,
+        ) {
+            let out = unsafe { &mut *(ctx as *mut (u8, u64, String)) };
+            *out = (
+                phase,
+                attempt_id,
+                unsafe { CStr::from_ptr(peer_id) }.to_string_lossy().into_owned(),
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = CString::new(dir.path().join("a.sqlite").to_string_lossy().as_ref()).unwrap();
+        let path_b = CString::new(dir.path().join("b.sqlite").to_string_lossy().as_ref()).unwrap();
+        let ha = unsafe { dropcat_core_create(path_a.as_ptr()) };
+        let hb = unsafe { dropcat_core_create(path_b.as_ptr()) };
+        assert!(!ha.is_null() && !hb.is_null());
+
+        // 运行时未启动前，登记回环与手动切换必须返回错误。
+        unsafe {
+            assert_eq!(dropcat_core_register_loopback_transport(ha, 0, 1, std::ptr::null()), -1);
+            assert_eq!(dropcat_core_register_loopback_transport(ha, 55000, 99, std::ptr::null()), -1);
+            assert_eq!(dropcat_core_register_loopback_transport(ha, 55000, 1, std::ptr::null()), -2);
+        }
+
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+        let name_a = CString::new("FFI A").unwrap();
+        let name_b = CString::new("FFI B").unwrap();
+        let mut port_a = 0u16;
+        let mut port_b = 0u16;
+        unsafe {
+            assert_eq!(
+                dropcat_core_start_network(
+                    ha,
+                    signer_a.spki_der().as_ptr(),
+                    signer_a.spki_der().len(),
+                    Some(sign_cb),
+                    Arc::as_ptr(&signer_a) as *mut c_void,
+                    name_a.as_ptr(),
+                    0,
+                    &mut port_a,
+                ),
+                0
+            );
+            assert_eq!(
+                dropcat_core_start_network(
+                    hb,
+                    signer_b.spki_der().as_ptr(),
+                    signer_b.spki_der().len(),
+                    Some(sign_cb),
+                    Arc::as_ptr(&signer_b) as *mut c_void,
+                    name_b.as_ptr(),
+                    0,
+                    &mut port_b,
+                ),
+                0
+            );
+            // 登记与注销回环端口成功。
+            assert_eq!(
+                dropcat_core_register_loopback_transport(ha, port_b, 1, std::ptr::null()),
+                0
+            );
+            assert_eq!(dropcat_core_unregister_loopback_transport(ha, port_b), 0);
+        }
+
+        // 配对并等待完成。
+        let addr_b_c = CString::new(format!("127.0.0.1:{port_b}")).unwrap();
+        unsafe {
+            assert_eq!(dropcat_core_enter_pairing_mode(ha, 60, std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_eq!(dropcat_core_enter_pairing_mode(hb, 60, std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_eq!(dropcat_core_connect_pairing(ha, addr_b_c.as_ptr()), 0);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pa = (0u8, 0u64, String::new());
+        let mut pb = (0u8, 0u64, String::new());
+        while Instant::now() < deadline {
+            unsafe {
+                dropcat_core_active_pairing(
+                    ha,
+                    Some(collect_pairing),
+                    (&mut pa as *mut (u8, u64, String)).cast(),
+                );
+                dropcat_core_active_pairing(
+                    hb,
+                    Some(collect_pairing),
+                    (&mut pb as *mut (u8, u64, String)).cast(),
+                );
+            }
+            if pa.0 == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && pb.0 == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(pa.0, ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION);
+        let peer_b_id = pa.2.clone();
+        let peer_b_c = CString::new(peer_b_id.as_str()).unwrap();
+        unsafe {
+            assert_eq!(dropcat_core_confirm_pairing(ha, pa.1), 0);
+            assert_eq!(dropcat_core_confirm_pairing(hb, pb.1), 0);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            unsafe {
+                dropcat_core_active_pairing(
+                    ha,
+                    Some(collect_pairing),
+                    (&mut pa as *mut (u8, u64, String)).cast(),
+                );
+                dropcat_core_active_pairing(
+                    hb,
+                    Some(collect_pairing),
+                    (&mut pb as *mut (u8, u64, String)).cast(),
+                );
+            }
+            if pa.0 == ACTIVE_PAIRING_PHASE_COMPLETED && pb.0 == ACTIVE_PAIRING_PHASE_COMPLETED {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(pa.0, ACTIVE_PAIRING_PHASE_COMPLETED);
+
+        // 通过 FFI 手动切换到 AWDL（登记 port_b 为 AWDL 并 ManualSwitch）。
+        unsafe {
+            assert_eq!(
+                dropcat_core_switch_peer_transport(ha, peer_b_c.as_ptr(), 99, addr_b_c.as_ptr()),
+                -1
+            );
+            assert_eq!(
+                dropcat_core_switch_peer_transport(
+                    ha,
+                    peer_b_c.as_ptr(),
+                    TransportKind::Awdl.to_code(),
+                    addr_b_c.as_ptr(),
+                ),
+                0
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut online_rows: Vec<(String, String, u8, u8, u8)> = Vec::new();
+        while Instant::now() < deadline {
+            online_rows.clear();
+            unsafe {
+                assert_eq!(
+                    dropcat_core_online_devices_ex(
+                        ha,
+                        Some(collect_online_ex),
+                        (&mut online_rows as *mut Vec<(String, String, u8, u8, u8)>).cast(),
+                    ),
+                    0
+                );
+            }
+            if online_rows
+                .iter()
+                .any(|r| r.0 == peer_b_id && r.2 == TransportKind::Awdl.to_code() && r.3 == 1)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(online_rows
+            .iter()
+            .any(|r| r.0 == peer_b_id && r.2 == TransportKind::Awdl.to_code() && r.3 == 1));
+
+        // 导出路径快照：应包含活跃的 AWDL 路径。
+        let mut paths: Vec<(u8, String, u8, i32, u8)> = Vec::new();
+        unsafe {
+            assert_eq!(
+                dropcat_core_peer_paths(
+                    ha,
+                    peer_b_c.as_ptr(),
+                    Some(collect_paths),
+                    (&mut paths as *mut Vec<(u8, String, u8, i32, u8)>).cast(),
+                ),
+                0
+            );
+            // 手动锁定后调用 auto_upgrade 必须返回 0（跳过）。
+            assert_eq!(
+                dropcat_core_request_auto_upgrade(ha, peer_b_c.as_ptr(), addr_b_c.as_ptr()),
+                0
+            );
+        }
+        assert!(paths
+            .iter()
+            .any(|p| p.0 == TransportKind::Awdl.to_code() && p.2 == 1 && p.4 == 1));
+
+        unsafe {
+            dropcat_core_destroy(ha);
+            dropcat_core_destroy(hb);
+        }
     }
 }

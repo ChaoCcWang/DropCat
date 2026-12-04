@@ -494,7 +494,18 @@ protocol AwdlTransportControlling: AnyObject {
     )
     func prepareOutboundBridge(to endpoint: NWEndpoint, peerKey: String) -> Result<ManualEndpoint, AwdlBridgeError>
     func rewriteAddressIfBridged(_ address: String) -> String
+    func setLoopbackTransportRegistrationCallbacks(
+        register: (@Sendable (UInt16, String?) -> Void)?,
+        unregister: (@Sendable (UInt16) -> Void)?
+    )
     func stop()
+}
+
+extension AwdlTransportControlling {
+    func setLoopbackTransportRegistrationCallbacks(
+        register: (@Sendable (UInt16, String?) -> Void)?,
+        unregister: (@Sendable (UInt16) -> Void)?
+    ) {}
 }
 
 /// macOS AWDL 点对点传输控制器：使用 `NWListener` / `NWBrowser`（`includePeerToPeer = true`）管理
@@ -668,6 +679,13 @@ final class AwdlTransportController: AwdlTransportControlling {
             knownBridgePorts: bridgeManager.registeredLoopbackPortsSnapshot(),
             hasActiveBridges: bridgeManager.activeBridgeCount > 0
         )
+    }
+
+    func setLoopbackTransportRegistrationCallbacks(
+        register: (@Sendable (UInt16, String?) -> Void)?,
+        unregister: (@Sendable (UInt16) -> Void)?
+    ) {
+        bridgeManager.setLoopbackTransportRegistrationCallbacks(register: register, unregister: unregister)
     }
 
     func stop() {

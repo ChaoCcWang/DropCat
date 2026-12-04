@@ -344,12 +344,28 @@ const onlineInfo = (state, device) => device?.pairing_state === 'available'
 const reconnectButton = (device, online, busy) => device?.pairing_state === 'available' && !online && device.last_known_address
   ? iconButton('重新连接', 'refresh', 'reconnect', { id: device.id, css: 'accent', blocked: busy }) : '';
 
+function formatTransportBadge(online) {
+  if (!online) return '';
+  const kind = String(online.transport_kind || 'lan').toLowerCase();
+  const base = kind === 'awdl' ? 'AWDL 点对点'
+    : kind === 'relay' ? '中继'
+      : online.address ? `局域网 · ${online.address}` : '局域网';
+  return online.manual_override ? `${base}（手动）` : base;
+}
+
+function formatTransportPathTitle(path) {
+  const kind = String(path.transport_kind || 'lan').toLowerCase();
+  if (kind === 'awdl') return 'AWDL 点对点';
+  if (kind === 'relay') return '中继';
+  return `局域网 · ${path.address}`;
+}
+
 function renderDevice(device, state) {
   const { id, pairing_state: pairingState } = device;
   const online = onlineInfo(state, device);
   const editable = state.note?.id === id;
   const removing = state.unpairId === id;
-  const address = online?.address ? `在线地址：${online.address}` : device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
+  const address = online ? `联通方式：${formatTransportBadge(online)}` : device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
   const label = formatDeviceTitle(device);
   const unread = state.unreadCounts?.get(id) ?? 0;
   const preview = device.latest_preview ? String(device.latest_preview) : '';
@@ -474,13 +490,52 @@ function chatDevice(state) {
 
 function renderChatHeader(state) {
   const device = chatDevice(state);
-  const online = Boolean(onlineInfo(state, device));
+  const online = onlineInfo(state, device);
   const title = device ? formatDeviceTitle(device) : state.chat.title;
   return `<div class="top-bar-left">${backButton()}<div class="page-title-group">
     <h1 tabindex="-1" title="${e(title)}">${e(title)}</h1>
-    <div class="page-title-sub">${online ? `${pill('已认证在线', 'success')} · 端到端加密` : pill('离线 · 只读', 'neutral')}</div>
-  </div></div><div class="top-bar-actions">${reconnectButton(device, online, state.busy.has('reconnect'))}
+    <div class="page-title-sub">${online
+      ? `<button class="transport-badge-btn" type="button" ${dataAction('toggle-transport-panel')} title="查看或切换联通方式（仅本次会话生效）">${pill(formatTransportBadge(online), 'success')} <span aria-hidden="true">▾</span></button>`
+      : pill('离线 · 只读', 'neutral')}</div>
+  </div></div><div class="top-bar-actions">${reconnectButton(device, Boolean(online), state.busy.has('reconnect'))}
     ${button('清空记录', 'ask-clear', { css: 'btn-sm btn-danger', blocked: state.chat.busy })}
+  </div>`;
+}
+
+function renderTransportStrip(state) {
+  const chat = state.chat;
+  const online = onlineInfo(state, chatDevice(state));
+  if (!chat || !online || !chat.showTransportPanel) return '';
+  const paths = Array.isArray(online.paths) ? online.paths : [];
+  const pending = chat.pendingSwitchPath;
+  const rows = paths.length
+    ? paths.map((p) => {
+      const key = `${p.transport_kind}|${p.address}`;
+      const rtt = typeof p.rtt_ms === 'number' && p.rtt_ms >= 0 ? ` · ${p.rtt_ms} ms` : '';
+      const statusText = p.verified ? `已验证可达${rtt}` : '缓存网口';
+      return `<div class="transport-path-row">
+        <div class="transport-path-info">
+          <div class="transport-path-title">${e(formatTransportPathTitle(p))}</div>
+          <div class="transport-path-meta">${e(statusText)}</div>
+        </div>
+        ${p.is_active ? pill('当前', 'success') : p.verified ? button('切换', 'request-switch-transport', { id: key, css: 'btn-sm', blocked: chat.busy }) : ''}
+      </div>`;
+    }).join('')
+    : `<div class="transport-path-meta">当前活跃连接：${e(formatTransportBadge(online))}</div>`;
+  const confirmBar = pending ? `<div class="inline-confirm" role="group" aria-label="确认切换通道">
+    <p>当前有文件正在传输，立即切换联通方式可能会中断传输。是否继续切换？</p>
+    <div class="inline-confirm-actions">
+      ${cancellation('cancel-switch-transport')}
+      ${button('继续切换', 'confirm-switch-transport', { css: 'btn-sm btn-danger', blocked: chat.busy })}
+    </div>
+  </div>` : '';
+  return `<div class="transport-panel" role="region" aria-label="联通方式切换">
+    <div class="transport-panel-header">
+      <div><strong>联通方式（仅本次会话生效）</strong><div class="transport-path-meta">默认按 AWDL > 局域网 > 中继 自动优选，断开重连后恢复。</div></div>
+      ${button('收起', 'toggle-transport-panel', { css: 'btn-sm' })}
+    </div>
+    <div class="transport-path-list">${rows}</div>
+    ${confirmBar}
   </div>`;
 }
 
@@ -552,7 +607,7 @@ function renderSettings(state) {
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('')
     + settingRow('Windows 防火墙', settingText(currentFirewallHint(state)));
-  const appVersion = state.core?.app_version || '0.1.4';
+  const appVersion = state.core?.app_version || '0.1.5';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -670,6 +725,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       : subpageHeader(state.page === 'settings' ? '设置' : '发现并配对设备'), !changed);
     patch(strip, chatPage && chat.confirmClear ? `<div class="chat-clear-bar"><span>仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。</span><div class="section-actions">
       ${cancellation('cancel-clear')}${button('确认清空', 'clear-history', { css: 'btn-sm btn-danger', blocked: chat.busy })}</div></div>`
+      : chatPage && chat.showTransportPanel ? renderTransportStrip(state)
       : state.page === 'devices' && state.pairingActive ? `<div class="pairing-strip"><div class="pairing-strip-info"><strong>配对模式已开启</strong>
       <span>剩余 <span data-countdown>${e(timerText(seconds))}</span>，到期自动停止发现未知设备</span></div>
       ${button('退出', 'exit-mode', { css: small, blocked: state.busy.has('pairing-mode') })}</div>` : '', !changed);
@@ -1165,7 +1221,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       return;
     }
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.4';
+    const currentVersion = state.core?.app_version || '0.1.5';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -1309,6 +1365,59 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         if (file && action === 'resend-file' && canResendFile(file)) void runChat('无法重新发送文件。', (chat) => sendPaths(chat, [file.local_path]));
         if (file && action === 'open-file' && canOpenFile(file)) {
           void runChat('无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: file.local_path }, '无法打开文件目录。'), false);
+        }
+        break;
+      }
+      case 'toggle-transport-panel':
+        if (state.chat) {
+          state.chat.showTransportPanel = !state.chat.showTransportPanel;
+          if (!state.chat.showTransportPanel) state.chat.pendingSwitchPath = null;
+          render();
+        }
+        break;
+      case 'request-switch-transport': {
+        if (!state.chat || !id) break;
+        const sep = id.indexOf('|');
+        if (sep <= 0) break;
+        const target = { transport_kind: id.slice(0, sep), address: id.slice(sep + 1) };
+        const online = onlineInfo(state, chatDevice(state));
+        if (online?.has_active_file_transfer) {
+          state.chat.pendingSwitchPath = target;
+          render();
+        } else {
+          void runChat('切换联通方式失败。', async (chat) => {
+            await requireSuccess('switch_peer_transport', {
+              deviceId: chat.peerId,
+              transportKind: target.transport_kind,
+              ipPort: target.address,
+            }, '切换联通方式失败。');
+            if (!closing && state.chat === chat) {
+              chat.pendingSwitchPath = null;
+              chat.showTransportPanel = false;
+              state.view.notice = { tone: 'success', text: `已请求切换至「${formatTransportPathTitle(target)}」（仅本次会话生效）` };
+            }
+          }, false);
+        }
+        break;
+      }
+      case 'cancel-switch-transport':
+        if (state.chat) { state.chat.pendingSwitchPath = null; render(); }
+        break;
+      case 'confirm-switch-transport': {
+        const target = state.chat?.pendingSwitchPath;
+        if (target) {
+          void runChat('切换联通方式失败。', async (chat) => {
+            await requireSuccess('switch_peer_transport', {
+              deviceId: chat.peerId,
+              transportKind: target.transport_kind,
+              ipPort: target.address,
+            }, '切换联通方式失败。');
+            if (!closing && state.chat === chat) {
+              chat.pendingSwitchPath = null;
+              chat.showTransportPanel = false;
+              state.view.notice = { tone: 'success', text: `已请求切换至「${formatTransportPathTitle(target)}」（仅本次会话生效）` };
+            }
+          }, false);
         }
         break;
       }

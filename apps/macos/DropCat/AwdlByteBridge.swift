@@ -139,7 +139,12 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
         self.peerPort = Self.extractPeerPort(fileDescriptor)
     }
 
-    static func connectLoopback(port: UInt16, timeoutSeconds: TimeInterval = 5.0) throws -> LoopbackTcpByteChannel {
+    static func connectLoopback(
+        port: UInt16,
+        timeoutSeconds: TimeInterval = 5.0,
+        onPreBoundLocalPort: (@Sendable (UInt16) -> Void)? = nil,
+        onConnectFailed: (@Sendable (UInt16) -> Void)? = nil
+    ) throws -> LoopbackTcpByteChannel {
         guard port > 0 else {
             throw AwdlBridgeError.invalidTargetPort
         }
@@ -148,6 +153,29 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
             throw AwdlBridgeError.loopbackConnectFailed(errno)
         }
         configureSocket(fd)
+
+        var preBoundPort: UInt16 = 0
+        if let onPreBoundLocalPort {
+            var localAddr = sockaddr_in()
+            localAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            localAddr.sin_family = sa_family_t(AF_INET)
+            localAddr.sin_port = 0
+            localAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let bindResult = withUnsafePointer(to: &localAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if bindResult != 0 {
+                let err = errno
+                Darwin.close(fd)
+                throw AwdlBridgeError.loopbackBindFailed(err)
+            }
+            preBoundPort = extractLocalPort(fd)
+            if preBoundPort > 0 {
+                onPreBoundLocalPort(preBoundPort)
+            }
+        }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -163,6 +191,9 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
         if connectResult != 0 {
             let err = errno
             if err != EINPROGRESS {
+                if preBoundPort > 0 {
+                    onConnectFailed?(preBoundPort)
+                }
                 Darwin.close(fd)
                 throw AwdlBridgeError.loopbackConnectFailed(err)
             }
@@ -171,12 +202,18 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
             let pollRes = Darwin.poll(&pfd, 1, timeoutMs)
             if pollRes <= 0 {
                 let pollErr = pollRes == 0 ? ETIMEDOUT : errno
+                if preBoundPort > 0 {
+                    onConnectFailed?(preBoundPort)
+                }
                 Darwin.close(fd)
                 throw AwdlBridgeError.loopbackConnectFailed(pollErr)
             }
             var soError: Int32 = 0
             var soLen = socklen_t(MemoryLayout<Int32>.size)
             if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) != 0 || soError != 0 {
+                if preBoundPort > 0 {
+                    onConnectFailed?(preBoundPort)
+                }
                 Darwin.close(fd)
                 throw AwdlBridgeError.loopbackConnectFailed(soError != 0 ? soError : errno)
             }
@@ -738,7 +775,7 @@ final class AwdlBridgeManager: @unchecked Sendable {
     }
 
     private let config: AwdlBridgeConfig
-    private let loopbackClientFactory: LoopbackClientFactory
+    private let loopbackClientFactory: LoopbackClientFactory?
     private let outboundListenerFactory: OutboundListenerFactory
     private let remoteChannelFactory: RemoteChannelFactory
 
@@ -751,12 +788,12 @@ final class AwdlBridgeManager: @unchecked Sendable {
     /// 记录曾由 AWDL 桥接使用的本地回环端口（含最近已关闭连接端口的短时缓存），供界面把 `127.0.0.1:<port>` 改写为「AWDL 点对点」。
     private var awdlLoopbackPorts: Set<UInt16> = []
     private var onActiveCountChanged: (@Sendable (Int) -> Void)?
+    private var onRegisterLoopbackPort: (@Sendable (UInt16, String?) -> Void)?
+    private var onUnregisterLoopbackPort: (@Sendable (UInt16) -> Void)?
 
     init(
         config: AwdlBridgeConfig = AwdlBridgeConfig(),
-        loopbackClientFactory: @escaping LoopbackClientFactory = { port, timeout in
-            try LoopbackTcpByteChannel.connectLoopback(port: port, timeoutSeconds: timeout)
-        },
+        loopbackClientFactory: LoopbackClientFactory? = nil,
         outboundListenerFactory: @escaping OutboundListenerFactory = { avoidPort in
             try PosixSingleUseLoopbackListener(avoidingPort: avoidPort)
         },
@@ -776,6 +813,18 @@ final class AwdlBridgeManager: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 绑定 Rust 核心 `TransportRegistry` 登记/注销回调：
+    /// 入站桥接在 `connect` 本机监听端口前预绑定源端口登记，出站桥接在返回监听端口前登记，断开时释放。
+    func setLoopbackTransportRegistrationCallbacks(
+        register: (@Sendable (UInt16, String?) -> Void)?,
+        unregister: (@Sendable (UInt16) -> Void)?
+    ) {
+        lock.lock()
+        onRegisterLoopbackPort = register
+        onUnregisterLoopbackPort = unregister
+        lock.unlock()
+    }
+
     func configureRustListenPort(_ port: UInt16) {
         lock.lock()
         rustListenPort = port
@@ -787,6 +836,7 @@ final class AwdlBridgeManager: @unchecked Sendable {
         lock.lock()
         acceptingNewBridges = accepting
         let toCancel: [SingleUseLoopbackListener]
+        let unregister = onUnregisterLoopbackPort
         if !accepting {
             toCancel = pendingOutbounds.values.map(\.listener)
             pendingOutbounds.removeAll()
@@ -796,7 +846,11 @@ final class AwdlBridgeManager: @unchecked Sendable {
         lock.unlock()
 
         for listener in toCancel {
+            let port = listener.port
             listener.cancel()
+            if port > 0 {
+                unregister?(port)
+            }
         }
     }
 
@@ -835,6 +889,8 @@ final class AwdlBridgeManager: @unchecked Sendable {
         let allowed = acceptingNewBridges
         let targetPort = rustListenPort
         let currentCount = activeBridges.count
+        let registerCb = onRegisterLoopbackPort
+        let unregisterCb = onUnregisterLoopbackPort
         lock.unlock()
 
         guard allowed else {
@@ -852,7 +908,24 @@ final class AwdlBridgeManager: @unchecked Sendable {
 
         let localChannel: LoopbackTcpByteChannel
         do {
-            localChannel = try loopbackClientFactory(targetPort, config.handshakeTimeout)
+            if let customFactory = loopbackClientFactory {
+                localChannel = try customFactory(targetPort, config.handshakeTimeout)
+                if localChannel.localPort > 0 {
+                    registerCb?(localChannel.localPort, nil)
+                }
+            } else {
+                // 预绑定 127.0.0.1:0 源端口并在 connect 前先向 Rust TransportRegistry 登记为 AWDL，消除竞态。
+                localChannel = try LoopbackTcpByteChannel.connectLoopback(
+                    port: targetPort,
+                    timeoutSeconds: config.handshakeTimeout,
+                    onPreBoundLocalPort: { boundPort in
+                        registerCb?(boundPort, nil)
+                    },
+                    onConnectFailed: { boundPort in
+                        unregisterCb?(boundPort)
+                    }
+                )
+            }
         } catch let bridgeErr as AwdlBridgeError {
             remoteChannel.cancel()
             return .failure(bridgeErr)
@@ -868,6 +941,9 @@ final class AwdlBridgeManager: @unchecked Sendable {
             loopbackPort: loopbackClientPort
         )
         if !registered {
+            if loopbackClientPort > 0 {
+                unregisterCb?(loopbackClientPort)
+            }
             remoteChannel.cancel()
             localChannel.cancel()
             return .failure(.concurrencyLimitReached)
@@ -919,38 +995,48 @@ final class AwdlBridgeManager: @unchecked Sendable {
         }
         pendingOutbounds[pendingId] = PendingOutbound(id: pendingId, peerKey: peerKey, listener: listener)
         awdlLoopbackPorts.insert(bridgePort)
+        let registerCb = onRegisterLoopbackPort
         lock.unlock()
+
+        // 在返回回环端点给 Rust 发起 connect 前，先登记该监听端口为 AWDL。
+        registerCb?(bridgePort, peerKey)
 
         listener.acceptOnce(timeoutSeconds: config.outboundAcceptTimeout) { [weak self] acceptResult in
             guard let self else { return }
             self.lock.lock()
             let removed = self.pendingOutbounds.removeValue(forKey: pendingId)
             let stillAccepting = self.acceptingNewBridges
+            let unregisterCb = self.onUnregisterLoopbackPort
             self.lock.unlock()
 
             guard removed != nil else {
                 if case .success(let ch) = acceptResult {
                     ch.cancel()
                 }
+                unregisterCb?(bridgePort)
                 return
             }
 
             switch acceptResult {
             case .failure:
+                unregisterCb?(bridgePort)
                 return
             case .success(let localChannel):
                 guard stillAccepting else {
                     localChannel.cancel()
+                    unregisterCb?(bridgePort)
                     return
                 }
                 self.remoteChannelFactory(endpoint, self.config.handshakeTimeout) { [weak self] remoteResult in
                     guard let self else {
                         localChannel.cancel()
+                        unregisterCb?(bridgePort)
                         return
                     }
                     switch remoteResult {
                     case .failure:
                         localChannel.cancel()
+                        unregisterCb?(bridgePort)
                     case .success(let remoteChannel):
                         if !self.registerAndStartPump(
                             left: localChannel,
@@ -959,6 +1045,7 @@ final class AwdlBridgeManager: @unchecked Sendable {
                         ) {
                             localChannel.cancel()
                             remoteChannel.cancel()
+                            unregisterCb?(bridgePort)
                         }
                     }
                 }
@@ -975,10 +1062,15 @@ final class AwdlBridgeManager: @unchecked Sendable {
         let listeners = pendingOutbounds.values.map(\.listener)
         pendingOutbounds.removeAll()
         let pumps = activeBridges.values.map(\.pump)
+        let unregisterCb = onUnregisterLoopbackPort
         lock.unlock()
 
         for listener in listeners {
+            let port = listener.port
             listener.cancel()
+            if port > 0 {
+                unregisterCb?(port)
+            }
         }
         for pump in pumps {
             pump.cancel()
@@ -1032,9 +1124,13 @@ final class AwdlBridgeManager: @unchecked Sendable {
         let removed = activeBridges.removeValue(forKey: id)
         let newCount = activeBridges.count
         let handler = onActiveCountChanged
+        let unregisterCb = onUnregisterLoopbackPort
         lock.unlock()
 
-        if removed != nil {
+        if let removed {
+            if removed.loopbackPort > 0 {
+                unregisterCb?(removed.loopbackPort)
+            }
             activeGroup.leave()
             handler?(newCount)
         }

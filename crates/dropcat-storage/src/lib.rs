@@ -1,12 +1,14 @@
 // SQLite stores application history, not private identity keys or session keys.
 // Timestamps are Unix milliseconds supplied by the caller. Online status is ephemeral.
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 
 #[derive(Debug)]
 pub enum Error {
@@ -16,6 +18,7 @@ pub enum Error {
     InvalidPairingTransition,
     MessageConflict,
     MessageAlreadyAcknowledged,
+    InvalidEndpoint,
     NotFound,
 }
 
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
             }
             Self::MessageConflict => write!(f, "message ID is already bound to different content"),
             Self::MessageAlreadyAcknowledged => write!(f, "an acknowledged message cannot return to an unconfirmed state"),
+            Self::InvalidEndpoint => write!(f, "endpoint address is empty or points to loopback/unspecified"),
             Self::NotFound => write!(f, "record not found"),
         }
     }
@@ -76,6 +80,17 @@ db_enum!(TransferStatus { Pending => "pending", Accepted => "accepted", Transfer
 // Persistence for pairing progress. `available` records what the caller stored;
 // the stored state alone never proves the peer completed its side.
 db_enum!(PairingState { None => "none", PendingConfirmation => "pending_confirmation", CommitUncertain => "commit_uncertain", Available => "available" });
+db_enum!(EndpointTransport { Awdl => "awdl", Lan => "lan", Relay => "relay" });
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceEndpoint {
+    pub device_id: String,
+    pub transport_kind: EndpointTransport,
+    pub address: String,
+    pub last_verified_ms: Option<i64>,
+    pub last_rtt_ms: Option<i64>,
+    pub updated_ms: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -199,6 +214,29 @@ impl Storage {
         }
         if version < 4 {
             tx.execute_batch(MIGRATION_V4)?;
+        }
+        if version < 5 {
+            tx.execute_batch(MIGRATION_V5)?;
+            let mut seed_stmt = tx.prepare(
+                "SELECT id, last_known_address FROM devices
+                 WHERE last_known_address IS NOT NULL AND length(trim(last_known_address)) > 0",
+            )?;
+            let seeds: Vec<(String, String)> = seed_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(seed_stmt);
+            for (device_id, raw_addr) in seeds {
+                if let Ok(sock) = raw_addr.trim().parse::<SocketAddr>() {
+                    if !sock.ip().is_loopback() && !sock.ip().is_unspecified() {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO device_endpoints
+                             (device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms)
+                             VALUES (?1, 'lan', ?2, NULL, NULL, 0)",
+                            params![device_id, sock.to_string()],
+                        )?;
+                    }
+                }
+            }
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -509,6 +547,109 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn upsert_device_endpoint(&self, endpoint: &DeviceEndpoint) -> Result<()> {
+        let trimmed = endpoint.address.trim();
+        if trimmed.is_empty() || is_forbidden_endpoint_address(trimmed) {
+            return Err(Error::InvalidEndpoint);
+        }
+        if endpoint.last_rtt_ms.is_some_and(|rtt| rtt < 0) {
+            return Err(Error::InvalidEndpoint);
+        }
+        self.conn.execute(
+            "INSERT INTO device_endpoints (device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(device_id, transport_kind, address) DO UPDATE SET
+               last_verified_ms = COALESCE(excluded.last_verified_ms, device_endpoints.last_verified_ms),
+               last_rtt_ms = CASE
+                   WHEN excluded.last_rtt_ms IS NOT NULL THEN excluded.last_rtt_ms
+                   ELSE device_endpoints.last_rtt_ms
+               END,
+               updated_ms = MAX(device_endpoints.updated_ms, excluded.updated_ms)",
+            params![
+                endpoint.device_id,
+                endpoint.transport_kind.as_str(),
+                trimmed,
+                endpoint.last_verified_ms,
+                endpoint.last_rtt_ms,
+                endpoint.updated_ms,
+            ],
+        )?;
+        // 每个设备最多保留最近 MAX_ENDPOINTS_PER_DEVICE 条端点记录（按验证时间与更新时间 LRU 淘汰）。
+        self.conn.execute(
+            "DELETE FROM device_endpoints
+             WHERE device_id = ?1
+               AND (transport_kind, address) NOT IN (
+                   SELECT transport_kind, address
+                   FROM device_endpoints
+                   WHERE device_id = ?1
+                   ORDER BY COALESCE(last_verified_ms, -1) DESC, updated_ms DESC, transport_kind ASC, address ASC
+                   LIMIT ?2
+               )",
+            params![endpoint.device_id, MAX_ENDPOINTS_PER_DEVICE as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_device_endpoints(&self, device_id: &str) -> Result<Vec<DeviceEndpoint>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms
+             FROM device_endpoints
+             WHERE device_id = ?1
+             ORDER BY
+               CASE transport_kind WHEN 'awdl' THEN 0 WHEN 'lan' THEN 1 ELSE 2 END,
+               COALESCE(last_verified_ms, -1) DESC,
+               COALESCE(last_rtt_ms, 2147483647) ASC,
+               updated_ms DESC,
+               address ASC",
+        )?;
+        let rows = stmt
+            .query_map([device_id], device_endpoint_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_device_endpoint(
+        &self,
+        device_id: &str,
+        transport_kind: EndpointTransport,
+        address: &str,
+    ) -> Result<bool> {
+        let deleted = self.conn.execute(
+            "DELETE FROM device_endpoints WHERE device_id = ?1 AND transport_kind = ?2 AND address = ?3",
+            params![device_id, transport_kind.as_str(), address.trim()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_device_endpoints(&self, device_id: &str) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM device_endpoints WHERE device_id = ?1",
+            [device_id],
+        )?;
+        Ok(deleted)
+    }
+}
+
+fn is_forbidden_endpoint_address(address: &str) -> bool {
+    if let Ok(sock) = address.parse::<SocketAddr>() {
+        return sock.ip().is_loopback() || sock.ip().is_unspecified();
+    }
+    if let Ok(ip) = address.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    false
+}
+
+fn device_endpoint_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceEndpoint> {
+    Ok(DeviceEndpoint {
+        device_id: r.get(0)?,
+        transport_kind: EndpointTransport::from_db(r.get(1)?, 1)?,
+        address: r.get(2)?,
+        last_verified_ms: r.get(3)?,
+        last_rtt_ms: r.get(4)?,
+        updated_ms: r.get(5)?,
+    })
 }
 
 fn device_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
@@ -608,6 +749,19 @@ UPDATE devices SET pairing_state='available' WHERE paired=1;
 
 const MIGRATION_V4: &str = r#"
 ALTER TABLE settings ADD COLUMN file_transfer_prompt INTEGER NOT NULL DEFAULT 1 CHECK(file_transfer_prompt IN (0, 1));
+"#;
+
+const MIGRATION_V5: &str = r#"
+CREATE TABLE device_endpoints (
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    transport_kind TEXT NOT NULL CHECK(transport_kind IN ('awdl', 'lan', 'relay')),
+    address TEXT NOT NULL CHECK(length(address)>0),
+    last_verified_ms INTEGER,
+    last_rtt_ms INTEGER CHECK(last_rtt_ms IS NULL OR last_rtt_ms >= 0),
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY(device_id, transport_kind, address)
+);
+CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_verified_ms DESC, updated_ms DESC);
 "#;
 
 #[cfg(test)]

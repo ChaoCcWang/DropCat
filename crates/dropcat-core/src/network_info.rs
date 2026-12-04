@@ -2,6 +2,8 @@ use std::ffi::{c_char, c_void, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::wire::{EndpointAddr, EndpointHint, MAX_EXCHANGED_ENDPOINTS};
+
 /// 地址仅反映读取时的网络状态，不能作为可信设备身份。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkAddress {
@@ -635,6 +637,119 @@ pub unsafe extern "C" fn dropcat_network_addresses(
     0
 }
 
+/// 过滤明显不适合用于局域网直连交换的内部/虚拟接口名称。
+pub fn is_excluded_exchange_interface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "lo",
+        "awdl",
+        "llw",
+        "utun",
+        "bridge",
+        "gif",
+        "stf",
+        "ap",
+        "anpi",
+        "docker",
+        "veth",
+        "vmnet",
+        "vboxnet",
+    ];
+    if EXCLUDED_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    lower.contains("loopback")
+        || lower.contains("vethernet (wsl)")
+        || lower.contains("vethernet (default switch)")
+}
+
+/// 校验一个 IP 是否属于可安全交换/探活的本地私网地址（RFC 1918 IPv4、IPv4 链路本地或 IPv6 ULA）。
+/// 显式拒绝回环、未指定、多播、公网以及依赖远端 scope_id 的 IPv6 fe80:: 链路本地地址。
+pub fn classify_exchangeable_ip(ip: IpAddr) -> Option<EndpointHint> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+            {
+                return None;
+            }
+            if v4.is_private() {
+                Some(EndpointHint::Lan)
+            } else if v4.is_link_local() {
+                Some(EndpointHint::LinkLocal)
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return None;
+            }
+            // 仅允许 IPv6 ULA (fc00::/7)，避免无跨机 scope_id 的 fe80:: 链路本地地址或公网 IPv6。
+            if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                Some(EndpointHint::Lan)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// 收到对端交换的网口地址时，校验是否允许对其发起探活或重连（防 SSRF/回环注入）。
+pub fn is_safe_probe_peer_ip(ip: IpAddr) -> bool {
+    classify_exchangeable_ip(ip).is_some()
+}
+
+/// 从枚举的本机网口中筛选可交换给已配对设备的局域网端点，去重并限制最多 16 条。
+pub fn filter_exchangeable_endpoints(interfaces: &[NetworkAddress]) -> Vec<EndpointAddr> {
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for iface in interfaces {
+        if iface.is_loopback || is_excluded_exchange_interface(&iface.interface_name) {
+            continue;
+        }
+        let Some(hint) = classify_exchangeable_ip(iface.address) else {
+            continue;
+        };
+        if seen.insert(iface.address) {
+            result.push(EndpointAddr {
+                ip: iface.address,
+                hint,
+            });
+        }
+    }
+    result.sort_by(|a, b| {
+        let rank = |entry: &EndpointAddr| -> u8 {
+            match (entry.ip.is_ipv4(), entry.hint) {
+                (true, EndpointHint::Lan) => 0,
+                (false, EndpointHint::Lan) => 1,
+                (true, EndpointHint::LinkLocal) => 2,
+                (false, EndpointHint::LinkLocal) => 3,
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.ip.cmp(&b.ip))
+    });
+    result.truncate(MAX_EXCHANGED_ENDPOINTS);
+    result
+}
+
+/// 采集本机当前可用于交换的局域网网口地址列表。
+pub fn collect_local_exchangeable_endpoints() -> Vec<EndpointAddr> {
+    match network_addresses() {
+        Ok(interfaces) => filter_exchangeable_endpoints(&interfaces),
+        Err(_) => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,6 +972,84 @@ mod tests {
             ..DiscoveryScanBudget::default()
         };
         assert!(build_discovery_scan_schedule(&[], &bad_rate).is_err());
+    }
+
+    #[test]
+    fn exchangeable_endpoints_filter_excludes_loopback_public_and_virtual_interfaces() {
+        let make = |name: &str, ip: &str, loopback: bool| NetworkAddress {
+            interface_name: name.into(),
+            interface_index: Some(1),
+            address: ip.parse().unwrap(),
+            prefix_length: 24,
+            is_loopback: loopback,
+        };
+        let inputs = vec![
+            make("lo0", "127.0.0.1", true),
+            make("en0", "127.0.0.1", false),
+            make("en0", "0.0.0.0", false),
+            make("en0", "8.8.8.8", false),
+            make("en0", "192.168.1.25", false),
+            make("en0", "192.168.1.25", false), // duplicate
+            make("en1", "10.0.0.12", false),
+            make("en2", "169.254.12.34", false),
+            make("en0", "fd12:3456:789a::5", false),
+            make("en0", "fe80::1", false),
+            make("en0", "2001:4860:4860::8888", false),
+            make("awdl0", "192.168.99.2", false),
+            make("llw0", "192.168.99.3", false),
+            make("utun3", "10.8.0.2", false),
+            make("bridge100", "192.168.64.1", false),
+            make("docker0", "172.17.0.1", false),
+            make("vEthernet (WSL)", "172.22.0.1", false),
+        ];
+        let filtered = filter_exchangeable_endpoints(&inputs);
+        assert_eq!(
+            filtered,
+            vec![
+                EndpointAddr {
+                    ip: "10.0.0.12".parse().unwrap(),
+                    hint: EndpointHint::Lan,
+                },
+                EndpointAddr {
+                    ip: "192.168.1.25".parse().unwrap(),
+                    hint: EndpointHint::Lan,
+                },
+                EndpointAddr {
+                    ip: "fd12:3456:789a::5".parse().unwrap(),
+                    hint: EndpointHint::Lan,
+                },
+                EndpointAddr {
+                    ip: "169.254.12.34".parse().unwrap(),
+                    hint: EndpointHint::LinkLocal,
+                },
+            ]
+        );
+
+        assert!(is_safe_probe_peer_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_safe_probe_peer_ip("172.16.5.4".parse().unwrap()));
+        assert!(is_safe_probe_peer_ip("169.254.1.2".parse().unwrap()));
+        assert!(is_safe_probe_peer_ip("fd00::1".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("::1".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("0.0.0.0".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("fe80::1".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn exchangeable_endpoints_truncates_at_max_limit() {
+        let inputs: Vec<NetworkAddress> = (1..=25u8)
+            .map(|idx| NetworkAddress {
+                interface_name: format!("en{idx}"),
+                interface_index: Some(u32::from(idx)),
+                address: IpAddr::V4(Ipv4Addr::new(192, 168, 10, idx)),
+                prefix_length: 24,
+                is_loopback: false,
+            })
+            .collect();
+        let filtered = filter_exchangeable_endpoints(&inputs);
+        assert_eq!(filtered.len(), MAX_EXCHANGED_ENDPOINTS);
     }
 
     #[test]

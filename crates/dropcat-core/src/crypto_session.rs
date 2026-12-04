@@ -375,11 +375,12 @@ mod tests {
     #[test]
     fn deterministic_cross_platform_test_vector_and_bidirectional_isolation() {
         let (secret, salt, client_id, server_id) = fixture();
+        let v1_version = ProtocolVersion { major: 1, minor: 0 };
         let mut client = MessageCryptoSession::from_exporter_secret(
             &secret,
             &salt,
             SessionRole::Client,
-            PROTOCOL_VERSION,
+            v1_version,
             &client_id,
             &server_id,
         )
@@ -388,7 +389,7 @@ mod tests {
             &secret,
             &salt,
             SessionRole::Server,
-            PROTOCOL_VERSION,
+            v1_version,
             &client_id,
             &server_id,
         )
@@ -397,11 +398,34 @@ mod tests {
         let msg_id = MessageId([0x33; 16]);
         let frame = client.encrypt(msg_id, b"hello dropcat").unwrap();
         assert_eq!(frame.seq, 0);
-        // 锁定跨平台字节级测试向量（已由独立 Apple CryptoKit 交叉验证）。
+        // 锁定跨平台字节级测试向量（v1.0，已由独立 Apple CryptoKit 交叉验证）。
         assert_eq!(
             hex(&frame.ciphertext),
             "3dfc6d04cd6f308c5096698440b3db5b4828b200ebfa25c5b7a3633be0"
         );
+
+        // 同时验证当前 PROTOCOL_VERSION (2.0) 密文域分离且双向加解密正常。
+        let mut client_v2 = MessageCryptoSession::from_exporter_secret(
+            &secret,
+            &salt,
+            SessionRole::Client,
+            PROTOCOL_VERSION,
+            &client_id,
+            &server_id,
+        )
+        .unwrap();
+        let mut server_v2 = MessageCryptoSession::from_exporter_secret(
+            &secret,
+            &salt,
+            SessionRole::Server,
+            PROTOCOL_VERSION,
+            &client_id,
+            &server_id,
+        )
+        .unwrap();
+        let frame_v2 = client_v2.encrypt(msg_id, b"hello dropcat").unwrap();
+        assert_ne!(frame_v2.ciphertext, frame.ciphertext);
+        assert_eq!(server_v2.decrypt(&frame_v2).unwrap(), b"hello dropcat");
 
         // 反射攻击：客户端不能解密自己发往服务端的密文（方向密钥与 AAD 均隔离）。
         assert_eq!(

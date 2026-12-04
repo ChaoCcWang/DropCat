@@ -126,6 +126,32 @@ async fn connect_paired(
 }
 
 #[tauri::command]
+async fn peer_paths(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<Vec<state::PeerPathDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.peer_paths(&device_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn switch_peer_transport(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+    transport_kind: String,
+    ip_port: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.switch_peer_transport(&device_id, &transport_kind, &ip_port)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn enter_pairing_mode(
     state: State<'_, Arc<AppState>>,
     duration_seconds: u64,
@@ -444,6 +470,8 @@ fn main() {
             update_device_note,
             unpair_device,
             connect_paired,
+            peer_paths,
+            switch_peer_transport,
             enter_pairing_mode,
             exit_pairing_mode,
             discovery_scan_plan,

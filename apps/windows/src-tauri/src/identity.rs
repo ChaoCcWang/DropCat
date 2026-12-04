@@ -33,10 +33,10 @@ impl KeyProtectionBackend for WindowsDpapiBackend {
     }
 
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Cryptography::{
             CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         };
-        use windows_sys::Win32::System::Memory::LocalFree;
 
         let entropy = b"DropCat-Windows-Device-Identity-v1";
         let in_blob = CRYPT_INTEGER_BLOB {
@@ -76,10 +76,10 @@ impl KeyProtectionBackend for WindowsDpapiBackend {
     }
 
     fn unprotect(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Cryptography::{
             CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         };
-        use windows_sys::Win32::System::Memory::LocalFree;
 
         let entropy = b"DropCat-Windows-Device-Identity-v1";
         let in_blob = CRYPT_INTEGER_BLOB {

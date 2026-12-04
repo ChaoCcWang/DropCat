@@ -3,14 +3,14 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dropcat_storage::{
-    Direction as StoredDirection, MessageStatus as StoredMessageStatus, PairingState,
-    TransferStatus as StoredTransferStatus,
+    Direction as StoredDirection, EndpointTransport, MessageStatus as StoredMessageStatus,
+    PairingState, TransferStatus as StoredTransferStatus,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ConnectionCommon, ServerConnection};
@@ -22,6 +22,7 @@ use crate::file_transfer::{
     available_disk_space, canonicalize_save_dir, sanitize_file_name,
     validate_outgoing_regular_file, StagedFileReceiver,
 };
+use crate::network_info::{collect_local_exchangeable_endpoints, is_safe_probe_peer_ip};
 use crate::pairing::{PairingAbortReason, PairingCandidate, PairingPhase};
 use crate::sas_pairing::{EstablishedPairingSas, InitiatorSas, PairingChannelBinding, ResponderSas};
 use crate::service::CoreService;
@@ -30,9 +31,10 @@ use crate::tls_identity::{
     export_tls_secret, extract_authenticated_peer, validate_p256_spki, ExternalP256Signer,
     PeerCertPolicy, TLS_PAIRING_EXPORTER_LABEL,
 };
+use crate::transport::{ConnectIntent, TransportKind, TransportRegistry};
 use crate::wire::{
-    encode_frame, try_decode_buffered, FileOfferEntry, WireFrame, MAX_FILES_PER_OFFER,
-    MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
+    encode_frame, try_decode_buffered, EndpointAddr, FileOfferEntry, WireFrame,
+    MAX_FILES_PER_OFFER, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
 };
 use crate::{CoreError, DeviceId, MessageId, PROTOCOL_VERSION};
 
@@ -46,6 +48,16 @@ const PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 256 * 1024;
 const AUTO_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// 连续重连失败的退避上限；对端长期离线或已解除配对时避免每 5 秒无限重试。
 const AUTO_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// 单个设备并发重连尝试上限（避免多网口风暴）。
+const MAX_CONCURRENT_RECONNECT_ATTEMPTS: usize = 4;
+/// 轻量 mTLS 路径探活单次超时。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 单个设备同时在途的路径探活并发上限。
+const MAX_CONCURRENT_PROBES_PER_PEER: usize = 2;
+/// 同一地址的最小探活间隔，防止反复探活。
+const MIN_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// 高优先级通道回退后的防抖冷却窗口，避免弱网震荡。
+const DOWNGRADE_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 
 pub const ACTIVE_PAIRING_PHASE_IDLE: u8 = 0;
 pub const ACTIVE_PAIRING_PHASE_HANDSHAKING: u8 = 1;
@@ -88,6 +100,42 @@ pub struct OnlinePeerSnapshot {
     pub device_id: String,
     pub display_name: String,
     pub address: String,
+    pub transport_kind: TransportKind,
+    pub manual_override: bool,
+    pub has_active_file_transfer: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerPathSnapshot {
+    pub transport_kind: TransportKind,
+    pub address: String,
+    pub verified: bool,
+    pub rtt_ms: Option<u32>,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedLanPath {
+    #[allow(dead_code)]
+    verified_at_ms: i64,
+    rtt_ms: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingUpgradeTarget {
+    target_addr: SocketAddr,
+    transport_kind: TransportKind,
+}
+
+#[derive(Default)]
+struct PeerMultipathState {
+    verified_lan_paths: HashMap<SocketAddr, VerifiedLanPath>,
+    exchanged_lan_paths: HashSet<SocketAddr>,
+    last_probe_at: HashMap<SocketAddr, Instant>,
+    probing_inflight: HashSet<SocketAddr>,
+    last_disconnected_transport: Option<(TransportKind, Instant)>,
+    last_downgrade_at: Option<Instant>,
+    pending_upgrade: Option<PendingUpgradeTarget>,
 }
 
 enum PairingControlCmd {
@@ -168,6 +216,8 @@ struct OnlinePeerEntry {
     conn_id: u64,
     display_name: String,
     remote_addr: String,
+    transport_kind: TransportKind,
+    manual_override: bool,
     outgoing: mpsc::Sender<WireFrame>,
     crypto: Arc<Mutex<MessageCryptoSession>>,
 }
@@ -189,6 +239,14 @@ pub struct LanRuntime {
     pairing: Arc<Mutex<ActivePairingStore>>,
     online_peers: Arc<Mutex<HashMap<String, OnlinePeerEntry>>>,
     file_transfers: Arc<Mutex<FileTransferStore>>,
+    transport_registry: TransportRegistry,
+    peer_paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
+    #[cfg(test)]
+    allow_loopback_probe_for_test: Arc<AtomicBool>,
+    #[cfg(test)]
+    local_endpoints_override_for_test: Arc<Mutex<Option<Vec<EndpointAddr>>>>,
+    #[cfg(test)]
+    cooldown_override_for_test: Arc<Mutex<Option<Duration>>>,
 }
 
 impl LanRuntime {
@@ -232,6 +290,14 @@ impl LanRuntime {
             pairing: Arc::new(Mutex::new(ActivePairingStore::default())),
             online_peers: Arc::new(Mutex::new(HashMap::new())),
             file_transfers: Arc::new(Mutex::new(FileTransferStore::default())),
+            transport_registry: TransportRegistry::new(),
+            peer_paths: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            allow_loopback_probe_for_test: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            local_endpoints_override_for_test: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            cooldown_override_for_test: Arc::new(Mutex::new(None)),
         });
 
         let accept_rt = Arc::clone(&runtime);
@@ -269,6 +335,10 @@ impl LanRuntime {
 
     pub fn listen_port(&self) -> u16 {
         self.listen_port
+    }
+
+    pub fn transport_registry(&self) -> TransportRegistry {
+        self.transport_registry.clone()
     }
 
     pub fn local_device_id(&self) -> DeviceId {
@@ -427,11 +497,46 @@ impl LanRuntime {
             .map_err(|_| CoreError::Unavailable)
     }
 
+    /// 向已配对（`Available`）设备发起严格固定 SPKI 的双向 TLS 1.3 重连（使用缓存的多条网口端点并发尝试）。
+    pub fn connect_paired_auto(self: &Arc<Self>, peer_id: DeviceId) -> Result<(), CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        let peer_id_str = peer_id.to_string();
+        let Some(stored) = self.service.stored_device(&peer_id_str)? else {
+            return Err(CoreError::InvalidInput);
+        };
+        if stored.pairing_state != PairingState::Available {
+            return Err(CoreError::IdentityVerificationFailed);
+        }
+        let expected_spki = stored.public_key;
+        validate_p256_spki(&expected_spki)?;
+        let addrs = collect_reconnect_endpoints(
+            self,
+            &peer_id_str,
+            stored.last_known_address.as_deref(),
+        );
+        if addrs.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        spawn_concurrent_reconnect(self, peer_id, expected_spki, addrs, ConnectIntent::Normal)
+    }
+
     /// 向已配对（`Available`）设备发起严格固定 SPKI 的双向 TLS 1.3 重连。
     pub fn connect_paired(
         self: &Arc<Self>,
         peer_id: DeviceId,
         addr: SocketAddr,
+    ) -> Result<(), CoreError> {
+        self.connect_paired_with_intent(peer_id, addr, ConnectIntent::Normal)
+    }
+
+    /// 向已配对设备按指定连接意图发起双向 TLS 1.3 连接（常规重连或手动切换通道）。
+    pub fn connect_paired_with_intent(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        addr: SocketAddr,
+        intent: ConnectIntent,
     ) -> Result<(), CoreError> {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(CoreError::Unavailable);
@@ -454,66 +559,261 @@ impl LanRuntime {
         let expected_spki = stored.public_key;
         validate_p256_spki(&expected_spki)?;
 
-        // 同一设备同一时刻只保留一次出站尝试（自动重连与手动点击共用），
-        // 避免多个线程并发握手叠加系统钥匙串授权弹窗导致界面看似卡死。
-        let acquired = self
-            .reconnect_inflight
+        // 手动切换通道不与离线自动重连互斥；常规重连则保持单设备去重。
+        if intent == ConnectIntent::ManualSwitch {
+            let rt = Arc::clone(self);
+            let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+            return self.spawn_worker("dropcat-switch-out", move || {
+                run_outbound_paired(&rt, conn_id, peer_id, expected_spki, addr, intent, None, None);
+            });
+        }
+
+        spawn_concurrent_reconnect(self, peer_id, expected_spki, vec![addr], intent)
+    }
+
+    /// 尝试按严格优先级（AWDL > LAN > Relay）自动升级已在线设备的通道。
+    /// 若当前会话已被用户手动锁定、目标优先级不高于现状，直接返回 `Ok(false)`；
+    /// 若处于回退冷却期或有进行中的文件传输，则挂起为 `pending_upgrade`，待条件满足后自动执行并返回 `Ok(false)`；
+    /// 若立即发起升级连接，返回 `Ok(true)`。
+    pub fn request_auto_upgrade(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        target_addr: SocketAddr,
+    ) -> Result<bool, CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        if target_addr.ip().is_loopback() && target_addr.port() == self.listen_port {
+            return Err(CoreError::InvalidInput);
+        }
+        let peer_key = peer_id.to_string();
+        let target_kind = self.transport_registry.classify_peer_addr(target_addr);
+        let Some((current_kind, manual_override)) = self
+            .online_peers
             .lock()
-            .map(|mut set| set.insert(peer_id_str.clone()))
-            .unwrap_or(false);
-        if !acquired {
+            .ok()
+            .and_then(|g| g.get(&peer_key).map(|e| (e.transport_kind, e.manual_override)))
+        else {
+            return Ok(false);
+        };
+        if manual_override || !target_kind.is_higher_priority_than(current_kind) {
+            return Ok(false);
+        }
+
+        let cooldown = effective_upgrade_cooldown(self);
+        let in_cooldown = self
+            .peer_paths
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&peer_key).and_then(|s| s.last_downgrade_at))
+            .is_some_and(|t| t.elapsed() < cooldown);
+        let transferring = self.has_active_file_transfer(&peer_key);
+
+        if in_cooldown || transferring {
+            if let Ok(mut map) = self.peer_paths.lock() {
+                let state = map.entry(peer_key.clone()).or_default();
+                let should_replace_pending = state
+                    .pending_upgrade
+                    .as_ref()
+                    .map(|p| target_kind.priority() >= p.transport_kind.priority())
+                    .unwrap_or(true);
+                if should_replace_pending {
+                    state.pending_upgrade = Some(PendingUpgradeTarget {
+                        target_addr,
+                        transport_kind: target_kind,
+                    });
+                }
+            }
             log_info(
                 "lan",
                 format!(
-                    "已存在进行中的重连尝试，忽略重复请求：peer={}",
-                    short_id(&peer_id_str)
+                    "延后自动升级通道：peer={}, target={:?}, transferring={transferring}, in_cooldown={in_cooldown}",
+                    short_id(&peer_key),
+                    target_kind
                 ),
             );
-            return Ok(());
+            return Ok(false);
         }
 
+        let Some(stored) = self.service.stored_device(&peer_key)? else {
+            return Err(CoreError::InvalidInput);
+        };
+        if stored.pairing_state != PairingState::Available {
+            return Err(CoreError::IdentityVerificationFailed);
+        }
+        let expected_spki = stored.public_key;
+        validate_p256_spki(&expected_spki)?;
+
+        if let Ok(mut map) = self.peer_paths.lock() {
+            if let Some(state) = map.get_mut(&peer_key) {
+                state.pending_upgrade = None;
+            }
+        }
         let rt = Arc::clone(self);
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = self.spawn_worker("dropcat-paired-out", move || {
-            struct InflightGuard {
-                set: Arc<Mutex<HashSet<String>>>,
-                key: String,
-            }
-            impl Drop for InflightGuard {
-                fn drop(&mut self) {
-                    if let Ok(mut guard) = self.set.lock() {
-                        guard.remove(&self.key);
-                    }
-                }
-            }
-            let _guard = InflightGuard {
-                set: Arc::clone(&rt.reconnect_inflight),
-                key: peer_id_str,
-            };
-            run_outbound_paired(&rt, conn_id, peer_id, expected_spki, addr);
-        }) {
-            if let Ok(mut set) = self.reconnect_inflight.lock() {
-                set.remove(&peer_id.to_string());
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.spawn_worker("dropcat-auto-upgrade", move || {
+            run_outbound_paired(
+                &rt,
+                conn_id,
+                peer_id,
+                expected_spki,
+                target_addr,
+                ConnectIntent::Normal,
+                None,
+                None,
+            );
+        })?;
+        Ok(true)
+    }
+
+    pub fn has_active_file_transfer(&self, peer_id: &str) -> bool {
+        let Ok(ft) = self.file_transfers.lock() else {
+            return false;
+        };
+        ft.pending_offers.values().any(|o| o.peer_id == peer_id)
+            || ft.active_incoming.values().any(|a| a.peer_id == peer_id)
+            || ft.outgoing_requests.values().any(|r| r.peer_id == peer_id)
     }
 
     pub fn online_peers(&self) -> Vec<OnlinePeerSnapshot> {
         let Ok(guard) = self.online_peers.lock() else {
             return Vec::new();
         };
-        let mut items: Vec<_> = guard
+        let entries: Vec<_> = guard
             .iter()
-            .map(|(id, entry)| OnlinePeerSnapshot {
-                device_id: id.clone(),
-                display_name: entry.display_name.clone(),
-                address: entry.remote_addr.clone(),
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    entry.display_name.clone(),
+                    entry.remote_addr.clone(),
+                    entry.transport_kind,
+                    entry.manual_override,
+                )
             })
+            .collect();
+        drop(guard);
+        let mut items: Vec<_> = entries
+            .into_iter()
+            .map(
+                |(device_id, display_name, address, transport_kind, manual_override)| {
+                    let has_active_file_transfer = self.has_active_file_transfer(&device_id);
+                    OnlinePeerSnapshot {
+                        device_id,
+                        display_name,
+                        address,
+                        transport_kind,
+                        manual_override,
+                        has_active_file_transfer,
+                    }
+                },
+            )
             .collect();
         items.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         items
+    }
+
+    /// 返回指定设备的当前活跃通道与所有已验证/缓存备选路径（严格按 AWDL > LAN > Relay 与 RTT 排序）。
+    pub fn peer_paths(&self, peer_id: &str) -> Vec<PeerPathSnapshot> {
+        let active_info = self.online_peers.lock().ok().and_then(|g| {
+            g.get(peer_id)
+                .map(|e| (e.transport_kind, e.remote_addr.clone()))
+        });
+        let mut by_key: HashMap<(TransportKind, String), PeerPathSnapshot> = HashMap::new();
+
+        if let Some((kind, ref addr)) = active_info {
+            let key_addr = match kind {
+                TransportKind::Awdl => "awdl".to_owned(),
+                TransportKind::Relay => "relay".to_owned(),
+                TransportKind::Lan => addr.clone(),
+            };
+            by_key.insert(
+                (kind, key_addr.clone()),
+                PeerPathSnapshot {
+                    transport_kind: kind,
+                    address: key_addr,
+                    verified: true,
+                    rtt_ms: None,
+                    is_active: true,
+                },
+            );
+        }
+
+        if let Ok(paths_guard) = self.peer_paths.lock() {
+            if let Some(state) = paths_guard.get(peer_id) {
+                for (sock, info) in &state.verified_lan_paths {
+                    let addr = sock.to_string();
+                    let is_active = active_info
+                        .as_ref()
+                        .is_some_and(|(k, a)| *k == TransportKind::Lan && a == &addr);
+                    by_key
+                        .entry((TransportKind::Lan, addr.clone()))
+                        .and_modify(|existing| {
+                            existing.verified = true;
+                            existing.rtt_ms = Some(info.rtt_ms);
+                            if is_active {
+                                existing.is_active = true;
+                            }
+                        })
+                        .or_insert(PeerPathSnapshot {
+                            transport_kind: TransportKind::Lan,
+                            address: addr,
+                            verified: true,
+                            rtt_ms: Some(info.rtt_ms),
+                            is_active,
+                        });
+                }
+            }
+        }
+
+        if let Ok(stored) = self.service.list_device_endpoints(peer_id) {
+            for ep in stored {
+                let kind = match ep.transport_kind {
+                    EndpointTransport::Awdl => TransportKind::Awdl,
+                    EndpointTransport::Lan => TransportKind::Lan,
+                    EndpointTransport::Relay => TransportKind::Relay,
+                };
+                let key_addr = ep.address.clone();
+                let is_active = active_info.as_ref().is_some_and(|(k, a)| match *k {
+                    TransportKind::Awdl => kind == TransportKind::Awdl,
+                    TransportKind::Relay => kind == TransportKind::Relay,
+                    TransportKind::Lan => kind == TransportKind::Lan && a == &key_addr,
+                });
+                let verified = ep.last_verified_ms.is_some() || is_active;
+                let rtt_ms = ep.last_rtt_ms.and_then(|v| u32::try_from(v).ok());
+                by_key
+                    .entry((kind, key_addr.clone()))
+                    .and_modify(|existing| {
+                        existing.verified |= verified;
+                        if existing.rtt_ms.is_none() {
+                            existing.rtt_ms = rtt_ms;
+                        }
+                        existing.is_active |= is_active;
+                    })
+                    .or_insert(PeerPathSnapshot {
+                        transport_kind: kind,
+                        address: key_addr,
+                        verified,
+                        rtt_ms,
+                        is_active,
+                    });
+            }
+        }
+
+        let mut list: Vec<PeerPathSnapshot> = by_key.into_values().collect();
+        list.sort_by(|a, b| {
+            b.transport_kind
+                .priority()
+                .cmp(&a.transport_kind.priority())
+                .then_with(|| b.is_active.cmp(&a.is_active))
+                .then_with(|| b.verified.cmp(&a.verified))
+                .then_with(|| {
+                    a.rtt_ms
+                        .unwrap_or(u32::MAX)
+                        .cmp(&b.rtt_ms.unwrap_or(u32::MAX))
+                })
+                .then_with(|| a.address.cmp(&b.address))
+        });
+        list
     }
 
     pub fn disconnect_and_unpair(&self, peer_id: &str) -> Result<crate::EventSequence, CoreError> {
@@ -1002,17 +1302,6 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
                 last_attempt.remove(&dev.id);
                 continue;
             }
-            let Some(addr_str) = dev.last_known_address.as_deref() else {
-                continue;
-            };
-            let Ok(addr) = addr_str.parse::<SocketAddr>() else {
-                continue;
-            };
-            // 回环地址只可能来自本机桥接（AWDL 等）。若端口恰为本机监听端口，说明是在拨向自己，
-            // 必须跳过；其余回环地址（同机双实例测试）保持原有行为。
-            if !is_usable_auto_reconnect_addr(addr, rt.listen_port) {
-                continue;
-            }
             let Ok(peer_id) = parse_device_id_hex_local(&dev.id) else {
                 continue;
             };
@@ -1026,59 +1315,172 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
                 failure_counts.remove(&dev.id);
                 continue;
             }
+            let addrs = collect_reconnect_endpoints(rt, &dev.id, dev.last_known_address.as_deref());
+            if addrs.is_empty() {
+                continue;
+            }
             let retry_delay = reconnect_backoff(failure_counts.get(&dev.id).copied().unwrap_or(0));
             if let Some(prev) = last_attempt.get(&dev.id) {
                 if now.duration_since(*prev) < retry_delay {
                     continue;
                 }
             }
-            let acquired = rt
+            if rt
                 .reconnect_inflight
                 .lock()
-                .map(|mut set| set.insert(dev.id.clone()))
-                .unwrap_or(false);
-            if !acquired {
+                .map(|set| set.contains(&dev.id))
+                .unwrap_or(true)
+            {
                 continue;
             }
             last_attempt.insert(dev.id.clone(), now);
             *failure_counts.entry(dev.id.clone()).or_insert(0) += 1;
-            let peer_key = dev.id.clone();
-            let spki = dev.public_key.clone();
-            let worker_rt = Arc::clone(rt);
-            let conn_id = rt.next_conn_id.fetch_add(1, Ordering::Relaxed);
             log_info(
                 "lan",
                 format!(
-                    "自动周知并重连已配对设备：peer={}, addr={addr}",
-                    short_id(&peer_key)
+                    "自动周知并多路径重连已配对设备：peer={}, candidates={}",
+                    short_id(&dev.id),
+                    addrs.len()
                 ),
             );
-            if rt
-                .spawn_worker("dropcat-auto-reconn", move || {
-                    struct InflightGuard {
-                        set: Arc<Mutex<HashSet<String>>>,
-                        key: String,
-                    }
-                    impl Drop for InflightGuard {
-                        fn drop(&mut self) {
-                            if let Ok(mut guard) = self.set.lock() {
-                                guard.remove(&self.key);
-                            }
-                        }
-                    }
-                    let _guard = InflightGuard {
-                        set: Arc::clone(&worker_rt.reconnect_inflight),
-                        key: peer_key,
-                    };
-                    run_outbound_paired(&worker_rt, conn_id, peer_id, spki, addr);
-                })
-                .is_err()
-            {
-                if let Ok(mut set) = rt.reconnect_inflight.lock() {
-                    set.remove(&dev.id);
+            let _ = spawn_concurrent_reconnect(
+                rt,
+                peer_id,
+                dev.public_key.clone(),
+                addrs,
+                ConnectIntent::Normal,
+            );
+        }
+    }
+}
+
+fn collect_reconnect_endpoints(
+    rt: &LanRuntime,
+    peer_id: &str,
+    fallback_last_known: Option<&str>,
+) -> Vec<SocketAddr> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(endpoints) = rt.service.list_device_endpoints(peer_id) {
+        for ep in endpoints {
+            if ep.transport_kind != EndpointTransport::Lan {
+                continue;
+            }
+            if let Ok(addr) = ep.address.parse::<SocketAddr>() {
+                if is_usable_auto_reconnect_addr(addr, rt.listen_port) && seen.insert(addr) {
+                    result.push(addr);
                 }
             }
         }
+    }
+    if let Some(raw) = fallback_last_known {
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            if is_usable_auto_reconnect_addr(addr, rt.listen_port) && seen.insert(addr) {
+                result.push(addr);
+            }
+        }
+    }
+    result.truncate(MAX_CONCURRENT_RECONNECT_ATTEMPTS);
+    result
+}
+
+fn spawn_concurrent_reconnect(
+    rt: &Arc<LanRuntime>,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
+    mut addrs: Vec<SocketAddr>,
+    intent: ConnectIntent,
+) -> Result<(), CoreError> {
+    addrs.truncate(MAX_CONCURRENT_RECONNECT_ATTEMPTS);
+    if addrs.is_empty() {
+        return Err(CoreError::InvalidInput);
+    }
+    let peer_id_str = peer_id.to_string();
+    let acquired = rt
+        .reconnect_inflight
+        .lock()
+        .map(|mut set| set.insert(peer_id_str.clone()))
+        .unwrap_or(false);
+    if !acquired {
+        log_info(
+            "lan",
+            format!(
+                "已存在进行中的重连尝试，忽略重复请求：peer={}",
+                short_id(&peer_id_str)
+            ),
+        );
+        return Ok(());
+    }
+
+    let won = Arc::new(AtomicBool::new(false));
+    let remaining = Arc::new(AtomicUsize::new(addrs.len()));
+    let mut spawned = 0usize;
+
+    for addr in addrs {
+        let worker_rt = Arc::clone(rt);
+        let spki = expected_spki.clone();
+        let peer_key = peer_id_str.clone();
+        let won_flag = Arc::clone(&won);
+        let rem = Arc::clone(&remaining);
+        let conn_id = rt.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let res = rt.spawn_worker("dropcat-paired-out", move || {
+            let guard = RaceInflightGuard {
+                set: Arc::clone(&worker_rt.reconnect_inflight),
+                key: peer_key,
+                remaining: rem,
+                released: false,
+            };
+            run_outbound_paired(
+                &worker_rt,
+                conn_id,
+                peer_id,
+                spki,
+                addr,
+                intent,
+                Some(won_flag),
+                Some(guard),
+            );
+        });
+        if res.is_ok() {
+            spawned += 1;
+        } else if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Ok(mut set) = rt.reconnect_inflight.lock() {
+                set.remove(&peer_id_str);
+            }
+        }
+    }
+
+    if spawned == 0 {
+        return Err(CoreError::Unavailable);
+    }
+    Ok(())
+}
+
+struct RaceInflightGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+    remaining: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl RaceInflightGuard {
+    /// 握手完成并进入已在线会话循环前释放重连在途占位，避免长期占用 `reconnect_inflight` 阻塞后续重连或切换。
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Ok(mut guard) = self.set.lock() {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Drop for RaceInflightGuard {
+    fn drop(&mut self) {
+        self.release_now();
     }
 }
 
@@ -1590,6 +1992,7 @@ fn run_inbound_connection(
         WireFrame::SessionHello {
             display_name,
             listen_port,
+            connect_intent,
         } => {
             // 已被本机主动解除配对的历史设备发起自动重连时，只回送“配对已中断”通知后关闭，
             // 不建立会话、不接受任何消息或文件。
@@ -1617,18 +2020,28 @@ fn run_inbound_connection(
                 .send_now(&WireFrame::SessionHello {
                     display_name: rt.display_name(),
                     listen_port: rt.listen_port,
+                    connect_intent,
                 })
                 .is_err()
             {
                 return;
             }
+            // ProbeOnly 轻量认证探活：验证完固定 SPKI 后响应 PathProbeAck 即优雅关闭，
+            // 不进入 online_peers，不覆盖主会话，也不触发离线事件。
+            if connect_intent == ConnectIntent::ProbeOnly {
+                if let Ok(WireFrame::PathProbe { nonce }) =
+                    transport.recv_until(PROBE_TIMEOUT, &rt.shutdown)
+                {
+                    let _ = transport.send_now(&WireFrame::PathProbeAck { nonce });
+                }
+                return;
+            }
+            let transport_kind = rt.transport_registry.classify_peer_addr(peer_addr);
             let port = if listen_port != 0 {
                 listen_port
             } else {
                 peer_addr.port()
             };
-            // 入站会话地址以本次 TLS 认证连接实际到达的本机网口所对应的对端源 IP 为准，
-            // 端口取对端声明的标准监听端口，确保设备列表展示配对成功的那一个网口地址。
             let session_addr = SocketAddr::new(peer_addr.ip(), port);
             run_authenticated_session_loop(
                 rt,
@@ -1636,9 +2049,12 @@ fn run_inbound_connection(
                 peer_id,
                 display_name,
                 session_addr,
+                transport_kind,
+                connect_intent,
                 crypto,
                 &mut transport,
                 false,
+                None,
             );
         }
         _ => {}
@@ -1933,21 +2349,39 @@ fn mark_pairing_uncertain(rt: &LanRuntime, conn_id: u64, detail: impl Into<Strin
     let _ = rt.service.notify_change();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_outbound_paired(
     rt: &Arc<LanRuntime>,
     conn_id: u64,
     peer_id: DeviceId,
     expected_spki: Vec<u8>,
     addr: SocketAddr,
+    connect_intent: ConnectIntent,
+    race_won: Option<Arc<AtomicBool>>,
+    mut inflight_guard: Option<RaceInflightGuard>,
 ) {
     let peer_key = peer_id.to_string();
-    let already_online = rt
-        .online_peers
-        .lock()
-        .map(|g| g.contains_key(&peer_key))
-        .unwrap_or(false);
-    if already_online {
-        return;
+    let transport_kind = rt.transport_registry.classify_peer_addr(addr);
+    if connect_intent == ConnectIntent::Normal {
+        if race_won
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return;
+        }
+        let skip_because_existing_better_or_same = rt
+            .online_peers
+            .lock()
+            .map(|g| {
+                g.get(&peer_key).is_some_and(|entry| {
+                    entry.manual_override
+                        || !transport_kind.is_higher_priority_than(entry.transport_kind)
+                })
+            })
+            .unwrap_or(false);
+        if skip_because_existing_better_or_same {
+            return;
+        }
     }
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
         log_warn(
@@ -1959,6 +2393,13 @@ fn run_outbound_paired(
         );
         return;
     };
+    if connect_intent == ConnectIntent::Normal
+        && race_won
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    {
+        return;
+    }
     if configure_stream(&stream).is_err() {
         log_warn("lan", "重连失败：无法配置 TCP 连接");
         return;
@@ -2016,6 +2457,7 @@ fn run_outbound_paired(
         .send_now(&WireFrame::SessionHello {
             display_name: rt.display_name(),
             listen_port: rt.listen_port,
+            connect_intent,
         })
         .is_err()
     {
@@ -2030,6 +2472,7 @@ fn run_outbound_paired(
         WireFrame::SessionHello {
             display_name,
             listen_port,
+            ..
         } => (display_name, listen_port),
         WireFrame::PairingRevoked { .. } => {
             // 对端已主动解除配对：本机同步解除信任并保留历史消息与文件。
@@ -2054,18 +2497,23 @@ fn run_outbound_paired(
     } else {
         addr.port()
     };
-    // 会话成功地址以实际拨通并完成双向认证的网口为准（而非任意广播地址），
-    // 同时用对端声明的监听端口作为后续主动重连的标准地址。
     let session_addr = SocketAddr::new(addr.ip(), port);
+    // 握手与认证已完成，立即释放 reconnect_inflight 占位，避免会话存续期间阻塞后续切换或断线重连。
+    if let Some(ref mut g) = inflight_guard {
+        g.release_now();
+    }
     run_authenticated_session_loop(
         rt,
         conn_id,
         peer_id,
         peer_name,
         session_addr,
+        transport_kind,
+        connect_intent,
         crypto,
         &mut transport,
         true,
+        race_won,
     );
 }
 
@@ -2076,61 +2524,175 @@ fn run_authenticated_session_loop(
     peer_id: DeviceId,
     peer_name: String,
     session_addr: SocketAddr,
+    transport_kind: TransportKind,
+    connect_intent: ConnectIntent,
     crypto: MessageCryptoSession,
     transport: &mut FramedTlsTransport,
     is_outbound: bool,
+    race_won: Option<Arc<AtomicBool>>,
 ) {
     let peer_key = peer_id.to_string();
     let local_key = rt.local_id.to_string();
-    // 设备列表展示与持久化的地址必须来自这条已完成双向 TLS 认证的连接网口。
     let session_addr_str = session_addr.to_string();
+    let now_ms = current_unix_millis();
     let _ = rt.service.update_authenticated_peer_endpoint(
         &peer_key,
         &peer_name,
         Some(session_addr_str.clone()),
     );
+    // 按真实链路类型持久化端点缓存，严禁将本地回环桥接端口写入 device_endpoints。
+    match transport_kind {
+        TransportKind::Awdl => {
+            let _ = rt.service.upsert_device_endpoint(
+                &peer_key,
+                EndpointTransport::Awdl,
+                "awdl",
+                Some(now_ms),
+                None,
+                now_ms,
+            );
+        }
+        TransportKind::Lan => {
+            if !session_addr.ip().is_loopback() && !session_addr.ip().is_unspecified() {
+                let _ = rt.service.upsert_device_endpoint(
+                    &peer_key,
+                    EndpointTransport::Lan,
+                    &session_addr_str,
+                    Some(now_ms),
+                    None,
+                    now_ms,
+                );
+            }
+        }
+        TransportKind::Relay => {
+            let _ = rt.service.upsert_device_endpoint(
+                &peer_key,
+                EndpointTransport::Relay,
+                "relay",
+                Some(now_ms),
+                None,
+                now_ms,
+            );
+        }
+    }
     let (tx, rx) = mpsc::channel::<WireFrame>();
     let shared_crypto = Arc::new(Mutex::new(crypto));
     {
         let Ok(mut peers) = rt.online_peers.lock() else {
             return;
         };
-        // 防双端同时互连震荡：两端采用完全对称的破局规则。
-        // 约定字典序较小一方发起的出站连接为主连接；字典序较大一方发起的出站连接为副连接。
-        // 当已有活跃连接且当前连接属于副连接（出站且 local > peer，或入站且 local < peer）时，
-        // 两端对称退出保留既有稳定通道，避免一端放弃、另一端误覆盖导致双连接同时断开。
-        let is_secondary_duplicate =
-            (is_outbound && local_key > peer_key) || (!is_outbound && local_key < peer_key);
-        if peers.contains_key(&peer_key) && is_secondary_duplicate {
-            log_info(
-                "lan",
-                format!(
-                    "检测到同时互连，保留已有稳定通道并释放重复连接：peer={}, outbound={is_outbound}",
-                    short_id(&peer_key)
-                ),
-            );
-            return;
+        if let Some(existing) = peers.get(&peer_key) {
+            if connect_intent == ConnectIntent::ManualSwitch {
+                // 手动切换无条件替换当前活跃连接（仅当前会话生效）。
+            } else if existing.manual_override {
+                log_info(
+                    "lan",
+                    format!(
+                        "当前会话已由用户手动锁定通道，保留现有通道：peer={}, existing={:?}",
+                        short_id(&peer_key),
+                        existing.transport_kind
+                    ),
+                );
+                return;
+            } else if transport_kind.is_higher_priority_than(existing.transport_kind) {
+                // 自动升级必须等待当前文件传输完成，绝不中途打断进行中的传输。
+                if rt.has_active_file_transfer(&peer_key) {
+                    log_info(
+                        "lan",
+                        format!(
+                            "当前存在活跃文件传输，暂缓替换连接：peer={}, existing={:?}, incoming={:?}",
+                            short_id(&peer_key),
+                            existing.transport_kind,
+                            transport_kind
+                        ),
+                    );
+                    return;
+                }
+                // 跨层级高优先级升级：绕过同级破局规则直接覆盖。
+            } else if existing.transport_kind.is_higher_priority_than(transport_kind) {
+                log_info(
+                    "lan",
+                    format!(
+                        "保留更高优先级通道并释放低优先级连接：peer={}, existing={:?}, incoming={:?}",
+                        short_id(&peer_key),
+                        existing.transport_kind,
+                        transport_kind
+                    ),
+                );
+                return;
+            } else {
+                // 同层级防双端同时互连震荡：沿用对称破局规则。
+                let is_secondary_duplicate =
+                    (is_outbound && local_key > peer_key) || (!is_outbound && local_key < peer_key);
+                if is_secondary_duplicate {
+                    log_info(
+                        "lan",
+                        format!(
+                            "检测到同级同时互连，保留已有稳定通道并释放重复连接：peer={}, outbound={is_outbound}",
+                            short_id(&peer_key)
+                        ),
+                    );
+                    return;
+                }
+            }
         }
+        if let Some(flag) = race_won.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let manual_override = connect_intent == ConnectIntent::ManualSwitch;
+        let is_new_online = !peers.contains_key(&peer_key);
         peers.insert(
             peer_key.clone(),
             OnlinePeerEntry {
                 conn_id,
                 display_name: peer_name.clone(),
                 remote_addr: session_addr_str.clone(),
+                transport_kind,
+                manual_override,
                 outgoing: tx.clone(),
                 crypto: Arc::clone(&shared_crypto),
             },
         );
+        // 若刚从更高优先级通道断线并在短期内通过低优先级重连上线，启动回退防抖冷却窗口。
+        if is_new_online && !manual_override {
+            if let Ok(mut map) = rt.peer_paths.lock() {
+                let state = map.entry(peer_key.clone()).or_default();
+                if let Some((prev_kind, disconnected_at)) = state.last_disconnected_transport.take()
+                {
+                    if disconnected_at.elapsed() < Duration::from_secs(60)
+                        && prev_kind.is_higher_priority_than(transport_kind)
+                    {
+                        state.last_downgrade_at = Some(Instant::now());
+                        log_info(
+                            "lan",
+                            format!(
+                                "检测到从 {:?} 回退至 {:?}，进入自动回切冷却期：peer={}",
+                                prev_kind,
+                                transport_kind,
+                                short_id(&peer_key)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
     log_info(
         "lan",
         format!(
-            "已认证设备上线：peer={}, name={}, addr={}, outbound={is_outbound}",
+            "已认证设备上线：peer={}, name={}, addr={}, transport={:?}, outbound={is_outbound}",
             short_id(&peer_key),
             peer_name,
-            session_addr_str
+            session_addr_str,
+            transport_kind
         ),
     );
+    // 已认证会话建立后，在加密隧道内立即向对端交换本机有效局域网网口列表。
+    let local_endpoints = collect_endpoints_for_exchange(rt);
+    let _ = tx.send(WireFrame::PeerEndpoints {
+        listen_port: rt.listen_port,
+        addresses: local_endpoints,
+    });
     let _ = rt.service.notify_change();
 
     let mut incoming = Vec::new();
@@ -2168,6 +2730,9 @@ fn run_authenticated_session_loop(
             ping_seq = ping_seq.saturating_add(1);
             last_ping = Instant::now();
         }
+        if replaced_drain_deadline.is_none() {
+            maybe_execute_pending_upgrade(rt, peer_id, &peer_key);
+        }
         expire_stale_file_offers(rt, &peer_key, &tx);
 
         incoming.clear();
@@ -2183,6 +2748,24 @@ fn run_authenticated_session_loop(
                     let _ = tx.send(WireFrame::Pong { nonce });
                 }
                 WireFrame::Pong { .. } => {}
+                WireFrame::PeerEndpoints {
+                    listen_port,
+                    addresses,
+                } => {
+                    handle_incoming_peer_endpoints(
+                        rt,
+                        peer_id,
+                        &peer_key,
+                        session_addr,
+                        transport_kind,
+                        listen_port,
+                        addresses,
+                    );
+                }
+                WireFrame::PathProbe { nonce } => {
+                    let _ = tx.send(WireFrame::PathProbeAck { nonce });
+                }
+                WireFrame::PathProbeAck { .. } => {}
                 WireFrame::MessageEncrypted {
                     seq,
                     message_id,
@@ -2310,6 +2893,11 @@ fn run_authenticated_session_loop(
     };
     if was_current {
         log_info("lan", format!("已认证设备下线：peer={}", short_id(&peer_key)));
+        if let Ok(mut map) = rt.peer_paths.lock() {
+            let state = map.entry(peer_key.clone()).or_default();
+            state.last_disconnected_transport = Some((transport_kind, Instant::now()));
+            state.pending_upgrade = None;
+        }
         // 连接断开后，该会话所有未收到 ACK 的 Pending 出站消息标记为 Unknown（结果未知）。
         let _ = rt
             .service
@@ -2317,6 +2905,329 @@ fn run_authenticated_session_loop(
         cleanup_peer_file_transfers_on_disconnect(rt, &peer_key);
     }
     let _ = rt.service.notify_change();
+}
+
+fn collect_endpoints_for_exchange(rt: &LanRuntime) -> Vec<EndpointAddr> {
+    #[cfg(test)]
+    {
+        if let Ok(guard) = rt.local_endpoints_override_for_test.lock() {
+            if let Some(ref overridden) = *guard {
+                return overridden.clone();
+            }
+        }
+    }
+    let _ = rt;
+    collect_local_exchangeable_endpoints()
+}
+
+fn is_allowed_probe_addr(rt: &LanRuntime, addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    if addr.ip().is_loopback() && addr.port() == rt.listen_port {
+        return false;
+    }
+    if is_safe_probe_peer_ip(addr.ip()) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        if rt.allow_loopback_probe_for_test.load(Ordering::SeqCst) && addr.ip().is_loopback() {
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_incoming_peer_endpoints(
+    rt: &Arc<LanRuntime>,
+    peer_id: DeviceId,
+    peer_key: &str,
+    active_session_addr: SocketAddr,
+    active_transport: TransportKind,
+    peer_listen_port: u16,
+    addresses: Vec<EndpointAddr>,
+) {
+    if peer_listen_port == 0 || addresses.is_empty() {
+        return;
+    }
+    let Some(stored) = rt.service.stored_device(peer_key).ok().flatten() else {
+        return;
+    };
+    if stored.pairing_state != PairingState::Available {
+        return;
+    }
+    let expected_spki = stored.public_key;
+    let now_ms = current_unix_millis();
+    let now_instant = Instant::now();
+    let mut to_probe: Vec<SocketAddr> = Vec::new();
+
+    for entry in addresses.into_iter().take(crate::wire::MAX_EXCHANGED_ENDPOINTS) {
+        let sock = SocketAddr::new(entry.ip, peer_listen_port);
+        if !is_allowed_probe_addr(rt, sock) {
+            continue;
+        }
+        if !sock.ip().is_loopback() && !sock.ip().is_unspecified() {
+            let _ = rt.service.upsert_device_endpoint(
+                peer_key,
+                EndpointTransport::Lan,
+                &sock.to_string(),
+                None,
+                None,
+                now_ms,
+            );
+        }
+        let mut should_probe = false;
+        if let Ok(mut paths_map) = rt.peer_paths.lock() {
+            let state = paths_map.entry(peer_key.to_owned()).or_default();
+            state.exchanged_lan_paths.insert(sock);
+            if active_transport == TransportKind::Lan && sock == active_session_addr {
+                state.verified_lan_paths.entry(sock).or_insert(VerifiedLanPath {
+                    verified_at_ms: now_ms,
+                    rtt_ms: 0,
+                });
+            } else {
+                let recently_probed = state
+                    .last_probe_at
+                    .get(&sock)
+                    .is_some_and(|prev| now_instant.duration_since(*prev) < MIN_PROBE_INTERVAL);
+                let already_inflight = state.probing_inflight.contains(&sock);
+                if !recently_probed
+                    && !already_inflight
+                    && state.probing_inflight.len() < MAX_CONCURRENT_PROBES_PER_PEER
+                {
+                    state.last_probe_at.insert(sock, now_instant);
+                    state.probing_inflight.insert(sock);
+                    should_probe = true;
+                }
+            }
+        }
+        if should_probe {
+            to_probe.push(sock);
+        }
+    }
+
+    for sock in to_probe {
+        let worker_rt = Arc::clone(rt);
+        let spki = expected_spki.clone();
+        let peer_key_owned = peer_key.to_owned();
+        if rt
+            .spawn_worker("dropcat-path-probe", move || {
+                struct ProbeGuard {
+                    paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
+                    peer_key: String,
+                    addr: SocketAddr,
+                }
+                impl Drop for ProbeGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut map) = self.paths.lock() {
+                            if let Some(state) = map.get_mut(&self.peer_key) {
+                                state.probing_inflight.remove(&self.addr);
+                            }
+                        }
+                    }
+                }
+                let _guard = ProbeGuard {
+                    paths: Arc::clone(&worker_rt.peer_paths),
+                    peer_key: peer_key_owned.clone(),
+                    addr: sock,
+                };
+                probe_lan_endpoint_worker(&worker_rt, peer_id, &peer_key_owned, spki, sock);
+            })
+            .is_err()
+        {
+            if let Ok(mut map) = rt.peer_paths.lock() {
+                if let Some(state) = map.get_mut(peer_key) {
+                    state.probing_inflight.remove(&sock);
+                }
+            }
+        }
+    }
+    let _ = rt.service.notify_change();
+}
+
+fn probe_lan_endpoint_worker(
+    rt: &Arc<LanRuntime>,
+    peer_id: DeviceId,
+    peer_key: &str,
+    expected_spki: Vec<u8>,
+    addr: SocketAddr,
+) {
+    if rt.shutdown.load(Ordering::SeqCst) || !is_allowed_probe_addr(rt, addr) {
+        return;
+    }
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
+        return;
+    };
+    if configure_stream(&stream).is_err() {
+        return;
+    }
+    let Ok(client_cfg) = build_client_config(
+        Arc::clone(&rt.local_signer),
+        PeerCertPolicy::ExactSpki(expected_spki),
+    ) else {
+        return;
+    };
+    let Ok(server_name) = ServerName::try_from("dropcat.local") else {
+        return;
+    };
+    let Ok(mut conn) = ClientConnection::new(client_cfg, server_name) else {
+        return;
+    };
+    if complete_tls_handshake_with_timeout(&mut stream, &mut conn, &rt.shutdown, PROBE_TIMEOUT)
+        .is_err()
+    {
+        return;
+    }
+    let Ok((seen_id, _)) = extract_authenticated_peer(conn.peer_certificates()) else {
+        return;
+    };
+    if seen_id != peer_id {
+        return;
+    }
+    let mut transport = FramedTlsTransport::new(stream, conn.into());
+    if transport
+        .send_now(&WireFrame::SessionHello {
+            display_name: rt.display_name(),
+            listen_port: rt.listen_port,
+            connect_intent: ConnectIntent::ProbeOnly,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let Ok(WireFrame::SessionHello { .. }) = transport.recv_until(PROBE_TIMEOUT, &rt.shutdown)
+    else {
+        return;
+    };
+    let nonce = current_unix_millis() as u64;
+    let started = Instant::now();
+    if transport.send_now(&WireFrame::PathProbe { nonce }).is_err() {
+        return;
+    }
+    let Ok(WireFrame::PathProbeAck { nonce: ack }) =
+        transport.recv_until(PROBE_TIMEOUT, &rt.shutdown)
+    else {
+        return;
+    };
+    if ack != nonce {
+        return;
+    }
+    let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    let now_ms = current_unix_millis();
+    if let Ok(mut map) = rt.peer_paths.lock() {
+        let state = map.entry(peer_key.to_owned()).or_default();
+        state.verified_lan_paths.insert(
+            addr,
+            VerifiedLanPath {
+                verified_at_ms: now_ms,
+                rtt_ms,
+            },
+        );
+    }
+    if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+        let _ = rt.service.upsert_device_endpoint(
+            peer_key,
+            EndpointTransport::Lan,
+            &addr.to_string(),
+            Some(now_ms),
+            Some(i64::from(rtt_ms)),
+            now_ms,
+        );
+    }
+    log_info(
+        "lan",
+        format!(
+            "路径探活成功：peer={}, addr={addr}, rtt={}ms",
+            short_id(peer_key),
+            rtt_ms
+        ),
+    );
+    let _ = rt.service.notify_change();
+    // 若当前活跃连接为更低优先级通道（例如 Relay），探活确认 LAN 可达后立即按优先级尝试自动升级。
+    let _ = rt.request_auto_upgrade(peer_id, addr);
+}
+
+fn effective_upgrade_cooldown(rt: &LanRuntime) -> Duration {
+    #[cfg(test)]
+    {
+        if let Ok(guard) = rt.cooldown_override_for_test.lock() {
+            if let Some(d) = *guard {
+                return d;
+            }
+        }
+    }
+    let _ = rt;
+    DOWNGRADE_UPGRADE_COOLDOWN
+}
+
+fn maybe_execute_pending_upgrade(rt: &Arc<LanRuntime>, peer_id: DeviceId, peer_key: &str) {
+    let cooldown = effective_upgrade_cooldown(rt);
+    let target = {
+        let Ok(mut map) = rt.peer_paths.lock() else {
+            return;
+        };
+        let Some(state) = map.get_mut(peer_key) else {
+            return;
+        };
+        let Some(ref pending) = state.pending_upgrade else {
+            return;
+        };
+        if state
+            .last_downgrade_at
+            .is_some_and(|t| t.elapsed() < cooldown)
+        {
+            return;
+        }
+        if rt.has_active_file_transfer(peer_key) {
+            return;
+        }
+        let target_addr = pending.target_addr;
+        state.pending_upgrade = None;
+        target_addr
+    };
+    let _ = rt.request_auto_upgrade(peer_id, target);
+}
+
+fn complete_tls_handshake_with_timeout<C>(
+    stream: &mut TcpStream,
+    conn: &mut ConnectionCommon<C>,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while conn.is_handshaking() {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "运行时正在停止"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS 1.3 握手超时"));
+        }
+        while conn.wants_write() {
+            conn.write_tls(stream)?;
+        }
+        match conn.read_tls(stream) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "握手期间对端断开",
+                ));
+            }
+            Ok(_) => {
+                conn.process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    while conn.wants_write() {
+        conn.write_tls(stream)?;
+    }
+    Ok(())
 }
 
 fn expire_stale_file_offers(rt: &LanRuntime, peer_key: &str, tx: &mpsc::Sender<WireFrame>) {
@@ -3701,6 +4612,598 @@ mod tests {
             "192.168.1.25:47890".parse().unwrap(),
             own_port
         ));
+    }
+
+    /// 辅助函数：将两台测试运行时完成首次配对并等待双方持久化为 Available。
+    fn pair_two_runtimes(
+        svc_a: &Arc<CoreService>,
+        rt_a: &Arc<LanRuntime>,
+        svc_b: &Arc<CoreService>,
+        rt_b: &Arc<LanRuntime>,
+    ) -> (DeviceId, DeviceId) {
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+        rt_a.confirm_active_pairing(rt_a.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        rt_b.confirm_active_pairing(rt_b.active_pairing_snapshot().attempt_id)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+                && rt_b.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+        }));
+        let id_a = rt_a.local_id;
+        let id_b = rt_b.local_id;
+        let _ = svc_a.exit_pairing_mode();
+        let _ = svc_b.exit_pairing_mode();
+        (id_a, id_b)
+    }
+
+    #[test]
+    fn concurrent_reconnect_races_multiple_endpoints_and_awdl_does_not_pollute_cache() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "Mac A".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+        *rt_a.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        *rt_b.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        let (id_a, id_b) = pair_two_runtimes(&svc_a, &rt_a, &svc_b, &rt_b);
+        let id_b_str = id_b.to_string();
+
+        // 1. 先预置真实局域网地址到 last_known_address（验证后续 AWDL 桥接不会将其覆盖为 127.0.0.1）。
+        svc_a
+            .update_authenticated_peer_endpoint(&id_b_str, "Mac B", Some("192.168.1.55:47890".into()))
+            .unwrap();
+
+        // 2. 模拟一个失效死端口 + 一个经双向登记的 AWDL 回环桥接端口并发竞速重连：必须经有效端口立刻上线。
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let raw_b_addr: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+        let stop_bridge = Arc::new(AtomicBool::new(false));
+        let live_addr = spawn_registered_loopback_bridge(
+            raw_b_addr,
+            rt_b.transport_registry(),
+            TransportKind::Awdl,
+            Arc::clone(&stop_bridge),
+        );
+
+        // 将 live_addr 端口在 A 侧登记为 AWDL（桥接对端已在 B 侧登记为 AWDL），验证通过 AWDL 桥接上线后：
+        // - 在线通道类型为 Awdl
+        // - 不把 127.0.0.1 写入 device_endpoints
+        // - 不把 127.0.0.1 覆盖写掉已有的真实 LAN last_known_address
+        assert!(rt_a
+            .transport_registry()
+            .register(live_addr.port(), TransportKind::Awdl, Some(id_b_str.clone())));
+        let expected_spki = svc_a.stored_device(&id_b_str).unwrap().unwrap().public_key;
+        assert!(wait_until(Duration::from_secs(3), || {
+            !rt_a.reconnect_inflight.lock().unwrap().contains(&id_b_str)
+        }));
+        spawn_concurrent_reconnect(
+            &rt_a,
+            id_b,
+            expected_spki,
+            vec![dead_addr, live_addr],
+            ConnectIntent::Normal,
+        )
+        .unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                rt_a.online_peers()
+                    .iter()
+                    .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Awdl)
+                    && rt_b.online_peers().iter().any(|p| {
+                        p.device_id == id_a.to_string() && p.transport_kind == TransportKind::Awdl
+                    })
+            }),
+            "rt_a={:?}, rt_b={:?}",
+            rt_a.online_peers(),
+            rt_b.online_peers()
+        );
+
+        let stored_b = svc_a.stored_device(&id_b_str).unwrap().unwrap();
+        assert_eq!(
+            stored_b.last_known_address.as_deref(),
+            Some("192.168.1.55:47890")
+        );
+        let cached = svc_a.list_device_endpoints(&id_b_str).unwrap();
+        assert!(cached
+            .iter()
+            .any(|e| e.transport_kind == EndpointTransport::Awdl && e.address == "awdl"));
+        assert!(cached.iter().all(|e| !e.address.starts_with("127.0.0.1")));
+
+        // 3. 验证多网口收集排序（按验证时间与 RTT 优先，并合入 last_known_address 兜底）。
+        svc_a
+            .upsert_device_endpoint(
+                &id_b_str,
+                EndpointTransport::Lan,
+                "10.0.0.8:47890",
+                Some(200),
+                Some(2),
+                200,
+            )
+            .unwrap();
+        svc_a
+            .upsert_device_endpoint(
+                &id_b_str,
+                EndpointTransport::Lan,
+                "192.168.1.55:47890",
+                Some(100),
+                Some(10),
+                100,
+            )
+            .unwrap();
+        let collected = collect_reconnect_endpoints(&rt_a, &id_b_str, Some("172.16.0.9:47890"));
+        assert_eq!(
+            collected,
+            vec![
+                "10.0.0.8:47890".parse::<SocketAddr>().unwrap(),
+                "192.168.1.55:47890".parse::<SocketAddr>().unwrap(),
+                "172.16.0.9:47890".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        stop_bridge.store(true, Ordering::SeqCst);
+        rt_a.stop();
+        rt_b.stop();
+    }
+
+    #[test]
+    fn peer_endpoints_exchange_probes_with_spki_and_rejects_public_and_imposter() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_m = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_m = Arc::new(CoreService::open(dir_m.path().join("m.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+        let signer_m = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "Mac A".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+        let rt_m = LanRuntime::start(
+            Arc::clone(&svc_m),
+            Arc::clone(&signer_m) as Arc<dyn ExternalP256Signer>,
+            "Imposter".into(),
+            0,
+        )
+        .unwrap();
+
+        // 允许测试在本地回环执行 ProbeOnly，并让 B 上报一个公网 IP（必须被拒绝）和一个回环地址（用于模拟真实可达 LAN 网口）。
+        rt_a.allow_loopback_probe_for_test
+            .store(true, Ordering::SeqCst);
+        *rt_b.local_endpoints_override_for_test.lock().unwrap() = Some(vec![
+            EndpointAddr {
+                ip: "8.8.8.8".parse().unwrap(),
+                hint: crate::wire::EndpointHint::Lan,
+            },
+            EndpointAddr {
+                ip: "127.0.0.1".parse().unwrap(),
+                hint: crate::wire::EndpointHint::Lan,
+            },
+        ]);
+
+        let (_id_a, id_b) = pair_two_runtimes(&svc_a, &rt_a, &svc_b, &rt_b);
+        let id_b_str = id_b.to_string();
+
+        // 在 A 侧将 B 的端口登记为 AWDL，并以 ManualSwitch（模拟明确经 AWDL 建链）确保双端一致切换到该连接。
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+        assert!(rt_a
+            .transport_registry()
+            .register(addr_b.port(), TransportKind::Awdl, Some(id_b_str.clone())));
+        rt_a.connect_paired_with_intent(id_b, addr_b, ConnectIntent::ManualSwitch)
+            .unwrap();
+
+        // A 应经 AWDL 上线，并收到 B 的 PeerEndpoints 后通过 ProbeOnly 探活成功记录 RTT；公网 8.8.8.8 不得出现。
+        assert!(wait_until(Duration::from_secs(5), || {
+            let paths = rt_a.peer_paths(&id_b_str);
+            paths.iter().any(|p| p.transport_kind == TransportKind::Awdl && p.is_active)
+                && paths.iter().any(|p| {
+                    p.transport_kind == TransportKind::Lan
+                        && p.address == addr_b.to_string()
+                        && p.verified
+                        && p.rtt_ms.is_some()
+                })
+        }));
+        let paths = rt_a.peer_paths(&id_b_str);
+        assert!(paths.iter().all(|p| !p.address.starts_with("8.8.8.8")));
+
+        // 对冒充设备 M（不同 SPKI）发起探活必须失败，不得记录为可达，且不得影响 A 与 B 的主会话。
+        let imposter_addr: SocketAddr = format!("127.0.0.1:{}", rt_m.listen_port()).parse().unwrap();
+        let expected_spki_b = svc_a.stored_device(&id_b_str).unwrap().unwrap().public_key;
+        probe_lan_endpoint_worker(&rt_a, id_b, &id_b_str, expected_spki_b, imposter_addr);
+        let paths_after = rt_a.peer_paths(&id_b_str);
+        assert!(paths_after
+            .iter()
+            .all(|p| p.address != imposter_addr.to_string()));
+        assert!(rt_a
+            .online_peers()
+            .iter()
+            .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Awdl));
+
+        rt_a.stop();
+        rt_b.stop();
+        rt_m.stop();
+    }
+
+    /// 测试用透明回环桥接：监听 `127.0.0.1:0` 并在连接目标前预绑定源端口向目标侧 TransportRegistry 登记真实链路类型，
+    /// 模拟 AWDL / Relay 双向回环桥接的真实行为。
+    fn spawn_registered_loopback_bridge(
+        target_addr: SocketAddr,
+        target_registry: TransportRegistry,
+        kind: TransportKind,
+        stop: Arc<AtomicBool>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let _ = client.set_nonblocking(false);
+                        let reg = target_registry.clone();
+                        thread::spawn(move || {
+                            // 通过 socket2 / std TcpListener 不可绑定 connect 源端口，改用 libc 预绑定 127.0.0.1:0 源端口。
+                            let Ok(upstream) = connect_with_registered_source(target_addr, &reg, kind) else {
+                                return;
+                            };
+                            let Ok(mut c_read) = client.try_clone() else { return; };
+                            let Ok(mut u_write) = upstream.try_clone() else { return; };
+                            let Ok(mut u_read) = upstream.try_clone() else { return; };
+                            let t1 = thread::spawn(move || {
+                                let _ = io::copy(&mut c_read, &mut u_write);
+                                let _ = u_write.shutdown(std::net::Shutdown::Write);
+                            });
+                            let _ = io::copy(&mut u_read, &mut client);
+                            let _ = client.shutdown(std::net::Shutdown::Write);
+                            let _ = t1.join();
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        listen_addr
+    }
+
+    #[cfg(target_os = "macos")]
+    fn connect_with_registered_source(
+        target: SocketAddr,
+        target_registry: &TransportRegistry,
+        kind: TransportKind,
+    ) -> io::Result<TcpStream> {
+        use std::os::fd::FromRawFd;
+        let SocketAddr::V4(v4_target) = target else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "ipv4 only"));
+        };
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut local: libc::sockaddr_in = std::mem::zeroed();
+            local.sin_family = libc::AF_INET as libc::sa_family_t;
+            local.sin_port = 0;
+            local.sin_addr = libc::in_addr {
+                s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+            };
+            if libc::bind(
+                fd,
+                (&local as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) != 0
+            {
+                let err = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            let mut bound: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            if libc::getsockname(
+                fd,
+                (&mut bound as *mut libc::sockaddr_in).cast(),
+                &mut len,
+            ) != 0
+            {
+                let err = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            let src_port = u16::from_be(bound.sin_port);
+            target_registry.register(src_port, kind, None);
+
+            let mut remote: libc::sockaddr_in = std::mem::zeroed();
+            remote.sin_family = libc::AF_INET as libc::sa_family_t;
+            remote.sin_port = v4_target.port().to_be();
+            remote.sin_addr = libc::in_addr {
+                s_addr: u32::from_be_bytes(v4_target.ip().octets()).to_be(),
+            };
+            if libc::connect(
+                fd,
+                (&remote as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) != 0
+            {
+                let err = io::Error::last_os_error();
+                target_registry.unregister(src_port);
+                libc::close(fd);
+                return Err(err);
+            }
+            Ok(TcpStream::from_raw_fd(fd))
+        }
+    }
+
+    #[cfg(windows)]
+    fn connect_with_registered_source(
+        target: SocketAddr,
+        target_registry: &TransportRegistry,
+        kind: TransportKind,
+    ) -> io::Result<TcpStream> {
+        use std::os::windows::io::FromRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            bind, closesocket, connect, getsockname, socket, AF_INET, IN_ADDR, IN_ADDR_0,
+            INVALID_SOCKET, SOCKADDR, SOCKADDR_IN, SOCK_STREAM,
+        };
+        let SocketAddr::V4(v4_target) = target else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "ipv4 only"));
+        };
+        unsafe {
+            let sock = socket(AF_INET as i32, SOCK_STREAM, 0);
+            if sock == INVALID_SOCKET {
+                return Err(io::Error::last_os_error());
+            }
+            let local = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            if bind(
+                sock,
+                (&local as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                std::mem::size_of::<SOCKADDR_IN>() as i32,
+            ) != 0
+            {
+                let err = io::Error::last_os_error();
+                closesocket(sock);
+                return Err(err);
+            }
+            let mut bound: SOCKADDR_IN = std::mem::zeroed();
+            let mut len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+            if getsockname(
+                sock,
+                (&mut bound as *mut SOCKADDR_IN).cast::<SOCKADDR>(),
+                &mut len,
+            ) != 0
+            {
+                let err = io::Error::last_os_error();
+                closesocket(sock);
+                return Err(err);
+            }
+            let src_port = u16::from_be(bound.sin_port);
+            target_registry.register(src_port, kind, None);
+
+            let remote = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: v4_target.port().to_be(),
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_be_bytes(v4_target.ip().octets()).to_be(),
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            if connect(
+                sock,
+                (&remote as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                std::mem::size_of::<SOCKADDR_IN>() as i32,
+            ) != 0
+            {
+                let err = io::Error::last_os_error();
+                target_registry.unregister(src_port);
+                closesocket(sock);
+                return Err(err);
+            }
+            Ok(TcpStream::from_raw_socket(sock as u64))
+        }
+    }
+
+    #[test]
+    fn multipath_priority_upgrade_manual_override_cooldown_and_file_transfer_guard() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "Mac A".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "Mac B".into(),
+            0,
+        )
+        .unwrap();
+        // 测试中禁用本地网口自动交换，避免随机物理网卡干扰状态断言。
+        *rt_a.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        *rt_b.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        *rt_a.cooldown_override_for_test.lock().unwrap() = Some(Duration::from_millis(350));
+
+        let (_id_a, id_b) = pair_two_runtimes(&svc_a, &rt_a, &svc_b, &rt_b);
+        let id_b_str = id_b.to_string();
+        let addr_b_lan: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+
+        let stop_bridges = Arc::new(AtomicBool::new(false));
+        let relay_bridge = spawn_registered_loopback_bridge(
+            addr_b_lan,
+            rt_b.transport_registry(),
+            TransportKind::Relay,
+            Arc::clone(&stop_bridges),
+        );
+        let awdl_bridge = spawn_registered_loopback_bridge(
+            addr_b_lan,
+            rt_b.transport_registry(),
+            TransportKind::Awdl,
+            Arc::clone(&stop_bridges),
+        );
+        rt_a.transport_registry()
+            .register(relay_bridge.port(), TransportKind::Relay, Some(id_b_str.clone()));
+        rt_a.transport_registry()
+            .register(awdl_bridge.port(), TransportKind::Awdl, Some(id_b_str.clone()));
+
+        // 1. 先经 Relay 上线（用 ManualSwitch 压过可能已由自动重连建立的 LAN，再立刻清除手动锁以模拟初始 Relay 上线）。
+        rt_a.connect_paired_with_intent(id_b, relay_bridge, ConnectIntent::ManualSwitch)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Relay)
+        }));
+        // 解除模拟的 manual_override 标记，模拟重连直接从 Relay 上线。
+        if let Ok(mut peers) = rt_a.online_peers.lock() {
+            if let Some(e) = peers.get_mut(&id_b_str) {
+                e.manual_override = false;
+            }
+        }
+        if let Ok(mut peers) = rt_b.online_peers.lock() {
+            if let Some(e) = peers.get_mut(&rt_a.local_id.to_string()) {
+                e.manual_override = false;
+            }
+        }
+
+        // 2. Relay -> LAN 自动升级。
+        assert!(rt_a.request_auto_upgrade(id_b, addr_b_lan).unwrap());
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Lan)
+        }));
+
+        // 3. 文件传输保护：在 LAN 上发起一个待确认文件传输，此时触发自动升级至 AWDL 必须延后，直到传输结束空闲后自动切至 AWDL。
+        let tmp_file = dir_a.path().join("sample.txt");
+        std::fs::write(&tmp_file, b"hello multipath guard").unwrap();
+        let req_id = rt_a.send_files(&id_b_str, vec![tmp_file]).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            !rt_b.pending_file_offers().is_empty() && rt_a.has_active_file_transfer(&id_b_str)
+        }));
+        assert!(!rt_a.request_auto_upgrade(id_b, awdl_bridge).unwrap());
+        // 传输未结束前仍停留在 LAN。
+        thread::sleep(Duration::from_millis(150));
+        assert!(rt_a
+            .online_peers()
+            .iter()
+            .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Lan));
+
+        // 接收方拒绝该文件请求使传输结束 -> 空闲后自动执行挂起的 AWDL 升级！
+        rt_b.reject_file_offer(&req_id).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Awdl)
+        }));
+
+        // 4. 已在 AWDL 时，请求自动切换至 LAN 必须被忽略（绝不自动降级）。
+        assert!(!rt_a.request_auto_upgrade(id_b, addr_b_lan).unwrap());
+
+        // 5. 当前会话级手动切换：用户从 AWDL 手动切至 LAN，立即生效且锁定本次会话，阻止自动回切 AWDL。
+        rt_a.connect_paired_with_intent(id_b, addr_b_lan, ConnectIntent::ManualSwitch)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().iter().any(|p| {
+                p.device_id == id_b_str
+                    && p.transport_kind == TransportKind::Lan
+                    && p.manual_override
+            })
+        }));
+        assert!(!rt_a.request_auto_upgrade(id_b, awdl_bridge).unwrap());
+
+        // 6. 断开后重连：manual_override 清空，自动优选恢复；先通过 AWDL 上线，再模拟对端断连并经 LAN 重连，验证真实冷却期生效并在期满后自动回切 AWDL。
+        *rt_a.cooldown_override_for_test.lock().unwrap() = Some(Duration::from_millis(600));
+        // 先彻底断开当前手动锁定的 LAN 会话（双端均移除，避免对端立即重连）。
+        if let Ok(mut peers) = rt_a.online_peers.lock() {
+            peers.remove(&id_b_str);
+        }
+        if let Ok(mut peers) = rt_b.online_peers.lock() {
+            peers.remove(&rt_a.local_id.to_string());
+        }
+        assert!(wait_until(Duration::from_secs(3), || {
+            rt_a.online_peers().is_empty() && rt_b.online_peers().is_empty()
+        }));
+        // 重新以普通重连上线（验证 manual_override 已清空）。
+        rt_a.connect_paired(id_b, addr_b_lan).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().iter().any(|p| {
+                p.device_id == id_b_str
+                    && p.transport_kind == TransportKind::Lan
+                    && !p.manual_override
+            })
+        }));
+        // 触发冷却状态（模拟刚从 AWDL 回退至 LAN），冷却期内自动升级被挂起（返回 false），冷却期结束后自动回切 AWDL。
+        if let Ok(mut map) = rt_a.peer_paths.lock() {
+            map.entry(id_b_str.clone()).or_default().last_downgrade_at = Some(Instant::now());
+        }
+        assert!(!rt_a.request_auto_upgrade(id_b, awdl_bridge).unwrap());
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Awdl)
+        }));
+
+        stop_bridges.store(true, Ordering::SeqCst);
+        rt_a.stop();
+        rt_b.stop();
     }
 }
 

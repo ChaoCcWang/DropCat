@@ -8,6 +8,7 @@ pub mod pairing_mode;
 pub mod sas_pairing;
 pub mod service;
 pub mod tls_identity;
+pub mod transport;
 pub mod wire;
 
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -101,7 +102,7 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 2, minor: 0 };
 
 /// 状态通过值类型跨越 C ABI。
 #[repr(C)]

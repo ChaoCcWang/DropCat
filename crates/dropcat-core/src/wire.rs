@@ -1,5 +1,7 @@
 use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::transport::ConnectIntent;
 use crate::{ProtocolVersion, PROTOCOL_VERSION};
 
 const FRAME_MAGIC: [u8; 2] = *b"DC";
@@ -12,7 +14,36 @@ pub const MAX_MESSAGE_TEXT_BYTES: usize = 32 * 1024;
 pub const MAX_FILE_CHUNK_BYTES: usize = 48 * 1024;
 /// 单次文件请求允许包含的最大普通文件数量。
 pub const MAX_FILES_PER_OFFER: usize = 64;
+/// 单条 PeerEndpoints 帧允许交换的最大网口地址数量。
+pub const MAX_EXCHANGED_ENDPOINTS: usize = 16;
 const MAX_DISPLAY_NAME_BYTES: usize = 256;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum EndpointHint {
+    Lan = 0,
+    LinkLocal = 1,
+}
+
+impl EndpointHint {
+    const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Lan),
+            1 => Some(Self::LinkLocal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct EndpointAddr {
+    pub ip: IpAddr,
+    pub hint: EndpointHint,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileOfferEntry {
@@ -36,6 +67,12 @@ enum FrameTag {
     SessionHello = 0x10,
     Ping = 0x11,
     Pong = 0x12,
+    /// 已认证会话内交换本机有效局域网网口列表。
+    PeerEndpoints = 0x13,
+    /// ProbeOnly 连接的轻量保活/延迟探针请求。
+    PathProbe = 0x14,
+    /// ProbeOnly 连接的探针响应。
+    PathProbeAck = 0x15,
     MessageEncrypted = 0x20,
     MessageAck = 0x21,
     FileOffer = 0x30,
@@ -64,6 +101,9 @@ impl TryFrom<u8> for FrameTag {
             0x10 => Ok(Self::SessionHello),
             0x11 => Ok(Self::Ping),
             0x12 => Ok(Self::Pong),
+            0x13 => Ok(Self::PeerEndpoints),
+            0x14 => Ok(Self::PathProbe),
+            0x15 => Ok(Self::PathProbeAck),
             0x20 => Ok(Self::MessageEncrypted),
             0x21 => Ok(Self::MessageAck),
             0x30 => Ok(Self::FileOffer),
@@ -113,11 +153,22 @@ pub enum WireFrame {
     SessionHello {
         display_name: String,
         listen_port: u16,
+        connect_intent: ConnectIntent,
     },
     Ping {
         nonce: u64,
     },
     Pong {
+        nonce: u64,
+    },
+    PeerEndpoints {
+        listen_port: u16,
+        addresses: Vec<EndpointAddr>,
+    },
+    PathProbe {
+        nonce: u64,
+    },
+    PathProbeAck {
         nonce: u64,
     },
     /// 经每连接 MessageCryptoSession 二次加密（ChaCha20-Poly1305 AEAD）的文字消息帧。
@@ -187,6 +238,9 @@ impl WireFrame {
             Self::SessionHello { .. } => FrameTag::SessionHello,
             Self::Ping { .. } => FrameTag::Ping,
             Self::Pong { .. } => FrameTag::Pong,
+            Self::PeerEndpoints { .. } => FrameTag::PeerEndpoints,
+            Self::PathProbe { .. } => FrameTag::PathProbe,
+            Self::PathProbeAck { .. } => FrameTag::PathProbeAck,
             Self::MessageEncrypted { .. } => FrameTag::MessageEncrypted,
             Self::MessageAck { .. } => FrameTag::MessageAck,
             Self::FileOffer { .. } => FrameTag::FileOffer,
@@ -204,10 +258,6 @@ impl WireFrame {
             Self::PairingHello {
                 display_name,
                 listen_port,
-            }
-            | Self::SessionHello {
-                display_name,
-                listen_port,
             } => {
                 let bytes = display_name.as_bytes();
                 if bytes.len() > MAX_DISPLAY_NAME_BYTES {
@@ -221,6 +271,57 @@ impl WireFrame {
                 buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
                 buf.extend_from_slice(bytes);
                 Ok(buf)
+            }
+            Self::SessionHello {
+                display_name,
+                listen_port,
+                connect_intent,
+            } => {
+                let bytes = display_name.as_bytes();
+                if bytes.len() > MAX_DISPLAY_NAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "展示名称长度超限",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(5 + bytes.len());
+                buf.extend_from_slice(&listen_port.to_be_bytes());
+                buf.push(connect_intent.to_u8());
+                buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                buf.extend_from_slice(bytes);
+                Ok(buf)
+            }
+            Self::PeerEndpoints {
+                listen_port,
+                addresses,
+            } => {
+                if addresses.len() > MAX_EXCHANGED_ENDPOINTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "网口地址数量超限",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(3 + addresses.len() * 18);
+                buf.extend_from_slice(&listen_port.to_be_bytes());
+                buf.push(addresses.len() as u8);
+                for entry in addresses {
+                    match entry.ip {
+                        IpAddr::V4(v4) => {
+                            buf.push(4);
+                            buf.push(entry.hint.to_u8());
+                            buf.extend_from_slice(&v4.octets());
+                        }
+                        IpAddr::V6(v6) => {
+                            buf.push(6);
+                            buf.push(entry.hint.to_u8());
+                            buf.extend_from_slice(&v6.octets());
+                        }
+                    }
+                }
+                Ok(buf)
+            }
+            Self::PathProbe { nonce } | Self::PathProbeAck { nonce } => {
+                Ok(nonce.to_be_bytes().to_vec())
             }
             Self::PairingCommitment { commitment } => Ok(commitment.to_vec()),
             Self::PairingInitiatorPub { ephemeral_pub }
@@ -372,7 +473,7 @@ impl WireFrame {
     fn decode_payload(tag: FrameTag, payload: &[u8]) -> io::Result<Self> {
         let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg);
         match tag {
-            FrameTag::PairingHello | FrameTag::SessionHello => {
+            FrameTag::PairingHello => {
                 if payload.len() < 4 {
                     return Err(invalid("Hello 帧长度不足"));
                 }
@@ -384,17 +485,96 @@ impl WireFrame {
                 let display_name = std::str::from_utf8(&payload[4..])
                     .map_err(|_| invalid("Hello 名称不是有效 UTF-8"))?
                     .to_owned();
-                if tag == FrameTag::PairingHello {
-                    Ok(Self::PairingHello {
-                        display_name,
-                        listen_port,
-                    })
-                } else {
-                    Ok(Self::SessionHello {
-                        display_name,
-                        listen_port,
-                    })
+                Ok(Self::PairingHello {
+                    display_name,
+                    listen_port,
+                })
+            }
+            FrameTag::SessionHello => {
+                if payload.len() < 5 {
+                    return Err(invalid("SessionHello 帧长度不足"));
                 }
+                let listen_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let connect_intent = ConnectIntent::from_u8(payload[2])
+                    .ok_or_else(|| invalid("SessionHello 连接意图无效"))?;
+                let name_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+                if name_len > MAX_DISPLAY_NAME_BYTES || payload.len() != 5 + name_len {
+                    return Err(invalid("SessionHello 名称长度无效"));
+                }
+                let display_name = std::str::from_utf8(&payload[5..])
+                    .map_err(|_| invalid("SessionHello 名称不是有效 UTF-8"))?
+                    .to_owned();
+                Ok(Self::SessionHello {
+                    display_name,
+                    listen_port,
+                    connect_intent,
+                })
+            }
+            FrameTag::PeerEndpoints => {
+                if payload.len() < 3 {
+                    return Err(invalid("PeerEndpoints 帧长度不足"));
+                }
+                let listen_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let count = usize::from(payload[2]);
+                if count > MAX_EXCHANGED_ENDPOINTS {
+                    return Err(invalid("PeerEndpoints 地址数量超限"));
+                }
+                let mut offset = 3usize;
+                let mut addresses = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if offset + 2 > payload.len() {
+                        return Err(invalid("PeerEndpoints 条目头截断"));
+                    }
+                    let family = payload[offset];
+                    let hint = EndpointHint::from_u8(payload[offset + 1])
+                        .ok_or_else(|| invalid("PeerEndpoints 提示类型无效"))?;
+                    offset += 2;
+                    let ip = match family {
+                        4 => {
+                            let bytes: [u8; 4] = payload
+                                .get(offset..offset + 4)
+                                .ok_or_else(|| invalid("PeerEndpoints IPv4 截断"))?
+                                .try_into()
+                                .map_err(|_| invalid("PeerEndpoints IPv4 无效"))?;
+                            offset += 4;
+                            IpAddr::V4(Ipv4Addr::from(bytes))
+                        }
+                        6 => {
+                            let bytes: [u8; 16] = payload
+                                .get(offset..offset + 16)
+                                .ok_or_else(|| invalid("PeerEndpoints IPv6 截断"))?
+                                .try_into()
+                                .map_err(|_| invalid("PeerEndpoints IPv6 无效"))?;
+                            offset += 16;
+                            IpAddr::V6(Ipv6Addr::from(bytes))
+                        }
+                        _ => return Err(invalid("PeerEndpoints 地址族无效")),
+                    };
+                    addresses.push(EndpointAddr { ip, hint });
+                }
+                if offset != payload.len() {
+                    return Err(invalid("PeerEndpoints 含多余尾随字节"));
+                }
+                Ok(Self::PeerEndpoints {
+                    listen_port,
+                    addresses,
+                })
+            }
+            FrameTag::PathProbe => {
+                let nonce = u64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| invalid("PathProbe 载荷长度必须为 8 字节"))?,
+                );
+                Ok(Self::PathProbe { nonce })
+            }
+            FrameTag::PathProbeAck => {
+                let nonce = u64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| invalid("PathProbeAck 载荷长度必须为 8 字节"))?,
+                );
+                Ok(Self::PathProbeAck { nonce })
             }
             FrameTag::PairingCommitment => {
                 let commitment: [u8; 32] = payload
@@ -772,9 +952,29 @@ mod tests {
             WireFrame::SessionHello {
                 display_name: "抛猫 Mac Studio".into(),
                 listen_port: 47891,
+                connect_intent: ConnectIntent::ManualSwitch,
             },
             WireFrame::Ping { nonce: 42 },
             WireFrame::Pong { nonce: 42 },
+            WireFrame::PeerEndpoints {
+                listen_port: 47890,
+                addresses: vec![
+                    EndpointAddr {
+                        ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)),
+                        hint: EndpointHint::Lan,
+                    },
+                    EndpointAddr {
+                        ip: IpAddr::V4(Ipv4Addr::new(169, 254, 10, 2)),
+                        hint: EndpointHint::LinkLocal,
+                    },
+                    EndpointAddr {
+                        ip: IpAddr::V6("fd12:3456:789a::1".parse().unwrap()),
+                        hint: EndpointHint::Lan,
+                    },
+                ],
+            },
+            WireFrame::PathProbe { nonce: 0x01020304 },
+            WireFrame::PathProbeAck { nonce: 0x01020304 },
             WireFrame::MessageEncrypted {
                 seq: 7,
                 message_id: [0x66; 16],
@@ -852,5 +1052,57 @@ mod tests {
         oversized[6] = FrameTag::PairingHello as u8;
         oversized[7..11].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES as u32) + 1).to_be_bytes());
         assert!(read_frame(&mut io::Cursor::new(oversized)).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_multipath_frames_and_excess_endpoints() {
+        // Exceeding MAX_EXCHANGED_ENDPOINTS on encode fails.
+        let too_many = WireFrame::PeerEndpoints {
+            listen_port: 47890,
+            addresses: (0..=MAX_EXCHANGED_ENDPOINTS)
+                .map(|idx| EndpointAddr {
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, (idx + 1) as u8)),
+                    hint: EndpointHint::Lan,
+                })
+                .collect(),
+        };
+        assert!(encode_frame(&too_many).is_err());
+
+        // Helper to craft a raw frame with valid header.
+        let raw_frame = |tag: FrameTag, payload: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+            buf.extend_from_slice(&FRAME_MAGIC);
+            buf.extend_from_slice(&PROTOCOL_VERSION.major.to_be_bytes());
+            buf.extend_from_slice(&PROTOCOL_VERSION.minor.to_be_bytes());
+            buf.push(tag as u8);
+            buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        // Invalid SessionHello connect_intent.
+        let bad_intent = raw_frame(FrameTag::SessionHello, &[0xbb, 0x12, 99, 0, 1, b'a']);
+        assert!(read_frame(&mut io::Cursor::new(bad_intent)).is_err());
+
+        // PeerEndpoints claiming 17 entries.
+        let bad_count = raw_frame(FrameTag::PeerEndpoints, &[0xbb, 0x12, 17]);
+        assert!(read_frame(&mut io::Cursor::new(bad_count)).is_err());
+
+        // PeerEndpoints with unknown address family.
+        let bad_family = raw_frame(FrameTag::PeerEndpoints, &[0xbb, 0x12, 1, 9, 0, 1, 2, 3, 4]);
+        assert!(read_frame(&mut io::Cursor::new(bad_family)).is_err());
+
+        // PeerEndpoints with trailing garbage bytes.
+        let trailing = raw_frame(
+            FrameTag::PeerEndpoints,
+            &[0xbb, 0x12, 1, 4, 0, 192, 168, 1, 1, 0xff],
+        );
+        assert!(read_frame(&mut io::Cursor::new(trailing)).is_err());
+
+        // PathProbe with wrong length.
+        let bad_probe = raw_frame(FrameTag::PathProbe, &[1, 2, 3]);
+        assert!(read_frame(&mut io::Cursor::new(bad_probe)).is_err());
+        let bad_probe_ack = raw_frame(FrameTag::PathProbeAck, &[1, 2, 3, 4]);
+        assert!(read_frame(&mut io::Cursor::new(bad_probe_ack)).is_err());
     }
 }

@@ -1073,9 +1073,115 @@ final class AwdlPeerToPeerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(ctrlB.activeBridgeCount, 1)
         XCTAssertEqual(bridgeA.onlineDevices.first?.address, "AWDL 点对点")
         XCTAssertEqual(bridgeB.onlineDevices.first?.address, "AWDL 点对点")
+        // Task 4.1：双方 Rust TransportRegistry 必须识别为真正的 AWDL 通道，且路径快照中不含 127.0.0.1。
+        XCTAssertEqual(bridgeA.onlineDevices.first?.transportKind, .awdl)
+        XCTAssertEqual(bridgeB.onlineDevices.first?.transportKind, .awdl)
+        let pathsA = bridgeA.peerPathsByDevice[peerBId] ?? []
+        XCTAssertTrue(pathsA.contains(where: { $0.transportKind == .awdl && $0.isActive }))
+        XCTAssertTrue(pathsA.allSatisfy { !$0.address.hasPrefix("127.0.0.1") })
 
         // 经由 AWDL 桥接通道发送 AEAD 端到端加密文本消息
         let msgId = await bridgeA.sendMessage(to: peerBId, text: "经由 AWDL 透明桥接发送的加密消息", databaseURL: dbA)
         XCTAssertNotNil(msgId)
+
+        // Task 4.2：当前会话手动切换 AWDL -> LAN，验证 manualOverride 生效且展示徽标带「手动」。
+        let lanTarget = PeerTransportPath(
+            transportKind: .lan,
+            address: "127.0.0.1:\(bridgeB.listenPort)",
+            verified: true,
+            rttMs: 2,
+            isActive: false
+        )
+        let switched = await bridgeA.switchPeerTransport(deviceId: peerBId, to: lanTarget)
+        XCTAssertTrue(switched)
+        let switchDeadline = Date().addingTimeInterval(6.0)
+        while Date() < switchDeadline {
+            if let info = bridgeA.onlinePeerInfo(for: peerBId),
+               info.transportKind == .lan && info.manualOverride {
+                break
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        let switchedInfo = bridgeA.onlinePeerInfo(for: peerBId)
+        XCTAssertEqual(switchedInfo?.transportKind, .lan)
+        XCTAssertEqual(switchedInfo?.manualOverride, true)
+        XCTAssertTrue(switchedInfo?.transportBadgeLabel.contains("手动") == true)
+    }
+
+    // Task 4.1 & 4.2: 桥接端口注册/注销时序与通道徽标/路径文案验证
+    func testBridgeLoopbackRegistrationAndTransportLabels() throws {
+        let lockedLog = NSLock()
+        var registeredPorts: [UInt16] = []
+        var unregisteredPorts: [UInt16] = []
+
+        let manager = AwdlBridgeManager(
+            config: AwdlBridgeConfig(outboundAcceptTimeout: 0.4, handshakeTimeout: 1.0, idleTimeout: 5.0),
+            remoteChannelFactory: { _, _, completion in
+                completion(.failure(.remoteConnectionFailed("stub")))
+            }
+        )
+        manager.configureRustListenPort(47890)
+        manager.setLoopbackTransportRegistrationCallbacks(
+            register: { port, _ in
+                lockedLog.lock()
+                registeredPorts.append(port)
+                lockedLog.unlock()
+            },
+            unregister: { port in
+                lockedLog.lock()
+                unregisteredPorts.append(port)
+                lockedLog.unlock()
+            }
+        )
+
+        let ep = NWEndpoint.service(name: "Test", type: "_dropcat-awdl._tcp", domain: "local.", interface: nil)
+        let prep = manager.prepareOutboundBridge(to: ep, peerKey: "peer-1")
+        guard case .success(let endpoint) = prep else {
+            return XCTFail("准备出站桥接失败")
+        }
+        // 返回给 Rust 之前即已完成登记。
+        lockedLog.lock()
+        let wasRegisteredBeforeReturn = registeredPorts.contains(endpoint.port)
+        lockedLog.unlock()
+        XCTAssertTrue(wasRegisteredBeforeReturn)
+
+        // 停止桥接后必须触发注销清理。
+        manager.stopAll(drainTimeout: 1.0)
+        lockedLog.lock()
+        let wasUnregistered = unregisteredPorts.contains(endpoint.port)
+        lockedLog.unlock()
+        XCTAssertTrue(wasUnregistered)
+
+        // 校验 UI 文案与 RTT 展示格式。
+        let awdlInfo = OnlinePeerInfo(
+            deviceId: "d1",
+            displayName: "Mac",
+            address: "AWDL 点对点",
+            transportKind: .awdl,
+            manualOverride: false,
+            hasActiveFileTransfer: true
+        )
+        XCTAssertEqual(awdlInfo.transportBadgeLabel, "AWDL 点对点")
+        XCTAssertTrue(awdlInfo.hasActiveFileTransfer)
+
+        let manualLan = OnlinePeerInfo(
+            deviceId: "d1",
+            displayName: "Mac",
+            address: "192.168.1.9:47890",
+            transportKind: .lan,
+            manualOverride: true,
+            hasActiveFileTransfer: false
+        )
+        XCTAssertEqual(manualLan.transportBadgeLabel, "局域网 · 192.168.1.9:47890（手动）")
+
+        let lanPath = PeerTransportPath(
+            transportKind: .lan,
+            address: "192.168.1.9:47890",
+            verified: true,
+            rttMs: 4,
+            isActive: false
+        )
+        XCTAssertEqual(lanPath.displayTitle, "局域网 · 192.168.1.9:47890")
+        XCTAssertEqual(lanPath.rttLabel, "4 ms")
     }
 }

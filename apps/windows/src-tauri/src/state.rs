@@ -5,10 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dropcat_core::diag_log::{init_log_file, log_info, log_warn};
 use dropcat_core::lan_runtime::{
-    ActivePairingSnapshot, LanRuntime, OnlinePeerSnapshot, DEFAULT_LISTEN_PORT,
+    ActivePairingSnapshot, LanRuntime, OnlinePeerSnapshot, PeerPathSnapshot, DEFAULT_LISTEN_PORT,
 };
 use dropcat_core::network_info::{build_discovery_scan_schedule, DiscoveryScanBudget};
 use dropcat_core::service::CoreService;
+use dropcat_core::transport::{ConnectIntent, TransportKind};
 use dropcat_core::{DeviceId, PROTOCOL_VERSION};
 use dropcat_storage::{
     Direction as StoredDirection, MessageStatus as StoredMessageStatus, PairingState,
@@ -55,18 +56,47 @@ impl From<ActivePairingSnapshot> for ActivePairingDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct PeerPathDto {
+    pub transport_kind: String,
+    pub address: String,
+    pub verified: bool,
+    pub rtt_ms: Option<u32>,
+    pub is_active: bool,
+}
+
+impl From<PeerPathSnapshot> for PeerPathDto {
+    fn from(p: PeerPathSnapshot) -> Self {
+        Self {
+            transport_kind: p.transport_kind.as_str().to_owned(),
+            address: p.address,
+            verified: p.verified,
+            rtt_ms: p.rtt_ms,
+            is_active: p.is_active,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct OnlinePeerDto {
     pub device_id: String,
     pub display_name: String,
     pub address: String,
+    pub transport_kind: String,
+    pub manual_override: bool,
+    pub has_active_file_transfer: bool,
+    pub paths: Vec<PeerPathDto>,
 }
 
-impl From<OnlinePeerSnapshot> for OnlinePeerDto {
-    fn from(p: OnlinePeerSnapshot) -> Self {
+impl OnlinePeerDto {
+    fn from_snapshot(p: OnlinePeerSnapshot, paths: Vec<PeerPathSnapshot>) -> Self {
         Self {
             device_id: p.device_id,
             display_name: p.display_name,
             address: p.address,
+            transport_kind: p.transport_kind.as_str().to_owned(),
+            manual_override: p.manual_override,
+            has_active_file_transfer: p.has_active_file_transfer,
+            paths: paths.into_iter().map(PeerPathDto::from).collect(),
         }
     }
 }
@@ -343,7 +373,10 @@ impl AppState {
             .map(|r| {
                 r.online_peers()
                     .into_iter()
-                    .map(OnlinePeerDto::from)
+                    .map(|peer| {
+                        let paths = r.peer_paths(&peer.device_id);
+                        OnlinePeerDto::from_snapshot(peer, paths)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -497,22 +530,77 @@ impl AppState {
 
     pub fn connect_paired(&self, device_id: &str, ip_port: Option<&str>) -> Result<bool, String> {
         let peer_id = parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
-        let addr_str = match ip_port.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(explicit) => explicit.to_owned(),
-            None => self
-                .service
-                .stored_device(device_id)
-                .map_err(|e| e.to_string())?
-                .and_then(|d| d.last_known_address)
-                .ok_or_else(|| "该设备缺少最近已知地址".to_owned())?,
-        };
-        let addr: SocketAddr = addr_str
-            .parse()
-            .map_err(|_| "目标地址格式无效".to_owned())?;
         let rt = self
             .current_runtime()
             .ok_or_else(|| "局域网安全运行时尚未启动".to_owned())?;
-        rt.connect_paired(peer_id, addr).map_err(|e| e.to_string())?;
+        match ip_port.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                let addr: SocketAddr = explicit
+                    .parse()
+                    .map_err(|_| "目标地址格式无效".to_owned())?;
+                rt.connect_paired(peer_id, addr).map_err(|e| e.to_string())?;
+            }
+            None => {
+                rt.connect_paired_auto(peer_id)
+                    .map_err(|_| "该设备缺少可用的已知网口地址".to_owned())?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn peer_paths(&self, device_id: &str) -> Result<Vec<PeerPathDto>, String> {
+        if device_id.trim().is_empty() {
+            return Err("设备 ID 不能为空".to_owned());
+        }
+        if let Some(rt) = self.current_runtime() {
+            return Ok(rt
+                .peer_paths(device_id)
+                .into_iter()
+                .map(PeerPathDto::from)
+                .collect());
+        }
+        let endpoints = self
+            .service
+            .list_device_endpoints(device_id)
+            .map_err(|e| e.to_string())?;
+        Ok(endpoints
+            .into_iter()
+            .map(|ep| PeerPathDto {
+                transport_kind: match ep.transport_kind {
+                    dropcat_storage::EndpointTransport::Awdl => "awdl".to_owned(),
+                    dropcat_storage::EndpointTransport::Lan => "lan".to_owned(),
+                    dropcat_storage::EndpointTransport::Relay => "relay".to_owned(),
+                },
+                address: ep.address,
+                verified: ep.last_verified_ms.is_some(),
+                rtt_ms: ep.last_rtt_ms.and_then(|v| u32::try_from(v).ok()),
+                is_active: false,
+            })
+            .collect())
+    }
+
+    pub fn switch_peer_transport(
+        &self,
+        device_id: &str,
+        transport_kind: &str,
+        ip_port: &str,
+    ) -> Result<bool, String> {
+        let peer_id = parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
+        let kind = TransportKind::from_str_name(transport_kind)
+            .ok_or_else(|| "不支持的联通方式类型".to_owned())?;
+        let addr: SocketAddr = ip_port
+            .trim()
+            .parse()
+            .map_err(|_| "目标网口地址格式无效".to_owned())?;
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网安全运行时尚未启动".to_owned())?;
+        if matches!(kind, TransportKind::Awdl | TransportKind::Relay) && addr.ip().is_loopback() {
+            rt.transport_registry()
+                .register(addr.port(), kind, Some(device_id.to_owned()));
+        }
+        rt.connect_paired_with_intent(peer_id, addr, ConnectIntent::ManualSwitch)
+            .map_err(|e| e.to_string())?;
         Ok(true)
     }
 
@@ -1015,6 +1103,26 @@ mod tests {
             state_a.app_snapshot().online_devices.len() == 1
                 && state_b2.app_snapshot().online_devices.len() == 1
         }));
+
+        // 6. 验证 Windows 端在线通道元数据、路径快照与手动切换命令参数校验与生效。
+        let snap_a = state_a.app_snapshot();
+        let peer_dto = &snap_a.online_devices[0];
+        assert_eq!(peer_dto.transport_kind, "lan");
+        assert!(!peer_dto.manual_override);
+        assert!(!peer_dto.has_active_file_transfer);
+        assert!(!peer_dto.paths.is_empty());
+        assert!(state_a.switch_peer_transport(&id_b, "invalid", "127.0.0.1:1").is_err());
+        assert!(state_a.switch_peer_transport(&id_b, "lan", "not-an-addr").is_err());
+        let addr_b2 = format!("127.0.0.1:{}", state_b2.listen_port());
+        assert!(state_a.switch_peer_transport(&id_b, "lan", &addr_b2).unwrap());
+        assert!(wait_until(Duration::from_secs(5), || {
+            state_a
+                .app_snapshot()
+                .online_devices
+                .iter()
+                .any(|p| p.device_id == id_b && p.manual_override)
+        }));
+        assert!(!state_a.peer_paths(&id_b).unwrap().is_empty());
 
         state_a.shutdown();
         state_b2.shutdown();

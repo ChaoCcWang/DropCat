@@ -1557,6 +1557,71 @@ progress.file-progress::-moz-progress-bar {
   color: #8c98a8;
 }
 
+.transport-badge-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #16794b;
+  font: inherit;
+  cursor: pointer;
+}
+
+.transport-panel {
+  padding: 10px 14px;
+  border-bottom: 1px solid #dfe5ee;
+  background: #f7f9fc;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.transport-panel-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.transport-path-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.transport-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.transport-path-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.transport-path-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #182437;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transport-path-meta {
+  font-size: 11px;
+  color: #5f6d7e;
+}
+
 @media (max-width: 360px) {
   .top-bar {
     padding: 12px;

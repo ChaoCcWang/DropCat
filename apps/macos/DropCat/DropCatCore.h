@@ -210,6 +210,71 @@ int32_t dropcat_core_online_devices(
     void *context
 );
 
+// 传输通道类型码（严格优先级：AWDL > LAN > Relay）。
+enum {
+    DROPCAT_TRANSPORT_AWDL = 1,
+    DROPCAT_TRANSPORT_LAN = 2,
+    DROPCAT_TRANSPORT_RELAY = 3,
+};
+
+// 同步读取在线设备的当前通道元数据（transport_kind、是否手动锁定当前会话、是否有进行中文件传输）。
+int32_t dropcat_core_online_devices_ex(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        const char *device_id,
+        const char *display_name,
+        const char *address,
+        uint8_t transport_kind,
+        uint8_t manual_override,
+        uint8_t has_active_file_transfer
+    ),
+    void *context
+);
+
+// 登记/注销本地回环桥接端口对应的真实链路类型（AWDL / Relay），消除回环端口识别竞态。
+int32_t dropcat_core_register_loopback_transport(
+    const DropCatCoreHandle *handle,
+    uint16_t port,
+    uint8_t transport_kind,
+    const char *peer_hint
+);
+int32_t dropcat_core_unregister_loopback_transport(
+    const DropCatCoreHandle *handle,
+    uint16_t port
+);
+
+// 同步读取指定设备的当前通道与所有已验证/缓存备选路径；rtt_ms < 0 表示未知延迟。
+int32_t dropcat_core_peer_paths(
+    const DropCatCoreHandle *handle,
+    const char *device_id,
+    void (*callback)(
+        void *context,
+        uint8_t transport_kind,
+        const char *address,
+        uint8_t verified,
+        int32_t rtt_ms,
+        uint8_t is_active
+    ),
+    void *context
+);
+
+// 手动切换已配对设备的联通方式（仅当前会话生效）；返回 0 成功发起，-1 参数无效，-2 运行时未启动。
+int32_t dropcat_core_switch_peer_transport(
+    const DropCatCoreHandle *handle,
+    const char *device_id,
+    uint8_t transport_kind,
+    const char *ip_port
+);
+
+// 按严格优先级（AWDL > LAN > Relay）向在线设备触发自动优选升级；
+// 返回 1 立即发起，0 跳过/延后（冷却、活跃传输、手动锁定或非高优先级），-1 参数无效，-2 运行时未启动。
+int32_t dropcat_core_request_auto_upgrade(
+    const DropCatCoreHandle *handle,
+    const char *device_id,
+    const char *ip_port
+);
+
 // 解除配对授权：立即断开在线会话并保留本地记录为未配对状态。
 int32_t dropcat_core_unpair_device(
     const DropCatCoreHandle *handle,

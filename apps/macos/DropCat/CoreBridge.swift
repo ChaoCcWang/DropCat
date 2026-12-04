@@ -171,11 +171,95 @@ struct ActivePairingState: Equatable, Sendable {
     )
 }
 
+enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
+    case awdl = 1
+    case lan = 2
+    case relay = 3
+
+    var displayLabel: String {
+        switch self {
+        case .awdl:
+            return "AWDL 点对点"
+        case .lan:
+            return "局域网"
+        case .relay:
+            return "中继"
+        }
+    }
+
+    var systemImageName: String {
+        switch self {
+        case .awdl:
+            return "dot.radiowaves.left.and.right"
+        case .lan:
+            return "wifi"
+        case .relay:
+            return "cloud"
+        }
+    }
+}
+
+struct PeerTransportPath: Equatable, Identifiable, Sendable {
+    var id: String { "\(transportKind.rawValue):\(address)" }
+    let transportKind: TransportKindModel
+    let address: String
+    let verified: Bool
+    let rttMs: Int32?
+    let isActive: Bool
+
+    var displayTitle: String {
+        switch transportKind {
+        case .awdl:
+            return "AWDL 点对点"
+        case .lan:
+            return "局域网 · \(address)"
+        case .relay:
+            return "中继"
+        }
+    }
+
+    var rttLabel: String? {
+        guard let rttMs, rttMs >= 0 else { return nil }
+        return "\(rttMs) ms"
+    }
+}
+
 struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
     var id: String { deviceId }
     let deviceId: String
     let displayName: String
     let address: String
+    let transportKind: TransportKindModel
+    let manualOverride: Bool
+    let hasActiveFileTransfer: Bool
+
+    init(
+        deviceId: String,
+        displayName: String,
+        address: String,
+        transportKind: TransportKindModel = .lan,
+        manualOverride: Bool = false,
+        hasActiveFileTransfer: Bool = false
+    ) {
+        self.deviceId = deviceId
+        self.displayName = displayName
+        self.address = address
+        self.transportKind = transportKind
+        self.manualOverride = manualOverride
+        self.hasActiveFileTransfer = hasActiveFileTransfer
+    }
+
+    var transportBadgeLabel: String {
+        switch transportKind {
+        case .awdl:
+            return manualOverride ? "AWDL 点对点（手动）" : "AWDL 点对点"
+        case .lan:
+            let base = address.isEmpty ? "局域网" : "局域网 · \(address)"
+            return manualOverride ? "\(base)（手动）" : base
+        case .relay:
+            return manualOverride ? "中继（手动）" : "中继"
+        }
+    }
 }
 
 enum ChatMessageDirection: UInt8, Equatable, Sendable {
@@ -357,18 +441,48 @@ private final class OnlinePeersReceiver {
     var peers: [OnlinePeerInfo] = []
 }
 
-private let receiveOnlinePeer: @convention(c) (
+private let receiveOnlinePeerEx: @convention(c) (
     UnsafeMutableRawPointer?,
     UnsafePointer<CChar>?,
     UnsafePointer<CChar>?,
-    UnsafePointer<CChar>?
-) -> Void = { context, deviceId, displayName, address in
+    UnsafePointer<CChar>?,
+    UInt8,
+    UInt8,
+    UInt8
+) -> Void = { context, deviceId, displayName, address, transportCode, manualOverride, hasActiveTransfer in
     guard let context, let deviceId, let displayName, let address else { return }
     Unmanaged<OnlinePeersReceiver>.fromOpaque(context).takeUnretainedValue().peers.append(
         OnlinePeerInfo(
             deviceId: String(cString: deviceId),
             displayName: String(cString: displayName),
-            address: String(cString: address)
+            address: String(cString: address),
+            transportKind: TransportKindModel(rawValue: transportCode) ?? .lan,
+            manualOverride: manualOverride != 0,
+            hasActiveFileTransfer: hasActiveTransfer != 0
+        )
+    )
+}
+
+private final class PeerPathsReceiver {
+    var paths: [PeerTransportPath] = []
+}
+
+private let receivePeerPath: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UInt8,
+    Int32,
+    UInt8
+) -> Void = { context, transportCode, address, verified, rttMs, isActive in
+    guard let context, let address else { return }
+    Unmanaged<PeerPathsReceiver>.fromOpaque(context).takeUnretainedValue().paths.append(
+        PeerTransportPath(
+            transportKind: TransportKindModel(rawValue: transportCode) ?? .lan,
+            address: String(cString: address),
+            verified: verified != 0,
+            rttMs: rttMs >= 0 ? rttMs : nil,
+            isActive: isActive != 0
         )
     )
 }
@@ -802,9 +916,65 @@ private final class SerialCoreHandle: @unchecked Sendable {
             let receiver = OnlinePeersReceiver()
             let context = Unmanaged.passUnretained(receiver).toOpaque()
             let code = withExtendedLifetime(receiver) {
-                dropcat_core_online_devices(existing, receiveOnlinePeer, context)
+                dropcat_core_online_devices_ex(existing, receiveOnlinePeerEx, context)
             }
             return code == 0 ? receiver.peers : []
+        }
+    }
+
+    func registerLoopbackTransport(port: UInt16, kind: TransportKindModel, peerHint: String?) {
+        queue.sync {
+            guard let existing = handle, port > 0 else { return }
+            if let peerHint, !peerHint.isEmpty {
+                peerHint.withCString { hintPtr in
+                    _ = dropcat_core_register_loopback_transport(existing, port, kind.rawValue, hintPtr)
+                }
+            } else {
+                _ = dropcat_core_register_loopback_transport(existing, port, kind.rawValue, nil)
+            }
+        }
+    }
+
+    func unregisterLoopbackTransport(port: UInt16) {
+        queue.sync {
+            guard let existing = handle, port > 0 else { return }
+            _ = dropcat_core_unregister_loopback_transport(existing, port)
+        }
+    }
+
+    func peerPaths(deviceId: String) -> [PeerTransportPath] {
+        queue.sync {
+            guard let existing = handle, !deviceId.isEmpty else { return [] }
+            let receiver = PeerPathsReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                deviceId.withCString { idPtr in
+                    dropcat_core_peer_paths(existing, idPtr, receivePeerPath, context)
+                }
+            }
+            return code == 0 ? receiver.paths : []
+        }
+    }
+
+    func switchPeerTransport(deviceId: String, transportKind: TransportKindModel, ipPort: String) -> Int32 {
+        queue.sync {
+            guard let existing = handle else { return -2 }
+            return deviceId.withCString { idPtr in
+                ipPort.withCString { addrPtr in
+                    dropcat_core_switch_peer_transport(existing, idPtr, transportKind.rawValue, addrPtr)
+                }
+            }
+        }
+    }
+
+    func requestAutoUpgrade(deviceId: String, ipPort: String) -> Int32 {
+        queue.sync {
+            guard let existing = handle else { return -2 }
+            return deviceId.withCString { idPtr in
+                ipPort.withCString { addrPtr in
+                    dropcat_core_request_auto_upgrade(existing, idPtr, addrPtr)
+                }
+            }
         }
     }
 
@@ -1166,6 +1336,7 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var listenPort: UInt16 = 0
     @Published private(set) var activePairing: ActivePairingState = .idle
     @Published private(set) var onlineDevices: [OnlinePeerInfo] = []
+    @Published private(set) var peerPathsByDevice: [String: [PeerTransportPath]] = [:]
     @Published private(set) var runtimeNotice: String?
     @Published private(set) var selectedChatPeerId: String?
     @Published private(set) var activeChatMessages: [ChatMessage] = []
@@ -1259,6 +1430,16 @@ final class CoreBridge: ObservableObject {
         }
         self.awdlReconnectCoordinator.setEnabled(initialEnabled)
 
+        let coreHandleRef = self.coreHandle
+        self.awdlController.setLoopbackTransportRegistrationCallbacks(
+            register: { port, peerHint in
+                coreHandleRef.registerLoopbackTransport(port: port, kind: .awdl, peerHint: peerHint)
+            },
+            unregister: { port in
+                coreHandleRef.unregisterLoopbackTransport(port: port)
+            }
+        )
+
         self.awdlController.onStateChanged = { [weak self] newState in
             guard let self else { return }
             self.awdlState = newState
@@ -1318,6 +1499,8 @@ final class CoreBridge: ObservableObject {
         awdlState = awdlController.state
     }
 
+    private var lastAwdlUpgradeAttemptAt: [String: Date] = [:]
+
     private func evaluateAwdlAutoReconnect() async {
         guard awdlP2PEnabled, listenPort > 0 else { return }
         _ = await awdlReconnectCoordinator.evaluate(
@@ -1325,6 +1508,112 @@ final class CoreBridge: ObservableObject {
             onlineDeviceIds: onlineDeviceIDs,
             discoveredPeers: latestAwdlPeers
         )
+        // 对已通过低优先级通道（LAN/Relay）在线且未手动锁定的设备，若 AWDL 已发现对端且空闲，按 AWDL > LAN > Relay 自动升级。
+        let now = Date()
+        for online in onlineDevices {
+            guard online.transportKind != .awdl,
+                  !online.manualOverride,
+                  !online.hasActiveFileTransfer else {
+                continue
+            }
+            if let prev = lastAwdlUpgradeAttemptAt[online.deviceId], now.timeIntervalSince(prev) < 8.0 {
+                continue
+            }
+            guard let awdlPeer = Self.matchingAwdlPeer(deviceId: online.deviceId, in: latestAwdlPeers) else {
+                continue
+            }
+            lastAwdlUpgradeAttemptAt[online.deviceId] = now
+            let bridgeResult = awdlController.prepareOutboundBridge(
+                to: awdlPeer.endpoint.endpoint,
+                peerKey: "upgrade:\(online.deviceId)"
+            )
+            if case .success(let bridgeEndpoint) = bridgeResult {
+                let handle = coreHandle
+                let devId = online.deviceId
+                let addr = bridgeEndpoint.formatted
+                let rc = await Task.detached(priority: .userInitiated) {
+                    handle.requestAutoUpgrade(deviceId: devId, ipPort: addr)
+                }.value
+                if rc == 1 {
+                    Self.writeLog(tag: "awdl", "已触发 AWDL 自动升级：device=\(devId.prefix(8)), port=\(bridgeEndpoint.port)")
+                }
+            }
+        }
+    }
+
+    func onlinePeerInfo(for deviceId: String) -> OnlinePeerInfo? {
+        onlineDevices.first(where: { $0.deviceId == deviceId })
+    }
+
+    func availablePaths(for deviceId: String) -> [PeerTransportPath] {
+        var paths = peerPathsByDevice[deviceId] ?? []
+        // 若 AWDL 开关开启且发现列表中存在该对端，确保 AWDL 路径出现在可切换列表中。
+        if awdlP2PEnabled, Self.matchingAwdlPeer(deviceId: deviceId, in: latestAwdlPeers) != nil {
+            let isAwdlActive = onlinePeerInfo(for: deviceId)?.transportKind == .awdl
+            if !paths.contains(where: { $0.transportKind == .awdl }) {
+                paths.insert(
+                    PeerTransportPath(
+                        transportKind: .awdl,
+                        address: "awdl",
+                        verified: true,
+                        rttMs: nil,
+                        isActive: isAwdlActive
+                    ),
+                    at: 0
+                )
+            }
+        }
+        return paths
+    }
+
+    /// 手动切换在线设备的联通方式（仅当前会话生效，断开重连后恢复自动按 AWDL > LAN > Relay 优选）。
+    @discardableResult
+    func switchPeerTransport(deviceId: String, to path: PeerTransportPath) async -> Bool {
+        guard listenPort > 0 else {
+            runtimeNotice = "网络服务尚未启动，无法切换联通方式。"
+            return false
+        }
+        let targetWireAddress: String
+        switch path.transportKind {
+        case .awdl:
+            guard awdlP2PEnabled else {
+                runtimeNotice = "AWDL 点对点直连已关闭，请先在设置中开启。"
+                return false
+            }
+            guard let awdlPeer = Self.matchingAwdlPeer(deviceId: deviceId, in: latestAwdlPeers) else {
+                runtimeNotice = "当前未发现该设备的 AWDL 点对点通道。"
+                return false
+            }
+            let bridgeResult = awdlController.prepareOutboundBridge(
+                to: awdlPeer.endpoint.endpoint,
+                peerKey: "switch:\(deviceId)"
+            )
+            switch bridgeResult {
+            case .success(let bridgeEndpoint):
+                targetWireAddress = bridgeEndpoint.formatted
+            case .failure(let error):
+                runtimeNotice = "无法建立 AWDL 切换通道：\(error.localizedDescription)"
+                return false
+            }
+        case .lan:
+            targetWireAddress = path.address
+        case .relay:
+            targetWireAddress = path.address
+        }
+
+        let handle = coreHandle
+        let kind = path.transportKind
+        let rc = await Task.detached(priority: .userInitiated) {
+            handle.switchPeerTransport(deviceId: deviceId, transportKind: kind, ipPort: targetWireAddress)
+        }.value
+        if rc == 0 {
+            runtimeNotice = "已请求切换至「\(path.displayTitle)」（仅本次会话生效）"
+            Self.writeLog(tag: "multipath", "手动切换通道：device=\(deviceId.prefix(8)), target=\(path.displayTitle)")
+            return true
+        } else {
+            runtimeNotice = "切换通道失败，请确认对端在线且该网口可达。"
+            return false
+        }
     }
 
     private func connectPairedViaAwdl(deviceId: String, peer: AwdlDiscoveredPeer) async -> Bool {
@@ -1567,15 +1856,20 @@ final class CoreBridge: ObservableObject {
     private func syncRuntimeSnapshot(databaseURL: URL?) async {
         let currentGeneration = runtimeGeneration
         let handle = coreHandle
-        let (pairing, peers, offers, summaries) = await Task.detached(priority: .userInitiated) {
-            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?) in
+        let (pairing, peers, offers, summaries, pathsMap) = await Task.detached(priority: .userInitiated) {
+            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]]) in
             let summaryList: [DeviceConversationSummary]?
             if let path = try? Self.resolveDatabaseURL(databaseURL) {
                 summaryList = handle.conversationSummaries(path: path.path)
             } else {
                 summaryList = nil
             }
-            return (handle.activePairing(), handle.onlineDevices(), handle.pendingFileOffers(), summaryList)
+            let currentPeers = handle.onlineDevices()
+            var map: [String: [PeerTransportPath]] = [:]
+            for p in currentPeers {
+                map[p.deviceId] = handle.peerPaths(deviceId: p.deviceId)
+            }
+            return (handle.activePairing(), currentPeers, handle.pendingFileOffers(), summaryList, map)
         }.value
         guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
         let rewrittenPairing = ActivePairingState(
@@ -1593,7 +1887,10 @@ final class CoreBridge: ObservableObject {
             OnlinePeerInfo(
                 deviceId: peer.deviceId,
                 displayName: peer.displayName,
-                address: awdlController.rewriteAddressIfBridged(peer.address)
+                address: peer.transportKind == .awdl ? "AWDL 点对点" : awdlController.rewriteAddressIfBridged(peer.address),
+                transportKind: peer.transportKind,
+                manualOverride: peer.manualOverride,
+                hasActiveFileTransfer: peer.hasActiveFileTransfer
             )
         }
         if activePairing != rewrittenPairing {
@@ -1601,6 +1898,9 @@ final class CoreBridge: ObservableObject {
         }
         if onlineDevices != rewrittenPeers {
             onlineDevices = rewrittenPeers
+        }
+        if peerPathsByDevice != pathsMap {
+            peerPathsByDevice = pathsMap
         }
         syncAwdlTransportContext()
         await evaluateAwdlAutoReconnect()

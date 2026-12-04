@@ -116,9 +116,13 @@ struct RootView: View {
             case .chat(let fallbackDevice):
                 let device = resolvedDevice(fallback: fallbackDevice)
                 let isOnline = device.pairingState == .available && core.onlineDeviceIDs.contains(device.id)
+                let onlineInfo = core.onlinePeerInfo(for: device.id)
+                let availablePaths = core.availablePaths(for: device.id)
                 ChatView(
                     device: device,
                     isOnline: isOnline,
+                    onlineInfo: onlineInfo,
+                    availablePaths: availablePaths,
                     messages: core.activeChatMessages,
                     files: core.activeChatFiles,
                     errorNotice: core.chatErrorNotice,
@@ -146,6 +150,9 @@ struct RootView: View {
                     },
                     connectPaired: {
                         Task { await core.connectPaired(deviceId: device.id) }
+                    },
+                    switchTransport: { path in
+                        await core.switchPeerTransport(deviceId: device.id, to: path)
                     }
                 )
             case .discovery:
@@ -630,10 +637,15 @@ private struct DevicesView: View {
 
                                         HStack(alignment: .center, spacing: 8) {
                                             VStack(alignment: .leading, spacing: 2) {
-                                                if isOnline, let liveAddr = onlineInfo?.address {
-                                                    Text("在线地址：\(liveAddr)")
-                                                        .font(.caption)
-                                                        .foregroundColor(.secondary)
+                                                if isOnline, let onlineInfo {
+                                                    HStack(spacing: 4) {
+                                                        Image(systemName: onlineInfo.transportKind.systemImageName)
+                                                            .font(.caption2)
+                                                            .foregroundColor(.accentColor)
+                                                        Text("联通方式：\(onlineInfo.transportBadgeLabel)")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    }
                                                 } else {
                                                     Text(device.displayAddress.map { "最后已知地址：\($0)" } ?? "暂无已知地址")
                                                         .font(.caption)
@@ -752,6 +764,8 @@ private enum ChatTimelineItem: Identifiable, Equatable {
 private struct ChatView: View {
     let device: HistoricalDevice
     let isOnline: Bool
+    let onlineInfo: OnlinePeerInfo?
+    let availablePaths: [PeerTransportPath]
     let messages: [ChatMessage]
     let files: [FileTransferItem]
     let errorNotice: String?
@@ -763,9 +777,13 @@ private struct ChatView: View {
     let retryMessage: (String) -> Void
     let clearHistory: () -> Void
     let connectPaired: () -> Void
+    let switchTransport: (PeerTransportPath) async -> Bool
 
     @State private var draftText = ""
     @State private var showClearAlert = false
+    @State private var showTransportPopover = false
+    @State private var pendingSwitchPath: PeerTransportPath?
+    @State private var showSwitchTransferWarning = false
     @State private var isDropTargeted = false
 
     private var deviceTitle: String {
@@ -813,9 +831,31 @@ private struct ChatView: View {
                     Text(deviceTitle)
                         .font(.system(size: 17, weight: .bold))
                         .lineLimit(1)
-                    Text(isOnline ? "已认证在线 · 端到端加密" : "离线（仅可只读浏览历史）")
-                        .font(.caption)
-                        .foregroundColor(isOnline ? .green : .secondary)
+                    if isOnline, let onlineInfo {
+                        Button {
+                            showTransportPopover.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: onlineInfo.transportKind.systemImageName)
+                                    .font(.caption2)
+                                Text(onlineInfo.transportBadgeLabel)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundColor(.green)
+                        }
+                        .buttonStyle(.plain)
+                        .help("查看或切换联通方式（仅本次会话生效）")
+                        .popover(isPresented: $showTransportPopover, arrowEdge: .bottom) {
+                            transportSwitcherPopoverContent(onlineInfo: onlineInfo)
+                        }
+                    } else {
+                        Text(isOnline ? "已认证在线 · 端到端加密" : "离线（仅可只读浏览历史）")
+                            .font(.caption)
+                            .foregroundColor(isOnline ? .green : .secondary)
+                    }
                 }
 
                 Spacer()
@@ -1003,6 +1043,87 @@ private struct ChatView: View {
         } message: {
             Text("仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。")
         }
+        .alert("正在传输文件", isPresented: $showSwitchTransferWarning) {
+            Button("取消", role: .cancel) {
+                pendingSwitchPath = nil
+            }
+            Button("继续切换", role: .destructive) {
+                if let target = pendingSwitchPath {
+                    pendingSwitchPath = nil
+                    Task { _ = await switchTransport(target) }
+                }
+            }
+        } message: {
+            Text("当前有文件正在传输，立即切换联通方式可能会中断传输。是否继续切换？")
+        }
+    }
+
+    @ViewBuilder
+    private func transportSwitcherPopoverContent(onlineInfo: OnlinePeerInfo) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("联通方式（仅本次会话生效）")
+                    .font(.headline)
+                Text("默认按 AWDL > 局域网 > 中继 自动优选，断开重连后恢复。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+
+            Divider()
+
+            if availablePaths.isEmpty {
+                Text("当前仅有活跃连接：\(onlineInfo.transportBadgeLabel)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(availablePaths) { path in
+                        HStack(spacing: 8) {
+                            Image(systemName: path.transportKind.systemImageName)
+                                .font(.system(size: 13))
+                                .foregroundColor(path.isActive ? .green : .secondary)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(path.displayTitle)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(path.verified ? "已验证可达" : "缓存网口")
+                                        .font(.caption2)
+                                        .foregroundColor(path.verified ? .green : .secondary)
+                                    if let rtt = path.rttLabel {
+                                        Text(rtt)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            if path.isActive {
+                                Label("当前", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(.green)
+                            } else if path.verified {
+                                Button("切换") {
+                                    showTransportPopover = false
+                                    if onlineInfo.hasActiveFileTransfer {
+                                        pendingSwitchPath = path
+                                        showSwitchTransferWarning = true
+                                    } else {
+                                        Task { _ = await switchTransport(path) }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
     }
 
     private func submitMessage() {

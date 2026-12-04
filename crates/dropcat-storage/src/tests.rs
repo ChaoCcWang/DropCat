@@ -582,3 +582,160 @@ fn v3_migration_maps_legacy_paired_and_keeps_pending_recovery() {
     assert_eq!(legacy.pairing_state, PairingState::None);
     assert_eq!(legacy.name, "Renamed");
 }
+
+#[test]
+fn v4_migration_seeds_non_loopback_endpoints_and_skips_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("v4.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA_V1).unwrap();
+    conn.execute_batch(MIGRATION_V2).unwrap();
+    conn.execute_batch(MIGRATION_V3).unwrap();
+    conn.execute_batch(MIGRATION_V4).unwrap();
+    conn.pragma_update(None, "user_version", 4).unwrap();
+    conn.execute(
+        "INSERT INTO devices (id, public_key, name, last_known_address, paired, pairing_state)
+         VALUES ('lan-peer', X'01', 'LanMac', '192.168.1.42:47890', 1, 'available')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO devices (id, public_key, name, last_known_address, paired, pairing_state)
+         VALUES ('awdl-peer', X'02', 'AwdlMac', '127.0.0.1:47890', 1, 'available')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO devices (id, public_key, name, last_known_address, paired, pairing_state)
+         VALUES ('v6-loop', X'03', 'V6Loop', '[::1]:47890', 1, 'available')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = Storage::open(&db).unwrap();
+    assert_eq!(
+        store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+    let lan_eps = store.list_device_endpoints("lan-peer").unwrap();
+    assert_eq!(lan_eps.len(), 1);
+    assert_eq!(lan_eps[0].transport_kind, EndpointTransport::Lan);
+    assert_eq!(lan_eps[0].address, "192.168.1.42:47890");
+    assert!(store.list_device_endpoints("awdl-peer").unwrap().is_empty());
+    assert!(store.list_device_endpoints("v6-loop").unwrap().is_empty());
+}
+
+#[test]
+fn device_endpoints_crud_rejects_loopback_and_enforces_lru_cap() {
+    let store = Storage::open_in_memory().unwrap();
+    let dev = device();
+    store.save_device(&dev).unwrap();
+
+    // Reject loopback, unspecified, empty, negative RTT.
+    for bad in [
+        "127.0.0.1:47890",
+        "[::1]:47890",
+        "127.0.1.1:47890",
+        "0.0.0.0:47890",
+        "   ",
+    ] {
+        let err = store
+            .upsert_device_endpoint(&DeviceEndpoint {
+                device_id: dev.id.clone(),
+                transport_kind: EndpointTransport::Lan,
+                address: bad.into(),
+                last_verified_ms: Some(100),
+                last_rtt_ms: Some(5),
+                updated_ms: 100,
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidEndpoint), "expected InvalidEndpoint for {bad}");
+    }
+
+    // Insert AWDL hint + two LAN endpoints with different RTTs.
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Lan,
+            address: "192.168.1.10:47890".into(),
+            last_verified_ms: Some(200),
+            last_rtt_ms: Some(12),
+            updated_ms: 200,
+        })
+        .unwrap();
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Lan,
+            address: "10.0.0.5:47890".into(),
+            last_verified_ms: Some(200),
+            last_rtt_ms: Some(3),
+            updated_ms: 200,
+        })
+        .unwrap();
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Awdl,
+            address: "awdl".into(),
+            last_verified_ms: Some(150),
+            last_rtt_ms: Some(8),
+            updated_ms: 150,
+        })
+        .unwrap();
+
+    // Re-upserting with unverified info preserves previous verified timestamp and RTT.
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Lan,
+            address: "10.0.0.5:47890".into(),
+            last_verified_ms: None,
+            last_rtt_ms: None,
+            updated_ms: 300,
+        })
+        .unwrap();
+
+    let listed = store.list_device_endpoints(&dev.id).unwrap();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].transport_kind, EndpointTransport::Awdl);
+    assert_eq!(listed[1].address, "10.0.0.5:47890");
+    assert_eq!(listed[1].last_verified_ms, Some(200));
+    assert_eq!(listed[1].last_rtt_ms, Some(3));
+    assert_eq!(listed[1].updated_ms, 300);
+    assert_eq!(listed[2].address, "192.168.1.10:47890");
+
+    // LRU cap: insert 20 endpoints total -> only 16 freshest remain.
+    store.clear_device_endpoints(&dev.id).unwrap();
+    for idx in 1..=20i64 {
+        store
+            .upsert_device_endpoint(&DeviceEndpoint {
+                device_id: dev.id.clone(),
+                transport_kind: EndpointTransport::Lan,
+                address: format!("192.168.2.{idx}:47890"),
+                last_verified_ms: Some(1000 + idx),
+                last_rtt_ms: Some(idx),
+                updated_ms: 1000 + idx,
+            })
+            .unwrap();
+    }
+    let capped = store.list_device_endpoints(&dev.id).unwrap();
+    assert_eq!(capped.len(), MAX_ENDPOINTS_PER_DEVICE);
+    assert!(capped.iter().any(|e| e.address == "192.168.2.20:47890"));
+    assert!(capped.iter().any(|e| e.address == "192.168.2.5:47890"));
+    assert!(!capped.iter().any(|e| e.address == "192.168.2.1:47890"));
+    assert!(!capped.iter().any(|e| e.address == "192.168.2.4:47890"));
+
+    assert!(store
+        .remove_device_endpoint(&dev.id, EndpointTransport::Lan, "192.168.2.20:47890")
+        .unwrap());
+    assert_eq!(
+        store.list_device_endpoints(&dev.id).unwrap().len(),
+        MAX_ENDPOINTS_PER_DEVICE - 1
+    );
+}
+
