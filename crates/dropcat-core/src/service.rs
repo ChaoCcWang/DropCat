@@ -22,7 +22,7 @@ use crate::relay_runtime::{
     test_connection as test_relay_connection_impl, RelayCandidateSource, RelayRuntime,
 };
 use crate::tls_identity::{CallbackExternalSigner, DropCatExternalSignFn, ExternalP256Signer};
-use crate::transport::{ConnectIntent, TransportKind};
+use crate::transport::TransportKind;
 use crate::{CoreError, DeviceId, EventSequence};
 
 const EVENT_BUFFER_LIMIT: usize = 64;
@@ -334,7 +334,10 @@ impl CoreService {
         Ok((phase, seq))
     }
 
-    pub fn discard_incomplete_pairing(&self, peer_id: &DeviceId) -> Result<EventSequence, CoreError> {
+    pub fn discard_incomplete_pairing(
+        &self,
+        peer_id: &DeviceId,
+    ) -> Result<EventSequence, CoreError> {
         let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
         PairingSession::discard_incomplete(&guard.storage, peer_id)
             .map_err(|_| CoreError::Unavailable)?;
@@ -403,9 +406,9 @@ impl CoreService {
         let Ok(devices) = guard.storage.devices() else {
             return false;
         };
-        devices.iter().any(|dev| {
-            dev.pairing_state == PairingState::None && dev.public_key.as_slice() == spki
-        })
+        devices
+            .iter()
+            .any(|dev| dev.pairing_state == PairingState::None && dev.public_key.as_slice() == spki)
     }
 
     /// 读取指定设备的持久化记录。
@@ -663,7 +666,10 @@ impl CoreService {
         status: StoredMessageStatus,
     ) -> Result<EventSequence, CoreError> {
         let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
-        match guard.storage.set_message_status(sender_id, message_id, status) {
+        match guard
+            .storage
+            .set_message_status(sender_id, message_id, status)
+        {
             Ok(()) => Ok(guard.record_change()),
             Err(StorageError::MessageAlreadyAcknowledged) => Ok(EventSequence(guard.sequence)),
             Err(StorageError::NotFound) => Err(CoreError::InvalidInput),
@@ -710,7 +716,10 @@ impl CoreService {
     }
 
     /// 读取指定设备的历史文字消息列表（离线只读时也可完整展示）。
-    pub fn messages_for_peer(&self, peer_id: &str) -> Result<(Vec<StoredMessage>, EventSequence), CoreError> {
+    pub fn messages_for_peer(
+        &self,
+        peer_id: &str,
+    ) -> Result<(Vec<StoredMessage>, EventSequence), CoreError> {
         let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
         let seq = EventSequence(guard.sequence);
         let Some(conv) = guard
@@ -981,7 +990,13 @@ impl CoreService {
 fn format_preview_text(raw: &str) -> String {
     let single_line: String = raw
         .chars()
-        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let trimmed = single_line.trim();
     let mut out = String::new();
@@ -1659,15 +1674,7 @@ pub unsafe extern "C" fn dropcat_core_online_devices(
 pub unsafe extern "C" fn dropcat_core_online_devices_ex(
     handle: *const DropCatCoreHandle,
     callback: Option<
-        extern "C" fn(
-            *mut c_void,
-            *const c_char,
-            *const c_char,
-            *const c_char,
-            u8,
-            u8,
-            u8,
-        ),
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, u8, u8, u8),
     >,
     context: *mut c_void,
 ) -> i32 {
@@ -1816,7 +1823,7 @@ pub unsafe extern "C" fn dropcat_core_peer_paths(
                     EndpointTransport::Relay => TransportKind::Relay,
                 },
                 address: ep.address,
-                verified: ep.last_verified_ms.is_some(),
+                verified: false,
                 rtt_ms: ep.last_rtt_ms.and_then(|v| u32::try_from(v).ok()),
                 is_active: false,
             })
@@ -1825,10 +1832,7 @@ pub unsafe extern "C" fn dropcat_core_peer_paths(
     let rows: Result<Vec<_>, _> = paths
         .into_iter()
         .map(|p| {
-            let rtt = p
-                .rtt_ms
-                .and_then(|v| i32::try_from(v).ok())
-                .unwrap_or(-1);
+            let rtt = p.rtt_ms.and_then(|v| i32::try_from(v).ok()).unwrap_or(-1);
             Ok((
                 p.transport_kind.to_code(),
                 CString::new(p.address)?,
@@ -1848,7 +1852,8 @@ pub unsafe extern "C" fn dropcat_core_peer_paths(
 }
 
 /// 手动切换已配对设备的联通方式（仅当前会话生效）。
-/// 返回 0 成功发起切换，-1 参数无效或未配对，-2 运行时未启动或不可用。
+/// 成功返回 0；失败返回负错误码：-1 参数无效/未配对，-2 运行时未启动，
+/// -3 目标网口不可达，-4 TLS/身份认证未通过，-5 中继未连接或对端未在中继上线。
 ///
 /// # Safety
 /// `handle`、`device_id` 与 `ip_port` 必须有效。
@@ -1877,21 +1882,12 @@ pub unsafe extern "C" fn dropcat_core_switch_peer_transport(
     let Ok(addr_str) = CStr::from_ptr(ip_port).to_str() else {
         return -1;
     };
-    let Ok(addr) = addr_str.trim().parse::<std::net::SocketAddr>() else {
-        return -1;
-    };
     let Some(rt) = current_runtime(handle) else {
         return -2;
     };
-    // 若调用方指定了 AWDL/Relay 且目标为回环端口，确保端口在 TransportRegistry 中已登记为该类型。
-    if matches!(kind, TransportKind::Awdl | TransportKind::Relay) && addr.ip().is_loopback() {
-        rt.transport_registry()
-            .register(addr.port(), kind, Some(id_str.to_owned()));
-    }
-    match rt.connect_paired_with_intent(peer_id, addr, ConnectIntent::ManualSwitch) {
+    match rt.switch_peer_transport(peer_id, kind, addr_str) {
         Ok(()) => 0,
-        Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => -1,
-        Err(_) => -2,
+        Err(err) => err.code(),
     }
 }
 
@@ -2059,15 +2055,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
     handle: *const DropCatCoreHandle,
     peer_id: *const c_char,
     callback: Option<
-        extern "C" fn(
-            *mut c_void,
-            *const c_char,
-            *const c_char,
-            u8,
-            *const c_char,
-            u8,
-            i64,
-        ),
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64),
     >,
     context: *mut c_void,
     out_sequence: *mut u64,
@@ -2411,19 +2399,7 @@ pub unsafe extern "C" fn dropcat_core_files(
     if !out_sequence.is_null() {
         *out_sequence = seq.0;
     }
-    for (
-        fid,
-        rid,
-        dir,
-        name,
-        size,
-        bytes_tx,
-        status,
-        local_path,
-        digest,
-        error,
-        created_at,
-    ) in rows
+    for (fid, rid, dir, name, size, bytes_tx, status, local_path, digest, error, created_at) in rows
     {
         callback(
             context,
@@ -2450,9 +2426,7 @@ pub unsafe extern "C" fn dropcat_core_files(
 #[no_mangle]
 pub unsafe extern "C" fn dropcat_core_conversation_summaries(
     handle: *const DropCatCoreHandle,
-    callback: Option<
-        extern "C" fn(*mut c_void, *const c_char, *const c_char, i64, u8, u64),
-    >,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char, i64, u8, u64)>,
     context: *mut c_void,
 ) -> i32 {
     let Some(handle) = handle.as_ref() else {
@@ -2480,7 +2454,14 @@ pub unsafe extern "C" fn dropcat_core_conversation_summaries(
         return -3;
     };
     for (dev_id, preview, ts, is_inc, count) in rows {
-        callback(context, dev_id.as_ptr(), preview.as_ptr(), ts, is_inc, count);
+        callback(
+            context,
+            dev_id.as_ptr(),
+            preview.as_ptr(),
+            ts,
+            is_inc,
+            count,
+        );
     }
     0
 }
@@ -2848,7 +2829,11 @@ pub unsafe extern "C" fn dropcat_core_write_log(
     let Ok(msg_str) = CStr::from_ptr(message).to_str() else {
         return -1;
     };
-    crate::diag_log::log_message(crate::diag_log::LogLevel::from_code(level), tag_str, msg_str);
+    crate::diag_log::log_message(
+        crate::diag_log::LogLevel::from_code(level),
+        tag_str,
+        msg_str,
+    );
     0
 }
 
@@ -3051,7 +3036,9 @@ mod tests {
         assert_eq!(remaining_ms, 0);
 
         assert_eq!(
-            unsafe { dropcat_core_enter_pairing_mode(handle, 0, &mut remaining_ms, &mut updated_seq) },
+            unsafe {
+                dropcat_core_enter_pairing_mode(handle, 0, &mut remaining_ms, &mut updated_seq)
+            },
             -1
         );
         assert_eq!(
@@ -3247,7 +3234,10 @@ mod tests {
             0
         );
         let addr_b = CString::new(format!("127.0.0.1:{port_b}")).unwrap();
-        assert_eq!(unsafe { dropcat_core_connect_pairing(h_a, addr_b.as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { dropcat_core_connect_pairing(h_a, addr_b.as_ptr()) },
+            0
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -3392,7 +3382,9 @@ mod tests {
         ) {
             let out = unsafe { &mut *(ctx as *mut Vec<(String, String, u8, u8, u8)>) };
             let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
-            let addr = unsafe { CStr::from_ptr(addr) }.to_string_lossy().into_owned();
+            let addr = unsafe { CStr::from_ptr(addr) }
+                .to_string_lossy()
+                .into_owned();
             out.push((id, addr, kind, manual, active_ft));
         }
 
@@ -3405,7 +3397,9 @@ mod tests {
             is_active: u8,
         ) {
             let out = unsafe { &mut *(ctx as *mut Vec<(u8, String, u8, i32, u8)>) };
-            let addr = unsafe { CStr::from_ptr(addr) }.to_string_lossy().into_owned();
+            let addr = unsafe { CStr::from_ptr(addr) }
+                .to_string_lossy()
+                .into_owned();
             out.push((kind, addr, verified, rtt_ms, is_active));
         }
 
@@ -3425,7 +3419,9 @@ mod tests {
             *out = (
                 phase,
                 attempt_id,
-                unsafe { CStr::from_ptr(peer_id) }.to_string_lossy().into_owned(),
+                unsafe { CStr::from_ptr(peer_id) }
+                    .to_string_lossy()
+                    .into_owned(),
             );
         }
 
@@ -3438,9 +3434,18 @@ mod tests {
 
         // 运行时未启动前，登记回环与手动切换必须返回错误。
         unsafe {
-            assert_eq!(dropcat_core_register_loopback_transport(ha, 0, 1, std::ptr::null()), -1);
-            assert_eq!(dropcat_core_register_loopback_transport(ha, 55000, 99, std::ptr::null()), -1);
-            assert_eq!(dropcat_core_register_loopback_transport(ha, 55000, 1, std::ptr::null()), -2);
+            assert_eq!(
+                dropcat_core_register_loopback_transport(ha, 0, 1, std::ptr::null()),
+                -1
+            );
+            assert_eq!(
+                dropcat_core_register_loopback_transport(ha, 55000, 99, std::ptr::null()),
+                -1
+            );
+            assert_eq!(
+                dropcat_core_register_loopback_transport(ha, 55000, 1, std::ptr::null()),
+                -2
+            );
         }
 
         let signer_a = TestExternalP256Signer::generate();
@@ -3487,8 +3492,14 @@ mod tests {
         // 配对并等待完成。
         let addr_b_c = CString::new(format!("127.0.0.1:{port_b}")).unwrap();
         unsafe {
-            assert_eq!(dropcat_core_enter_pairing_mode(ha, 60, std::ptr::null_mut(), std::ptr::null_mut()), 0);
-            assert_eq!(dropcat_core_enter_pairing_mode(hb, 60, std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_eq!(
+                dropcat_core_enter_pairing_mode(ha, 60, std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                dropcat_core_enter_pairing_mode(hb, 60, std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
             assert_eq!(dropcat_core_connect_pairing(ha, addr_b_c.as_ptr()), 0);
         }
         let deadline = Instant::now() + Duration::from_secs(5);

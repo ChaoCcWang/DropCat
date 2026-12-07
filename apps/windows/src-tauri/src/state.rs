@@ -13,7 +13,7 @@ use dropcat_core::relay_runtime::{
     RelayRuntime, RelayStatus, RelayTestResult,
 };
 use dropcat_core::service::CoreService;
-use dropcat_core::transport::{ConnectIntent, TransportKind};
+use dropcat_core::transport::TransportKind;
 use dropcat_core::{DeviceId, PROTOCOL_VERSION};
 use dropcat_storage::{
     Direction as StoredDirection, MessageStatus as StoredMessageStatus, PairingState,
@@ -705,7 +705,7 @@ impl AppState {
                     dropcat_storage::EndpointTransport::Relay => "relay".to_owned(),
                 },
                 address: ep.address,
-                verified: ep.last_verified_ms.is_some(),
+                verified: false,
                 rtt_ms: ep.last_rtt_ms.and_then(|v| u32::try_from(v).ok()),
                 is_active: false,
             })
@@ -721,19 +721,11 @@ impl AppState {
         let peer_id = parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
         let kind = TransportKind::from_str_name(transport_kind)
             .ok_or_else(|| "不支持的联通方式类型".to_owned())?;
-        let addr: SocketAddr = ip_port
-            .trim()
-            .parse()
-            .map_err(|_| "目标网口地址格式无效".to_owned())?;
         let rt = self
             .current_runtime()
             .ok_or_else(|| "局域网安全运行时尚未启动".to_owned())?;
-        if matches!(kind, TransportKind::Awdl | TransportKind::Relay) && addr.ip().is_loopback() {
-            rt.transport_registry()
-                .register(addr.port(), kind, Some(device_id.to_owned()));
-        }
-        rt.connect_paired_with_intent(peer_id, addr, ConnectIntent::ManualSwitch)
-            .map_err(|e| e.to_string())?;
+        rt.switch_peer_transport(peer_id, kind, ip_port)
+            .map_err(|e| e.message().to_owned())?;
         Ok(true)
     }
 

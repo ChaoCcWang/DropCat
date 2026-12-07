@@ -22,17 +22,6 @@ enum NetworkInfoState: Equatable {
     case failed
 }
 
-struct NetworkMac: Equatable {
-    let name: String
-    let address: String?
-}
-
-enum NetworkMacState: Equatable {
-    case loading
-    case loaded([NetworkMac])
-    case failed
-}
-
 /// 持久化配对状态；均不代表当前连接已通过身份认证。
 enum StoredPairingState: Equatable {
     case none
@@ -88,9 +77,12 @@ struct HistoricalDevice: Equatable, Identifiable {
         self.pairingState = pairingState
     }
 
+    func withName(_ name: String) -> Self {
+        Self(id: id, name: name, note: note, address: address, pairingState: pairingState)
+    }
+
     /// 展示用地址：AWDL 桥接持久化的回环地址在重启后已不可直连，改写为「AWDL 点对点（上次连接）」。
-    var displayAddress: String? {
-        guard let address else { return nil }
+    var displayAddress: String? {        guard let address else { return nil }
         return AwdlAddressRewriter.rewriteStoredAddress(address)
     }
 
@@ -261,6 +253,11 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
             return manualOverride ? "中继（小文件·手动）" : "中继（小文件）"
         }
     }
+}
+
+struct ChatTransportNotice: Equatable, Sendable {
+    let isError: Bool
+    let text: String
 }
 
 enum ChatMessageDirection: UInt8, Equatable, Sendable {
@@ -844,20 +841,6 @@ private let receiveSnapshotDevice: @convention(c) (
             address: addressValue.isEmpty ? nil : addressValue,
             pairingState: StoredPairingState(rawCode: state)
         )
-    )
-}
-
-private final class MacReceiver {
-    var interfaces: [NetworkMac] = []
-}
-
-private let receiveMac: @convention(c) (
-    UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
-) -> Void = { context, name, mac in
-    guard let context, let name, let mac else { return }
-    let address = String(cString: mac)
-    Unmanaged<MacReceiver>.fromOpaque(context).takeUnretainedValue().interfaces.append(
-        NetworkMac(name: String(cString: name), address: address.isEmpty ? nil : address)
     )
 }
 
@@ -1577,7 +1560,6 @@ private final class SerialCoreHandle: @unchecked Sendable {
 final class CoreBridge: ObservableObject {
     @Published private(set) var status: CoreStatus?
     @Published private(set) var networkInfo: NetworkInfoState = .loading
-    @Published private(set) var macInfo: NetworkMacState = .loading
     @Published private(set) var hostname: String?
     @Published private(set) var deviceName: String?
     @Published private(set) var deviceHistory: DeviceHistoryState = .loading
@@ -1601,6 +1583,9 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var unreadCounts: [String: Int] = [:]
     @Published private(set) var notificationTargetPeerId: String?
     @Published private(set) var chatErrorNotice: String?
+    @Published private(set) var isSwitchingTransport: Bool = false
+    @Published private(set) var chatTransportNotice: ChatTransportNotice?
+    private var lastOnlineTransportKinds: [String: TransportKindModel] = [:]
     @Published private(set) var appSettings: AppSettingsModel = .defaults
     @Published private(set) var relayStatus: RelayStatusModel = .disabled
     @Published private(set) var relayCandidates: [RelayCandidateInfo] = []
@@ -1806,8 +1791,14 @@ final class CoreBridge: ObservableObject {
 
     func availablePaths(for deviceId: String) -> [PeerTransportPath] {
         var paths = peerPathsByDevice[deviceId] ?? []
-        // 若 AWDL 开关开启且发现列表中存在该对端，确保 AWDL 路径出现在可切换列表中。
-        if awdlP2PEnabled, Self.matchingAwdlPeer(deviceId: deviceId, in: latestAwdlPeers) != nil {
+        let awdlOperational: Bool = switch awdlState {
+        case .disabled, .unavailable:
+            false
+        default:
+            true
+        }
+        // 若 AWDL 开关开启、本地通道可用且发现列表中存在该对端，确保 AWDL 路径出现在可切换列表中。
+        if awdlP2PEnabled, awdlOperational, Self.matchingAwdlPeer(deviceId: deviceId, in: latestAwdlPeers) != nil {
             let isAwdlActive = onlinePeerInfo(for: deviceId)?.transportKind == .awdl
             if !paths.contains(where: { $0.transportKind == .awdl }) {
                 paths.insert(
@@ -1828,19 +1819,28 @@ final class CoreBridge: ObservableObject {
     /// 手动切换在线设备的联通方式（仅当前会话生效，断开重连后恢复自动按 AWDL > LAN > Relay 优选）。
     @discardableResult
     func switchPeerTransport(deviceId: String, to path: PeerTransportPath) async -> Bool {
+        guard !isSwitchingTransport else {
+            return false
+        }
         guard listenPort > 0 else {
-            runtimeNotice = "网络服务尚未启动，无法切换联通方式。"
+            let msg = "网络服务尚未启动，无法切换联通方式。"
+            runtimeNotice = msg
+            chatTransportNotice = ChatTransportNotice(isError: true, text: msg)
             return false
         }
         let targetWireAddress: String
         switch path.transportKind {
         case .awdl:
             guard awdlP2PEnabled else {
-                runtimeNotice = "AWDL 点对点直连已关闭，请先在设置中开启。"
+                let msg = "AWDL 点对点直连已关闭，请先在设置中开启。"
+                runtimeNotice = msg
+                chatTransportNotice = ChatTransportNotice(isError: true, text: msg)
                 return false
             }
             guard let awdlPeer = Self.matchingAwdlPeer(deviceId: deviceId, in: latestAwdlPeers) else {
-                runtimeNotice = "当前未发现该设备的 AWDL 点对点通道。"
+                let msg = "当前未发现该设备的 AWDL 点对点通道。"
+                runtimeNotice = msg
+                chatTransportNotice = ChatTransportNotice(isError: true, text: msg)
                 return false
             }
             let bridgeResult = awdlController.prepareOutboundBridge(
@@ -1851,26 +1851,58 @@ final class CoreBridge: ObservableObject {
             case .success(let bridgeEndpoint):
                 targetWireAddress = bridgeEndpoint.formatted
             case .failure(let error):
-                runtimeNotice = "无法建立 AWDL 切换通道：\(error.localizedDescription)"
+                let msg = "无法建立 AWDL 切换通道：\(error.localizedDescription)"
+                runtimeNotice = msg
+                chatTransportNotice = ChatTransportNotice(isError: true, text: msg)
                 return false
             }
         case .lan:
             targetWireAddress = path.address
         case .relay:
-            targetWireAddress = path.address
+            targetWireAddress = "relay"
         }
+
+        isSwitchingTransport = true
+        chatTransportNotice = ChatTransportNotice(isError: false, text: "正在切换至「\(path.displayTitle)」…")
+        defer { isSwitchingTransport = false }
 
         let handle = coreHandle
         let kind = path.transportKind
         let rc = await Task.detached(priority: .userInitiated) {
             handle.switchPeerTransport(deviceId: deviceId, transportKind: kind, ipPort: targetWireAddress)
         }.value
+        await syncRuntimeSnapshot(databaseURL: activeDatabaseURL)
         if rc == 0 {
-            runtimeNotice = "已请求切换至「\(path.displayTitle)」（仅本次会话生效）"
-            Self.writeLog(tag: "multipath", "手动切换通道：device=\(deviceId.prefix(8)), target=\(path.displayTitle)")
+            let msg = "已切换至「\(path.displayTitle)」（仅本次会话生效）"
+            runtimeNotice = msg
+            chatTransportNotice = ChatTransportNotice(isError: false, text: msg)
+            Self.writeLog(tag: "multipath", "手动切换通道成功：device=\(deviceId.prefix(8)), target=\(path.displayTitle)")
             return true
         } else {
-            runtimeNotice = "切换通道失败，请确认对端在线且该网口可达。"
+            let reason: String
+            switch rc {
+            case -1:
+                reason = "目标地址无效或该设备尚未完成配对"
+            case -2:
+                reason = "局域网安全服务尚未就绪"
+            case -4:
+                reason = "安全握手未通过（对端可能已解除配对）"
+            case -5:
+                reason = "中继服务未连接，或对端当前未在中继上线"
+            default:
+                reason = switch path.transportKind {
+                case .awdl:
+                    "无法建立 AWDL 点对点连接，请确认双端 Wi-Fi 可达"
+                case .relay:
+                    "中继通道建立失败或超时"
+                case .lan:
+                    "目标网口不可达或连接超时"
+                }
+            }
+            let msg = "切换至「\(path.displayTitle)」失败：\(reason)（已保持当前连接）"
+            runtimeNotice = msg
+            chatTransportNotice = ChatTransportNotice(isError: true, text: msg)
+            Self.writeLog(level: 2, tag: "multipath", "手动切换通道失败(rc=\(rc))：device=\(deviceId.prefix(8)), target=\(path.displayTitle)")
             return false
         }
     }
@@ -2172,6 +2204,39 @@ final class CoreBridge: ObservableObject {
         if onlineDevices != rewrittenPeers {
             onlineDevices = rewrittenPeers
         }
+        // 对端在我们的会话存续期间修改展示名称时，同步更新本地设备历史中的名称。
+        if case .loaded(let devices) = deviceHistory {
+            var updated = devices
+            var nameChanged = false
+            for peer in rewrittenPeers {
+                if let index = updated.firstIndex(where: { $0.id == peer.deviceId }),
+                   updated[index].name != peer.displayName {
+                    updated[index] = updated[index].withName(peer.displayName)
+                    nameChanged = true
+                }
+            }
+            if nameChanged {
+                deviceHistory = .loaded(updated)
+            }
+        }
+        // 在线通道变化提示（中继 -> 局域网/AWDL 自动升级，或回退中继）。
+        let currentKinds = Dictionary(
+            uniqueKeysWithValues: rewrittenPeers.map { ($0.deviceId, $0.transportKind) }
+        )
+        if !isSwitchingTransport, let chatId = selectedChatPeerId,
+           let previous = lastOnlineTransportKinds[chatId],
+           let current = currentKinds[chatId],
+           previous != current {
+            if previous == .relay && current != .relay {
+                let label = rewrittenPeers.first(where: { $0.deviceId == chatId })?.transportBadgeLabel ?? ""
+                chatTransportNotice = ChatTransportNotice(isError: false, text: "已自动切换至「\(label)」")
+                runtimeNotice = chatTransportNotice?.text
+            } else if previous != .relay && current == .relay {
+                chatTransportNotice = ChatTransportNotice(isError: false, text: "网络变化，已回退至「中继（小文件）」")
+                runtimeNotice = chatTransportNotice?.text
+            }
+        }
+        lastOnlineTransportKinds = currentKinds
         if peerPathsByDevice != pathsMap {
             peerPathsByDevice = pathsMap
         }
@@ -3094,6 +3159,7 @@ final class CoreBridge: ObservableObject {
         }
         selectedChatPeerId = peerId
         chatErrorNotice = nil
+        chatTransportNotice = nil
         markConversationRead(peerId: peerId)
         await refreshActiveChatMessages(databaseURL: databaseURL)
         markConversationRead(peerId: peerId)
@@ -3105,6 +3171,7 @@ final class CoreBridge: ObservableObject {
         activeChatMessages = []
         activeChatFiles = []
         chatErrorNotice = nil
+        chatTransportNotice = nil
         lastChatSequence = 0
     }
 
@@ -3375,6 +3442,14 @@ final class CoreBridge: ObservableObject {
             if let seq {
                 lastEventSequence = seq
             }
+            // 展示名称变更立即生效并推送给已在线对端。
+            if listenPort > 0 {
+                let name = effectiveDisplayName
+                let handle = coreHandle
+                Task.detached(priority: .utility) {
+                    handle.setDisplayName(name)
+                }
+            }
         }
         return ok
     }
@@ -3452,20 +3527,14 @@ final class CoreBridge: ObservableObject {
         let currentGeneration = networkGeneration
         networkWorker?.cancel()
         networkInfo = .loading
-        macInfo = .loading
         hostname = nil
         deviceName = nil
         networkWorker = Task { [weak self] in
-            let (result, macs, name, computerName) = await Task.detached(priority: .userInitiated) { () -> (NetworkInfoState, NetworkMacState, String?, String?) in
+            let (result, name, computerName) = await Task.detached(priority: .userInitiated) { () -> (NetworkInfoState, String?, String?) in
                 let receiver = NetworkReceiver()
                 let context = Unmanaged.passUnretained(receiver).toOpaque()
                 let code = withExtendedLifetime(receiver) {
                     dropcat_network_addresses(receiveNetworkAddress, context)
-                }
-                let macReceiver = MacReceiver()
-                let macContext = Unmanaged.passUnretained(macReceiver).toOpaque()
-                let macCode = withExtendedLifetime(macReceiver) {
-                    dropcat_network_macs(receiveMac, macContext)
                 }
                 let hostnameReceiver = HostnameReceiver()
                 let hostnameContext = Unmanaged.passUnretained(hostnameReceiver).toOpaque()
@@ -3474,14 +3543,12 @@ final class CoreBridge: ObservableObject {
                 }
                 let computerName = SCDynamicStoreCopyComputerName(nil, nil) as String?
                 return (code == 0 ? .loaded(receiver.addresses) : .failed,
-                        macCode == 0 ? .loaded(macReceiver.interfaces) : .failed,
                         hostnameCode == 0 ? hostnameReceiver.name : nil,
                         computerName?.isEmpty == false ? computerName : nil)
             }.value
             guard let self, self.networkGeneration == currentGeneration, !Task.isCancelled else { return }
             self.hostname = name
             self.deviceName = computerName
-            self.macInfo = macs
             self.networkInfo = result
             self.networkWorker = nil
             if self.listenPort > 0 {
@@ -3547,6 +3614,7 @@ final class CoreBridge: ObservableObject {
         listenPort = 0
         activePairing = .idle
         onlineDevices = []
+        lastOnlineTransportKinds = [:]
         runtimeNotice = nil
         chatGeneration &+= 1
         selectedChatPeerId = nil
@@ -3561,10 +3629,10 @@ final class CoreBridge: ObservableObject {
         summariesInitialized = false
         updateDockBadge()
         chatErrorNotice = nil
+        chatTransportNotice = nil
         lastChatSequence = 0
         status = nil
         networkInfo = .loading
-        macInfo = .loading
         hostname = nil
         deviceName = nil
     }

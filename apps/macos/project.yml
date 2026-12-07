@@ -13,7 +13,9 @@ targets:
     type: application
     platform: macOS
     sources:
-      - DropCat
+      - path: DropCat
+        excludes:
+          - Assets.xcassets
     info:
       path: DropCat/Info.plist
       properties:
@@ -24,7 +26,6 @@ targets:
         CFBundleDisplayName: DropCat
         CFBundleName: DropCat
         CFBundleIconFile: AppIcon.icns
-        CFBundleIconName: AppIcon
         CFBundleShortVersionString: "0.1.7"
         CFBundleSignature: "????"
         CFBundleSupportedPlatforms:
@@ -41,7 +42,9 @@ targets:
           - _dropcat-awdl._tcp
     settings:
       base:
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # 不使用 actool 从 Assets.car 生成的应用图标，统一由包内 AppIcon.icns 提供，
+        # 避免 Dock/Launchpad 与运行态图标取自不同资源。
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
         SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/DropCat/DropCatCore.h"
         LIBRARY_SEARCH_PATHS: "$(inherited) $(DERIVED_FILE_DIR)/dropcat-core"
         OTHER_LDFLAGS: "$(inherited) -ldropcat_core"

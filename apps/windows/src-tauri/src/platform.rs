@@ -84,9 +84,12 @@ pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         if path.is_file() {
+            // explorer.exe 的 /select 开关要求路径自带双引号；标准库参数转义会把整段包成一个带引号的
+            // 参数，导致 explorer 忽略它并退回打开“文档”目录，因此这里用 raw_arg 原样传递。
             Command::new("explorer.exe")
-                .arg(format!("/select,{}", path.display()))
+                .raw_arg(format!("/select,\"{}\"", path.display()))
                 .spawn()
                 .map_err(|e| format!("无法打开资源管理器：{e}"))?;
         } else {

@@ -515,6 +515,10 @@ fn main() {
         .setup(move |app| {
             // 1. 适配桌面可用工作区并居中展示 440×680 单栏窗口
             if let Some(window) = app.get_webview_window("main") {
+                // 窗口宽度上下限与禁用最大化：既限制布局不被拉得过宽，也移除全屏/最大化入口。
+                let _ = window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(340.0, 420.0))));
+                let _ = window.set_max_size(Some(tauri::Size::Logical(LogicalSize::new(720.0, 10000.0))));
+                let _ = window.set_maximizable(false);
                 let monitor = match window.current_monitor()? {
                     Some(monitor) => Some(monitor),
                     None => window.primary_monitor()?,
@@ -536,6 +540,8 @@ fn main() {
                 } else {
                     window.center()?;
                 }
+                #[cfg(windows)]
+                configure_windows_webview(&window);
                 window.show()?;
             }
 
@@ -651,3 +657,144 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("failed to run DropCat");
 }
+
+#[cfg(windows)]
+fn configure_windows_webview(window: &tauri::WebviewWindow) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2Settings3,
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    };
+    use webview2_com::NavigationCompletedEventHandler;
+    use windows_core::{Interface, HSTRING, PWSTR};
+
+    let _ = window.with_webview(|wv| unsafe {
+        let Ok(core) = wv.controller().CoreWebView2() else {
+            return;
+        };
+        if let Ok(settings) = core.Settings() {
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            let _ = settings.SetIsStatusBarEnabled(false);
+            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+        }
+
+        let showing_fallback = Arc::new(AtomicBool::new(false));
+        let showing_fallback_cb = Arc::clone(&showing_fallback);
+        let handler = NavigationCompletedEventHandler::create(Box::new(
+            move |sender: Option<ICoreWebView2>,
+                  args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+                let Some(core) = sender else {
+                    return Ok(());
+                };
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut ok = windows_core::BOOL::from(false);
+                if args.IsSuccess(&mut ok).is_err() || ok.as_bool() {
+                    showing_fallback_cb.store(false, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let mut status = Default::default();
+                if args.WebErrorStatus(&mut status).is_ok()
+                    && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                {
+                    return Ok(());
+                }
+                if showing_fallback_cb.swap(true, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let mut source_ptr = PWSTR::null();
+                let target_url = if core.Source(&mut source_ptr).is_ok() && !source_ptr.is_null() {
+                    let s = source_ptr.to_string().unwrap_or_default();
+                    if s.starts_with("http://tauri.localhost")
+                        || s.starts_with("https://tauri.localhost")
+                        || s.starts_with("tauri://")
+                    {
+                        s
+                    } else {
+                        "http://tauri.localhost/".to_string()
+                    }
+                } else {
+                    "http://tauri.localhost/".to_string()
+                };
+                let html = build_desktop_error_html(&target_url, status.0);
+                let _ = core.NavigateToString(&HSTRING::from(html));
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        let _ = core.add_NavigationCompleted(&handler, &mut token);
+    });
+}
+
+#[cfg(windows)]
+fn build_desktop_error_html(retry_url: &str, status_code: i32) -> String {
+    let escaped_url = retry_url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>抛猫</title>
+<style>
+  * {{ box-sizing: border-box; user-select: none; -webkit-user-select: none; }}
+  html, body {{
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #f3f5f9; color: #182437;
+    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .panel {{
+    width: min(360px, calc(100vw - 32px));
+    background: #ffffff;
+    border: 1px solid #d9e1ec;
+    border-radius: 14px;
+    padding: 22px 20px;
+    box-shadow: 0 12px 30px rgba(24, 36, 55, 0.10);
+  }}
+  .badge {{
+    width: 40px; height: 40px; border-radius: 10px;
+    background: #fdecec; color: #cf3638;
+    display: grid; place-items: center; margin-bottom: 14px;
+    font-size: 18px; font-weight: 700;
+  }}
+  h1 {{ margin: 0 0 8px; font-size: 16px; font-weight: 700; color: #182437; }}
+  p {{ margin: 0 0 14px; font-size: 12.5px; line-height: 1.6; color: #5b6b82; }}
+  .code {{
+    font-family: Consolas, monospace; font-size: 11px; color: #6c7c93;
+    background: #f6f8fb; border: 1px solid #e4eaf2; border-radius: 8px;
+    padding: 7px 10px; margin-bottom: 16px;
+  }}
+  .actions {{ display: flex; gap: 8px; justify-content: flex-end; }}
+  button {{
+    border: 1px solid #2d6cdf; background: #2d6cdf; color: #fff;
+    border-radius: 8px; padding: 7px 14px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; font-family: inherit;
+  }}
+  button:hover {{ background: #2359bd; }}
+</style>
+</head>
+<body oncontextmenu="return false;">
+  <main class="panel" role="alert">
+    <div class="badge" aria-hidden="true">!</div>
+    <h1>抛猫界面加载受阻</h1>
+    <p>桌面前端资源暂时未能正常加载，本地核心服务未受影响。请点击下方按钮重新载入界面；若反复出现，请重新安装抛猫安装包。</p>
+    <div class="code">错误状态码：WV2-{status_code}</div>
+    <div class="actions">
+      <button type="button" onclick="window.location.replace('{escaped_url}')">重新载入</button>
+    </div>
+  </main>
+</body>
+</html>"#
+    )
+}
+

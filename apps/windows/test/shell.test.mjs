@@ -50,6 +50,8 @@ class FakeNode {
     this.value = '';
     this.checked = false;
     this.disabled = false;
+    this.hidden = false;
+    this.style = {};
   }
 
   get id() { return this.attrs.get('id') || ''; }
@@ -105,6 +107,18 @@ class FakeNode {
 
   removeEventListener(type, fn) {
     this.listeners.get(type)?.delete(fn);
+  }
+
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
   }
 
   dispatch(type, extra = {}) {
@@ -244,15 +258,30 @@ function parseHtml(html, parent, doc) {
 }
 
 function createHarness(overrides = {}) {
-  const doc = { activeElement: null };
+  const doc = {
+    activeElement: null,
+    createElement(tag) { return new FakeNode(tag, doc); },
+  };
+  doc.body = new FakeNode('body', doc);
   const root = new FakeNode('div', doc);
   root.id = 'app';
+  doc.body.appendChild(root);
 
   const windowListeners = new Map();
   let nowMs = 1000;
   let nextTimerId = 1;
   const timers = new Map();
+  const clipboardWrites = [];
   const win = {
+    innerWidth: 440,
+    innerHeight: 680,
+    navigator: {
+      clipboard: {
+        writeText: async (text) => { clipboardWrites.push(text); },
+        readText: async () => 'pasted-text',
+      },
+    },
+    clipboardWrites,
     performance: { now: () => nowMs },
     advanceTime(ms) { nowMs += ms; },
     addEventListener(type, fn) {
@@ -262,6 +291,9 @@ function createHarness(overrides = {}) {
     removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); },
     triggerBeforeUnload() {
       for (const fn of [...(windowListeners.get('beforeunload') ?? [])]) fn();
+    },
+    triggerKeydown(key) {
+      for (const fn of [...(windowListeners.get('keydown') ?? [])]) fn({ key });
     },
     setInterval(fn, ms) {
       const id = nextTimerId++;
@@ -942,5 +974,83 @@ test('relay settings, connection test, relay badge and 200MB error message work'
   await flush();
   assert.match(h.root.querySelector('.page-scroll').innerHTML, /连接成功，TLS 证书有效/);
 
+  h.win.triggerBeforeUnload();
+});
+
+test('transport switch shows in-progress, success and failure notices with refreshed path state', async () => {
+  let switchShouldFail = false;
+  const h = createHarness({
+    handlers: {
+      switch_peer_transport(args) {
+        if (switchShouldFail) {
+          throw '目标网口无法连接（对端可能离线或该地址已失效）';
+        }
+        h.state.snapshot.online_devices[0].transport_kind = args.transportKind;
+        h.state.snapshot.online_devices[0].manual_override = true;
+        h.state.snapshot.online_devices[0].paths = h.state.snapshot.online_devices[0].paths.map((p) => ({
+          ...p,
+          is_active: p.transport_kind === args.transportKind && p.address === args.ipPort,
+        }));
+        return true;
+      },
+    },
+  });
+  h.state.snapshot.online_devices = [{
+    device_id: 'dev-online',
+    display_name: 'MacBook',
+    address: '192.168.1.20:47890',
+    transport_kind: 'lan',
+    manual_override: false,
+    has_active_file_transfer: false,
+    paths: [
+      { transport_kind: 'lan', address: '192.168.1.20:47890', verified: true, rtt_ms: 2, is_active: true },
+      { transport_kind: 'lan', address: '10.0.0.5:47890', verified: false, rtt_ms: null, is_active: false },
+      { transport_kind: 'relay', address: 'relay', verified: true, rtt_ms: null, is_active: false },
+    ],
+  }];
+  await h.app.ready;
+  await flush();
+
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="toggle-transport-panel"]').dispatch('click');
+  await flush();
+
+  // Cached unverified LAN path shows 缓存网口 and no switch button; Relay shows 已验证可达 + 切换
+  const stripHtml = h.root.querySelector('.page-strip').innerHTML;
+  assert.match(stripHtml, /缓存网口/);
+  assert.match(stripHtml, /中继（小文件）/);
+  const switchBtns = h.root.querySelectorAll('button[data-action="request-switch-transport"]');
+  assert.equal(switchBtns.length, 1);
+  assert.equal(switchBtns[0].dataset.id, 'relay|relay');
+
+  // Switch to relay succeeds and shows success notice
+  switchBtns[0].dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'switch_peer_transport' && c.args.transportKind === 'relay' && c.args.ipPort === 'relay'));
+  assert.match(h.root.querySelector('.page-notice').innerHTML, /已切换至「中继（小文件）」/);
+  assert.match(h.root.querySelector('.top-bar').innerHTML, /中继（小文件·手动）/);
+
+  // Failure path shows explicit error notice
+  switchShouldFail = true;
+  h.root.querySelector('button[data-action="toggle-transport-panel"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="request-switch-transport"][data-id="lan|192.168.1.20:47890"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-notice').innerHTML, /目标网口无法连接/);
+
+  h.win.triggerBeforeUnload();
+});
+
+test('right-click is fully disabled and shows no menu', async () => {
+  const h = createHarness();
+  await h.app.ready;
+  await flush();
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const bubble = h.root.querySelector('.msg-bubble');
+  const evt = bubble.dispatch('contextmenu', { clientX: 80, clientY: 120 });
+  assert.equal(evt.defaultPrevented, true);
+  assert.equal(h.root.ownerDocument.body.querySelector('.context-menu'), null);
   h.win.triggerBeforeUnload();
 });

@@ -195,7 +195,11 @@ const button = (label, action, { id, css = '', blocked = false, glyph } = {}) =>
 const iconButton = (label, glyph, action, { id, css = '', blocked = false } = {}) => `<button type="button" class="icon-btn ${e(css)}" ${dataAction(action, id)} title="${e(label)}" aria-label="${e(label)}"${disabled(blocked)}>${icon(glyph)}</button>`;
 const submit = (label, blocked = false, id = '') => `<button type="submit" class="btn btn-primary"${id ? ` id="${e(id)}"` : ''}${disabled(blocked)}>${e(label)}</button>`;
 const pill = (label, tone = 'neutral') => `<span class="pill pill-${e(tone)}">${e(label)}</span>`;
-const notice = (message) => message ? `<div class="notice-banner${message.error ? ' error' : ''}" role="${message.error ? 'alert' : 'status'}">${e(message.text)}</div>` : '';
+const notice = (message) => {
+  if (!message) return '';
+  const extraClass = message.error ? ' error' : message.tone === 'success' ? ' success' : message.tone === 'warning' ? ' warning' : '';
+  return `<div class="notice-banner${extraClass}" role="${message.error ? 'alert' : 'status'}">${e(message.text)}</div>`;
+};
 const primary = 'btn-primary';
 const small = 'btn-sm';
 const danger = 'btn-danger';
@@ -529,7 +533,7 @@ function renderTransportStrip(state) {
           <div class="transport-path-title">${e(formatTransportPathTitle(p))}</div>
           <div class="transport-path-meta">${e(statusText)}</div>
         </div>
-        ${p.is_active ? pill('当前', 'success') : p.verified ? button('切换', 'request-switch-transport', { id: key, css: 'btn-sm', blocked: chat.busy }) : ''}
+        ${p.is_active ? pill('当前', 'success') : p.verified ? button(chat.switchingTransportKey === key ? '切换中…' : '切换', 'request-switch-transport', { id: key, css: 'btn-sm', blocked: chat.busy || Boolean(chat.switchingTransportKey) }) : ''}
       </div>`;
     }).join('')
     : `<div class="transport-path-meta">当前活跃连接：${e(formatTransportBadge(online))}</div>`;
@@ -610,8 +614,7 @@ function renderSettings(state) {
   const deviceGroup = settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
     + settingRow('广播展示名称（留空使用系统名）', nameControl)
     + settingRow('系统主机名', settingText(network.hostname || (state.networkLoading ? '正在读取…' : '不可用')))
-    + settingRow('网络接口与 IP', settingList(network.addresses, (item) => `${item.interface_name}: ${item.address}/${item.prefix_length}${item.is_loopback ? '（回环）' : ''}`, '未发现网络地址', network.addressError), networkControls)
-    + settingRow('MAC 地址（仅供展示）', settingList(network.macs, (item) => `${item.interface_name}: ${item.mac || '不可用'}`, '未发现网络接口', network.macError));
+    + settingRow('网络接口与 IP', settingList(network.addresses, (item) => `${item.interface_name}: ${item.address}/${item.prefix_length}${item.is_loopback ? '（回环）' : ''}`, '未发现网络地址', network.addressError), networkControls);
   const fileGroup = settingRow('默认保存位置', settingText(directory ?? '不可用'),
     button('选择…', 'pick-download-dir', { css: small, blocked: !settings || settingsBusy })
     + (settings?.download_directory ? button('恢复默认', 'reset-download-dir', { css: small, blocked: settingsBusy }) : ''))
@@ -638,8 +641,7 @@ function renderSettings(state) {
     + settingRow('连接诊断', relayTestControl);
 
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
-    + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('')
-    + settingRow('Windows 防火墙', settingText(currentFirewallHint(state)));
+    + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
   const appVersion = state.core?.app_version || '0.1.7';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
@@ -679,6 +681,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   let countdown;
   let refreshRequested = false;
   let refreshTask;
+  let stateRefreshTimer;
   let modeRevision = 0;
   let summariesInitialized = false;
   let updateRevision = 0;
@@ -697,6 +700,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     dismissedUpdateVersion: dismissedStored,
   };
 
+  if (root.className === 'boot-screen') root.className = '';
   root.innerHTML = `<main class="shell" id="main-content"><div class="inline-panel-host"></div><div class="page-host">
     <header class="top-bar"></header><div class="page-strip"></div><div class="page-notice"></div>
     <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div>
@@ -956,16 +960,30 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       .catch(() => { autoAcceptedOffers.delete(offer.request_id); });
   }
 
+  function scheduleStateRefresh() {
+    if (closing || stateRefreshTimer !== undefined) return;
+    const fire = () => {
+      stateRefreshTimer = undefined;
+      if (!closing) void refreshState();
+    };
+    if (typeof hostWindow.setTimeout === 'function') {
+      stateRefreshTimer = hostWindow.setTimeout(fire, 120);
+    } else {
+      stateRefreshTimer = -1;
+      queueMicrotask(fire);
+    }
+  }
+
   async function refreshState() {
     if (closing) return;
     refreshRequested = true;
     if (refreshTask) return refreshTask;
     state.refreshing = true;
-    render();
     refreshTask = (async () => {
       while (refreshRequested && !closing) {
         refreshRequested = false;
         const revision = modeRevision;
+        const previousOnline = Array.isArray(state.snapshot?.online_devices) ? state.snapshot.online_devices : null;
         const [snapshot, devices] = await Promise.allSettled([call('app_snapshot'), call('devices_snapshot')]);
         if (closing) return;
         const previousPanel = panelKey();
@@ -975,6 +993,18 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
           if (modeRevision === revision) setPairingMode(snapshot.value.pairing_mode_active, snapshot.value.pairing_remaining_seconds);
           const offer = (state.snapshot.pending_file_offers ?? [])[0];
           if (state.offerChoice && state.offerChoice.id !== offer?.request_id) state.offerChoice = null;
+          // 在线通道自动变化提示（中继 -> 局域网/AWDL 自动升级，或回退中继）。
+          if (previousOnline && state.chat) {
+            const previous = previousOnline.find((d) => d.device_id === state.chat.peerId);
+            const current = (state.snapshot.online_devices ?? []).find((d) => d.device_id === state.chat.peerId);
+            if (previous && current && previous.transport_kind !== current.transport_kind && !state.chat.switchingTransportKey) {
+              if (previous.transport_kind === 'relay' && current.transport_kind !== 'relay') {
+                state.view.notice = { tone: 'success', text: `已自动切换至「${formatTransportBadge(current)}」` };
+              } else if (previous.transport_kind !== 'relay' && current.transport_kind === 'relay') {
+                state.view.notice = { tone: 'warning', text: '网络变化，已回退至「中继（小文件）」' };
+              }
+            }
+          }
         } else {
           // A failed snapshot cannot establish that a peer is still authenticated online.
           if (state.snapshot) state.snapshot = { ...state.snapshot, online_devices: [] };
@@ -1037,12 +1067,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (closing || state.networkLoading) return;
     state.networkLoading = true;
     render();
-    const [addresses, macs, hostname] = await Promise.allSettled([call('network_addresses'), call('network_macs'), call('system_hostname')]);
+    const [addresses, hostname] = await Promise.allSettled([call('network_addresses'), call('system_hostname')]);
     if (closing) return;
     state.network = {
-      addresses: addresses.value, macs: macs.value, hostname: hostname.value,
+      addresses: addresses.value, hostname: hostname.value,
       addressError: addresses.status === 'rejected' ? '无法读取网络接口，请重试' : null,
-      macError: macs.status === 'rejected' ? '无法读取 MAC 地址' : null,
     };
     state.networkLoading = false;
     render();
@@ -1084,8 +1113,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  function displayError(text, error, target) {
-    if (closing) return;
+  function displayError(text, error, target) {    if (closing) return;
     const message = { text, error };
     if (target === 'panel') state.panelNotice = message;
     else if (target === 'discovery') state.discoveryNotice = message;
@@ -1136,6 +1164,40 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     } finally {
       if (!closing && state.chat === chat) { chat.busy = false; render(); }
     }
+  }
+
+  async function executeTransportSwitch(target, key) {
+    const title = formatTransportPathTitle(target);
+    await runChat(`切换至「${title}」失败。`, async (chat) => {
+      chat.switchingTransportKey = key;
+      state.view.notice = { text: `正在切换至「${title}」…` };
+      render();
+      try {
+        await requireSuccess('switch_peer_transport', {
+          deviceId: chat.peerId,
+          transportKind: target.transport_kind,
+          ipPort: target.address,
+        }, `切换至「${title}」失败（已保持当前连接）。`);
+        if (!closing && state.chat === chat) {
+          chat.pendingSwitchPath = null;
+          chat.showTransportPanel = false;
+          await refreshState();
+          if (!closing && state.chat === chat) {
+            state.view.notice = { tone: 'success', text: `已切换至「${title}」（仅本次会话生效）` };
+          }
+        }
+      } catch (err) {
+        if (!closing && state.chat === chat) {
+          chat.pendingSwitchPath = null;
+          await refreshState();
+        }
+        throw err;
+      } finally {
+        if (!closing && state.chat === chat) {
+          chat.switchingTransportKey = null;
+        }
+      }
+    }, false);
   }
 
   async function sendPaths(chat, paths) {
@@ -1418,18 +1480,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
           state.chat.pendingSwitchPath = target;
           render();
         } else {
-          void runChat('切换联通方式失败。', async (chat) => {
-            await requireSuccess('switch_peer_transport', {
-              deviceId: chat.peerId,
-              transportKind: target.transport_kind,
-              ipPort: target.address,
-            }, '切换联通方式失败。');
-            if (!closing && state.chat === chat) {
-              chat.pendingSwitchPath = null;
-              chat.showTransportPanel = false;
-              state.view.notice = { tone: 'success', text: `已请求切换至「${formatTransportPathTitle(target)}」（仅本次会话生效）` };
-            }
-          }, false);
+          void executeTransportSwitch(target, id);
         }
         break;
       }
@@ -1439,18 +1490,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'confirm-switch-transport': {
         const target = state.chat?.pendingSwitchPath;
         if (target) {
-          void runChat('切换联通方式失败。', async (chat) => {
-            await requireSuccess('switch_peer_transport', {
-              deviceId: chat.peerId,
-              transportKind: target.transport_kind,
-              ipPort: target.address,
-            }, '切换联通方式失败。');
-            if (!closing && state.chat === chat) {
-              chat.pendingSwitchPath = null;
-              chat.showTransportPanel = false;
-              state.view.notice = { tone: 'success', text: `已请求切换至「${formatTransportPathTitle(target)}」（仅本次会话生效）` };
-            }
-          }, false);
+          const key = `${target.transport_kind}|${target.address}`;
+          void executeTransportSwitch(target, key);
         }
         break;
       }
@@ -1590,12 +1631,17 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (closing) return;
     closing = true;
     clearCountdown();
+    if (stateRefreshTimer !== undefined && stateRefreshTimer >= 0) {
+      hostWindow.clearTimeout?.(stateRefreshTimer);
+    }
+    stateRefreshTimer = undefined;
     for (const unlisten of unlisteners) release(unlisten);
     unlisteners.clear();
     root.removeEventListener('click', click);
     root.removeEventListener('input', input);
     root.removeEventListener('change', change);
     root.removeEventListener('submit', submitForm);
+    root.removeEventListener('contextmenu', blockContextMenu);
     hostWindow.removeEventListener('beforeunload', close);
   }
 
@@ -1612,10 +1658,16 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
+  function blockContextMenu(event) {
+    event.preventDefault();
+  }
+
   root.addEventListener('click', click);
   root.addEventListener('input', input);
   root.addEventListener('change', change);
   root.addEventListener('submit', submitForm);
+  // 右键菜单已彻底移除：屏蔽上下文菜单，仅保留键盘快捷键（Ctrl+C/V 等）。
+  root.addEventListener('contextmenu', blockContextMenu);
   hostWindow.addEventListener('beforeunload', close, { once: true });
   render();
 
@@ -1631,7 +1683,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   const ready = Promise.all([
     register('core-status', (status) => { coreRevision += 1; state.core = status; render(); }),
-    register('dropcat-state-changed', () => { void refreshState(); }),
+    register('dropcat-state-changed', () => { scheduleStateRefresh(); }),
     register('dropcat-file-drop', (payload) => { void runChat('无法发送拖入的文件。', (chat) => sendPaths(chat, payload?.paths)); }),
   ]).then(async () => {
     if (!closing) await Promise.all([checkCore(), refreshState(), refreshSettings()]);
@@ -1641,4 +1693,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 }
 
 const app = globalThis.document?.querySelector('#app');
-if (app) mountApp(app);
+if (app) {
+  mountApp(app);
+  globalThis.__dropcatMounted = true;
+}

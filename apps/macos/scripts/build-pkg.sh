@@ -44,15 +44,52 @@ set_component_key BundleIsRelocatable bool false
 set_component_key BundleHasStrictIdentifier bool true
 set_component_key BundleOverwriteAction string upgrade
 
-# postinstall：清理可能的 quarantine 扩展属性并刷新应用时间戳以更新 LaunchServices/图标缓存。
+# postinstall：清理可能的 quarantine 扩展属性、刷新应用时间戳，
+# 并以当前登录的图形用户身份（降权）强制重启抛猫，避免安装后仍运行旧进程。
 cat > "${SCRIPTS_DIR}/postinstall" <<'POSTINSTALL'
 #!/bin/bash
-set -e
+# 记录每一步结果，便于安装后排查（PackageKit 沙箱允许写 /tmp）。
+exec >>/tmp/dropcat-postinstall.log 2>&1
+echo "===== $(/bin/date '+%F %T') postinstall start ====="
 APP_TARGET="/Applications/DropCat.app"
 if [[ -d "${APP_TARGET}" ]]; then
-  /usr/bin/xattr -dr com.apple.quarantine "${APP_TARGET}" 2>/dev/null || true
+  /usr/bin/xattr -dr com.apple.quarantine "${APP_TARGET}" 2>/dev/null
+  echo "xattr exit=$?"
   /usr/bin/touch "${APP_TARGET}"
+  /usr/bin/touch "${APP_TARGET}/Contents/Resources/AppIcon.icns" 2>/dev/null
 fi
+
+# postinstall 以 root 运行：先用 $USER，若为 root 则从 ConsoleUser 取当前登录用户。
+CONSOLE_USER="${USER:-}"
+if [[ -z "${CONSOLE_USER}" || "${CONSOLE_USER}" == "root" ]]; then
+  CONSOLE_USER="$(/usr/sbin/scutil <<< "show State:/Users/ConsoleUser" | /usr/bin/awk '/Name :/ && ! /loginwindow/ { print $3 }')"
+fi
+echo "console_user=${CONSOLE_USER}"
+
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" ]]; then
+  # 刷新 LaunchServices/Dock 的图标缓存。
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${APP_TARGET}" 2>/dev/null
+  echo "lsregister exit=$?"
+  /usr/bin/sudo -u "${CONSOLE_USER}" /usr/bin/killall Dock 2>/dev/null
+  echo "killall Dock exit=$?"
+
+  # 强制退出旧进程后，以登录用户身份重新打开应用。
+  /usr/bin/sudo -u "${CONSOLE_USER}" /usr/bin/pkill -x DropCat 2>/dev/null
+  echo "pkill exit=$?"
+  /bin/sleep 1
+  /usr/bin/sudo -u "${CONSOLE_USER}" /usr/bin/open -a "${APP_TARGET}"
+  echo "open exit=$?"
+  /bin/sleep 2
+  # 兜底：sudo 方式失败时尝试 launchctl asuser。
+  if ! /usr/bin/pgrep -x DropCat >/dev/null 2>&1; then
+    CONSOLE_UID="$(/usr/bin/id -u "${CONSOLE_USER}" 2>/dev/null)"
+    if [[ -n "${CONSOLE_UID}" ]]; then
+      /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/open -a "${APP_TARGET}" 2>/dev/null
+      echo "launchctl asuser open exit=$?"
+    fi
+  fi
+fi
+echo "===== $(/bin/date '+%F %T') postinstall end ====="
 exit 0
 POSTINSTALL
 chmod 755 "${SCRIPTS_DIR}/postinstall"

@@ -15,13 +15,10 @@ final class DropCatAppDelegate: NSObject, NSApplicationDelegate {
             self?.showMainWindow()
             self?.core?.requestOpenChatFromNotification(peerId: peerId)
         }
-        // 主动从应用包资源加载 AppIcon，避免 macOS Dock / IconServices 旧缓存导致运行态无图标。
-        if let icnsURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let icon = NSImage(contentsOf: icnsURL) {
-            NSApp.applicationIconImage = icon
-        } else if let icon = NSImage(named: "AppIcon") {
-            NSApp.applicationIconImage = icon
-        }
+        // 统一使用系统渲染的应用图标（Dock 静态图标与运行态图标一致）。
+        // macOS 26 会自动把旧的透明 icns 合成到圆角方形背景上，直接用 icns 会导致
+        // 运行前后的 Dock 图标不一致，因此以系统合成后的图标为准。
+        NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

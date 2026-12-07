@@ -127,6 +127,8 @@ struct RootView: View {
                     messages: core.activeChatMessages,
                     files: core.activeChatFiles,
                     errorNotice: core.chatErrorNotice,
+                    isSwitchingTransport: core.isSwitchingTransport,
+                    transportNotice: core.chatTransportNotice,
                     goBack: {
                         core.closeChat()
                         page = .devices
@@ -192,7 +194,6 @@ struct RootView: View {
                 SettingsView(
                     goBack: { page = .devices },
                     networkInfo: core.networkInfo,
-                    macInfo: core.macInfo,
                     hostname: core.hostname,
                     deviceName: core.deviceName,
                     localIdentity: core.localIdentity,
@@ -219,7 +220,6 @@ struct RootView: View {
                         Task { _ = await core.testRelayConnection(url: url) }
                     },
                     setLaunchAtLogin: { enabled in Task { await core.setLaunchAtLogin(enabled) } },
-                    requestNotifications: { Task { await core.requestNotificationPermission() } },
                     setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
                     appVersion: updater.currentVersion,
                     updateState: updater.state,
@@ -790,6 +790,8 @@ private struct ChatView: View {
     let messages: [ChatMessage]
     let files: [FileTransferItem]
     let errorNotice: String?
+    let isSwitchingTransport: Bool
+    let transportNotice: ChatTransportNotice?
     let goBack: () -> Void
     let onOpenChat: () -> Void
     let onCloseChat: () -> Void
@@ -853,24 +855,35 @@ private struct ChatView: View {
                         .font(.system(size: 17, weight: .bold))
                         .lineLimit(1)
                     if isOnline, let onlineInfo {
-                        Button {
-                            showTransportPopover.toggle()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: onlineInfo.transportKind.systemImageName)
-                                    .font(.caption2)
-                                Text(onlineInfo.transportBadgeLabel)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
+                        HStack(spacing: 8) {
+                            Button {
+                                showTransportPopover.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: onlineInfo.transportKind.systemImageName)
+                                        .font(.caption2)
+                                    Text(onlineInfo.transportBadgeLabel)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .foregroundColor(.green)
                             }
-                            .foregroundColor(.green)
-                        }
-                        .buttonStyle(.plain)
-                        .help("查看或切换联通方式（仅本次会话生效）")
-                        .popover(isPresented: $showTransportPopover, arrowEdge: .bottom) {
-                            transportSwitcherPopoverContent(onlineInfo: onlineInfo)
+                            .buttonStyle(.plain)
+                            .help("查看或切换联通方式（仅本次会话生效）")
+                            .popover(isPresented: $showTransportPopover, arrowEdge: .bottom) {
+                                transportSwitcherPopoverContent(onlineInfo: onlineInfo)
+                            }
+                            if isSwitchingTransport {
+                                HStack(spacing: 4) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("切换中…")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
                         }
                     } else {
                         Text(isOnline ? "已认证在线 · 端到端加密" : "离线（仅可只读浏览历史）")
@@ -902,6 +915,23 @@ private struct ChatView: View {
             .padding(.vertical, 14)
 
             Divider()
+
+            if let transportNotice {
+                HStack(spacing: 6) {
+                    if isSwitchingTransport {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Text(transportNotice.text)
+                        .font(.caption)
+                        .foregroundColor(transportNotice.isError ? .red : .accentColor)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((transportNotice.isError ? Color.red : Color.accentColor).opacity(0.08))
+                Divider()
+            }
 
             if let errorNotice {
                 Text(errorNotice)
@@ -1140,7 +1170,7 @@ private struct ChatView: View {
                                     .font(.caption)
                                     .foregroundColor(.green)
                             } else if path.verified {
-                                Button("切换") {
+                                Button(isSwitchingTransport ? "切换中…" : "切换") {
                                     showTransportPopover = false
                                     if onlineInfo.hasActiveFileTransfer {
                                         pendingSwitchPath = path
@@ -1151,6 +1181,7 @@ private struct ChatView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+                                .disabled(isSwitchingTransport)
                             }
                         }
                         .padding(.vertical, 3)
@@ -2211,7 +2242,6 @@ private struct PairingConfirmationSheet: View {
 private struct SettingsView: View {
     let goBack: () -> Void
     let networkInfo: NetworkInfoState
-    let macInfo: NetworkMacState
     let hostname: String?
     let deviceName: String?
     let localIdentity: LocalIdentityState
@@ -2234,7 +2264,6 @@ private struct SettingsView: View {
     let saveRelaySettings: (Bool, String) -> Void
     let testRelayConnection: (String) -> Void
     let setLaunchAtLogin: (Bool) -> Void
-    let requestNotifications: () -> Void
     let setCustomDownloadDirectory: (URL?) -> Void
     let appVersion: String
     let updateState: UpdateCheckState
@@ -2332,7 +2361,6 @@ private struct SettingsView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 13)
                         NetworkSettingRow(state: networkInfo, refresh: refreshNetwork)
-                        MacSettingRow(state: macInfo)
                     }
 
                     SettingsSection(title: "点对点直连") {
@@ -2443,25 +2471,29 @@ private struct SettingsView: View {
                             Image(systemName: "bolt.horizontal")
                                 .frame(width: 20)
                                 .foregroundColor(.secondary)
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text("连接诊断")
-                                HStack(spacing: 8) {
-                                    Button(isTestingRelay ? "测试中…" : "测试连接") {
-                                        let urlToTest = draftRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                            ? appSettings.relayURL
-                                            : draftRelayURL
-                                        testRelayConnection(urlToTest)
-                                    }
-                                    .controlSize(.small)
-                                    .disabled(isTestingRelay)
-                                }
                                 if let outcome = relayTestOutcome {
                                     Text(outcome.message)
                                         .font(.caption)
                                         .foregroundColor(outcome.ok ? .green : .orange)
                                         .fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    Text("检测域名可达性、TLS 证书与协议版本，不影响当前连接")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
+                            Spacer(minLength: 8)
+                            Button(isTestingRelay ? "测试中…" : "测试连接") {
+                                let urlToTest = draftRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? appSettings.relayURL
+                                    : draftRelayURL
+                                testRelayConnection(urlToTest)
+                            }
+                            .controlSize(.small)
+                            .disabled(isTestingRelay)
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)
@@ -2558,8 +2590,6 @@ private struct SettingsView: View {
                                 }
                                 .controlSize(.small)
                             }
-                            Button("请求/刷新授权", action: requestNotifications)
-                                .controlSize(.small)
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)
@@ -2869,40 +2899,6 @@ private struct NetworkSettingRow: View {
             Button("刷新", action: refresh)
                 .disabled(state == .loading)
                 .accessibilityLabel("刷新网络接口和地址")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 13)
-    }
-}
-
-private struct MacSettingRow: View {
-    let state: NetworkMacState
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "network")
-                .frame(width: 20)
-                .foregroundColor(.secondary)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("MAC 地址（仅供展示）")
-                switch state {
-                case .loading:
-                    Text("正在读取…")
-                case .failed:
-                    Text("无法读取 MAC 地址")
-                case .loaded(let interfaces):
-                    if interfaces.isEmpty {
-                        Text("未发现网络接口")
-                    } else {
-                        ForEach(Array(interfaces.enumerated()), id: \.offset) { _, item in
-                            Text("\(item.name): \(item.address ?? "不可用")")
-                        }
-                    }
-                }
-            }
-            .font(.callout)
-            .textSelection(.enabled)
-            Spacer(minLength: 8)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 13)

@@ -47,15 +47,9 @@ final class CoreBridgeTests: XCTestCase {
         XCTAssertFalse(bridge.hostname?.isEmpty ?? true)
         let systemName = SCDynamicStoreCopyComputerName(nil, nil) as String?
         XCTAssertEqual(bridge.deviceName, systemName?.isEmpty == false ? systemName : nil)
-        if case .loaded(let interfaces) = bridge.macInfo {
-            XCTAssertTrue(interfaces.allSatisfy { !$0.name.isEmpty })
-        } else {
-            XCTFail("本机 MAC 接口读取失败")
-        }
         bridge.stop()
         XCTAssertNil(bridge.hostname)
         XCTAssertNil(bridge.deviceName)
-        XCTAssertEqual(bridge.macInfo, .loading)
         XCTAssertEqual(bridge.networkInfo, .loading)
         subscription.cancel()
     }

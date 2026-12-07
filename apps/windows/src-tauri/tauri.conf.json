@@ -18,8 +18,10 @@
         "width": 440,
         "height": 680,
         "minWidth": 340,
+        "maxWidth": 720,
         "minHeight": 420,
         "resizable": true,
+        "maximizable": false,
         "visible": false
       }
     ],
@@ -35,7 +37,8 @@
       "webviewInstallMode": { "type": "downloadBootstrapper", "silent": false },
       "nsis": {
         "languages": ["SimpChinese", "English"],
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerHooks": "installer.nsh"
       }
     }
   }

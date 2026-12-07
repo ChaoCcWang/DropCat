@@ -259,7 +259,8 @@ int32_t dropcat_core_peer_paths(
     void *context
 );
 
-// 手动切换已配对设备的联通方式（仅当前会话生效）；返回 0 成功发起，-1 参数无效，-2 运行时未启动。
+// 手动切换已配对设备的联通方式（仅当前会话生效）；
+// 成功返回 0；失败返回 -1 参数无效/未配对，-2 运行时未启动，-3 目标不可达，-4 握手未通过，-5 中继未连上或对端未上线。
 int32_t dropcat_core_switch_peer_transport(
     const DropCatCoreHandle *handle,
     const char *device_id,
