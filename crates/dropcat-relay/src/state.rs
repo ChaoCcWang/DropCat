@@ -8,7 +8,6 @@ use dropcat_relay_proto::{
     RelayErrorCode, ServerMessage, MAX_BINARY_PAYLOAD_BYTES, MAX_CANDIDATES_PER_DEVICE,
     MAX_SUBSCRIBED_PEERS, RELAY_PROTOCOL_VERSION, SESSION_ID_LEN,
 };
-use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::config::RelayConfig;
@@ -37,7 +36,6 @@ pub enum OutboundFrame {
 pub struct AuthSuccess {
     pub conn_id: u64,
     pub did_prefix: String,
-    pub token_index: usize,
     pub hello_ack: ServerMessage,
 }
 
@@ -69,7 +67,7 @@ impl StateError {
 }
 
 #[derive(Debug, Clone)]
-struct TokenRateBucket {
+struct DeviceRateBucket {
     window_start: Instant,
     bytes_in_window: u64,
 }
@@ -84,10 +82,8 @@ struct RelayDataSession {
     session_id_hex: String,
     initiator_conn_id: u64,
     initiator_did_prefix: String,
-    initiator_token_index: usize,
     responder_conn_id: u64,
     responder_did_prefix: String,
-    responder_token_index: usize,
     phase: SessionPhase,
     created_at: Instant,
     bytes_forwarded: u64,
@@ -95,7 +91,7 @@ struct RelayDataSession {
 
 struct DeviceConnection {
     conn_id: u64,
-    token_index: usize,
+    peer_ip: String,
     did_prefix: String,
     subscribed_peers: HashSet<String>,
     candidates: Vec<CandidateEndpoint>,
@@ -106,20 +102,18 @@ struct DeviceConnection {
 }
 
 struct InnerState {
-    /// 尚未完成 Hello 的挂起连接数，计入全局连接上限。
-    pending_connections: usize,
-    /// 在线已鉴权连接：`conn_id -> DeviceConnection`。
+    /// 已预留但尚未完成 Hello 的连接：`conn_id -> 来源 IP`。
+    pending_ips: HashMap<u64, String>,
+    /// 在线连接：`conn_id -> DeviceConnection`。
     connections: HashMap<u64, DeviceConnection>,
     /// `did_prefix -> conn_id` 的唯一在线索引。
     did_to_conn: HashMap<String, u64>,
-    /// 每个访问令牌当前的活跃连接数。
-    token_connections: HashMap<usize, usize>,
-    /// 每个 `(token_index, did_prefix)` 当日已使用字节数（内存态，重启清零）。
-    used_bytes_today: HashMap<(usize, String), u64>,
-    /// 每个 `token_index` 当日已使用字节数（内存态，重启清零）。
-    used_bytes_today_by_token: HashMap<usize, u64>,
-    /// 每个 `token_index` 的 1 秒滑动速率窗口桶。
-    token_rate_buckets: HashMap<usize, TokenRateBucket>,
+    /// 每个来源 IP 当前的连接数（含未完成 Hello 的挂起连接）。
+    ip_connections: HashMap<String, usize>,
+    /// 每个设备 `did_prefix` 当日已使用字节数（内存态，重启清零）。
+    used_bytes_today: HashMap<String, u64>,
+    /// 每个设备 `did_prefix` 的 1 秒滑动速率窗口桶。
+    device_rate_buckets: HashMap<String, DeviceRateBucket>,
     /// 活跃数据会话：`[u8; 16] session_id -> RelayDataSession`。
     sessions: HashMap<[u8; SESSION_ID_LEN], RelayDataSession>,
     /// 每台设备当前参与的活跃会话集合（用于 O(1) 计数和断线清理）。
@@ -127,6 +121,10 @@ struct InnerState {
 }
 
 /// 纯内存态 Relay 信令状态机；无数据库、无落盘，进程重启即清空。
+///
+/// 准入模型：自部署中继以 URL（公网域名/端口/私有路径）作为唯一访问凭证，
+/// 服务端只执行来源 IP 并发上限、设备并发会话上限、设备日预算与速率限制等物理防御，
+/// 不维护任何账号或令牌体系。
 pub struct RelayState {
     config: RelayConfig,
     next_conn_id: AtomicU64,
@@ -140,13 +138,12 @@ impl RelayState {
             config,
             next_conn_id: AtomicU64::new(1),
             inner: Mutex::new(InnerState {
-                pending_connections: 0,
+                pending_ips: HashMap::new(),
                 connections: HashMap::new(),
                 did_to_conn: HashMap::new(),
-                token_connections: HashMap::new(),
+                ip_connections: HashMap::new(),
                 used_bytes_today: HashMap::new(),
-                used_bytes_today_by_token: HashMap::new(),
-                token_rate_buckets: HashMap::new(),
+                device_rate_buckets: HashMap::new(),
                 sessions: HashMap::new(),
                 conn_sessions: HashMap::new(),
             }),
@@ -157,45 +154,34 @@ impl RelayState {
         &self.config
     }
 
-    /// 新建 TCP/WS 连接时先申请连接槽位，超限时立即拒绝。
-    pub fn try_reserve_connection(&self) -> Result<u64, StateError> {
+    /// 新建 TCP/WS 连接时先申请连接槽位，超过全局上限时立即拒绝。
+    ///
+    /// 单 IP 并发上限在 `Hello` 鉴权时检查，使同一设备的“新连接接管旧连接”不被误判为超限。
+    pub fn try_reserve_connection(&self, peer_ip: &str) -> Result<u64, StateError> {
         let mut guard = self.inner.lock().expect("relay state mutex poisoned");
-        let total = guard.pending_connections + guard.connections.len();
+        let total = guard.pending_ips.len() + guard.connections.len();
         if total >= self.config.max_connections_total {
             return Err(StateError::new(
                 RelayErrorCode::ConnectionLimitExceeded,
                 "relay server connection limit reached",
             ));
         }
-        guard.pending_connections += 1;
-        Ok(self.next_conn_id.fetch_add(1, Ordering::Relaxed))
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        guard.pending_ips.insert(conn_id, peer_ip.to_string());
+        Ok(conn_id)
     }
 
     /// 挂起连接（未通过 Hello）关闭时释放槽位。
-    pub fn release_pending_connection(&self) {
+    pub fn release_pending_connection(&self, conn_id: u64) {
         let mut guard = self.inner.lock().expect("relay state mutex poisoned");
-        guard.pending_connections = guard.pending_connections.saturating_sub(1);
+        guard.pending_ips.remove(&conn_id);
     }
 
-    /// 常量时间校验访问令牌；不记录明文令牌。
-    fn verify_token(&self, candidate: &str) -> Option<usize> {
-        let cand_bytes = candidate.as_bytes();
-        let mut matched: Option<usize> = None;
-        for (idx, configured) in self.config.tokens.iter().enumerate() {
-            let conf_bytes = configured.as_bytes();
-            if cand_bytes.len() == conf_bytes.len() && bool::from(cand_bytes.ct_eq(conf_bytes)) {
-                matched = Some(idx);
-            }
-        }
-        matched
-    }
-
-    /// 处理首帧 `Hello`：版本协商、常量时间令牌鉴权、每令牌并发上限检查及 `did_prefix` 绑定。
+    /// 处理首帧 `Hello`：版本协商、`did_prefix` 校验、同设备重连接管与每 IP 并发上限。
     pub fn authenticate_hello(
         &self,
         conn_id: u64,
         version: u16,
-        token: &str,
         did_prefix: &str,
         observed_ip: Option<String>,
         outbound: mpsc::Sender<ServerMessage>,
@@ -211,44 +197,26 @@ impl RelayState {
         if let Err(err) = validate_did_prefix(did_prefix) {
             return Err(StateError::new(RelayErrorCode::InvalidFrame, err.to_string()));
         }
-        let Some(token_index) = self.verify_token(token) else {
-            return Err(StateError::new(
-                RelayErrorCode::Unauthorized,
-                "invalid relay access token",
-            ));
-        };
 
         let mut notifications: Vec<(mpsc::Sender<ServerMessage>, ServerMessage)> = Vec::new();
         let used_bytes_today;
 
         {
             let mut guard = self.inner.lock().expect("relay state mutex poisoned");
+            let Some(peer_ip) = guard.pending_ips.remove(&conn_id) else {
+                return Err(StateError::new(
+                    RelayErrorCode::ProtocolViolation,
+                    "connection was not reserved",
+                ));
+            };
 
             // 检查同 did_prefix 是否有旧连接正在线（重连接管）
             let existing_same_did = guard.did_to_conn.get(did_prefix).copied();
-            let replaces_same_token = existing_same_did
-                .and_then(|old_id| guard.connections.get(&old_id))
-                .map(|old| old.token_index == token_index)
-                .unwrap_or(false);
-
-            let active_for_token = guard
-                .token_connections
-                .get(&token_index)
-                .copied()
-                .unwrap_or(0);
-            if !replaces_same_token && active_for_token >= self.config.max_connections_per_token {
-                return Err(StateError::new(
-                    RelayErrorCode::ConnectionLimitExceeded,
-                    "per-token concurrent connection limit exceeded",
-                ));
-            }
 
             // 如果旧连接存在，先将其摘除并清理其关联的数据会话
             if let Some(old_id) = existing_same_did {
                 if let Some(old_entry) = guard.connections.remove(&old_id) {
-                    if let Some(cnt) = guard.token_connections.get_mut(&old_entry.token_index) {
-                        *cnt = cnt.saturating_sub(1);
-                    }
+                    decrement_ip_count(&mut guard, &old_entry.peer_ip);
                     close_sessions_for_conn(
                         &mut guard,
                         old_id,
@@ -280,21 +248,28 @@ impl RelayState {
                 }
             }
 
-            // pending -> active 转换
-            guard.pending_connections = guard.pending_connections.saturating_sub(1);
-            *guard.token_connections.entry(token_index).or_insert(0) += 1;
-
             let stored_observed_ip = if self.config.expose_observed_ip {
                 observed_ip
             } else {
                 None
             };
+
+            // 单 IP 并发上限在此检查（旧连接已在上面摘除并释放其 IP 槽位）
+            let active_for_ip = guard.ip_connections.get(&peer_ip).copied().unwrap_or(0);
+            if active_for_ip >= self.config.max_connections_per_ip {
+                return Err(StateError::new(
+                    RelayErrorCode::ConnectionLimitExceeded,
+                    "per-ip concurrent connection limit exceeded",
+                ));
+            }
+            *guard.ip_connections.entry(peer_ip.clone()).or_insert(0) += 1;
+
             guard.did_to_conn.insert(did_prefix.to_string(), conn_id);
             guard.connections.insert(
                 conn_id,
                 DeviceConnection {
                     conn_id,
-                    token_index,
+                    peer_ip,
                     did_prefix: did_prefix.to_string(),
                     subscribed_peers: HashSet::new(),
                     candidates: Vec::new(),
@@ -307,7 +282,7 @@ impl RelayState {
 
             used_bytes_today = guard
                 .used_bytes_today
-                .get(&(token_index, did_prefix.to_string()))
+                .get(did_prefix)
                 .copied()
                 .unwrap_or(0);
         }
@@ -317,7 +292,6 @@ impl RelayState {
         Ok(AuthSuccess {
             conn_id,
             did_prefix: did_prefix.to_string(),
-            token_index,
             hello_ack: ServerMessage::HelloAck {
                 version: RELAY_PROTOCOL_VERSION,
                 heartbeat_interval_secs: self.config.heartbeat_interval_secs,
@@ -493,8 +467,12 @@ impl RelayState {
             ));
         };
         entry.last_seen = now;
-        let key = (entry.token_index, entry.did_prefix.clone());
-        let used_bytes_today = guard.used_bytes_today.get(&key).copied().unwrap_or(0);
+        let did_prefix = entry.did_prefix.clone();
+        let used_bytes_today = guard
+            .used_bytes_today
+            .get(&did_prefix)
+            .copied()
+            .unwrap_or(0);
         Ok(ServerMessage::Pong {
             ts_ms,
             used_bytes_today,
@@ -526,7 +504,6 @@ impl RelayState {
                 ));
             };
             let my_did = me.did_prefix.clone();
-            let my_token = me.token_index;
             let my_subs_target = me.subscribed_peers.contains(target_did_prefix);
 
             if target_did_prefix == my_did {
@@ -565,12 +542,10 @@ impl RelayState {
                     "mutual subscription is required for relay sessions",
                 ));
             }
-            let peer_token = peer.token_index;
             let peer_outbound = peer.outbound.clone();
 
-            // 预算检查（双方设备日预算 + 双方令牌日预算）
-            if self.is_budget_exhausted_locked(&guard, my_token, &my_did, peer_token, target_did_prefix)
-            {
+            // 预算检查（双方设备日预算）
+            if self.is_budget_exhausted_locked(&guard, &my_did, target_did_prefix) {
                 return Err(StateError::new(
                     RelayErrorCode::BudgetExceeded,
                     "relay daily byte budget exhausted",
@@ -607,10 +582,8 @@ impl RelayState {
                     session_id_hex: session_id_hex.to_string(),
                     initiator_conn_id: conn_id,
                     initiator_did_prefix: my_did.clone(),
-                    initiator_token_index: my_token,
                     responder_conn_id: peer_conn_id,
                     responder_did_prefix: target_did_prefix.to_string(),
-                    responder_token_index: peer_token,
                     phase: SessionPhase::Pending,
                     created_at: now,
                     bytes_forwarded: 0,
@@ -797,7 +770,7 @@ impl RelayState {
         Ok(())
     }
 
-    /// 校验发送方身份（防会话劫持）、状态就绪、单帧上限、会话/设备/令牌字节预算与速率限制，
+    /// 校验发送方身份（防会话劫持）、状态就绪、单帧上限、会话/设备字节预算与速率限制，
     /// 并返回待异步投递的目标有界队列。超限时立即关闭该数据会话并通知双方，不撕毁信令通道。
     pub fn prepare_binary_forward(
         &self,
@@ -846,12 +819,10 @@ impl RelayState {
             let resp_conn = sess.responder_conn_id;
             let init_did = sess.initiator_did_prefix.clone();
             let resp_did = sess.responder_did_prefix.clone();
-            let init_tok = sess.initiator_token_index;
-            let resp_tok = sess.responder_token_index;
-            let (sender_tok, sender_did, target_conn_id) = if sender_conn_id == init_conn {
-                (init_tok, init_did.clone(), resp_conn)
+            let (sender_did, target_conn_id) = if sender_conn_id == init_conn {
+                (init_did.clone(), resp_conn)
             } else {
-                (resp_tok, resp_did.clone(), init_conn)
+                (resp_did.clone(), init_conn)
             };
 
             let charge_bytes = payload_len as u64;
@@ -859,9 +830,7 @@ impl RelayState {
             if next_session_bytes > self.config.session_budget_bytes
                 || self.would_exceed_daily_budget_locked(
                     &guard,
-                    init_tok,
                     &init_did,
-                    resp_tok,
                     &resp_did,
                     charge_bytes,
                 )
@@ -879,7 +848,7 @@ impl RelayState {
                     }
                 }
                 forward_target = None;
-            } else if !self.consume_rate_limit_locked(&mut guard, sender_tok, charge_bytes, now) {
+            } else if !self.consume_rate_limit_locked(&mut guard, &sender_did, charge_bytes, now) {
                 remove_session_locked(&mut guard, &decoded.session_id);
                 for cid in [init_conn, resp_conn] {
                     if let Some(c) = guard.connections.get(&cid) {
@@ -898,14 +867,7 @@ impl RelayState {
                 if let Some(sess_mut) = guard.sessions.get_mut(&decoded.session_id) {
                     sess_mut.bytes_forwarded = next_session_bytes;
                 }
-                let sender_dev_key = (sender_tok, sender_did);
-                *guard.used_bytes_today.entry(sender_dev_key).or_insert(0) += charge_bytes;
-                if init_tok == resp_tok {
-                    *guard.used_bytes_today_by_token.entry(init_tok).or_insert(0) += charge_bytes;
-                } else {
-                    *guard.used_bytes_today_by_token.entry(init_tok).or_insert(0) += charge_bytes;
-                    *guard.used_bytes_today_by_token.entry(resp_tok).or_insert(0) += charge_bytes;
-                }
+                *guard.used_bytes_today.entry(sender_did).or_insert(0) += charge_bytes;
 
                 let target_tx = guard
                     .connections
@@ -993,55 +955,26 @@ impl RelayState {
     fn is_budget_exhausted_locked(
         &self,
         guard: &InnerState,
-        init_tok: usize,
         init_did: &str,
-        resp_tok: usize,
         resp_did: &str,
     ) -> bool {
-        self.would_exceed_daily_budget_locked(guard, init_tok, init_did, resp_tok, resp_did, 1)
+        self.would_exceed_daily_budget_locked(guard, init_did, resp_did, 1)
     }
 
     fn would_exceed_daily_budget_locked(
         &self,
         guard: &InnerState,
-        init_tok: usize,
         init_did: &str,
-        resp_tok: usize,
         resp_did: &str,
         add_bytes: u64,
     ) -> bool {
         let dev_cap = self.config.daily_budget_bytes_per_device;
-        let tok_cap = self.config.daily_budget_bytes_per_token;
-        let init_dev_used = guard
-            .used_bytes_today
-            .get(&(init_tok, init_did.to_string()))
-            .copied()
-            .unwrap_or(0);
+        let init_dev_used = guard.used_bytes_today.get(init_did).copied().unwrap_or(0);
         if init_dev_used.saturating_add(add_bytes) > dev_cap {
             return true;
         }
-        let resp_dev_used = guard
-            .used_bytes_today
-            .get(&(resp_tok, resp_did.to_string()))
-            .copied()
-            .unwrap_or(0);
+        let resp_dev_used = guard.used_bytes_today.get(resp_did).copied().unwrap_or(0);
         if resp_dev_used.saturating_add(add_bytes) > dev_cap {
-            return true;
-        }
-        let init_tok_used = guard
-            .used_bytes_today_by_token
-            .get(&init_tok)
-            .copied()
-            .unwrap_or(0);
-        if init_tok_used.saturating_add(add_bytes) > tok_cap {
-            return true;
-        }
-        let resp_tok_used = guard
-            .used_bytes_today_by_token
-            .get(&resp_tok)
-            .copied()
-            .unwrap_or(0);
-        if resp_tok_used.saturating_add(add_bytes) > tok_cap {
             return true;
         }
         false
@@ -1050,15 +983,15 @@ impl RelayState {
     fn consume_rate_limit_locked(
         &self,
         guard: &mut InnerState,
-        token_index: usize,
+        did_prefix: &str,
         bytes: u64,
         now: Instant,
     ) -> bool {
-        let limit = self.config.max_bytes_per_sec_per_token;
+        let limit = self.config.max_bytes_per_sec_per_device;
         let bucket = guard
-            .token_rate_buckets
-            .entry(token_index)
-            .or_insert_with(|| TokenRateBucket {
+            .device_rate_buckets
+            .entry(did_prefix.to_string())
+            .or_insert_with(|| DeviceRateBucket {
                 window_start: now,
                 bytes_in_window: 0,
             });
@@ -1081,11 +1014,9 @@ impl RelayState {
             let Some(removed) = guard.connections.remove(&conn_id) else {
                 return;
             };
+            decrement_ip_count(&mut guard, &removed.peer_ip);
             if guard.did_to_conn.get(&removed.did_prefix).copied() == Some(conn_id) {
                 guard.did_to_conn.remove(&removed.did_prefix);
-            }
-            if let Some(cnt) = guard.token_connections.get_mut(&removed.token_index) {
-                *cnt = cnt.saturating_sub(1);
             }
             close_sessions_for_conn(
                 &mut guard,
@@ -1182,7 +1113,16 @@ impl RelayState {
     /// 当前挂起未鉴权连接数（测试与监控使用）。
     pub fn pending_connection_count(&self) -> usize {
         let guard = self.inner.lock().expect("relay state mutex poisoned");
-        guard.pending_connections
+        guard.pending_ips.len()
+    }
+}
+
+fn decrement_ip_count(guard: &mut InnerState, peer_ip: &str) {
+    if let Some(count) = guard.ip_connections.get_mut(peer_ip) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            guard.ip_connections.remove(peer_ip);
+        }
     }
 }
 
@@ -1253,43 +1193,53 @@ mod tests {
     fn test_config() -> RelayConfig {
         RelayConfig {
             listen_addr: "127.0.0.1:0".to_string(),
-            tokens: vec!["tok-alpha".to_string(), "tok-beta".to_string()],
             heartbeat_interval_secs: 10,
             ttl_secs: 30,
             hello_timeout_secs: 5,
-            max_connections_total: 4,
-            max_connections_per_token: 2,
+            max_connections_total: 6,
+            max_connections_per_ip: 2,
             ..RelayConfig::default()
         }
     }
 
-    #[test]
-    fn auth_failure_and_version_mismatch() {
-        let state = RelayState::new(test_config()).unwrap();
-        let now = Instant::now();
-        let conn_id = state.try_reserve_connection().unwrap();
-        let (tx, _rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx, _drx) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-
-        let bad_token = state
+    fn hello(
+        state: &RelayState,
+        ip: &str,
+        did: &str,
+    ) -> (
+        u64,
+        mpsc::Receiver<ServerMessage>,
+        mpsc::Receiver<Vec<u8>>,
+    ) {
+        let conn_id = state.try_reserve_connection(ip).unwrap();
+        let (tx, rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx, drx) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
+        state
             .authenticate_hello(
                 conn_id,
                 RELAY_PROTOCOL_VERSION,
-                "wrong-token",
-                "aaaaaaaaaaaaaaaa",
+                did,
                 None,
-                tx.clone(),
-                dtx.clone(),
-                now,
+                tx,
+                dtx,
+                Instant::now(),
             )
-            .unwrap_err();
-        assert_eq!(bad_token.code, RelayErrorCode::Unauthorized);
+            .unwrap();
+        (conn_id, rx, drx)
+    }
+
+    #[test]
+    fn version_mismatch_and_per_ip_connection_limits() {
+        let state = RelayState::new(test_config()).unwrap();
+        let now = Instant::now();
+        let conn_id = state.try_reserve_connection("10.0.0.9").unwrap();
+        let (tx, _rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx, _drx) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
 
         let bad_ver = state
             .authenticate_hello(
                 conn_id,
                 RELAY_PROTOCOL_VERSION + 1,
-                "tok-alpha",
                 "aaaaaaaaaaaaaaaa",
                 None,
                 tx,
@@ -1299,9 +1249,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(bad_ver.code, RelayErrorCode::VersionMismatch);
 
-        state.release_pending_connection();
+        state.release_pending_connection(conn_id);
         assert_eq!(state.online_device_count(), 0);
         assert_eq!(state.pending_connection_count(), 0);
+
+        // 同一来源 IP 最多 2 个并发连接；第 3 个在 Hello 时被拒绝
+        let (ip1, _, _) = hello(&state, "10.0.0.1", "1111111111111111");
+        let (ip2, _, _) = hello(&state, "10.0.0.1", "2222222222222222");
+        let third = state.try_reserve_connection("10.0.0.1").unwrap();
+        let (tx3, _rx3) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx3, _drx3) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
+        let over_ip = state
+            .authenticate_hello(
+                third,
+                RELAY_PROTOCOL_VERSION,
+                "3333333333333333",
+                None,
+                tx3,
+                dtx3,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(over_ip.code, RelayErrorCode::ConnectionLimitExceeded);
+        state.release_pending_connection(third);
+
+        // 其它 IP 不受影响；断开后释放该 IP 的槽位
+        let _other_ip = hello(&state, "10.0.0.2", "4444444444444444");
+        state.disconnect(ip1);
+        let _reused = hello(&state, "10.0.0.1", "1111111111111111");
+        state.disconnect(ip2);
     }
 
     #[test]
@@ -1309,53 +1285,9 @@ mod tests {
         let state = RelayState::new(test_config()).unwrap();
         let now = Instant::now();
 
-        let id_a = state.try_reserve_connection().unwrap();
-        let (tx_a, mut rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx_a, _drx_a) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id_a,
-                RELAY_PROTOCOL_VERSION,
-                "tok-alpha",
-                "aaaaaaaaaaaaaaaa",
-                None,
-                tx_a,
-                dtx_a,
-                now,
-            )
-            .unwrap();
-
-        let id_b = state.try_reserve_connection().unwrap();
-        let (tx_b, mut rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx_b, _drx_b) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id_b,
-                RELAY_PROTOCOL_VERSION,
-                "tok-beta", // 令牌轮换场景：不同有效 token 也可互配
-                "bbbbbbbbbbbbbbbb",
-                None,
-                tx_b,
-                dtx_b,
-                now,
-            )
-            .unwrap();
-
-        let id_stranger = state.try_reserve_connection().unwrap();
-        let (tx_s, mut rx_s) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx_s, _drx_s) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id_stranger,
-                RELAY_PROTOCOL_VERSION,
-                "tok-alpha",
-                "cccccccccccccccc",
-                None,
-                tx_s,
-                dtx_s,
-                now,
-            )
-            .unwrap();
+        let (id_a, mut rx_a, _) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+        let (id_b, mut rx_b, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+        let (_id_stranger, mut rx_s, _) = hello(&state, "10.0.0.3", "cccccccccccccccc");
 
         // A 单向订阅 B 和 stranger；B 尚未订阅 A → 无人收到 PeerCandidates
         let reg_a = state
@@ -1428,61 +1360,12 @@ mod tests {
     }
 
     #[test]
-    fn ttl_expiry_and_connection_limits() {
+    fn ttl_expiry_and_global_connection_limits() {
         let state = RelayState::new(test_config()).unwrap();
         let t0 = Instant::now();
 
-        // tok-alpha 最多 2 个并发连接
-        let id1 = state.try_reserve_connection().unwrap();
-        let (tx1, mut rx1) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx1, _drx1) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id1,
-                RELAY_PROTOCOL_VERSION,
-                "tok-alpha",
-                "1111111111111111",
-                None,
-                tx1,
-                dtx1,
-                t0,
-            )
-            .unwrap();
-
-        let id2 = state.try_reserve_connection().unwrap();
-        let (tx2, _rx2) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx2, _drx2) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id2,
-                RELAY_PROTOCOL_VERSION,
-                "tok-alpha",
-                "2222222222222222",
-                None,
-                tx2,
-                dtx2,
-                t0,
-            )
-            .unwrap();
-
-        // 第 3 个使用 tok-alpha 的不同设备应被 per-token 限制拒绝
-        let id3 = state.try_reserve_connection().unwrap();
-        let (tx3, _rx3) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx3, _drx3) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        let err = state
-            .authenticate_hello(
-                id3,
-                RELAY_PROTOCOL_VERSION,
-                "tok-alpha",
-                "3333333333333333",
-                None,
-                tx3,
-                dtx3,
-                t0,
-            )
-            .unwrap_err();
-        assert_eq!(err.code, RelayErrorCode::ConnectionLimitExceeded);
-        state.release_pending_connection();
+        let (id1, mut rx1, _) = hello(&state, "10.0.0.1", "1111111111111111");
+        let (id2, _rx2, _) = hello(&state, "10.0.0.2", "2222222222222222");
 
         // 1 和 2 互相订阅
         state
@@ -1508,13 +1391,12 @@ mod tests {
             }
         );
 
-        // 全局上限 max_connections_total = 4 测试
+        // 全局上限 max_connections_total = 6：已在线 1 个，最多还能预占 5 个
         let mut reserved = 0;
-        while state.try_reserve_connection().is_ok() {
+        while state.try_reserve_connection("10.9.0.1").is_ok() {
             reserved += 1;
         }
-        // 已在线 1 个，所以最多还能预占 3 个
-        assert_eq!(reserved, 3);
+        assert_eq!(reserved, 5);
     }
 
     fn setup_pair(
@@ -1534,53 +1416,9 @@ mod tests {
         let state = RelayState::new(cfg).unwrap();
         let now = Instant::now();
 
-        let id_a = state.try_reserve_connection().unwrap();
-        let (tx_a, rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx_a, drx_a) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id_a,
-                RELAY_PROTOCOL_VERSION,
-                "tok-alpha",
-                "aaaaaaaaaaaaaaaa",
-                None,
-                tx_a,
-                dtx_a,
-                now,
-            )
-            .unwrap();
-
-        let id_b = state.try_reserve_connection().unwrap();
-        let (tx_b, rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx_b, drx_b) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id_b,
-                RELAY_PROTOCOL_VERSION,
-                "tok-alpha",
-                "bbbbbbbbbbbbbbbb",
-                None,
-                tx_b,
-                dtx_b,
-                now,
-            )
-            .unwrap();
-
-        let id_c = state.try_reserve_connection().unwrap();
-        let (tx_c, rx_c) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-        let (dtx_c, drx_c) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
-        state
-            .authenticate_hello(
-                id_c,
-                RELAY_PROTOCOL_VERSION,
-                "tok-beta",
-                "cccccccccccccccc",
-                None,
-                tx_c,
-                dtx_c,
-                now,
-            )
-            .unwrap();
+        let (id_a, rx_a, drx_a) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+        let (id_b, rx_b, drx_b) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+        let (id_c, rx_c, drx_c) = hello(&state, "10.0.0.3", "cccccccccccccccc");
 
         state
             .register(id_a, vec!["bbbbbbbbbbbbbbbb".to_string()], vec![], now)
@@ -1598,7 +1436,7 @@ mod tests {
     fn session_hijack_and_disconnect_cleanup() {
         let mut cfg = test_config();
         cfg.max_connections_total = 8;
-        cfg.max_connections_per_token = 4;
+        cfg.max_connections_per_ip = 4;
         let (state, id_a, mut rx_a, mut drx_a, id_b, mut rx_b, mut drx_b, id_c, _rx_c, _drx_c) =
             setup_pair(cfg);
         let now = Instant::now();
@@ -1697,14 +1535,12 @@ mod tests {
     fn budget_rate_limit_and_concurrent_session_limits() {
         let cfg = RelayConfig {
             listen_addr: "127.0.0.1:0".to_string(),
-            tokens: vec!["tok-alpha".to_string(), "tok-beta".to_string()],
             max_connections_total: 8,
-            max_connections_per_token: 4,
+            max_connections_per_ip: 4,
             max_sessions_per_device: 1,
             session_budget_bytes: 10,
             daily_budget_bytes_per_device: 15,
-            daily_budget_bytes_per_token: 20,
-            max_bytes_per_sec_per_token: 8,
+            max_bytes_per_sec_per_device: 8,
             ..RelayConfig::default()
         };
         let (state, id_a, mut rx_a, _drx_a, id_b, mut rx_b, _drx_b, _id_c, _rx_c, _drx_c) =
@@ -1790,5 +1626,52 @@ mod tests {
                 reason: RelayErrorCode::BudgetExceeded,
             }
         );
+    }
+
+    #[test]
+    fn same_device_reconnect_supersedes_old_connection_and_releases_ip_slot() {
+        let mut cfg = test_config();
+        cfg.max_connections_per_ip = 1;
+        let state = RelayState::new(cfg).unwrap();
+
+        let (old_id, mut old_rx, _) = hello(&state, "10.0.0.5", "dddddddddddddddd");
+        assert_eq!(state.online_device_count(), 1);
+
+        // 同设备新连接允许接管旧连接（即使该 IP 槽位已满）
+        let (new_id, _new_rx, _) = hello(&state, "10.0.0.5", "dddddddddddddddd");
+        assert_ne!(old_id, new_id);
+        assert_eq!(state.online_device_count(), 1);
+
+        // 旧连接收到被取代的错误通知（队列中可能先有其它通知，仅检查包含 Error）
+        let notifications: Vec<_> = std::iter::from_fn(|| old_rx.try_recv().ok()).collect();
+        assert!(notifications.iter().any(|m| matches!(
+            m,
+            ServerMessage::Error {
+                code: RelayErrorCode::ProtocolViolation,
+                ..
+            }
+        )));
+
+        // 新连接占用该 IP 的唯一槽位：再建同 IP 连接在 Hello 时仍应被拒绝，其它 IP 不受影响
+        let blocked = state.try_reserve_connection("10.0.0.5").unwrap();
+        let (tx, _rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx, _drx) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
+        assert_eq!(
+            state
+                .authenticate_hello(
+                    blocked,
+                    RELAY_PROTOCOL_VERSION,
+                    "eeeeeeeeeeeeeeee",
+                    None,
+                    tx,
+                    dtx,
+                    Instant::now(),
+                )
+                .unwrap_err()
+                .code,
+            RelayErrorCode::ConnectionLimitExceeded
+        );
+        state.release_pending_connection(blocked);
+        let _other = state.try_reserve_connection("10.0.0.6").unwrap();
     }
 }

@@ -5672,9 +5672,7 @@ mod tests {
         rt_b.stop();
     }
 
-    fn spawn_test_relay_server(
-        token: &str,
-    ) -> (
+    fn spawn_test_relay_server() -> (
         SocketAddr,
         Arc<dropcat_relay::RelayState>,
         tokio::runtime::Runtime,
@@ -5687,7 +5685,6 @@ mod tests {
             .unwrap();
         let cfg = dropcat_relay::RelayConfig {
             listen_addr: "127.0.0.1:0".to_string(),
-            tokens: vec![token.to_string()],
             heartbeat_interval_secs: 5,
             ttl_secs: 15,
             ..dropcat_relay::RelayConfig::default()
@@ -5716,8 +5713,7 @@ mod tests {
         let save_dir_b = dir_b.path().join("downloads");
         std::fs::create_dir(&save_dir_b).unwrap();
 
-        let token = "e2e-relay-bridge-token";
-        let (relay_addr, relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server(token);
+        let (relay_addr, relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
         let ws_url = format!("ws://{relay_addr}/ws");
 
         let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
@@ -5766,9 +5762,7 @@ mod tests {
         relay_b.set_test_extra_subscriptions(vec![id_a_str.clone()]);
 
         relay_a.configure(true, Some(ws_url.clone()));
-        relay_a.set_token(Some(token.to_string()));
         relay_b.configure(true, Some(ws_url.clone()));
-        relay_b.set_token(Some(token.to_string()));
 
         assert!(wait_until(Duration::from_secs(5), || {
             relay_a.status_snapshot().online
@@ -5836,7 +5830,6 @@ mod tests {
         );
         relay_a2.set_local_candidates_override_for_test(Some(Vec::new()));
         relay_a2.configure(true, Some(ws_url));
-        relay_a2.set_token(Some(token.to_string()));
         rt_a2.set_relay_candidate_source(Some(relay_a2.clone()));
 
         assert!(wait_until(Duration::from_secs(5), || {
@@ -5937,8 +5930,7 @@ mod tests {
         let save_dir_b = dir_b.path().join("downloads");
         std::fs::create_dir(&save_dir_b).unwrap();
 
-        let token = "admission-test-token";
-        let (relay_addr, _relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server(token);
+        let (relay_addr, _relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
         let ws_url = format!("ws://{relay_addr}/ws");
 
         let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
@@ -5994,9 +5986,7 @@ mod tests {
         relay_a.set_local_candidates_override_for_test(Some(Vec::new()));
         relay_b.set_local_candidates_override_for_test(Some(Vec::new()));
         relay_a.configure(true, Some(ws_url.clone()));
-        relay_a.set_token(Some(token.to_string()));
         relay_b.configure(true, Some(ws_url));
-        relay_b.set_token(Some(token.to_string()));
 
         assert!(wait_until(Duration::from_secs(5), || {
             relay_a.status_snapshot().online

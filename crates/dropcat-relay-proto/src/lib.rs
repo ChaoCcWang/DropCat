@@ -33,15 +33,11 @@ pub const MAX_SUBSCRIBED_PEERS: usize = 256;
 /// 单台设备最多上报的候选地址数量。
 pub const MAX_CANDIDATES_PER_DEVICE: usize = 16;
 
-/// 访问令牌最大长度（防止异常超长输入）。
-pub const MAX_TOKEN_LEN: usize = 256;
-
 /// 协议错误码（同时用于线协议 `Error` 帧和会话关闭原因）。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayErrorCode {
     VersionMismatch,
-    Unauthorized,
     InvalidFrame,
     FrameTooLarge,
     UnknownMessage,
@@ -59,7 +55,6 @@ impl RelayErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::VersionMismatch => "version_mismatch",
-            Self::Unauthorized => "unauthorized",
             Self::InvalidFrame => "invalid_frame",
             Self::FrameTooLarge => "frame_too_large",
             Self::UnknownMessage => "unknown_message",
@@ -256,10 +251,9 @@ impl CandidateEndpoint {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    /// 首帧：版本协商 + 访问令牌鉴权 + 本机 `did_prefix` 声明。
+    /// 首帧：版本协商 + 本机 `did_prefix` 声明。
     Hello {
         version: u16,
-        token: String,
         did_prefix: String,
     },
     /// 上报本机已配对（Available）对端前缀列表及本机局域网候选地址。
@@ -306,7 +300,6 @@ impl ClientMessage {
         match self {
             Self::Hello {
                 version,
-                token,
                 did_prefix,
             } => {
                 if *version != RELAY_PROTOCOL_VERSION {
@@ -314,11 +307,6 @@ impl ClientMessage {
                         expected: RELAY_PROTOCOL_VERSION,
                         actual: *version,
                     });
-                }
-                if token.is_empty() || token.len() > MAX_TOKEN_LEN {
-                    return Err(ProtoError::InvalidFrame(
-                        "token length out of range".to_string(),
-                    ));
                 }
                 validate_did_prefix(did_prefix)?;
                 Ok(())
@@ -607,7 +595,6 @@ mod tests {
     fn hello_roundtrip_and_version_mismatch() {
         let hello = ClientMessage::Hello {
             version: RELAY_PROTOCOL_VERSION,
-            token: "secret-token-1".to_string(),
             did_prefix: "0123456789abcdef".to_string(),
         };
         let encoded = hello.encode_json().unwrap();
@@ -615,7 +602,7 @@ mod tests {
         assert_eq!(decoded, hello);
 
         let mismatch_json =
-            r#"{"type":"hello","version":99,"token":"secret","did_prefix":"0123456789abcdef"}"#;
+            r#"{"type":"hello","version":99,"did_prefix":"0123456789abcdef"}"#;
         let err = ClientMessage::decode_json(mismatch_json).unwrap_err();
         assert_eq!(
             err,

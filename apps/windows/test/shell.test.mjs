@@ -875,11 +875,10 @@ test('GitHub release updater parses semver, validates URLs, shows banner and ope
   h.win.triggerBeforeUnload();
 });
 
-test('relay settings, token storage non-echo, connection test, relay badge and 200MB error message work', async () => {
+test('relay settings, connection test, relay badge and 200MB error message work', async () => {
   const h = createHarness({
     handlers: {
-      set_relay_token: ({ token }) => Boolean(token),
-      test_relay_connection: () => ({ ok: true, code: 'ok', message: '连接成功，TLS 证书与访问令牌均有效' }),
+      test_relay_connection: () => ({ ok: true, code: 'ok', message: '连接成功，TLS 证书有效' }),
       send_files: () => { throw '文件超过中继小文件上限（200 MB），请改用直连、AWDL 或有线后再试。'; },
     },
   });
@@ -923,7 +922,7 @@ test('relay settings, token storage non-echo, connection test, relay badge and 2
   await flush();
   assert.match(h.root.querySelector('.page-notice').innerHTML, /超过中继小文件上限（200 MB），请改用直连、AWDL 或有线/);
 
-  // Navigate to settings and verify Relay config, secret token non-echo, and connection test
+  // Navigate to settings and verify Relay URL config and connection test
   h.root.querySelector('button[data-action="devices"]').dispatch('click');
   await flush();
   h.root.querySelector('button[data-action="settings"]').dispatch('click');
@@ -935,18 +934,13 @@ test('relay settings, token storage non-echo, connection test, relay badge and 2
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'save_settings' && c.args.settings.relay_url === 'wss://relay.chaocc.cn:19443/ws'));
 
-  const tokInput = h.root.querySelector('#relay-token');
-  tokInput.value = 'super-secret-token-xyz';
-  tokInput.dispatch('input');
-  h.root.querySelector('form[data-form="relay-token"]').dispatch('submit');
-  await flush();
-  assert.ok(h.calls.some((c) => c.cmd === 'set_relay_token' && c.args.token === 'super-secret-token-xyz'));
-  // Saved token must be cleared from draft and never echoed into HTML
-  assert.doesNotMatch(h.root.innerHTML, /super-secret-token-xyz/);
+  // 设置页不应再出现任何访问令牌输入
+  assert.equal(h.root.querySelector('#relay-token'), null);
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /访问令牌/);
 
   h.root.querySelector('button[data-action="test-relay"]').dispatch('click');
   await flush();
-  assert.match(h.root.querySelector('.page-scroll').innerHTML, /连接成功，TLS 证书与访问令牌均有效/);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /连接成功，TLS 证书有效/);
 
   h.win.triggerBeforeUnload();
 });

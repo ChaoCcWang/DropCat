@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
 use axum::Router;
@@ -64,21 +64,46 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     State(app): State<ServerAppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let conn_id = match app.relay.try_reserve_connection() {
+    let peer_ip = effective_peer_ip(addr, &headers);
+    let conn_id = match app.relay.try_reserve_connection(&peer_ip) {
         Ok(id) => id,
         Err(err) => {
             warn!(code = %err.code, "rejecting incoming relay websocket connection");
             return (StatusCode::SERVICE_UNAVAILABLE, err.message).into_response();
         }
     };
-    let observed_ip = Some(addr.ip().to_string());
+    let observed_ip = Some(peer_ip);
     let state = app.relay;
     let shutdown_rx = app.shutdown_rx;
     ws.max_message_size(MAX_CONTROL_FRAME_BYTES.max(dropcat_relay_proto::MAX_BINARY_FRAME_BYTES))
         .max_frame_size(MAX_CONTROL_FRAME_BYTES.max(dropcat_relay_proto::MAX_BINARY_FRAME_BYTES))
         .on_upgrade(move |socket| handle_socket(socket, state, conn_id, observed_ip, shutdown_rx))
         .into_response()
+}
+
+/// 当 TCP 对端是本机反向代理（Caddy/Nginx）时，改用其转发的真实客户端 IP 做并发归属；
+/// 否则直接使用 TCP 对端地址。头值仅在能解析为 IP 时采用，避免伪造任意字符串。
+fn effective_peer_ip(addr: SocketAddr, headers: &HeaderMap) -> String {
+    if addr.ip().is_loopback() {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+    }
+    addr.ip().to_string()
 }
 
 async fn send_server_msg<S>(sink: &mut S, msg: &ServerMessage) -> Result<(), ()>
@@ -98,13 +123,13 @@ async fn handle_socket(
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // 1. 阶段一：在 hello_timeout 内完成 Hello 版本协商与令牌鉴权
+    // 1. 阶段一：在 hello_timeout 内完成 Hello 版本协商与设备前缀声明
     let hello_timeout = state.config().hello_timeout();
     let first_frame = tokio::time::timeout(hello_timeout, ws_rx.next()).await;
     let first_text = match first_frame {
         Ok(Some(Ok(Message::Text(txt)))) => txt,
         Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
-            state.release_pending_connection();
+            state.release_pending_connection(conn_id);
             return;
         }
         Ok(Some(Ok(_))) => {
@@ -117,7 +142,7 @@ async fn handle_socket(
             )
             .await;
             let _ = ws_tx.send(Message::Close(None)).await;
-            state.release_pending_connection();
+            state.release_pending_connection(conn_id);
             return;
         }
         Ok(Some(Err(_))) | Err(_) => {
@@ -130,7 +155,7 @@ async fn handle_socket(
             )
             .await;
             let _ = ws_tx.send(Message::Close(None)).await;
-            state.release_pending_connection();
+            state.release_pending_connection(conn_id);
             return;
         }
     };
@@ -138,9 +163,8 @@ async fn handle_socket(
     let hello_msg = match ClientMessage::decode_json(first_text.as_str()) {
         Ok(ClientMessage::Hello {
             version,
-            token,
             did_prefix,
-        }) => (version, token, did_prefix),
+        }) => (version, did_prefix),
         Ok(_) => {
             let _ = send_server_msg(
                 &mut ws_tx,
@@ -151,7 +175,7 @@ async fn handle_socket(
             )
             .await;
             let _ = ws_tx.send(Message::Close(None)).await;
-            state.release_pending_connection();
+            state.release_pending_connection(conn_id);
             return;
         }
         Err(proto_err) => {
@@ -164,7 +188,7 @@ async fn handle_socket(
             )
             .await;
             let _ = ws_tx.send(Message::Close(None)).await;
-            state.release_pending_connection();
+            state.release_pending_connection(conn_id);
             return;
         }
     };
@@ -175,7 +199,6 @@ async fn handle_socket(
         conn_id,
         hello_msg.0,
         &hello_msg.1,
-        &hello_msg.2,
         observed_ip,
         outbound_tx,
         data_tx,
@@ -183,11 +206,10 @@ async fn handle_socket(
     ) {
         Ok(auth) => auth,
         Err(state_err) => {
-            // 日志严禁记录明文令牌
-            warn!(conn_id, code = %state_err.code, "relay hello authentication failed");
+            warn!(conn_id, code = %state_err.code, "relay hello rejected");
             let _ = send_server_msg(&mut ws_tx, &state_err.into_server_message()).await;
             let _ = ws_tx.send(Message::Close(None)).await;
-            state.release_pending_connection();
+            state.release_pending_connection(conn_id);
             return;
         }
     };
@@ -554,10 +576,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_signaling_auth_mutual_discovery_and_disconnect() {
+    async fn end_to_end_signaling_version_check_mutual_discovery_and_disconnect() {
         let cfg = RelayConfig {
             listen_addr: "127.0.0.1:0".to_string(),
-            tokens: vec!["test-secret-token".to_string()],
             heartbeat_interval_secs: 5,
             ttl_secs: 15,
             ..RelayConfig::default()
@@ -565,11 +586,10 @@ mod tests {
         let (addr, shutdown) = spawn_test_server(cfg).await;
         let url = format!("ws://{addr}/ws");
 
-        // 1. 无效令牌返回 Unauthorized 错误
+        // 1. 版本不匹配返回 VersionMismatch 错误
         let (mut bad_ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         let bad_hello = ClientMessage::Hello {
-            version: RELAY_PROTOCOL_VERSION,
-            token: "wrong-token".to_string(),
+            version: RELAY_PROTOCOL_VERSION + 1,
             did_prefix: "1111111111111111".to_string(),
         };
         bad_ws
@@ -580,7 +600,7 @@ mod tests {
         assert!(matches!(
             err_msg,
             ServerMessage::Error {
-                code: RelayErrorCode::Unauthorized,
+                code: RelayErrorCode::VersionMismatch,
                 ..
             }
         ));
@@ -590,7 +610,6 @@ mod tests {
         ws_a.send(TMsg::Text(
             ClientMessage::Hello {
                 version: RELAY_PROTOCOL_VERSION,
-                token: "test-secret-token".to_string(),
                 did_prefix: "aaaaaaaaaaaaaaaa".to_string(),
             }
             .encode_json()
@@ -608,7 +627,6 @@ mod tests {
         ws_b.send(TMsg::Text(
             ClientMessage::Hello {
                 version: RELAY_PROTOCOL_VERSION,
-                token: "test-secret-token".to_string(),
                 did_prefix: "bbbbbbbbbbbbbbbb".to_string(),
             }
             .encode_json()

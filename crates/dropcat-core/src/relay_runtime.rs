@@ -1,8 +1,8 @@
 //! Relay 信令与小文件数据回环桥接客户端：在 Rust 核心内维护到公网 Relay 的 WSS 长连接。
 //!
 //! 隐私边界：只上报本机 16 位 `did_prefix`、已配对对端的 `did_prefix` 与局域网候选地址；
-//! 不上报设备名称、备注、消息、文件名或访问令牌。访问令牌仅保存在内存，禁止写入
-//! SQLite、日志或界面。
+//! 不上报设备名称、备注、消息或文件名。自部署 Relay 以 URL 作为唯一访问凭证，
+//! 客户端不维护任何账号或令牌。
 //!
 //! 数据会话复用回环桥接并登记到共享 `TransportRegistry`（`TransportKind::Relay`）：
 //! - 出站：绑定 `127.0.0.1:0` 临时监听器并登记为 `Relay`；
@@ -67,11 +67,10 @@ pub enum RelayConnectionState {
     Connected = 3,
     Unreachable = 4,
     TlsError = 5,
-    Unauthorized = 6,
-    VersionMismatch = 7,
-    RateLimited = 8,
-    InvalidUrl = 9,
-    Stopped = 10,
+    VersionMismatch = 6,
+    RateLimited = 7,
+    InvalidUrl = 8,
+    Stopped = 9,
 }
 
 impl RelayConnectionState {
@@ -83,7 +82,6 @@ impl RelayConnectionState {
             Self::Connected => "connected",
             Self::Unreachable => "unreachable",
             Self::TlsError => "tls_error",
-            Self::Unauthorized => "unauthorized",
             Self::VersionMismatch => "version_mismatch",
             Self::RateLimited => "rate_limited",
             Self::InvalidUrl => "invalid_url",
@@ -94,7 +92,6 @@ impl RelayConnectionState {
     fn from_error_code(code: RelayErrorCode) -> Self {
         match code {
             RelayErrorCode::VersionMismatch => Self::VersionMismatch,
-            RelayErrorCode::Unauthorized => Self::Unauthorized,
             RelayErrorCode::RateLimited | RelayErrorCode::ConnectionLimitExceeded => {
                 Self::RateLimited
             }
@@ -103,7 +100,7 @@ impl RelayConnectionState {
     }
 }
 
-/// 供 UI 展示的 Relay 状态快照（不含令牌）。
+/// 供 UI 展示的 Relay 状态快照。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayStatus {
     pub state: RelayConnectionState,
@@ -151,21 +148,10 @@ pub trait RelayCandidateSource: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct RelayConfigState {
     enabled: bool,
     url: Option<String>,
-    token: Option<zeroize::Zeroizing<String>>,
-}
-
-impl Default for RelayConfigState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            url: None,
-            token: None,
-        }
-    }
 }
 
 enum Command {
@@ -466,11 +452,10 @@ pub struct RelayRuntime {
     shared: Arc<RelayShared>,
     commands: Mutex<Option<Sender<Command>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    token: Mutex<Option<zeroize::Zeroizing<String>>>,
 }
 
 impl RelayRuntime {
-    /// 启动 Relay 客户端工作线程；初始配置从持久化设置读取，令牌稍后由平台安全存储注入。
+    /// 启动 Relay 客户端工作线程；初始配置从持久化设置读取。
     pub fn start(
         service: Arc<CoreService>,
         local_did_hex: String,
@@ -500,7 +485,6 @@ impl RelayRuntime {
                         Some(trimmed)
                     }
                 }),
-                token: None,
             })
             .unwrap_or_default();
         shared.update_status(|s| {
@@ -526,38 +510,11 @@ impl RelayRuntime {
             shared,
             commands: Mutex::new(Some(tx)),
             worker: Mutex::new(handle),
-            token: Mutex::new(None),
         })
     }
 
     /// 应用新的开关与 URL；变更立即生效，无需重启。
     pub fn configure(&self, enabled: bool, url: Option<String>) {
-        let token = self.current_token();
-        self.apply_config(enabled, url, token);
-    }
-
-    /// 注入或清除访问令牌（仅保存在内存，不写日志、不改数据库）。
-    pub fn set_token(&self, token: Option<String>) {
-        let (enabled, url) = {
-            let status = self.shared.status();
-            (status.enabled, status.url.clone())
-        };
-        self.apply_config(enabled, url, token.map(zeroize::Zeroizing::new));
-    }
-
-    fn current_token(&self) -> Option<zeroize::Zeroizing<String>> {
-        self.token.lock().ok().and_then(|g| g.as_ref().cloned())
-    }
-
-    fn apply_config(
-        &self,
-        enabled: bool,
-        url: Option<String>,
-        token: Option<zeroize::Zeroizing<String>>,
-    ) {
-        if let Ok(mut guard) = self.token.lock() {
-            *guard = token.clone();
-        }
         self.shared.update_status(|s| {
             s.enabled = enabled;
             s.url = url.clone();
@@ -569,11 +526,7 @@ impl RelayRuntime {
         let Some(tx) = self.commands.lock().ok().and_then(|g| g.clone()) else {
             return;
         };
-        let _ = tx.send(Command::Configure(RelayConfigState {
-            enabled,
-            url,
-            token,
-        }));
+        let _ = tx.send(Command::Configure(RelayConfigState { enabled, url }));
     }
 
     /// 触发后台立即刷新已配对设备与本地候选（例如完成配对、解除配对或网络变化时）。
@@ -1126,7 +1079,6 @@ fn read_server(
 
 fn open_session(
     url: &str,
-    token: &str,
     shared: &RelayShared,
 ) -> Result<(WebSocket<RelayIo>, ServerMessage), (RelayConnectionState, String)> {
     let io = connect_io(url).map_err(|state| (state, "relay server unreachable".to_string()))?;
@@ -1141,14 +1093,13 @@ fn open_session(
     let did_prefix = match derive_did_prefix(&shared.local_did_hex) {
         Ok(prefix) => prefix,
         Err(e) => {
-            return Err((RelayConnectionState::Unauthorized, e.to_string()));
+            return Err((RelayConnectionState::Unreachable, e.to_string()));
         }
     };
     send_text(
         &mut ws,
         &ClientMessage::Hello {
             version: RELAY_PROTOCOL_VERSION,
-            token: token.to_string(),
             did_prefix,
         },
     )
@@ -1201,7 +1152,7 @@ fn apply_command(
             if !cfg.enabled {
                 shared.clear_candidates();
                 shared.set_state(RelayConnectionState::Disabled);
-            } else if cfg.url.is_none() || cfg.token.is_none() {
+            } else if cfg.url.is_none() {
                 shared.clear_candidates();
                 shared.set_state(RelayConnectionState::NotConfigured);
             } else {
@@ -1235,24 +1186,17 @@ fn run_session(
             "relay url is not configured".to_string(),
         );
     };
-    let Some(token) = cfg.token.as_ref() else {
-        return SessionExit::Fatal(
-            RelayConnectionState::NotConfigured,
-            "relay access token is not configured".to_string(),
-        );
-    };
     let url = match parse_relay_url(raw_url) {
         Ok(url) => url,
         Err(err) => return SessionExit::Fatal(RelayConnectionState::InvalidUrl, err),
     };
 
     shared.set_state(RelayConnectionState::Connecting);
-    let (mut ws, hello_ack) = match open_session(&url, token.as_str(), &shared) {
+    let (mut ws, hello_ack) = match open_session(&url, &shared) {
         Ok(pair) => pair,
         Err((state, detail)) => {
             return match state {
-                RelayConnectionState::Unauthorized
-                | RelayConnectionState::VersionMismatch
+                RelayConnectionState::VersionMismatch
                 | RelayConnectionState::TlsError
                 | RelayConnectionState::RateLimited
                 | RelayConnectionState::InvalidUrl
@@ -1596,7 +1540,7 @@ fn run_session(
                         }
                     }
                     ServerMessage::Error { code, message } => match code {
-                        RelayErrorCode::VersionMismatch | RelayErrorCode::Unauthorized => {
+                        RelayErrorCode::VersionMismatch => {
                             fatal_exit = Some(SessionExit::Fatal(
                                 RelayConnectionState::from_error_code(code),
                                 message,
@@ -1863,7 +1807,7 @@ fn worker_loop(
             }
             continue;
         }
-        if cfg.url.is_none() || cfg.token.is_none() {
+        if cfg.url.is_none() {
             shared.clear_candidates();
             shared.set_state(RelayConnectionState::NotConfigured);
             match rx.recv() {
@@ -1994,11 +1938,10 @@ pub enum RelayTestResult {
     Ok = 0,
     Unreachable = 1,
     TlsError = 2,
-    Unauthorized = 3,
-    VersionMismatch = 4,
-    InvalidUrl = 5,
-    RateLimited = 6,
-    ProtocolError = 7,
+    VersionMismatch = 3,
+    InvalidUrl = 4,
+    RateLimited = 5,
+    ProtocolError = 6,
 }
 
 impl RelayTestResult {
@@ -2007,7 +1950,6 @@ impl RelayTestResult {
             Self::Ok => "ok",
             Self::Unreachable => "unreachable",
             Self::TlsError => "tls_error",
-            Self::Unauthorized => "unauthorized",
             Self::VersionMismatch => "version_mismatch",
             Self::InvalidUrl => "invalid_url",
             Self::RateLimited => "rate_limited",
@@ -2016,18 +1958,12 @@ impl RelayTestResult {
     }
 }
 
-/// 使用一次性连接测试 Relay 可达性与令牌有效性；仅发送 Hello 与空注册后立即断开。
-pub fn test_connection(raw_url: &str, token: &str) -> (RelayTestResult, String) {
+/// 使用一次性连接测试 Relay 可达性与协议版本；仅发送 Hello 后立即断开。
+pub fn test_connection(raw_url: &str) -> (RelayTestResult, String) {
     let url = match parse_relay_url(raw_url) {
         Ok(url) => url,
         Err(err) => return (RelayTestResult::InvalidUrl, err),
     };
-    if token.trim().is_empty() {
-        return (
-            RelayTestResult::Unauthorized,
-            "relay access token is empty".to_string(),
-        );
-    }
     let io = match connect_io(&url) {
         Ok(io) => io,
         Err(state) => {
@@ -2051,12 +1987,11 @@ pub fn test_connection(raw_url: &str, token: &str) -> (RelayTestResult, String) 
     };
     ws.get_mut().set_read_timeout(Some(RELAY_CONNECT_TIMEOUT));
 
-    // 测试连接使用固定零前缀，仅用于验证服务端鉴权与协议版本；不会注册订阅或候选。
+    // 测试连接使用固定零前缀，仅用于验证服务端协议版本；不会注册订阅或候选。
     match send_text(
         &mut ws,
         &ClientMessage::Hello {
             version: RELAY_PROTOCOL_VERSION,
-            token: token.to_string(),
             did_prefix: "0000000000000000".to_string(),
         },
     ) {
@@ -2077,7 +2012,6 @@ pub fn test_connection(raw_url: &str, token: &str) -> (RelayTestResult, String) 
             }
             Ok(Some(ServerMessage::Error { code, message })) => {
                 let result = match code {
-                    RelayErrorCode::Unauthorized => RelayTestResult::Unauthorized,
                     RelayErrorCode::VersionMismatch => RelayTestResult::VersionMismatch,
                     RelayErrorCode::RateLimited | RelayErrorCode::ConnectionLimitExceeded => {
                         RelayTestResult::RateLimited
@@ -2126,7 +2060,7 @@ mod tests {
 
         // 非本机的明文 ws:// 被拒绝
         assert!(parse_relay_url("ws://relay.example.com/ws").is_err());
-        // 凭据、查询参数与片段一律拒绝，避免令牌进入 URL/代理日志
+        // 凭据、查询参数与片段一律拒绝，避免把秘密写入 URL 或代理日志
         assert!(parse_relay_url("wss://user:pass@relay.example.com/ws").is_err());
         assert!(parse_relay_url("wss://relay.example.com/ws?token=abc").is_err());
         assert!(parse_relay_url("wss://relay.example.com/ws#frag").is_err());
@@ -2226,9 +2160,7 @@ mod tests {
         pred()
     }
 
-    fn spawn_in_process_relay(
-        token: &str,
-    ) -> (
+    fn spawn_in_process_relay() -> (
         SocketAddr,
         tokio::runtime::Runtime,
         tokio::sync::oneshot::Sender<()>,
@@ -2240,7 +2172,6 @@ mod tests {
             .unwrap();
         let cfg = dropcat_relay::RelayConfig {
             listen_addr: "127.0.0.1:0".to_string(),
-            tokens: vec![token.to_string()],
             heartbeat_interval_secs: 5,
             ttl_secs: 15,
             ..dropcat_relay::RelayConfig::default()
@@ -2262,17 +2193,14 @@ mod tests {
     }
 
     #[test]
-    fn in_process_relay_connect_mutual_discovery_auth_failure_and_disable() {
-        let token = "relay-signaling-test-token";
-        let (addr, _tokio_rt, shutdown_tx) = spawn_in_process_relay(token);
+    fn in_process_relay_connect_mutual_discovery_and_disable() {
+        let (addr, _tokio_rt, shutdown_tx) = spawn_in_process_relay();
         let ws_url = format!("ws://{addr}/ws");
 
-        // 1. 诊断测试连接：有效令牌 / 无效令牌 / 非法 URL
-        let (res_ok, _) = test_connection(&ws_url, token);
+        // 1. 诊断测试连接：可用地址 / 非法 URL
+        let (res_ok, _) = test_connection(&ws_url);
         assert_eq!(res_ok, RelayTestResult::Ok);
-        let (res_unauth, _) = test_connection(&ws_url, "wrong-token");
-        assert_eq!(res_unauth, RelayTestResult::Unauthorized);
-        let (res_bad_url, _) = test_connection("ws://public.example.com/ws", token);
+        let (res_bad_url, _) = test_connection("ws://public.example.com/ws");
         assert_eq!(res_bad_url, RelayTestResult::InvalidUrl);
 
         let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2302,17 +2230,9 @@ mod tests {
             dropcat_relay_proto::CandidateEndpoint::lan("10.20.30.40:47891".parse().unwrap()),
         ]);
 
-        // 2. 先给 A 配置错误令牌，验证进入 Unauthorized 且不进入 Connected
+        // 2. 双方启用后上线并互相收到对方候选
         rt_a.configure(true, Some(ws_url.clone()));
-        rt_a.set_token(Some("invalid-token".to_string()));
-        assert!(wait_until(Duration::from_secs(3), || {
-            rt_a.status_snapshot().state == RelayConnectionState::Unauthorized
-        }));
-
-        // 3. 更正 A 令牌并开启 B -> 双方上线并互相收到对方候选
-        rt_a.set_token(Some(token.to_string()));
         rt_b.configure(true, Some(ws_url.clone()));
-        rt_b.set_token(Some(token.to_string()));
 
         assert!(wait_until(Duration::from_secs(4), || {
             rt_a.status_snapshot().state == RelayConnectionState::Connected
@@ -2336,7 +2256,6 @@ mod tests {
 
     #[test]
     fn reconnects_with_backoff_after_relay_restart() {
-        let token = "reconnect-test-token";
         let id_a = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let id_b = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
@@ -2354,7 +2273,6 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let cfg = dropcat_relay::RelayConfig {
                 listen_addr: addr.to_string(),
-                tokens: vec![token.to_string()],
                 ..dropcat_relay::RelayConfig::default()
             };
             let state = Arc::new(dropcat_relay::RelayState::new(cfg).unwrap());
@@ -2376,7 +2294,6 @@ mod tests {
             TransportRegistry::new(),
         );
         client.configure(true, Some(ws_url));
-        client.set_token(Some(token.to_string()));
         assert!(wait_until(Duration::from_secs(3), || {
             client.status_snapshot().state == RelayConnectionState::Connected
         }));
@@ -2392,7 +2309,6 @@ mod tests {
             let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             let cfg = dropcat_relay::RelayConfig {
                 listen_addr: addr.to_string(),
-                tokens: vec![token.to_string()],
                 ..dropcat_relay::RelayConfig::default()
             };
             let state = Arc::new(dropcat_relay::RelayState::new(cfg).unwrap());
@@ -2416,8 +2332,7 @@ mod tests {
 
     #[test]
     fn relay_payloads_contain_no_sensitive_metadata_and_bridge_cleanup_leaves_zero_leaks() {
-        let token = "super-secret-relay-token-xyz";
-        let (addr, _tokio_rt, shutdown_tx) = spawn_in_process_relay(token);
+        let (addr, _tokio_rt, shutdown_tx) = spawn_in_process_relay();
         let ws_url = format!("ws://{addr}/ws");
 
         let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2460,7 +2375,7 @@ mod tests {
         assert!(!reg_payload.contains("private-note-must-not-leak"));
         assert!(!reg_payload.contains(secret_msg));
         assert!(!reg_payload.contains(secret_file));
-        assert!(!reg_payload.contains(token));
+        assert!(!reg_payload.contains("token"));
         assert!(!reg_payload.contains(id_b)); // 仅含 16 位前缀，不含完整 64 位 ID
 
         // 测试重复启停 RelayRuntime 桥接，验证 TransportRegistry 无残留条目
@@ -2524,9 +2439,7 @@ mod tests {
         *relay_b.shared.local_candidates_override.lock().unwrap() = Some(Vec::new());
 
         relay_a.configure(true, Some(ws_url.clone()));
-        relay_a.set_token(Some(token.to_string()));
         relay_b.configure(true, Some(ws_url.clone()));
-        relay_b.set_token(Some(token.to_string()));
 
         assert!(wait_until(Duration::from_secs(4), || {
             relay_a.status_snapshot().online
@@ -2569,14 +2482,10 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_state_mapping_covers_unreachable_tls_error_unauthorized_and_version_mismatch() {
+    fn diagnostic_state_mapping_covers_unreachable_tls_error_and_version_mismatch() {
         assert_eq!(
             RelayConnectionState::from_error_code(RelayErrorCode::VersionMismatch),
             RelayConnectionState::VersionMismatch
-        );
-        assert_eq!(
-            RelayConnectionState::from_error_code(RelayErrorCode::Unauthorized),
-            RelayConnectionState::Unauthorized
         );
         assert_eq!(
             RelayConnectionState::from_error_code(RelayErrorCode::RateLimited),
@@ -2591,7 +2500,7 @@ mod tests {
         let dead = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_addr = dead.local_addr().unwrap();
         drop(dead);
-        let (res_unreach, _) = test_connection(&format!("ws://{dead_addr}/ws"), "tok");
+        let (res_unreach, _) = test_connection(&format!("ws://{dead_addr}/ws"));
         assert_eq!(res_unreach, RelayTestResult::Unreachable);
 
         // 2. 自签名不可信证书 -> TlsError
@@ -2618,7 +2527,7 @@ mod tests {
                 let _ = conn.complete_io(&mut s);
             }
         });
-        let (res_tls, _) = test_connection(&format!("wss://localhost:{}/ws", tls_addr.port()), "tok");
+        let (res_tls, _) = test_connection(&format!("wss://localhost:{}/ws", tls_addr.port()));
         assert_eq!(res_tls, RelayTestResult::TlsError);
         let _ = tls_handle.join();
 
@@ -2640,7 +2549,7 @@ mod tests {
                 }
             }
         });
-        let (res_ver, _) = test_connection(&format!("ws://{ws_addr}/ws"), "tok");
+        let (res_ver, _) = test_connection(&format!("ws://{ws_addr}/ws"));
         assert_eq!(res_ver, RelayTestResult::VersionMismatch);
         let _ = ws_handle.join();
     }

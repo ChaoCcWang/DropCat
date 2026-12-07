@@ -501,7 +501,6 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
- "subtle",
  "tokio",
  "toml",
  "tracing",

@@ -165,7 +165,7 @@ pub struct Settings {
     pub file_transfer_prompt: bool,
     /// 是否启用公网 Relay 中继发现（默认关闭）。
     pub relay_enabled: bool,
-    /// 可选公网 Relay 服务地址（如 `wss://relay.example.com/ws`）；不含访问令牌。
+    /// 可选公网 Relay 服务地址（如 `wss://relay.example.com/ws`），URL 本身即访问凭证。
     pub relay_url: Option<String>,
 }
 impl Default for Settings {

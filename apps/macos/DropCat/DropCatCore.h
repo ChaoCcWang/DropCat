@@ -458,21 +458,19 @@ int32_t dropcat_core_save_settings(
 #define DROPCAT_RELAY_STATE_CONNECTED 3
 #define DROPCAT_RELAY_STATE_UNREACHABLE 4
 #define DROPCAT_RELAY_STATE_TLS_ERROR 5
-#define DROPCAT_RELAY_STATE_UNAUTHORIZED 6
-#define DROPCAT_RELAY_STATE_VERSION_MISMATCH 7
-#define DROPCAT_RELAY_STATE_RATE_LIMITED 8
-#define DROPCAT_RELAY_STATE_INVALID_URL 9
-#define DROPCAT_RELAY_STATE_STOPPED 10
+#define DROPCAT_RELAY_STATE_VERSION_MISMATCH 6
+#define DROPCAT_RELAY_STATE_RATE_LIMITED 7
+#define DROPCAT_RELAY_STATE_INVALID_URL 8
+#define DROPCAT_RELAY_STATE_STOPPED 9
 
 // Relay 一次性连接测试结果码（对应 Rust `RelayTestResult`）。
 #define DROPCAT_RELAY_TEST_OK 0
 #define DROPCAT_RELAY_TEST_UNREACHABLE 1
 #define DROPCAT_RELAY_TEST_TLS_ERROR 2
-#define DROPCAT_RELAY_TEST_UNAUTHORIZED 3
-#define DROPCAT_RELAY_TEST_VERSION_MISMATCH 4
-#define DROPCAT_RELAY_TEST_INVALID_URL 5
-#define DROPCAT_RELAY_TEST_RATE_LIMITED 6
-#define DROPCAT_RELAY_TEST_PROTOCOL_ERROR 7
+#define DROPCAT_RELAY_TEST_VERSION_MISMATCH 3
+#define DROPCAT_RELAY_TEST_INVALID_URL 4
+#define DROPCAT_RELAY_TEST_RATE_LIMITED 5
+#define DROPCAT_RELAY_TEST_PROTOCOL_ERROR 6
 
 int32_t dropcat_core_get_relay_settings(
     const DropCatCoreHandle *handle,
@@ -485,12 +483,6 @@ int32_t dropcat_core_save_relay_settings(
     uint8_t relay_enabled,
     const char *relay_url,
     uint64_t *out_sequence
-);
-
-// 仅在内存中设置/清除 Relay 访问令牌（传入 NULL 或空字符串即清除），绝不写 SQLite 或日志。
-int32_t dropcat_core_set_relay_token(
-    const DropCatCoreHandle *handle,
-    const char *token
 );
 
 int32_t dropcat_core_relay_status(
@@ -522,7 +514,6 @@ int32_t dropcat_core_relay_candidates(
 
 int32_t dropcat_core_test_relay_connection(
     const char *relay_url,
-    const char *token,
     void (*callback)(void *context, uint8_t result_code, const char *detail),
     void *context
 );

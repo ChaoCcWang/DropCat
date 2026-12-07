@@ -10,29 +10,26 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_TTL_SECS: u64 = 90;
 pub const DEFAULT_HELLO_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_MAX_CONNECTIONS_TOTAL: usize = 1000;
-pub const DEFAULT_MAX_CONNECTIONS_PER_TOKEN: usize = 64;
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 pub const DEFAULT_MAX_SESSIONS_PER_DEVICE: usize = 4;
 pub const DEFAULT_SESSION_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_DAILY_BUDGET_BYTES_PER_DEVICE: u64 = 512 * 1024 * 1024;
-pub const DEFAULT_DAILY_BUDGET_BYTES_PER_TOKEN: u64 = 2 * 1024 * 1024 * 1024;
-pub const DEFAULT_MAX_BYTES_PER_SEC_PER_TOKEN: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES_PER_SEC_PER_DEVICE: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_SESSION_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct RelayConfig {
     pub listen_addr: String,
-    pub tokens: Vec<String>,
     pub heartbeat_interval_secs: u64,
     pub ttl_secs: u64,
     pub hello_timeout_secs: u64,
     pub max_connections_total: usize,
-    pub max_connections_per_token: usize,
+    pub max_connections_per_ip: usize,
     pub max_sessions_per_device: usize,
     pub session_budget_bytes: u64,
     pub daily_budget_bytes_per_device: u64,
-    pub daily_budget_bytes_per_token: u64,
-    pub max_bytes_per_sec_per_token: u64,
+    pub max_bytes_per_sec_per_device: u64,
     pub session_handshake_timeout_secs: u64,
     pub expose_observed_ip: bool,
 }
@@ -41,34 +38,30 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             listen_addr: DEFAULT_LISTEN_ADDR.to_string(),
-            tokens: Vec::new(),
             heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
             ttl_secs: DEFAULT_TTL_SECS,
             hello_timeout_secs: DEFAULT_HELLO_TIMEOUT_SECS,
             max_connections_total: DEFAULT_MAX_CONNECTIONS_TOTAL,
-            max_connections_per_token: DEFAULT_MAX_CONNECTIONS_PER_TOKEN,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
             max_sessions_per_device: DEFAULT_MAX_SESSIONS_PER_DEVICE,
             session_budget_bytes: DEFAULT_SESSION_BUDGET_BYTES,
             daily_budget_bytes_per_device: DEFAULT_DAILY_BUDGET_BYTES_PER_DEVICE,
-            daily_budget_bytes_per_token: DEFAULT_DAILY_BUDGET_BYTES_PER_TOKEN,
-            max_bytes_per_sec_per_token: DEFAULT_MAX_BYTES_PER_SEC_PER_TOKEN,
+            max_bytes_per_sec_per_device: DEFAULT_MAX_BYTES_PER_SEC_PER_DEVICE,
             session_handshake_timeout_secs: DEFAULT_SESSION_HANDSHAKE_TIMEOUT_SECS,
             expose_observed_ip: false,
         }
     }
 }
 
-/// 严禁在 Debug 日志中输出明文令牌。
 impl fmt::Debug for RelayConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RelayConfig")
             .field("listen_addr", &self.listen_addr)
-            .field("token_count", &self.tokens.len())
             .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
             .field("ttl_secs", &self.ttl_secs)
             .field("hello_timeout_secs", &self.hello_timeout_secs)
             .field("max_connections_total", &self.max_connections_total)
-            .field("max_connections_per_token", &self.max_connections_per_token)
+            .field("max_connections_per_ip", &self.max_connections_per_ip)
             .field("max_sessions_per_device", &self.max_sessions_per_device)
             .field("session_budget_bytes", &self.session_budget_bytes)
             .field(
@@ -76,12 +69,8 @@ impl fmt::Debug for RelayConfig {
                 &self.daily_budget_bytes_per_device,
             )
             .field(
-                "daily_budget_bytes_per_token",
-                &self.daily_budget_bytes_per_token,
-            )
-            .field(
-                "max_bytes_per_sec_per_token",
-                &self.max_bytes_per_sec_per_token,
+                "max_bytes_per_sec_per_device",
+                &self.max_bytes_per_sec_per_device,
             )
             .field("expose_observed_ip", &self.expose_observed_ip)
             .finish()
@@ -105,12 +94,6 @@ impl RelayConfig {
         if self.listen_addr.trim().is_empty() {
             return Err("listen_addr must not be empty".to_string());
         }
-        if self.tokens.is_empty() {
-            return Err("at least one access token must be configured".to_string());
-        }
-        if self.tokens.iter().any(|t| t.trim().is_empty()) {
-            return Err("access token must not be empty".to_string());
-        }
         if self.heartbeat_interval_secs == 0 {
             return Err("heartbeat_interval_secs must be > 0".to_string());
         }
@@ -123,14 +106,14 @@ impl RelayConfig {
         if self.max_connections_total == 0 {
             return Err("max_connections_total must be > 0".to_string());
         }
-        if self.max_connections_per_token == 0 {
-            return Err("max_connections_per_token must be > 0".to_string());
+        if self.max_connections_per_ip == 0 {
+            return Err("max_connections_per_ip must be > 0".to_string());
         }
         if self.max_sessions_per_device == 0 {
             return Err("max_sessions_per_device must be > 0".to_string());
         }
-        if self.max_bytes_per_sec_per_token == 0 {
-            return Err("max_bytes_per_sec_per_token must be > 0".to_string());
+        if self.max_bytes_per_sec_per_device == 0 {
+            return Err("max_bytes_per_sec_per_device must be > 0".to_string());
         }
         Ok(())
     }
@@ -153,35 +136,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_output_never_leaks_plaintext_tokens() {
-        let cfg = RelayConfig {
-            tokens: vec!["super-secret-relay-token-999".to_string()],
-            ..RelayConfig::default()
-        };
-        let rendered = format!("{cfg:?}");
-        assert!(!rendered.contains("super-secret-relay-token-999"));
-        assert!(rendered.contains("token_count: 1"));
-    }
-
-    #[test]
     fn parses_toml_and_rejects_invalid_configs() {
         let parsed = RelayConfig::from_toml_str(
             r#"
 listen_addr = "127.0.0.1:9443"
-tokens = ["tok-1", "tok-2"]
 heartbeat_interval_secs = 20
 ttl_secs = 60
 max_connections_total = 500
-max_connections_per_token = 32
+max_connections_per_ip = 32
 "#,
         )
         .unwrap();
         assert_eq!(parsed.listen_addr, "127.0.0.1:9443");
-        assert_eq!(parsed.tokens.len(), 2);
+        assert_eq!(parsed.max_connections_per_ip, 32);
 
-        assert!(RelayConfig::from_toml_str("tokens = []").is_err());
         assert!(
-            RelayConfig::from_toml_str("tokens = [\"ok\"]\nheartbeat_interval_secs = 60\nttl_secs = 30").is_err()
+            RelayConfig::from_toml_str("heartbeat_interval_secs = 60\nttl_secs = 30").is_err()
         );
+        assert!(RelayConfig::from_toml_str("max_connections_per_ip = 0").is_err());
+    }
+
+    #[test]
+    fn defaults_match_documented_limits() {
+        let cfg = RelayConfig::default();
+        assert_eq!(cfg.max_connections_per_ip, 64);
+        assert_eq!(cfg.daily_budget_bytes_per_device, 512 * 1024 * 1024);
+        assert_eq!(cfg.session_budget_bytes, 256 * 1024 * 1024);
     }
 }

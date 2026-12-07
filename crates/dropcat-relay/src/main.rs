@@ -17,10 +17,6 @@ struct Cli {
     /// Override listen address (e.g. 0.0.0.0:8443).
     #[arg(short, long, env = "DROPCAT_RELAY_LISTEN")]
     listen: Option<String>,
-
-    /// Access tokens (comma-separated via env DROPCAT_RELAY_TOKENS or repeated --token).
-    #[arg(long = "token", env = "DROPCAT_RELAY_TOKENS", value_delimiter = ',')]
-    tokens: Vec<String>,
 }
 
 #[tokio::main]
@@ -41,14 +37,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(listen) = cli.listen {
         cfg.listen_addr = listen;
-    }
-    if !cli.tokens.is_empty() {
-        cfg.tokens = cli
-            .tokens
-            .into_iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
     }
     cfg.validate()?;
 

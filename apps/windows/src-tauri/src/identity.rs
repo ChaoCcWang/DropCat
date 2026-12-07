@@ -403,61 +403,6 @@ impl WindowsIdentityStore {
     }
 }
 
-/// 通过 Windows DPAPI（用户范围受保护存储）安全保存 Relay 访问令牌。
-/// 令牌永不以明文形式写入 SQLite、日志或前端界面。
-pub struct RelayTokenStore {
-    token_blob_path: PathBuf,
-    backend: Arc<dyn KeyProtectionBackend>,
-}
-
-impl RelayTokenStore {
-    pub fn new(data_dir: &Path, backend: Arc<dyn KeyProtectionBackend>) -> Self {
-        Self {
-            token_blob_path: data_dir.join("relay-token.dpapi"),
-            backend,
-        }
-    }
-
-    pub fn load_token(&self) -> Option<Zeroizing<String>> {
-        let encrypted = fs::read(&self.token_blob_path).ok()?;
-        let decrypted = self.backend.unprotect(&encrypted).ok()?;
-        let text = String::from_utf8(decrypted.to_vec()).ok()?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(Zeroizing::new(trimmed.to_owned()))
-        }
-    }
-
-    pub fn has_token(&self) -> bool {
-        self.load_token().is_some()
-    }
-
-    pub fn save_token(&self, token: &str) -> Result<bool, String> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            self.delete_token()?;
-            return Ok(false);
-        }
-        if let Some(parent) = self.token_blob_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("无法创建凭据目录：{e}"))?;
-        }
-        let protected = self.backend.protect(trimmed.as_bytes())?;
-        fs::write(&self.token_blob_path, protected)
-            .map_err(|e| format!("保存受保护的中继令牌失败：{e}"))?;
-        Ok(true)
-    }
-
-    pub fn delete_token(&self) -> Result<(), String> {
-        match fs::remove_file(&self.token_blob_path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!("清除中继令牌失败：{err}")),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,39 +445,5 @@ mod tests {
         let new_id = reset.snapshot.device_id.unwrap();
         assert_ne!(new_id, original_id);
         assert!(reset.signer.is_some());
-    }
-
-    #[test]
-    fn relay_token_store_protects_and_deletes_without_plaintext_on_disk() {
-        struct XorTestBackend;
-        impl KeyProtectionBackend for XorTestBackend {
-            fn protection_level_id(&self) -> &'static str {
-                "test_xor_dpapi"
-            }
-            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-                Ok(plaintext.iter().map(|b| b ^ 0x5A).collect())
-            }
-            fn unprotect(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-                Ok(Zeroizing::new(ciphertext.iter().map(|b| b ^ 0x5A).collect()))
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = RelayTokenStore::new(dir.path(), Arc::new(XorTestBackend));
-        assert!(!store.has_token());
-        assert!(store.load_token().is_none());
-
-        let secret = "win-relay-token-012345";
-        assert!(store.save_token(secret).unwrap());
-        assert!(store.has_token());
-        assert_eq!(store.load_token().unwrap().as_str(), secret);
-
-        // 磁盘文件必须经受保护后端加密存储，不得出现明文令牌字节
-        let raw = fs::read(dir.path().join("relay-token.dpapi")).unwrap();
-        assert!(!raw.windows(secret.len()).any(|w| w == secret.as_bytes()));
-
-        store.delete_token().unwrap();
-        assert!(!store.has_token());
-        assert!(store.load_token().is_none());
     }
 }

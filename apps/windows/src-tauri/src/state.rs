@@ -23,8 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::discovery::{collect_local_ips, normalize_ip, DiscoveredCandidateDto, LanDiscoveryManager};
 use crate::identity::{
-    default_protection_backend, IdentitySnapshot, KeyProtectionBackend, RelayTokenStore,
-    WindowsIdentityStore,
+    default_protection_backend, IdentitySnapshot, KeyProtectionBackend, WindowsIdentityStore,
 };
 use crate::platform::{
     default_download_dir, default_log_file_path, firewall_hint_text, query_login_item_status,
@@ -143,7 +142,6 @@ impl From<RelayStatus> for RelayStatusDto {
             RelayConnectionState::Connected => "已连接",
             RelayConnectionState::Unreachable => "无法连接服务器（自动重连中）",
             RelayConnectionState::TlsError => "TLS 证书校验失败",
-            RelayConnectionState::Unauthorized => "访问令牌无效",
             RelayConnectionState::VersionMismatch => "协议版本不匹配",
             RelayConnectionState::RateLimited => "超出服务端并发或速率限制",
             RelayConnectionState::InvalidUrl => "中继地址格式无效（公网须使用 wss://）",
@@ -190,7 +188,6 @@ pub struct AppSnapshotDto {
     pub pending_file_offers: Vec<PendingFileOfferDto>,
     pub relay_status: RelayStatusDto,
     pub relay_candidates: Vec<RelayCandidateDto>,
-    pub has_relay_token: bool,
     pub log_file_path: String,
     pub default_download_dir: String,
     pub effective_download_dir: String,
@@ -327,7 +324,6 @@ pub struct AppState {
     log_file_path: PathBuf,
     service: Arc<CoreService>,
     identity_store: WindowsIdentityStore,
-    relay_token_store: RelayTokenStore,
     identity_snapshot: Mutex<IdentitySnapshot>,
     runtime: Mutex<Option<Arc<LanRuntime>>>,
     relay: Mutex<Option<Arc<RelayRuntime>>>,
@@ -366,8 +362,7 @@ impl AppState {
             CoreService::open(&db_path).map_err(|_| "无法打开本地数据库（可能版本不兼容或路径不可写）".to_owned())?,
         );
         let identity_store =
-            WindowsIdentityStore::new(&data_dir, Arc::clone(&protection_backend));
-        let relay_token_store = RelayTokenStore::new(&data_dir, protection_backend);
+            WindowsIdentityStore::new(&data_dir, protection_backend);
         let loaded = identity_store.load_or_initialize();
         let display_name = resolve_display_name(&service);
 
@@ -380,9 +375,6 @@ impl AppState {
                         rt.listen_port(),
                         rt.transport_registry(),
                     );
-                    if let Some(tok) = relay_token_store.load_token() {
-                        relay.set_token(Some(tok.as_str().to_owned()));
-                    }
                     let source: Arc<dyn RelayCandidateSource> = relay.clone();
                     rt.set_relay_candidate_source(Some(source));
                     (Some(rt), Some(relay))
@@ -405,7 +397,6 @@ impl AppState {
             log_file_path,
             service,
             identity_store,
-            relay_token_store,
             identity_snapshot: Mutex::new(loaded.snapshot),
             runtime: Mutex::new(runtime),
             relay: Mutex::new(relay),
@@ -543,7 +534,6 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
-        let has_relay_token = self.relay_token_store.has_token();
 
         AppSnapshotDto {
             protocol_major: PROTOCOL_VERSION.major,
@@ -557,7 +547,6 @@ impl AppState {
             pending_file_offers,
             relay_status,
             relay_candidates,
-            has_relay_token,
             log_file_path: self.log_file_path.display().to_string(),
             default_download_dir: default_dl.display().to_string(),
             effective_download_dir: effective_dl.display().to_string(),
@@ -605,9 +594,6 @@ impl AppState {
                     rt.listen_port(),
                     rt.transport_registry(),
                 );
-                if let Some(tok) = self.relay_token_store.load_token() {
-                    relay.set_token(Some(tok.as_str().to_owned()));
-                }
                 let source: Arc<dyn RelayCandidateSource> = relay.clone();
                 rt.set_relay_candidate_source(Some(source));
                 if let Ok(mut relay_guard) = self.relay.lock() {
@@ -1034,45 +1020,14 @@ impl AppState {
         Ok(true)
     }
 
-    pub fn set_relay_token(&self, token: Option<String>) -> Result<bool, String> {
-        let trimmed = token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let has_token = match trimmed.as_deref() {
-            Some(tok) => self.relay_token_store.save_token(tok)?,
-            None => {
-                self.relay_token_store.delete_token()?;
-                false
-            }
-        };
-        if let Some(relay) = self.current_relay() {
-            relay.set_token(trimmed);
-        }
-        Ok(has_token)
-    }
-
-    pub fn test_relay_connection(
-        &self,
-        relay_url: String,
-        token_input: Option<String>,
-    ) -> RelayTestResultDto {
-        let effective_token = token_input
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| self.relay_token_store.load_token().map(|t| t.as_str().to_owned()))
-            .unwrap_or_default();
-        let (result, detail) = test_relay_connection_core(&relay_url, &effective_token);
+    pub fn test_relay_connection(&self, relay_url: String) -> RelayTestResultDto {
+        let (result, detail) = test_relay_connection_core(&relay_url);
         let message = match result {
-            RelayTestResult::Ok => "连接成功，TLS 证书与访问令牌均有效".to_owned(),
+            RelayTestResult::Ok => "连接成功，TLS 证书有效".to_owned(),
             RelayTestResult::Unreachable => "无法连接中继服务器，请检查域名、端口与网络".to_owned(),
             RelayTestResult::TlsError => {
                 "TLS 证书校验失败，请确认服务端证书受系统信任且与域名匹配".to_owned()
             }
-            RelayTestResult::Unauthorized => "访问令牌无效或未填写".to_owned(),
             RelayTestResult::VersionMismatch => {
                 "Relay 协议版本不匹配，请升级客户端或服务端".to_owned()
             }
