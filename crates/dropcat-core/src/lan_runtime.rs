@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -267,6 +267,8 @@ pub struct LanRuntime {
     transport_registry: TransportRegistry,
     peer_paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
     relay_candidate_source: Mutex<Option<Arc<dyn RelayCandidateSource>>>,
+    /// 本次配对尝试中由 Relay 打开的回环桥接地址（配对终态后主动关闭）。
+    relay_pairing_bridges: Mutex<HashSet<SocketAddr>>,
     #[cfg(test)]
     allow_loopback_probe_for_test: Arc<AtomicBool>,
     #[cfg(test)]
@@ -397,6 +399,7 @@ impl LanRuntime {
             transport_registry: TransportRegistry::new(),
             peer_paths: Arc::new(Mutex::new(HashMap::new())),
             relay_candidate_source: Mutex::new(None),
+            relay_pairing_bridges: Mutex::new(HashSet::new()),
             #[cfg(test)]
             allow_loopback_probe_for_test: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -570,10 +573,31 @@ impl LanRuntime {
 
     /// 发起首次配对（要求本地处于有效配对模式）。
     pub fn connect_pairing(self: &Arc<Self>, addr: SocketAddr) -> Result<(), CoreError> {
+        self.connect_pairing_candidates(vec![addr])
+    }
+
+    /// 依次尝试多个候选地址的首次配对：某个地址 TCP 连接失败时自动改用下一个，
+    /// 避免 Bonjour 解析出的首选地址（例如链路本地地址）不可达时直接配对失败。
+    pub fn connect_pairing_candidates(
+        self: &Arc<Self>,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<(), CoreError> {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(CoreError::Unavailable);
         }
         if !self.service.is_pairing_mode_active_now() {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        for addr in addrs {
+            if addr.ip().is_unspecified() {
+                continue;
+            }
+            if !candidates.contains(&addr) {
+                candidates.push(addr);
+            }
+        }
+        if candidates.is_empty() {
             return Err(CoreError::InvalidInput);
         }
         {
@@ -587,16 +611,24 @@ impl LanRuntime {
             {
                 return Err(CoreError::InvalidInput);
             }
+            let detail = if candidates.len() > 1 {
+                format!(
+                    "正在建立安全配对通道（共 {} 个候选地址）…",
+                    candidates.len()
+                )
+            } else {
+                "正在建立安全配对通道…".to_owned()
+            };
             guard.snapshot = ActivePairingSnapshot {
                 phase: ACTIVE_PAIRING_PHASE_HANDSHAKING,
                 attempt_id: 0,
                 peer_id: String::new(),
                 peer_name: String::new(),
-                peer_address: addr.to_string(),
+                peer_address: candidates[0].to_string(),
                 sas_code: String::new(),
                 local_confirmed: false,
                 peer_confirmed: false,
-                detail: "正在建立安全配对通道…".into(),
+                detail,
             };
         }
         let _ = self.service.notify_change();
@@ -604,8 +636,89 @@ impl LanRuntime {
         let rt = Arc::clone(self);
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         self.spawn_worker("dropcat-pair-out", move || {
-            run_outbound_pairing(&rt, conn_id, addr);
+            run_outbound_pairing(&rt, conn_id, candidates);
+            // 配对流程无论成功、失败还是被取消都已终结，主动关闭经 Relay 建立的配对桥接。
+            rt.finish_relay_pairing_bridges();
         })
+    }
+
+    /// 通过 Relay 回环桥接向配对模式候选（16 位前缀）发起首次配对。
+    ///
+    /// 复用既有双向 TLS 1.3 + SAS 配对状态机；配对终态后主动关闭中继数据会话。
+    pub fn connect_pairing_via_relay(
+        self: &Arc<Self>,
+        target_prefix: &str,
+    ) -> Result<(), CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        if !self.service.is_pairing_mode_active_now() {
+            return Err(CoreError::InvalidInput);
+        }
+        let source = self
+            .relay_candidate_source
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or(CoreError::Unavailable)?;
+        let bridge_addr = source.open_pairing_bridge(target_prefix)?;
+        if let Ok(mut guard) = self.relay_pairing_bridges.lock() {
+            guard.insert(bridge_addr);
+        }
+        match self.connect_pairing_candidates(vec![bridge_addr]) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.close_relay_pairing_bridge(bridge_addr);
+                Err(err)
+            }
+        }
+    }
+
+    fn is_relay_pairing_bridge(&self, addr: SocketAddr) -> bool {
+        self.relay_pairing_bridges
+            .lock()
+            .map(|g| g.contains(&addr))
+            .unwrap_or(false)
+    }
+
+    fn close_relay_pairing_bridge(&self, addr: SocketAddr) {
+        let known = self
+            .relay_pairing_bridges
+            .lock()
+            .map(|mut g| g.remove(&addr))
+            .unwrap_or(false);
+        if !known {
+            return;
+        }
+        if let Some(source) = self
+            .relay_candidate_source
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            source.close_pairing_bridge(addr);
+        }
+    }
+
+    fn finish_relay_pairing_bridges(&self) {
+        let addrs: Vec<SocketAddr> = self
+            .relay_pairing_bridges
+            .lock()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        if addrs.is_empty() {
+            return;
+        }
+        if let Some(source) = self
+            .relay_candidate_source
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            for addr in addrs {
+                source.close_pairing_bridge(addr);
+            }
+        }
     }
 
     /// 本地用户确认短码一致。
@@ -2337,11 +2450,102 @@ fn set_pairing_failed(rt: &LanRuntime, conn_id: u64, detail: impl Into<String>) 
     let _ = rt.service.notify_change();
 }
 
-fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addr: SocketAddr) {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
-        set_pairing_failed(rt, conn_id, format!("无法连接到 {addr}"));
-        return;
+fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addrs: Vec<SocketAddr>) {
+    let total = addrs.len();
+    let mut failures: Vec<String> = Vec::new();
+    for (index, addr) in addrs.iter().enumerate() {
+        if rt.shutdown.load(Ordering::SeqCst) {
+            set_pairing_failed(rt, conn_id, "应用正在退出，已取消配对");
+            return;
+        }
+        if !rt.service.is_pairing_mode_active_now() {
+            set_pairing_failed(rt, conn_id, "配对模式已关闭，已取消配对");
+            return;
+        }
+        update_pairing_attempt_address(rt, *addr);
+        log_info(
+            "pairing",
+            format!(
+                "尝试配对连接：{addr}（第 {}/{} 个候选地址）",
+                index + 1,
+                total
+            ),
+        );
+        match TcpStream::connect_timeout(addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                log_info("pairing", format!("配对 TCP 已连接：{addr}"));
+                run_outbound_pairing_on(rt, conn_id, *addr, stream);
+                return;
+            }
+            Err(err) => {
+                log_warn("pairing", format!("配对连接候选地址失败：{addr}（{err}）"));
+                failures.push(format!("{addr}（{err}）"));
+            }
+        }
+    }
+    set_pairing_failed(
+        rt,
+        conn_id,
+        pairing_connect_failure_detail(&addrs, &failures),
+    );
+}
+
+/// 更新配对快照中的当前目标地址，便于界面在多个候选地址之间切换时展示进度。
+fn update_pairing_attempt_address(rt: &LanRuntime, addr: SocketAddr) {
+    let changed = if let Ok(mut guard) = rt.pairing.lock() {
+        if guard.snapshot.phase == ACTIVE_PAIRING_PHASE_HANDSHAKING {
+            let next = addr.to_string();
+            if guard.snapshot.peer_address != next {
+                guard.snapshot.peer_address = next;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
     };
+    if changed {
+        let _ = rt.service.notify_change();
+    }
+}
+
+fn pairing_connect_failure_detail(addrs: &[SocketAddr], failures: &[String]) -> String {
+    let mut detail = if addrs.len() == 1 {
+        format!(
+            "无法连接到 {}",
+            failures.first().map(String::as_str).unwrap_or("目标地址")
+        )
+    } else {
+        format!(
+            "无法连接到 {} 个候选地址：{}",
+            addrs.len(),
+            failures.join("、")
+        )
+    };
+    if !addrs.is_empty() && addrs.iter().all(is_link_local_socket_addr) {
+        detail.push_str(
+            "（对端仅通告了链路本地地址，通常表示其未获取局域网 IP 或被网络隔离；请检查对端网络连接，或手动输入对端 IP 与端口）",
+        );
+    }
+    detail
+}
+
+fn is_link_local_socket_addr(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => ip.octets()[0] == 169 && ip.octets()[1] == 254,
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn run_outbound_pairing_on(
+    rt: &Arc<LanRuntime>,
+    conn_id: u64,
+    addr: SocketAddr,
+    mut stream: TcpStream,
+) {
     if configure_stream(&stream).is_err() {
         set_pairing_failed(rt, conn_id, "配置网络连接失败");
         return;
@@ -2451,12 +2655,15 @@ fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addr: SocketAddr) {
         return;
     };
 
+    // Relay 配对桥接的回环地址只用于本次握手，不能作为对端直连地址持久化或重连。
+    let is_relay_bridge = rt.is_relay_pairing_bridge(addr);
     let reconnect_port = if peer_listen_port != 0 {
         peer_listen_port
     } else {
         addr.port()
     };
-    let peer_addr = SocketAddr::new(addr.ip(), reconnect_port);
+    let peer_addr = (!is_relay_bridge).then(|| SocketAddr::new(addr.ip(), reconnect_port));
+    let peer_address_for_record = peer_addr.map(|a| a.to_string()).unwrap_or_default();
     let sas = Arc::new(est_sas);
 
     let (succeeded, _) = drive_pairing_confirmation_loop(
@@ -2466,7 +2673,7 @@ fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addr: SocketAddr) {
         peer_id,
         peer_spki,
         peer_name,
-        peer_addr.to_string(),
+        peer_address_for_record,
         sas,
     );
     if succeeded {
@@ -2476,7 +2683,9 @@ fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addr: SocketAddr) {
             .map(|g| g.contains_key(&peer_id.to_string()))
             .unwrap_or(false);
         if !already_online {
-            let _ = rt.connect_paired(peer_id, peer_addr);
+            if let Some(peer_addr) = peer_addr {
+                let _ = rt.connect_paired(peer_id, peer_addr);
+            }
         }
     }
 }
@@ -3922,7 +4131,9 @@ fn probe_lan_candidates_while_on_relay(
             }
         }
     }
-    let _ = rt.service.notify_change();
+    // 这里不能无条件 notify_change：本函数由 1 秒重连心跳对每个 Relay 在线设备调用一次，
+    // 无条件递增事件序号会让客户端每秒重载一次设备列表（macOS refreshHistory / Windows state-changed）。
+    // 探活真正改变用户可见状态时（成功写入 verified_lan_paths）由 probe_lan_endpoint_worker 自行通知。
 }
 
 fn probe_lan_endpoint_worker(
@@ -5544,6 +5755,23 @@ mod tests {
         ));
     }
 
+    /// 回归：Relay 在线时的 1 秒探活心跳在没有新候选、无探活结果时不得递增事件序号，
+    /// 否则客户端会每秒重载一次设备列表（macOS refreshHistory / Windows state-changed）。
+    #[test]
+    fn relay_lan_probe_tick_without_changes_does_not_bump_event_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Arc::new(CoreService::open(dir.path().join("a.sqlite")).unwrap());
+        let signer = TestExternalP256Signer::generate();
+        let rt = LanRuntime::start(Arc::clone(&svc), signer, "Mac A".into(), 0).unwrap();
+        let peer_id = rt.local_id;
+        let before = svc.device_snapshot().unwrap().sequence;
+        for _ in 0..5 {
+            probe_lan_candidates_while_on_relay(&rt, peer_id, "0000000000000000", &[]);
+        }
+        assert_eq!(before, svc.device_snapshot().unwrap().sequence);
+        rt.stop();
+    }
+
     /// 辅助函数：将两台测试运行时完成首次配对并等待双方持久化为 Available。
     fn pair_two_runtimes(
         svc_a: &Arc<CoreService>,
@@ -6270,6 +6498,115 @@ mod tests {
 
         rt_a2.stop();
         rt_b.stop();
+    }
+
+    #[test]
+    fn relay_pairing_mode_discovers_pairs_and_closes_session_without_lan() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let (relay_addr, relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
+        let ws_url = format!("ws://{relay_addr}/ws");
+
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "MacA".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "WinB".into(),
+            0,
+        )
+        .unwrap();
+        // 禁止局域网地址交换：首次配对只能经 Relay。
+        *rt_a.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        *rt_b.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+
+        let id_a_str = rt_a.local_device_id().to_string();
+        let id_b_str = rt_b.local_device_id().to_string();
+        let prefix_b = id_b_str[..16].to_string();
+
+        let relay_a = crate::relay_runtime::RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a_str.clone(),
+            rt_a.listen_port(),
+            rt_a.transport_registry(),
+        );
+        let relay_b = crate::relay_runtime::RelayRuntime::start(
+            Arc::clone(&svc_b),
+            id_b_str.clone(),
+            rt_b.listen_port(),
+            rt_b.transport_registry(),
+        );
+        relay_a.set_local_candidates_override_for_test(Some(Vec::new()));
+        relay_b.set_local_candidates_override_for_test(Some(Vec::new()));
+        rt_a.set_relay_candidate_source(Some(relay_a.clone()));
+        rt_b.set_relay_candidate_source(Some(relay_b.clone()));
+
+        relay_a.configure(true, Some(ws_url.clone()));
+        relay_b.configure(true, Some(ws_url.clone()));
+
+        // 两台未配对设备进入配对模式：即使没有任何已配对设备也会连接 Relay。
+        svc_a
+            .enter_pairing_mode(Duration::from_secs(60))
+            .unwrap();
+        svc_b
+            .enter_pairing_mode(Duration::from_secs(60))
+            .unwrap();
+        relay_a.notify_refresh();
+        relay_b.notify_refresh();
+
+        assert!(wait_until(Duration::from_secs(6), || {
+            relay_a.status_snapshot().pairing_available
+                && relay_b.status_snapshot().pairing_available
+                && relay_a.pairing_peers_snapshot().contains(&prefix_b)
+        }));
+
+        // 经 Relay 发起配对，复用既有 TLS 1.3 + SAS 状态机。
+        rt_a.connect_pairing_via_relay(&prefix_b).unwrap();
+        assert!(wait_until(Duration::from_secs(8), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+        let snap_a = rt_a.active_pairing_snapshot();
+        let snap_b = rt_b.active_pairing_snapshot();
+        assert_eq!(snap_a.sas_code, snap_b.sas_code);
+        rt_a.confirm_active_pairing(snap_a.attempt_id).unwrap();
+        rt_b.confirm_active_pairing(snap_b.attempt_id).unwrap();
+        assert!(wait_until(Duration::from_secs(8), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+                && rt_b.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+        }));
+
+        // 配对终态主动关闭中继配对会话。
+        assert!(wait_until(Duration::from_secs(5), || {
+            relay_state.active_session_count() == 0
+        }));
+
+        // 退出配对模式后信任仍保留。
+        svc_a.exit_pairing_mode().unwrap();
+        svc_b.exit_pairing_mode().unwrap();
+        relay_a.notify_refresh();
+        relay_b.notify_refresh();
+        let a_dev = svc_a.stored_device(&id_b_str).unwrap().unwrap();
+        let b_dev = svc_b.stored_device(&id_a_str).unwrap().unwrap();
+        assert_eq!(a_dev.pairing_state, PairingState::Available);
+        assert_eq!(b_dev.pairing_state, PairingState::Available);
+
+        rt_a.stop();
+        rt_b.stop();
+        relay_a.stop();
+        relay_b.stop();
+        let _ = shutdown_tx.send(());
     }
 
     fn spawn_test_relay_server() -> (

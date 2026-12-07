@@ -5,6 +5,10 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use dropcat_relay_proto::{
+    DEFAULT_PAIRING_OFFER_MIN_INTERVAL_MS, DEFAULT_PAIRING_SESSION_MAX_BYTES,
+};
+
 pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8443";
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_TTL_SECS: u64 = 90;
@@ -16,6 +20,7 @@ pub const DEFAULT_SESSION_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_DAILY_BUDGET_BYTES_PER_DEVICE: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES_PER_SEC_PER_DEVICE: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_SESSION_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_MAX_PAIRING_SESSIONS_PER_DEVICE: usize = 2;
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -32,6 +37,12 @@ pub struct RelayConfig {
     pub max_bytes_per_sec_per_device: u64,
     pub session_handshake_timeout_secs: u64,
     pub expose_observed_ip: bool,
+    /// 每台设备同时进行的配对数据会话上限。
+    pub max_pairing_sessions_per_device: usize,
+    /// 单个配对数据会话允许转发的字节上限（仅 TLS/SAS 握手流量）。
+    pub pairing_session_max_bytes: u64,
+    /// 同一设备两次配对会话发起之间的最小间隔（毫秒）。
+    pub pairing_offer_min_interval_ms: u64,
 }
 
 impl Default for RelayConfig {
@@ -49,6 +60,9 @@ impl Default for RelayConfig {
             max_bytes_per_sec_per_device: DEFAULT_MAX_BYTES_PER_SEC_PER_DEVICE,
             session_handshake_timeout_secs: DEFAULT_SESSION_HANDSHAKE_TIMEOUT_SECS,
             expose_observed_ip: false,
+            max_pairing_sessions_per_device: DEFAULT_MAX_PAIRING_SESSIONS_PER_DEVICE,
+            pairing_session_max_bytes: DEFAULT_PAIRING_SESSION_MAX_BYTES,
+            pairing_offer_min_interval_ms: DEFAULT_PAIRING_OFFER_MIN_INTERVAL_MS,
         }
     }
 }
@@ -73,6 +87,15 @@ impl fmt::Debug for RelayConfig {
                 &self.max_bytes_per_sec_per_device,
             )
             .field("expose_observed_ip", &self.expose_observed_ip)
+            .field(
+                "max_pairing_sessions_per_device",
+                &self.max_pairing_sessions_per_device,
+            )
+            .field("pairing_session_max_bytes", &self.pairing_session_max_bytes)
+            .field(
+                "pairing_offer_min_interval_ms",
+                &self.pairing_offer_min_interval_ms,
+            )
             .finish()
     }
 }
@@ -115,7 +138,17 @@ impl RelayConfig {
         if self.max_bytes_per_sec_per_device == 0 {
             return Err("max_bytes_per_sec_per_device must be > 0".to_string());
         }
+        if self.max_pairing_sessions_per_device == 0 {
+            return Err("max_pairing_sessions_per_device must be > 0".to_string());
+        }
+        if self.pairing_session_max_bytes == 0 {
+            return Err("pairing_session_max_bytes must be > 0".to_string());
+        }
         Ok(())
+    }
+
+    pub fn pairing_offer_min_interval(&self) -> Duration {
+        Duration::from_millis(self.pairing_offer_min_interval_ms)
     }
 
     pub fn ttl_duration(&self) -> Duration {
@@ -162,5 +195,30 @@ max_connections_per_ip = 32
         assert_eq!(cfg.max_connections_per_ip, 64);
         assert_eq!(cfg.daily_budget_bytes_per_device, 512 * 1024 * 1024);
         assert_eq!(cfg.session_budget_bytes, 256 * 1024 * 1024);
+        assert_eq!(cfg.max_pairing_sessions_per_device, 2);
+        assert_eq!(cfg.pairing_session_max_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.pairing_offer_min_interval_ms, 5_000);
+        assert_eq!(
+            cfg.pairing_offer_min_interval(),
+            Duration::from_millis(5_000)
+        );
+    }
+
+    #[test]
+    fn pairing_limits_are_configurable_and_validated() {
+        let parsed = RelayConfig::from_toml_str(
+            r#"
+max_pairing_sessions_per_device = 3
+pairing_session_max_bytes = 1048576
+pairing_offer_min_interval_ms = 2500
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.max_pairing_sessions_per_device, 3);
+        assert_eq!(parsed.pairing_session_max_bytes, 1_048_576);
+        assert_eq!(parsed.pairing_offer_min_interval_ms, 2_500);
+
+        assert!(RelayConfig::from_toml_str("max_pairing_sessions_per_device = 0").is_err());
+        assert!(RelayConfig::from_toml_str("pairing_session_max_bytes = 0").is_err());
     }
 }

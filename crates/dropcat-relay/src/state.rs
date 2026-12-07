@@ -4,9 +4,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use dropcat_relay_proto::{
-    validate_did_prefix, validate_session_id_hex, BinaryDataFrame, CandidateEndpoint,
-    RelayErrorCode, ServerMessage, MAX_BINARY_PAYLOAD_BYTES, MAX_CANDIDATES_PER_DEVICE,
-    MAX_SUBSCRIBED_PEERS, RELAY_PROTOCOL_VERSION, SESSION_ID_LEN,
+    is_supported_protocol_version, validate_did_prefix, validate_session_id_hex, BinaryDataFrame,
+    CandidateEndpoint, RelayErrorCode, ServerMessage, MAX_BINARY_PAYLOAD_BYTES,
+    MAX_CANDIDATES_PER_DEVICE, MAX_PAIRING_PEERS, MAX_SUBSCRIBED_PEERS, RELAY_PROTOCOL_VERSION,
+    RELAY_PROTOCOL_VERSION_MIN_SUPPORTED, SESSION_ID_LEN,
 };
 use tokio::sync::mpsc;
 
@@ -85,6 +86,8 @@ struct RelayDataSession {
     responder_conn_id: u64,
     responder_did_prefix: String,
     phase: SessionPhase,
+    /// 是否为首次配对的握手数据会话（独立并发与字节上限）。
+    pairing: bool,
     created_at: Instant,
     bytes_forwarded: u64,
 }
@@ -93,9 +96,16 @@ struct DeviceConnection {
     conn_id: u64,
     peer_ip: String,
     did_prefix: String,
+    protocol_version: u16,
     subscribed_peers: HashSet<String>,
     candidates: Vec<CandidateEndpoint>,
     observed_ip: Option<String>,
+    /// 本连接是否声明处于有效配对模式（仅 v2 生效）。
+    pairing_mode: bool,
+    /// 上一次下发给该连接的配对在线前缀全量列表，用于变化检测。
+    last_pairing_peers: Vec<String>,
+    /// 上一次配对会话发起时间，用于按设备限速。
+    last_pairing_offer_at: Option<Instant>,
     last_seen: Instant,
     outbound: mpsc::Sender<ServerMessage>,
     data_outbound: mpsc::Sender<Vec<u8>>,
@@ -188,10 +198,12 @@ impl RelayState {
         data_outbound: mpsc::Sender<Vec<u8>>,
         now: Instant,
     ) -> Result<AuthSuccess, StateError> {
-        if version != RELAY_PROTOCOL_VERSION {
+        if !is_supported_protocol_version(version) {
             return Err(StateError::new(
                 RelayErrorCode::VersionMismatch,
-                format!("unsupported relay protocol version {version}, expected {RELAY_PROTOCOL_VERSION}"),
+                format!(
+                    "unsupported relay protocol version {version}, supported {RELAY_PROTOCOL_VERSION_MIN_SUPPORTED}..={RELAY_PROTOCOL_VERSION}",
+                ),
             ));
         }
         if let Err(err) = validate_did_prefix(did_prefix) {
@@ -271,14 +283,21 @@ impl RelayState {
                     conn_id,
                     peer_ip,
                     did_prefix: did_prefix.to_string(),
+                    protocol_version: version,
                     subscribed_peers: HashSet::new(),
                     candidates: Vec::new(),
                     observed_ip: stored_observed_ip,
+                    pairing_mode: false,
+                    last_pairing_peers: Vec::new(),
+                    last_pairing_offer_at: None,
                     last_seen: now,
                     outbound,
                     data_outbound,
                 },
             );
+
+            // 旧连接（若处于配对模式）被接管后，配对在线列表需要立即刷新。
+            refresh_pairing_peers_locked(&mut guard, &mut notifications);
 
             used_bytes_today = guard
                 .used_bytes_today
@@ -293,7 +312,8 @@ impl RelayState {
             conn_id,
             did_prefix: did_prefix.to_string(),
             hello_ack: ServerMessage::HelloAck {
-                version: RELAY_PROTOCOL_VERSION,
+                // 回显协商后的版本：v1 客户端只会接受 version = 1。
+                version,
                 heartbeat_interval_secs: self.config.heartbeat_interval_secs,
                 ttl_secs: self.config.ttl_secs,
                 daily_budget_bytes: self.config.daily_budget_bytes_per_device,
@@ -302,12 +322,14 @@ impl RelayState {
         })
     }
 
-    /// 处理 `Register`：更新本设备的订阅集合和候选地址，并按「双向互相订阅」规则撮合推送。
+    /// 处理 `Register`：更新本设备的订阅集合、候选地址与配对模式声明，
+    /// 并按「双向互相订阅」规则撮合推送；配对模式连接会额外收到最新配对在线列表。
     pub fn register(
         &self,
         conn_id: u64,
         subscribed_peers: Vec<String>,
         candidates: Vec<CandidateEndpoint>,
+        pairing_mode: bool,
         now: Instant,
     ) -> Result<RegisterOutcome, StateError> {
         if subscribed_peers.len() > MAX_SUBSCRIBED_PEERS {
@@ -350,6 +372,9 @@ impl RelayState {
             let my_observed_ip = me_snapshot.observed_ip.clone();
             let old_subscribed = me_snapshot.subscribed_peers.clone();
             let old_candidates = me_snapshot.candidates.clone();
+            let old_pairing_mode = me_snapshot.pairing_mode;
+            // v1 连接不得声明配对模式；字段缺省或显式 true 均按 false 处理。
+            let new_pairing_mode = pairing_mode && me_snapshot.protocol_version >= 2;
 
             // 找出更新前与本机互相匹配的对端集合
             let mut old_matched = HashSet::new();
@@ -374,7 +399,17 @@ impl RelayState {
             if let Some(me) = guard.connections.get_mut(&conn_id) {
                 me.subscribed_peers = new_subscribed.clone();
                 me.candidates = candidates.clone();
+                me.pairing_mode = new_pairing_mode;
+                // 配对模式切换后强制重发全量列表，避免重新进入时命中旧缓存导致对端漏收。
+                if old_pairing_mode != new_pairing_mode {
+                    me.last_pairing_peers.clear();
+                }
                 me.last_seen = now;
+            }
+
+            // 退出配对模式：清理尚未完成的配对数据会话，并通知对端。
+            if old_pairing_mode && !new_pairing_mode {
+                close_pairing_sessions_for_conn_locked(&mut guard, conn_id, &mut notifications);
             }
 
             // 找出更新后与本机互相匹配的对端集合
@@ -438,6 +473,9 @@ impl RelayState {
                 }
             }
 
+            // 3) 配对模式在线列表变化时向所有配对模式连接推送全量快照。
+            refresh_pairing_peers_locked(&mut guard, &mut notifications);
+
             active_subscriptions = new_subscribed.len();
             matched_peers = new_matched.len();
         }
@@ -480,12 +518,17 @@ impl RelayState {
         })
     }
 
-    /// 发起方申请创建数据会话（`SessionOffer`）：要求双方在线且互相订阅、未达并发与预算上限。
+    /// 发起方申请创建数据会话（`SessionOffer`）。
+    ///
+    /// - `pairing = false`：要求双方在线且互相订阅（v1 语义）。
+    /// - `pairing = true`：双方必须均为 v2 且都处于配对模式；使用独立的每设备并发、
+    ///   单会话字节上限与发起间隔。
     pub fn offer_session(
         &self,
         conn_id: u64,
         session_id_hex: &str,
         target_did_prefix: &str,
+        pairing: bool,
         now: Instant,
     ) -> Result<(), StateError> {
         let session_id = validate_session_id_hex(session_id_hex)
@@ -504,6 +547,9 @@ impl RelayState {
                 ));
             };
             let my_did = me.did_prefix.clone();
+            let my_protocol_version = me.protocol_version;
+            let my_pairing_mode = me.pairing_mode;
+            let my_last_pairing_offer_at = me.last_pairing_offer_at;
             let my_subs_target = me.subscribed_peers.contains(target_did_prefix);
 
             if target_did_prefix == my_did {
@@ -512,7 +558,15 @@ impl RelayState {
                     "cannot open relay session to self",
                 ));
             }
-            if !my_subs_target {
+            if pairing {
+                // 配对会话只对 v2 且处于配对模式的设备开放。
+                if my_protocol_version < 2 || !my_pairing_mode {
+                    return Err(StateError::new(
+                        RelayErrorCode::PeerUnavailable,
+                        "initiator is not in v2 pairing mode",
+                    ));
+                }
+            } else if !my_subs_target {
                 return Err(StateError::new(
                     RelayErrorCode::PeerUnavailable,
                     "target peer is not subscribed",
@@ -536,7 +590,25 @@ impl RelayState {
                     "target peer is offline",
                 ));
             };
-            if !peer.subscribed_peers.contains(&my_did) {
+            if pairing {
+                if peer.protocol_version < 2 || !peer.pairing_mode {
+                    return Err(StateError::new(
+                        RelayErrorCode::PeerUnavailable,
+                        "target peer is not in v2 pairing mode",
+                    ));
+                }
+                // 按发起设备限速：两次配对会话发起之间的最小间隔。
+                if let Some(last) = my_last_pairing_offer_at {
+                    if now.saturating_duration_since(last)
+                        < self.config.pairing_offer_min_interval()
+                    {
+                        return Err(StateError::new(
+                            RelayErrorCode::RateLimited,
+                            "pairing session offer rate limited",
+                        ));
+                    }
+                }
+            } else if !peer.subscribed_peers.contains(&my_did) {
                 return Err(StateError::new(
                     RelayErrorCode::PeerUnavailable,
                     "mutual subscription is required for relay sessions",
@@ -552,28 +624,37 @@ impl RelayState {
                 ));
             }
 
-            // 每设备并发数据会话上限检查
-            let my_active = guard
-                .conn_sessions
-                .get(&conn_id)
-                .map(|s| s.len())
-                .unwrap_or(0);
-            if my_active >= self.config.max_sessions_per_device {
+            // 并发上限：配对会话与普通数据会话分别计数，互不挤占。
+            let (limit, my_active, peer_active) = if pairing {
+                (
+                    self.config.max_pairing_sessions_per_device,
+                    count_sessions_for_conn_locked(&guard, conn_id, true),
+                    count_sessions_for_conn_locked(&guard, peer_conn_id, true),
+                )
+            } else {
+                (
+                    self.config.max_sessions_per_device,
+                    count_sessions_for_conn_locked(&guard, conn_id, false),
+                    count_sessions_for_conn_locked(&guard, peer_conn_id, false),
+                )
+            };
+            if my_active >= limit {
                 return Err(StateError::new(
                     RelayErrorCode::RateLimited,
                     "per-device concurrent relay session limit exceeded",
                 ));
             }
-            let peer_active = guard
-                .conn_sessions
-                .get(&peer_conn_id)
-                .map(|s| s.len())
-                .unwrap_or(0);
-            if peer_active >= self.config.max_sessions_per_device {
+            if peer_active >= limit {
                 return Err(StateError::new(
                     RelayErrorCode::RateLimited,
                     "peer concurrent relay session limit exceeded",
                 ));
+            }
+
+            if pairing {
+                if let Some(me_mut) = guard.connections.get_mut(&conn_id) {
+                    me_mut.last_pairing_offer_at = Some(now);
+                }
             }
 
             guard.sessions.insert(
@@ -585,6 +666,7 @@ impl RelayState {
                     responder_conn_id: peer_conn_id,
                     responder_did_prefix: target_did_prefix.to_string(),
                     phase: SessionPhase::Pending,
+                    pairing,
                     created_at: now,
                     bytes_forwarded: 0,
                 },
@@ -605,6 +687,7 @@ impl RelayState {
                 ServerMessage::SessionIncoming {
                     session_id: session_id_hex.to_string(),
                     peer_did_prefix: my_did,
+                    pairing,
                 },
             );
         }
@@ -634,6 +717,7 @@ impl RelayState {
                     s.initiator_did_prefix.clone(),
                     s.responder_conn_id,
                     s.responder_did_prefix.clone(),
+                    s.pairing,
                 )
             }) else {
                 return Err(StateError::new(
@@ -642,7 +726,7 @@ impl RelayState {
                 ));
             };
 
-            let (phase, init_conn, init_did, resp_conn, resp_did) = session_snapshot;
+            let (phase, init_conn, init_did, resp_conn, resp_did, pairing) = session_snapshot;
             if conn_id != resp_conn {
                 return Err(StateError::new(
                     RelayErrorCode::ProtocolViolation,
@@ -672,7 +756,11 @@ impl RelayState {
                 if let Some(sess) = guard.sessions.get_mut(&session_id) {
                     sess.phase = SessionPhase::Ready;
                 }
-                let budget = self.config.session_budget_bytes;
+                let budget = if pairing {
+                    self.config.pairing_session_max_bytes
+                } else {
+                    self.config.session_budget_bytes
+                };
                 if let Some(init_entry) = guard.connections.get(&init_conn) {
                     notifications.push((
                         init_entry.outbound.clone(),
@@ -819,6 +907,11 @@ impl RelayState {
             let resp_conn = sess.responder_conn_id;
             let init_did = sess.initiator_did_prefix.clone();
             let resp_did = sess.responder_did_prefix.clone();
+            let session_budget = if sess.pairing {
+                self.config.pairing_session_max_bytes
+            } else {
+                self.config.session_budget_bytes
+            };
             let (sender_did, target_conn_id) = if sender_conn_id == init_conn {
                 (init_did.clone(), resp_conn)
             } else {
@@ -827,7 +920,7 @@ impl RelayState {
 
             let charge_bytes = payload_len as u64;
             let next_session_bytes = sess.bytes_forwarded.saturating_add(charge_bytes);
-            if next_session_bytes > self.config.session_budget_bytes
+            if next_session_bytes > session_budget
                 || self.would_exceed_daily_budget_locked(
                     &guard,
                     &init_did,
@@ -1038,6 +1131,8 @@ impl RelayState {
                     }
                 }
             }
+            // 配对模式连接断开后，其余配对模式连接的在线列表需要刷新。
+            refresh_pairing_peers_locked(&mut guard, &mut notifications);
         }
         dispatch_notifications(notifications);
     }
@@ -1177,6 +1272,107 @@ fn close_sessions_for_conn(
     }
 }
 
+/// 计算除 `exclude` 外所有处于配对模式的前缀（排序去重并截断到上限）。
+fn pairing_peer_prefixes(guard: &InnerState, exclude: &str) -> Vec<String> {
+    let mut peers: Vec<String> = guard
+        .connections
+        .values()
+        .filter(|conn| conn.pairing_mode && conn.did_prefix != exclude)
+        .map(|conn| conn.did_prefix.clone())
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers.truncate(MAX_PAIRING_PEERS);
+    peers
+}
+
+/// 向所有配对模式连接推送最新的配对在线前缀快照（仅在内容变化时推送）。
+fn refresh_pairing_peers_locked(
+    guard: &mut InnerState,
+    notifications: &mut Vec<(mpsc::Sender<ServerMessage>, ServerMessage)>,
+) {
+    let targets: Vec<(u64, String, mpsc::Sender<ServerMessage>, Vec<String>)> = guard
+        .connections
+        .values()
+        .filter(|conn| conn.pairing_mode)
+        .map(|conn| {
+            (
+                conn.conn_id,
+                conn.did_prefix.clone(),
+                conn.outbound.clone(),
+                conn.last_pairing_peers.clone(),
+            )
+        })
+        .collect();
+    for (conn_id, did_prefix, outbound, last_sent) in targets {
+        let next = pairing_peer_prefixes(guard, &did_prefix);
+        if next == last_sent {
+            continue;
+        }
+        if let Some(conn) = guard.connections.get_mut(&conn_id) {
+            conn.last_pairing_peers = next.clone();
+        }
+        notifications.push((outbound, ServerMessage::PairingPeers { peers: next }));
+    }
+}
+
+/// 设备退出配对模式（或断线）时关闭其参与的所有配对数据会话，并通知对端。
+fn close_pairing_sessions_for_conn_locked(
+    guard: &mut InnerState,
+    conn_id: u64,
+    notifications: &mut Vec<(mpsc::Sender<ServerMessage>, ServerMessage)>,
+) {
+    let Some(session_ids) = guard.conn_sessions.get(&conn_id).cloned() else {
+        return;
+    };
+    for sid in session_ids {
+        let is_pairing = guard
+            .sessions
+            .get(&sid)
+            .map(|sess| sess.pairing)
+            .unwrap_or(false);
+        if !is_pairing {
+            continue;
+        }
+        let Some(sess) = remove_session_locked(guard, &sid) else {
+            continue;
+        };
+        let other_conn = if sess.initiator_conn_id == conn_id {
+            sess.responder_conn_id
+        } else {
+            sess.initiator_conn_id
+        };
+        if let Some(other) = guard.connections.get(&other_conn) {
+            notifications.push((
+                other.outbound.clone(),
+                ServerMessage::SessionClosed {
+                    session_id: sess.session_id_hex,
+                    reason: RelayErrorCode::PeerUnavailable,
+                },
+            ));
+        }
+    }
+}
+
+/// 统计某连接参与的指定类型（配对/普通）活跃会话数。
+fn count_sessions_for_conn_locked(guard: &InnerState, conn_id: u64, pairing: bool) -> usize {
+    guard
+        .conn_sessions
+        .get(&conn_id)
+        .map(|ids| {
+            ids.iter()
+                .filter(|sid| {
+                    guard
+                        .sessions
+                        .get(*sid)
+                        .map(|sess| sess.pairing == pairing)
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 fn dispatch_notifications(notifications: Vec<(mpsc::Sender<ServerMessage>, ServerMessage)>) {
     for (tx, msg) in notifications {
         // 非阻塞投递；若某慢客户端队列已满则跳过该条通知，避免阻塞整个服务端状态机。
@@ -1211,13 +1407,26 @@ mod tests {
         mpsc::Receiver<ServerMessage>,
         mpsc::Receiver<Vec<u8>>,
     ) {
+        hello_with_version(state, ip, did, RELAY_PROTOCOL_VERSION)
+    }
+
+    fn hello_with_version(
+        state: &RelayState,
+        ip: &str,
+        did: &str,
+        version: u16,
+    ) -> (
+        u64,
+        mpsc::Receiver<ServerMessage>,
+        mpsc::Receiver<Vec<u8>>,
+    ) {
         let conn_id = state.try_reserve_connection(ip).unwrap();
         let (tx, rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
         let (dtx, drx) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
         state
             .authenticate_hello(
                 conn_id,
-                RELAY_PROTOCOL_VERSION,
+                version,
                 did,
                 None,
                 tx,
@@ -1226,6 +1435,10 @@ mod tests {
             )
             .unwrap();
         (conn_id, rx, drx)
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<ServerMessage>) {
+        while rx.try_recv().is_ok() {}
     }
 
     #[test]
@@ -1298,6 +1511,7 @@ mod tests {
                     "cccccccccccccccc".to_string(),
                 ],
                 vec![CandidateEndpoint::lan("192.168.1.10:47890".parse().unwrap())],
+                false,
                 now,
             )
             .unwrap();
@@ -1318,6 +1532,7 @@ mod tests {
                 id_b,
                 vec!["aaaaaaaaaaaaaaaa".to_string()],
                 vec![CandidateEndpoint::lan("192.168.2.20:47890".parse().unwrap())],
+                false,
                 now,
             )
             .unwrap();
@@ -1369,10 +1584,10 @@ mod tests {
 
         // 1 和 2 互相订阅
         state
-            .register(id1, vec!["2222222222222222".to_string()], vec![], t0)
+            .register(id1, vec!["2222222222222222".to_string()], vec![], false, t0)
             .unwrap();
         state
-            .register(id2, vec!["1111111111111111".to_string()], vec![], t0)
+            .register(id2, vec!["1111111111111111".to_string()], vec![], false, t0)
             .unwrap();
         let _ = rx1.try_recv(); // 消费 PeerCandidates
 
@@ -1421,10 +1636,10 @@ mod tests {
         let (id_c, rx_c, drx_c) = hello(&state, "10.0.0.3", "cccccccccccccccc");
 
         state
-            .register(id_a, vec!["bbbbbbbbbbbbbbbb".to_string()], vec![], now)
+            .register(id_a, vec!["bbbbbbbbbbbbbbbb".to_string()], vec![], false, now)
             .unwrap();
         state
-            .register(id_b, vec!["aaaaaaaaaaaaaaaa".to_string()], vec![], now)
+            .register(id_b, vec!["aaaaaaaaaaaaaaaa".to_string()], vec![], false, now)
             .unwrap();
 
         (
@@ -1448,19 +1663,20 @@ mod tests {
 
         // C 未与 A 互相订阅，不能向 A 发起会话；B 未与 C 互订也不行
         let err_unpaired = state
-            .offer_session(id_c, &sid_hex, "aaaaaaaaaaaaaaaa", now)
+            .offer_session(id_c, &sid_hex, "aaaaaaaaaaaaaaaa", false, now)
             .unwrap_err();
         assert_eq!(err_unpaired.code, RelayErrorCode::PeerUnavailable);
 
         // A -> B 发起会话
         state
-            .offer_session(id_a, &sid_hex, "bbbbbbbbbbbbbbbb", now)
+            .offer_session(id_a, &sid_hex, "bbbbbbbbbbbbbbbb", false, now)
             .unwrap();
         assert_eq!(
             rx_b.try_recv().unwrap(),
             ServerMessage::SessionIncoming {
                 session_id: sid_hex.clone(),
                 peer_did_prefix: "aaaaaaaaaaaaaaaa".to_string(),
+                pairing: false,
             }
         );
 
@@ -1552,7 +1768,7 @@ mod tests {
         let sid1 = [0x01u8; SESSION_ID_LEN];
         let sid1_hex = encode_session_id_hex(&sid1);
         state
-            .offer_session(id_a, &sid1_hex, "bbbbbbbbbbbbbbbb", now)
+            .offer_session(id_a, &sid1_hex, "bbbbbbbbbbbbbbbb", false, now)
             .unwrap();
         state.answer_session(id_b, &sid1_hex, true, None).unwrap();
         while rx_a.try_recv().is_ok() {}
@@ -1561,7 +1777,7 @@ mod tests {
         // 并发会话上限 max_sessions_per_device = 1 -> 第二条会话被 RateLimited 拒绝
         let sid2 = [0x02u8; SESSION_ID_LEN];
         let err_conc = state
-            .offer_session(id_a, &encode_session_id_hex(&sid2), "bbbbbbbbbbbbbbbb", now)
+            .offer_session(id_a, &encode_session_id_hex(&sid2), "bbbbbbbbbbbbbbbb", false, now)
             .unwrap_err();
         assert_eq!(err_conc.code, RelayErrorCode::RateLimited);
 
@@ -1596,7 +1812,7 @@ mod tests {
         let sid3 = [0x03u8; SESSION_ID_LEN];
         let sid3_hex = encode_session_id_hex(&sid3);
         state
-            .offer_session(id_a, &sid3_hex, "bbbbbbbbbbbbbbbb", t_next)
+            .offer_session(id_a, &sid3_hex, "bbbbbbbbbbbbbbbb", false, t_next)
             .unwrap();
         state.answer_session(id_b, &sid3_hex, true, None).unwrap();
         while rx_a.try_recv().is_ok() {}
@@ -1673,5 +1889,291 @@ mod tests {
         );
         state.release_pending_connection(blocked);
         let _other = state.try_reserve_connection("10.0.0.6").unwrap();
+    }
+
+    #[test]
+    fn pairing_mode_visibility_updates_only_pairing_connections() {
+        let mut cfg = test_config();
+        cfg.max_connections_total = 8;
+        cfg.max_connections_per_ip = 4;
+        let state = RelayState::new(cfg).unwrap();
+        let now = Instant::now();
+
+        let (id_a, mut rx_a, _) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+        let (id_b, mut rx_b, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+        let (_id_c, mut rx_c, _) = hello(&state, "10.0.0.3", "cccccccccccccccc");
+
+        // A 单独进入配对模式：列表为空，不推送。
+        state
+            .register(id_a, vec![], vec![], true, now)
+            .unwrap();
+        assert!(rx_a.try_recv().is_err());
+
+        // B 也进入配对模式：A/B 各自收到对方前缀的全量列表；C 不在配对模式，收不到任何内容。
+        state
+            .register(id_b, vec![], vec![], true, now)
+            .unwrap();
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            ServerMessage::PairingPeers {
+                peers: vec!["bbbbbbbbbbbbbbbb".to_string()],
+            }
+        );
+        assert_eq!(
+            rx_b.try_recv().unwrap(),
+            ServerMessage::PairingPeers {
+                peers: vec!["aaaaaaaaaaaaaaaa".to_string()],
+            }
+        );
+        assert!(rx_c.try_recv().is_err());
+        drain(&mut rx_a);
+        drain(&mut rx_b);
+
+        // B 退出配对模式：A 的列表清空；B 不再收到配对推送。
+        state
+            .register(id_b, vec![], vec![], false, now)
+            .unwrap();
+        let mut a_msgs = Vec::new();
+        while let Ok(msg) = rx_a.try_recv() {
+            a_msgs.push(msg);
+        }
+        assert!(a_msgs.contains(&ServerMessage::PairingPeers { peers: vec![] }));
+        assert!(rx_b.try_recv().is_err());
+
+        // 重新进入配对模式：A 应再次收到 [B]（即使上次退出前缓存过相同列表）。
+        state
+            .register(id_b, vec![], vec![], true, now)
+            .unwrap();
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            ServerMessage::PairingPeers {
+                peers: vec!["bbbbbbbbbbbbbbbb".to_string()],
+            }
+        );
+        drain(&mut rx_a);
+        state.disconnect(id_b);
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            ServerMessage::PairingPeers { peers: vec![] }
+        );
+        assert!(rx_c.try_recv().is_err());
+    }
+
+    #[test]
+    fn pairing_offer_requires_both_sides_in_v2_pairing_mode() {
+        let now = Instant::now();
+
+        // 1) 双方 v2 + 配对模式：允许，且目标收到 pairing = true。
+        {
+            let state = RelayState::new(test_config()).unwrap();
+            let (id_a, mut rx_a, _) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+            let (id_b, mut rx_b, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+            state.register(id_a, vec![], vec![], true, now).unwrap();
+            state.register(id_b, vec![], vec![], true, now).unwrap();
+            drain(&mut rx_a);
+            drain(&mut rx_b);
+            let sid_hex = encode_session_id_hex(&[0x51; SESSION_ID_LEN]);
+            state
+                .offer_session(id_a, &sid_hex, "bbbbbbbbbbbbbbbb", true, now)
+                .unwrap();
+            assert_eq!(
+                rx_b.try_recv().unwrap(),
+                ServerMessage::SessionIncoming {
+                    session_id: sid_hex,
+                    peer_did_prefix: "aaaaaaaaaaaaaaaa".to_string(),
+                    pairing: true,
+                }
+            );
+        }
+
+        // 2) 发起方未处于配对模式：拒绝。
+        {
+            let state = RelayState::new(test_config()).unwrap();
+            let (id_a, _, _) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+            let (id_b, _, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+            state.register(id_a, vec![], vec![], false, now).unwrap();
+            state.register(id_b, vec![], vec![], true, now).unwrap();
+            let err = state
+                .offer_session(
+                    id_a,
+                    &encode_session_id_hex(&[0x52; SESSION_ID_LEN]),
+                    "bbbbbbbbbbbbbbbb",
+                    true,
+                    now,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, RelayErrorCode::PeerUnavailable);
+        }
+
+        // 3) 目标未处于配对模式：拒绝。
+        {
+            let state = RelayState::new(test_config()).unwrap();
+            let (id_a, _, _) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+            let (id_b, _, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+            state.register(id_a, vec![], vec![], true, now).unwrap();
+            state.register(id_b, vec![], vec![], false, now).unwrap();
+            let err = state
+                .offer_session(
+                    id_a,
+                    &encode_session_id_hex(&[0x53; SESSION_ID_LEN]),
+                    "bbbbbbbbbbbbbbbb",
+                    true,
+                    now,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, RelayErrorCode::PeerUnavailable);
+        }
+
+        // 4) v1 连接即使显式声明 pairing_mode 也不具备配对能力，且收不到 PairingPeers。
+        {
+            let state = RelayState::new(test_config()).unwrap();
+            let (id_v1, mut rx_v1, _) =
+                hello_with_version(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa", 1);
+            let (id_b, mut rx_b, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+            state
+                .register(id_v1, vec![], vec![], true, now)
+                .unwrap();
+            state.register(id_b, vec![], vec![], true, now).unwrap();
+            assert!(rx_v1.try_recv().is_err());
+            // v2 连接也不会看到 v1 设备（列表未变化，不推送）。
+            assert!(rx_b.try_recv().is_err());
+            drain(&mut rx_b);
+            let err = state
+                .offer_session(
+                    id_v1,
+                    &encode_session_id_hex(&[0x54; SESSION_ID_LEN]),
+                    "bbbbbbbbbbbbbbbb",
+                    true,
+                    now,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, RelayErrorCode::PeerUnavailable);
+            // 反向：v2 配对模式设备也不能向 v1 发起配对会话。
+            let err = state
+                .offer_session(
+                    id_b,
+                    &encode_session_id_hex(&[0x55; SESSION_ID_LEN]),
+                    "aaaaaaaaaaaaaaaa",
+                    true,
+                    now,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, RelayErrorCode::PeerUnavailable);
+        }
+    }
+
+    #[test]
+    fn pairing_session_rate_concurrency_and_byte_budget_limits() {
+        let cfg = RelayConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            max_connections_total: 8,
+            max_connections_per_ip: 4,
+            max_pairing_sessions_per_device: 1,
+            pairing_session_max_bytes: 10,
+            pairing_offer_min_interval_ms: 5_000,
+            daily_budget_bytes_per_device: 1024,
+            max_bytes_per_sec_per_device: 1024,
+            ..RelayConfig::default()
+        };
+        let state = RelayState::new(cfg).unwrap();
+        let now = Instant::now();
+
+        let (id_a, mut rx_a, _) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+        let (id_b, mut rx_b, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+        state.register(id_a, vec![], vec![], true, now).unwrap();
+        state.register(id_b, vec![], vec![], true, now).unwrap();
+        drain(&mut rx_a);
+        drain(&mut rx_b);
+
+        // 第一次发起成功。
+        let sid1 = [0x61u8; SESSION_ID_LEN];
+        let sid1_hex = encode_session_id_hex(&sid1);
+        state
+            .offer_session(id_a, &sid1_hex, "bbbbbbbbbbbbbbbb", true, now)
+            .unwrap();
+        // 间隔内再次发起 -> RateLimited。
+        let err = state
+            .offer_session(
+                id_a,
+                &encode_session_id_hex(&[0x62; SESSION_ID_LEN]),
+                "bbbbbbbbbbbbbbbb",
+                true,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, RelayErrorCode::RateLimited);
+
+        // 间隔过后，第一条仍在进行 -> 每设备配对并发上限 RateLimited。
+        let later = now + Duration::from_secs(6);
+        let err = state
+            .offer_session(
+                id_a,
+                &encode_session_id_hex(&[0x63; SESSION_ID_LEN]),
+                "bbbbbbbbbbbbbbbb",
+                true,
+                later,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, RelayErrorCode::RateLimited);
+
+        // answer 后发送超过配对字节上限（10 字节）的数据 -> BudgetExceeded 并关闭会话。
+        state.answer_session(id_b, &sid1_hex, true, None).unwrap();
+        drain(&mut rx_a);
+        drain(&mut rx_b);
+        let frame = BinaryDataFrame {
+            session_id: sid1,
+            payload: vec![7u8; 11],
+        }
+        .encode()
+        .unwrap();
+        let err = state
+            .forward_binary_frame(id_a, &frame, later)
+            .unwrap_err();
+        assert_eq!(err.code, RelayErrorCode::BudgetExceeded);
+        assert_eq!(state.active_session_count(), 0);
+        assert!(std::iter::from_fn(|| rx_a.try_recv().ok()).any(|m| matches!(
+            m,
+            ServerMessage::SessionClosed {
+                reason: RelayErrorCode::BudgetExceeded,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn target_leaving_pairing_mode_closes_pairing_session() {
+        let mut cfg = test_config();
+        cfg.max_connections_total = 8;
+        cfg.max_connections_per_ip = 4;
+        let state = RelayState::new(cfg).unwrap();
+        let now = Instant::now();
+
+        let (id_a, mut rx_a, _) = hello(&state, "10.0.0.1", "aaaaaaaaaaaaaaaa");
+        let (id_b, mut rx_b, _) = hello(&state, "10.0.0.2", "bbbbbbbbbbbbbbbb");
+        state.register(id_a, vec![], vec![], true, now).unwrap();
+        state.register(id_b, vec![], vec![], true, now).unwrap();
+        drain(&mut rx_a);
+        drain(&mut rx_b);
+
+        let sid_hex = encode_session_id_hex(&[0x71; SESSION_ID_LEN]);
+        state
+            .offer_session(id_a, &sid_hex, "bbbbbbbbbbbbbbbb", true, now)
+            .unwrap();
+        state.answer_session(id_b, &sid_hex, true, None).unwrap();
+        assert_eq!(state.active_session_count(), 1);
+
+        drain(&mut rx_a);
+        // 目标退出配对模式 -> 发起方收到 SessionClosed(PeerUnavailable)，会话清理。
+        state
+            .register(id_b, vec![], vec![], false, now)
+            .unwrap();
+        assert_eq!(state.active_session_count(), 0);
+        assert!(std::iter::from_fn(|| rx_a.try_recv().ok()).any(|m| matches!(
+            m,
+            ServerMessage::SessionClosed {
+                reason: RelayErrorCode::PeerUnavailable,
+                ..
+            }
+        )));
     }
 }

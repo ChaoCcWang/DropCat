@@ -934,6 +934,7 @@ name = "dropcat-windows"
 version = "0.1.7"
 dependencies = [
  "dropcat-core",
+ "dropcat-relay-proto",
  "dropcat-storage",
  "mdns-sd",
  "rfd",

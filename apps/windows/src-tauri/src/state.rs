@@ -131,6 +131,8 @@ pub struct RelayStatusDto {
     pub daily_budget_bytes: u64,
     pub matched_peers: usize,
     pub last_error: Option<String>,
+    pub server_version: u16,
+    pub pairing_available: bool,
 }
 
 impl From<RelayStatus> for RelayStatusDto {
@@ -156,6 +158,8 @@ impl From<RelayStatus> for RelayStatusDto {
             daily_budget_bytes: s.daily_budget_bytes,
             matched_peers: s.matched_peers,
             last_error: s.last_error,
+            server_version: s.server_version,
+            pairing_available: s.pairing_available,
         }
     }
 }
@@ -188,6 +192,8 @@ pub struct AppSnapshotDto {
     pub pending_file_offers: Vec<PendingFileOfferDto>,
     pub relay_status: RelayStatusDto,
     pub relay_candidates: Vec<RelayCandidateDto>,
+    pub relay_pairing_peers: Vec<String>,
+    pub relay_pairing_available: bool,
     pub log_file_path: String,
     pub default_download_dir: String,
     pub effective_download_dir: String,
@@ -535,6 +541,12 @@ impl AppState {
             })
             .unwrap_or_default();
 
+        let relay_pairing_peers: Vec<String> = current_relay
+            .as_ref()
+            .map(|r| r.pairing_peers_snapshot())
+            .unwrap_or_default();
+        let relay_pairing_available = relay_status.pairing_available;
+
         AppSnapshotDto {
             protocol_major: PROTOCOL_VERSION.major,
             protocol_minor: PROTOCOL_VERSION.minor,
@@ -547,6 +559,8 @@ impl AppState {
             pending_file_offers,
             relay_status,
             relay_candidates,
+            relay_pairing_peers,
+            relay_pairing_available,
             log_file_path: self.log_file_path.display().to_string(),
             default_download_dir: default_dl.display().to_string(),
             effective_download_dir: effective_dl.display().to_string(),
@@ -746,6 +760,7 @@ impl AppState {
             let token = generate_session_token();
             self.discovery.start(&name, port, token, did_prefix);
         }
+        self.notify_relay_refresh();
         Ok(PairingModeDto {
             active: true,
             remaining_seconds: secs,
@@ -760,7 +775,15 @@ impl AppState {
         self.service
             .exit_pairing_mode()
             .map_err(|e| e.to_string())?;
+        self.notify_relay_refresh();
         Ok(true)
+    }
+
+    /// 配对模式状态变化后立即让 Relay 客户端刷新注册与配对候选。
+    fn notify_relay_refresh(&self) {
+        if let Some(relay) = self.current_relay() {
+            relay.notify_refresh();
+        }
     }
 
     pub fn discovered_candidates(&self) -> Vec<DiscoveredCandidateDto> {
@@ -836,6 +859,27 @@ impl AppState {
         }
         rt.connect_pairing(SocketAddr::new(ip, port))
             .map_err(|_| "无法发起配对连接（当前可能已有配对正在进行）。".to_owned())?;
+        Ok(true)
+    }
+
+    pub fn connect_pairing_via_relay(&self, did_prefix: &str) -> Result<bool, String> {
+        if dropcat_relay_proto::validate_did_prefix(did_prefix).is_err() {
+            return Err("配对候选前缀无效。".into());
+        }
+        let relay = self
+            .current_relay()
+            .ok_or_else(|| "中继尚未连接，无法发起中继配对。".to_owned())?;
+        if !relay.status_snapshot().pairing_available {
+            return Err("当前 Relay 服务端不支持配对或尚未连接。".into());
+        }
+        if !relay.pairing_peers_snapshot().iter().any(|p| p == did_prefix) {
+            return Err("该设备已不在中继配对候选列表中，请刷新后重试。".into());
+        }
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网安全运行时尚未启动。".to_owned())?;
+        rt.connect_pairing_via_relay(did_prefix)
+            .map_err(|_| "无法经中继发起配对（未处于配对模式或已有配对在进行）。".to_owned())?;
         Ok(true)
     }
 

@@ -463,6 +463,32 @@ function endpointText({ address, port }) {
   return `${address.includes(':') && !address.startsWith('[') ? `[${address}]` : address}:${port}`;
 }
 
+function renderRelayPairing(state, active) {
+  if (!active) return '';
+  const snapshot = state.snapshot;
+  const peers = snapshot?.relay_pairing_peers ?? [];
+  const supported = snapshot?.relay_pairing_available === true;
+  const relay = snapshot?.relay_status;
+  const relayEnabled = state.settings?.relay_enabled === true;
+  const localPrefix = String(snapshot?.identity?.device_id ?? '').slice(0, 16);
+  let body;
+  if (!relayEnabled) {
+    body = '<p class="muted-text">中继未启用：请在「设置 → 中继发现」开启并填写 wss:// 地址，即可跨网络发现并配对。</p>';
+  } else if (!relay?.online) {
+    body = `<p class="muted-text">${e(`中继未连接（${relay?.state_label ?? '连接中'}）。请检查地址、网络与证书，或先测试连接。`)}</p>`;
+  } else if (!supported) {
+    body = '<p class="muted-text">当前 Relay 服务端协议版本过旧，中继配对不可用；请升级 Relay 服务端。</p>';
+  } else if (!peers.length) {
+    body = '<p class="muted-text">正在等待同一 Relay 上的其他配对模式设备…</p>';
+  } else {
+    body = `<div class="card-stack">${peers.map((prefix) => `<button type="button" class="candidate-card" ${dataAction('relay-peer', prefix)}>
+      <span class="candidate-info"><span class="candidate-name mono">${e(`${prefix.slice(0, 8)}…`)}</span><span class="candidate-meta">${e(`设备 ID 前缀 ${prefix}（请与对端核对）`)}</span></span>
+      ${pill('经中继发起配对', 'warning')}
+    </button>`).join('')}</div>`;
+  }
+  return `<div class="section-header"><h2>同一中继上的配对模式设备（未认证）</h2>${localPrefix ? `<span class="muted-text mono">本机前缀 ${e(`${localPrefix.slice(0, 8)}…`)}</span>` : ''}</div>${body}`;
+}
+
 function renderDiscovery(state, seconds) {
   const active = state.pairingActive;
   const busy = state.busy.has('pairing-mode');
@@ -481,6 +507,7 @@ function renderDiscovery(state, seconds) {
     <span class="candidate-info"><span class="candidate-name">${e(candidate.display_name)}</span><span class="candidate-meta">${e([endpointText(candidate), candidate.interface_description, candidate.source, '未经身份认证'].filter(Boolean).join(' · '))}</span></span>
     ${pill('发起配对', 'warning')}
   </button>`).join('')}</div>` : `<p class="muted-text">${active ? state.candidateError ? '无法读取候选设备，请重试或使用手动连接。' : '正在搜索同一局域网内处于配对模式的抛猫设备…' : '配对模式关闭时不会广播或发现未知设备。'}</p>`}
+  ${renderRelayPairing(state, active)}
   ${renderScanPlan(state)}
   <div class="card manual-form-card">
     ${button(state.manual.open ? '收起手动 IP / 端口连接' : '手动 IP / 端口连接', 'toggle-manual')}
@@ -1218,6 +1245,19 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }, 'discovery');
   }
 
+  function connectRelayPairing(prefix) {
+    if (!state.pairingActive || remainingSeconds() <= 0) {
+      displayError('本机未开启配对模式。首次配对需要双方均处于有效配对模式。', true, 'discovery');
+      render();
+      return;
+    }
+    void perform('connect-pairing', '无法经中继发起配对，请确认双方均处于配对模式且中继已连接。', async (stillHere) => {
+      await requireSuccess('connect_pairing_via_relay', { didPrefix: prefix }, '无法经中继发起配对，请确认双方均处于配对模式且中继已连接。');
+      if (!closing && stillHere()) displayError('已通过中继发起配对连接，请在页面上方核对双方短码。', false, 'discovery');
+      await refreshState();
+    }, 'discovery');
+  }
+
   async function saveSettings(changes) {
     if (closing || !state.settings) return;
     const failure = '无法保存设置，请重试。';
@@ -1440,6 +1480,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'candidate': {
         const candidate = state.candidates.find((item) => String(item.id) === id);
         if (candidate) connectPairing(candidate.address, candidate.port);
+        break;
+      }
+      case 'relay-peer': {
+        const available = state.snapshot?.relay_pairing_peers ?? [];
+        if (available.includes(id)) connectRelayPairing(id);
         break;
       }
       case 'confirm-pairing': case 'reject-pairing': case 'clear-pairing': pairingAction(action, id); break;

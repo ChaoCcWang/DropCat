@@ -577,5 +577,44 @@ final class CorePairingIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testRelayPairingIsUnavailableWithoutConfiguredRelay() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dropcat-relay-pairing-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let db = directory.appendingPathComponent("relay.sqlite")
+        let meta = directory.appendingPathComponent("relay-identity.txt")
+        let store = DeviceIdentityStore(
+            backend: InMemoryKeychainBackend(),
+            keyTag: Data("com.dropcat.test.relay.\(UUID().uuidString)".utf8),
+            metadataURL: meta
+        )
+        let bridge = CoreBridge()
+        defer { bridge.stop() }
+
+        let started = await bridge.startNetworkRuntime(identityStore: store, databaseURL: db, preferredPort: 0)
+        XCTAssertTrue(started)
+
+        // 未配置 Relay：配对候选为空且中继配对不可用。
+        XCTAssertTrue(bridge.relayPairingPeers.isEmpty)
+        XCTAssertFalse(bridge.relayPairingAvailable)
+
+        let entered = await bridge.enterPairingMode(durationSeconds: 30, databaseURL: db, enableBonjour: false)
+        XCTAssertTrue(entered)
+
+        let invalidPrefix = String(repeating: "a", count: 16)
+        let startedRelayPairing = await bridge.connectPairingViaRelay(prefix: invalidPrefix, databaseURL: db)
+        XCTAssertFalse(startedRelayPairing)
+        XCTAssertTrue(bridge.runtimeNotice?.contains("中继") == true)
+        XCTAssertTrue(bridge.relayPairingPeers.isEmpty)
+
+        // 退出配对模式后候选仍为空（无注册残留）。
+        await bridge.exitPairingMode(databaseURL: db)
+        XCTAssertFalse(bridge.pairingModeActive)
+        XCTAssertTrue(bridge.relayPairingPeers.isEmpty)
+    }
+
     private func directoryURL(_ url: URL) -> URL { url }
 }

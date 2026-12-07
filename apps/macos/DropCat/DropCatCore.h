@@ -173,6 +173,9 @@ int32_t dropcat_core_set_display_name(const DropCatCoreHandle *handle, const cha
 // 在配对模式下向指定 "IP:端口" 发起首次双向 TLS + SAS 配对连接。
 int32_t dropcat_core_connect_pairing(const DropCatCoreHandle *handle, const char *ip_port);
 
+// 在配对模式下依次尝试多个逗号分隔的 "IP:端口" 候选地址；TCP 连接失败时自动改用下一个。
+int32_t dropcat_core_connect_pairing_candidates(const DropCatCoreHandle *handle, const char *ip_ports);
+
 // 对已配对设备发起固定 SPKI 双向 TLS 重连；ip_port 为 NULL 或空串时使用最近已知地址。
 int32_t dropcat_core_connect_paired(
     const DropCatCoreHandle *handle,
@@ -511,6 +514,26 @@ int32_t dropcat_core_relay_candidates(
         const char *addr
     ),
     void *context
+);
+
+// 枚举同一 Relay 上同样处于配对模式的设备前缀（仅 16 位前缀，未授信输入）。
+int32_t dropcat_core_relay_pairing_peers(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *did_prefix),
+    void *context
+);
+
+// 经 Relay 向配对模式候选（16 位前缀）发起首次配对。
+// 返回 0 已发起，-1 参数无效/未处于配对模式/目标不在候选列表，-2 中继未连接。
+int32_t dropcat_core_connect_pairing_via_relay(
+    const DropCatCoreHandle *handle,
+    const char *did_prefix
+);
+
+// 服务端是否支持中继配对（已连接 v2 Relay）；未启动网络或旧服务端写 0。
+int32_t dropcat_core_relay_pairing_support(
+    const DropCatCoreHandle *handle,
+    uint8_t *out_available
 );
 
 int32_t dropcat_core_test_relay_connection(

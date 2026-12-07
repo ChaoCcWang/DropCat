@@ -907,6 +907,66 @@ test('GitHub release updater parses semver, validates URLs, shows banner and ope
   h.win.triggerBeforeUnload();
 });
 
+test('relay pairing candidates render with local prefix and invoke connect_pairing_via_relay', async () => {
+  const h = createHarness();
+  h.state.settings.relay_enabled = true;
+  h.state.snapshot.relay_status = {
+    state: 'connected',
+    state_label: '已连接',
+    enabled: true,
+    online: true,
+    used_bytes_today: 0,
+    daily_budget_bytes: 512 * 1024 * 1024,
+    matched_peers: 0,
+    last_error: null,
+    server_version: 2,
+    pairing_available: true,
+  };
+  h.state.snapshot.relay_pairing_available = true;
+  h.state.snapshot.relay_pairing_peers = ['2222222222222222', '3333333333333333'];
+  await h.app.ready;
+  await flush();
+
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  // 未开启配对模式时不展示中继配对候选。
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /同一中继上的配对模式设备/);
+
+  h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
+  await flush();
+  const html = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(html, /同一中继上的配对模式设备（未认证）/);
+  assert.match(html, /本机前缀 a1b2c3d4…/);
+  assert.match(html, /22222222…/);
+  assert.match(html, /33333333…/);
+  assert.match(html, /经中继发起配对/);
+
+  h.root.querySelector('button[data-action="relay-peer"][data-id="2222222222222222"]').dispatch('click');
+  await flush();
+  assert.ok(
+    h.calls.some((c) => c.cmd === 'connect_pairing_via_relay' && c.args.didPrefix === '2222222222222222'),
+    'clicking a relay peer should invoke connect_pairing_via_relay'
+  );
+
+  // 退出配对模式后中继配对候选从界面清空。
+  h.root.querySelector('button[data-action="exit-mode"]').dispatch('click');
+  await flush();
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /同一中继上的配对模式设备/);
+  h.win.triggerBeforeUnload();
+});
+
+test('relay pairing hint explains when relay is disabled', async () => {
+  const h = createHarness();
+  await h.app.ready;
+  await flush();
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /中继未启用：请在「设置 → 中继发现」开启/);
+  h.win.triggerBeforeUnload();
+});
+
 test('relay settings, connection test, relay badge and 200MB error message work', async () => {
   const h = createHarness({
     handlers: {

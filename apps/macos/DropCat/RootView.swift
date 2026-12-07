@@ -171,11 +171,20 @@ struct RootView: View {
                     candidates: core.discoveredCandidates,
                     scanPlan: core.discoveryScanPlan,
                     runtimeNotice: core.runtimeNotice,
+                    pairingConnectionInProgress: core.activePairing.phase == .handshaking,
+                    relayStatus: core.relayStatus,
+                    relayEnabled: core.appSettings.relayEnabled,
+                    relayPairingAvailable: core.relayPairingAvailable,
+                    relayPairingPeers: core.relayPairingPeers,
+                    localPrefix: core.localDeviceIDPrefix,
                     enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
                     exitPairingMode: { Task { await core.exitPairingMode() } },
                     refreshScanPlan: { core.refreshDiscoveryScanPlan() },
                     onSelectCandidate: { candidate in
                         Task { await core.connectToCandidate(candidate) }
+                    },
+                    onSelectRelayPeer: { prefix in
+                        Task { await core.connectPairingViaRelay(prefix: prefix) }
                     }
                 )
             case .manualConnect:
@@ -1588,10 +1597,18 @@ private struct DiscoveryView: View {
     let candidates: [DiscoveredCandidate]
     let scanPlan: DiscoveryScanPlanState
     let runtimeNotice: String?
+    /// 当前是否真的有一次配对握手在进行；只依据该状态展示“连接中”，避免失败后徽标一直残留。
+    let pairingConnectionInProgress: Bool
+    let relayStatus: RelayStatusModel
+    let relayEnabled: Bool
+    let relayPairingAvailable: Bool
+    let relayPairingPeers: [String]
+    let localPrefix: String?
     let enterPairingMode: () -> Void
     let exitPairingMode: () -> Void
     let refreshScanPlan: () -> Void
     let onSelectCandidate: (DiscoveredCandidate) -> Void
+    let onSelectRelayPeer: (String) -> Void
 
     @State private var connectingCandidateId: String?
 
@@ -1734,7 +1751,7 @@ private struct DiscoveryView: View {
                                                     .foregroundColor(.secondary)
                                             }
                                             Spacer()
-                                            if connectingCandidateId == candidate.id && runtimeNotice != nil {
+                                            if connectingCandidateId == candidate.id && pairingConnectionInProgress {
                                                 Text("连接中")
                                                     .font(.caption)
                                                     .padding(.horizontal, 8)
@@ -1795,6 +1812,91 @@ private struct DiscoveryView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(Color.accentColor.opacity(0.08))
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+
+                    // 同一 Relay 上的配对模式设备：仅展示 16 位前缀，来源标注「中继」。
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("同一中继上的配对模式设备（未认证）")
+                                .font(.headline)
+                            Spacer()
+                            if let localPrefix {
+                                Text("本机前缀 \(String(localPrefix.prefix(8)))…")
+                                    .font(.caption.monospaced())
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+
+                        if !pairingModeActive {
+                            Text("开启配对模式后，可在同一 Relay 上发现其他同样处于配对模式的设备。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        } else if !relayEnabled {
+                            Text("中继未启用：请在「设置 → 中继」中开启并填写 wss:// 地址，即可跨网络发现并配对。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        } else if !relayStatus.online {
+                            Text("中继未连接（\(relayStatus.state.displayText)）。请检查地址、网络与证书，或先测试连接。")
+                                .font(.callout)
+                                .foregroundColor(.orange)
+                        } else if !relayPairingAvailable {
+                            Text("当前 Relay 服务端协议版本过旧，中继配对不可用；请升级 Relay 服务端。")
+                                .font(.callout)
+                                .foregroundColor(.orange)
+                        } else if relayPairingPeers.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在等待同一 Relay 上的其他配对模式设备…")
+                                    .font(.callout)
+                                    .foregroundColor(.secondary)
+                            }
+                        } else {
+                            ForEach(relayPairingPeers, id: \.self) { prefix in
+                                Button {
+                                    onSelectRelayPeer(prefix)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(String(prefix.prefix(8)) + "…")
+                                                    .font(.headline.monospaced())
+                                                Text("中继")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.blue.opacity(0.15))
+                                                    .foregroundColor(.blue)
+                                                    .clipShape(Capsule())
+                                            }
+                                            Text("设备 ID 前缀 \(prefix)（请与对端核对）")
+                                                .font(.caption.monospaced())
+                                                .foregroundColor(.secondary)
+                                                .textSelection(.enabled)
+                                        }
+                                        Spacer()
+                                        Text("经中继发起配对")
+                                            .font(.caption)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.orange.opacity(0.15))
+                                            .foregroundColor(.orange)
+                                            .clipShape(Capsule())
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(nsColor: .textBackgroundColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12)
+                                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(pairingConnectionInProgress)
+                            }
                         }
                     }
 
@@ -1862,6 +1964,17 @@ private struct DiscoveryView: View {
         }
         .onAppear {
             refreshScanPlan()
+        }
+        .onChange(of: pairingConnectionInProgress) { inProgress in
+            // 握手结束（成功、失败或取消）后立即清除“连接中”徽标，避免卡片一直显示历史状态。
+            if !inProgress {
+                connectingCandidateId = nil
+            }
+        }
+        .onChange(of: pairingModeActive) { active in
+            if !active {
+                connectingCandidateId = nil
+            }
         }
     }
 

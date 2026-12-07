@@ -3,14 +3,25 @@
 //! 协议隐私边界：
 //! - 仅传输 16 位小写十六进制 `did_prefix`、在线状态、局域网候选地址、随机会话 ID 与流量统计。
 //! - 严禁传输设备名称、备注、消息内容、文件名、历史数据或完整私钥。
+//! - v2 配对模式只额外暴露「同一 Relay 上同样处于配对模式」的设备 ID 前缀列表
+//!   （最多 [`MAX_PAIRING_PEERS`] 条，不含名称、地址或任何业务数据）。非配对模式连接
+//!   既不会收到 `PairingPeers`，也不会出现在其他设备的配对列表中。
 
 use std::fmt;
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-/// 当前 Relay 协议版本。
-pub const RELAY_PROTOCOL_VERSION: u16 = 1;
+/// 当前 Relay 协议版本（v2 引入配对模式）。
+pub const RELAY_PROTOCOL_VERSION: u16 = 2;
+
+/// 服务端兼容接受的最旧协议版本；v1 连接保留原有已配对发现/数据中继行为。
+pub const RELAY_PROTOCOL_VERSION_MIN_SUPPORTED: u16 = 1;
+
+/// 判断版本是否在当前客户端/服务端兼容范围内。
+pub const fn is_supported_protocol_version(version: u16) -> bool {
+    version >= RELAY_PROTOCOL_VERSION_MIN_SUPPORTED && version <= RELAY_PROTOCOL_VERSION
+}
 
 /// `did_prefix` 固定长度：完整 SHA-256 hex 指纹的前 16 位（64 bit）。
 pub const DID_PREFIX_LEN: usize = 16;
@@ -32,6 +43,15 @@ pub const MAX_SUBSCRIBED_PEERS: usize = 256;
 
 /// 单台设备最多上报的候选地址数量。
 pub const MAX_CANDIDATES_PER_DEVICE: usize = 16;
+
+/// 服务端下发的配对模式在线前缀列表上限。
+pub const MAX_PAIRING_PEERS: usize = 64;
+
+/// 配对数据会话的单会话字节上限默认值（仅用于 TLS/SAS 握手流量）。
+pub const DEFAULT_PAIRING_SESSION_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 同一设备两次配对会话发起之间的最小间隔默认值（毫秒）。
+pub const DEFAULT_PAIRING_OFFER_MIN_INTERVAL_MS: u64 = 5_000;
 
 /// 协议错误码（同时用于线协议 `Error` 帧和会话关闭原因）。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -257,18 +277,24 @@ pub enum ClientMessage {
         did_prefix: String,
     },
     /// 上报本机已配对（Available）对端前缀列表及本机局域网候选地址。
+    /// v2 起额外声明本机是否处于有效配对模式；v1 帧缺省为 false。
     Register {
         subscribed_peers: Vec<String>,
         candidates: Vec<CandidateEndpoint>,
+        #[serde(default)]
+        pairing_mode: bool,
     },
     /// 心跳保活。
     Ping {
         ts_ms: u64,
     },
     /// 数据会话协商（二期数据中继使用）。
+    /// `pairing = true` 表示首次配对的握手流量，双方必须均为 v2 且处于配对模式。
     SessionOffer {
         session_id: String,
         target_did_prefix: String,
+        #[serde(default)]
+        pairing: bool,
     },
     /// 数据会话应答（二期数据中继使用）。
     SessionAnswer {
@@ -302,7 +328,7 @@ impl ClientMessage {
                 version,
                 did_prefix,
             } => {
-                if *version != RELAY_PROTOCOL_VERSION {
+                if !is_supported_protocol_version(*version) {
                     return Err(ProtoError::VersionMismatch {
                         expected: RELAY_PROTOCOL_VERSION,
                         actual: *version,
@@ -314,6 +340,7 @@ impl ClientMessage {
             Self::Register {
                 subscribed_peers,
                 candidates,
+                ..
             } => {
                 if subscribed_peers.len() > MAX_SUBSCRIBED_PEERS {
                     return Err(ProtoError::LimitExceeded(format!(
@@ -339,6 +366,7 @@ impl ClientMessage {
             Self::SessionOffer {
                 session_id,
                 target_did_prefix,
+                ..
             } => {
                 validate_session_id_hex(session_id)?;
                 validate_did_prefix(target_did_prefix)?;
@@ -412,10 +440,18 @@ pub enum ServerMessage {
     PeerOffline {
         did_prefix: String,
     },
+    /// v2：当前同样处于配对模式的设备前缀列表（全量推送，已排除本机）。
+    /// 仅下发给 `pairing_mode = true` 的 v2 连接；未配对设备不会出现在列表中。
+    PairingPeers {
+        peers: Vec<String>,
+    },
     /// 入站数据会话通知（二期数据中继使用）。
+    /// `pairing = true` 表示来自未配对设备的首次配对握手，仅在本机配对模式有效时接受。
     SessionIncoming {
         session_id: String,
         peer_did_prefix: String,
+        #[serde(default)]
+        pairing: bool,
     },
     /// 数据会话就绪（二期数据中继使用）。
     SessionReady {
@@ -441,6 +477,7 @@ const KNOWN_SERVER_TYPES: &[&str] = &[
     "pong",
     "peer_candidates",
     "peer_offline",
+    "pairing_peers",
     "session_incoming",
     "session_ready",
     "session_closed",
@@ -451,7 +488,7 @@ impl ServerMessage {
     pub fn validate(&self) -> Result<(), ProtoError> {
         match self {
             Self::HelloAck { version, .. } => {
-                if *version != RELAY_PROTOCOL_VERSION {
+                if !is_supported_protocol_version(*version) {
                     return Err(ProtoError::VersionMismatch {
                         expected: RELAY_PROTOCOL_VERSION,
                         actual: *version,
@@ -460,6 +497,18 @@ impl ServerMessage {
                 Ok(())
             }
             Self::RegisterAck { .. } | Self::Pong { .. } | Self::Error { .. } => Ok(()),
+            Self::PairingPeers { peers } => {
+                if peers.len() > MAX_PAIRING_PEERS {
+                    return Err(ProtoError::LimitExceeded(format!(
+                        "pairing peers {} exceeds max {MAX_PAIRING_PEERS}",
+                        peers.len()
+                    )));
+                }
+                for peer in peers {
+                    validate_did_prefix(peer)?;
+                }
+                Ok(())
+            }
             Self::PeerCandidates {
                 did_prefix,
                 candidates,
@@ -481,6 +530,7 @@ impl ServerMessage {
             Self::SessionIncoming {
                 session_id,
                 peer_did_prefix,
+                ..
             }
             | Self::SessionReady {
                 session_id,
@@ -592,6 +642,131 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hello_accepts_v1_and_v2_and_rejects_unsupported() {
+        for version in [1u16, 2u16] {
+            let hello = ClientMessage::Hello {
+                version,
+                did_prefix: "0123456789abcdef".to_string(),
+            };
+            let encoded = hello.encode_json().unwrap();
+            assert_eq!(
+                ClientMessage::decode_json(&encoded).unwrap(),
+                hello,
+                "version {version} should roundtrip"
+            );
+        }
+
+        for version in [0u16, 3u16, 99u16] {
+            let raw = format!(
+                r#"{{"type":"hello","version":{version},"did_prefix":"0123456789abcdef"}}"#
+            );
+            let err = ClientMessage::decode_json(&raw).unwrap_err();
+            assert_eq!(
+                err,
+                ProtoError::VersionMismatch {
+                    expected: RELAY_PROTOCOL_VERSION,
+                    actual: version
+                }
+            );
+            assert_eq!(err.to_error_code(), RelayErrorCode::VersionMismatch);
+        }
+    }
+
+    #[test]
+    fn v1_frames_default_new_fields_to_false() {
+        let register = ClientMessage::decode_json(
+            r#"{"type":"register","subscribed_peers":[],"candidates":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            register,
+            ClientMessage::Register {
+                subscribed_peers: Vec::new(),
+                candidates: Vec::new(),
+                pairing_mode: false,
+            }
+        );
+
+        let sid = encode_session_id_hex(&[0x22; SESSION_ID_LEN]);
+        let offer_json = format!(
+            r#"{{"type":"session_offer","session_id":"{sid}","target_did_prefix":"1111222233334444"}}"#
+        );
+        assert_eq!(
+            ClientMessage::decode_json(&offer_json).unwrap(),
+            ClientMessage::SessionOffer {
+                session_id: sid.clone(),
+                target_did_prefix: "1111222233334444".to_string(),
+                pairing: false,
+            }
+        );
+
+        let incoming_json = format!(
+            r#"{{"type":"session_incoming","session_id":"{sid}","peer_did_prefix":"1111222233334444"}}"#
+        );
+        assert_eq!(
+            ServerMessage::decode_json(&incoming_json).unwrap(),
+            ServerMessage::SessionIncoming {
+                session_id: sid,
+                peer_did_prefix: "1111222233334444".to_string(),
+                pairing: false,
+            }
+        );
+
+        // v1 客户端也能解析 v1 服务端的 HelloAck。
+        assert_eq!(
+            ServerMessage::decode_json(
+                r#"{"type":"hello_ack","version":1,"heartbeat_interval_secs":30,"ttl_secs":90,"daily_budget_bytes":1,"used_bytes_today":0}"#
+            )
+            .unwrap(),
+            ServerMessage::HelloAck {
+                version: 1,
+                heartbeat_interval_secs: 30,
+                ttl_secs: 90,
+                daily_budget_bytes: 1,
+                used_bytes_today: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn pairing_peers_roundtrip_and_validation() {
+        let msg = ServerMessage::PairingPeers {
+            peers: vec![
+                "0123456789abcdef".to_string(),
+                "fedcba9876543210".to_string(),
+            ],
+        };
+        assert_eq!(
+            ServerMessage::decode_json(&msg.encode_json().unwrap()).unwrap(),
+            msg
+        );
+
+        // 非法前缀
+        let raw = r#"{"type":"pairing_peers","peers":["not-a-prefix"]}"#;
+        assert!(matches!(
+            ServerMessage::decode_json(raw),
+            Err(ProtoError::InvalidDidPrefix(_))
+        ));
+
+        // 超限列表
+        let too_many: Vec<String> = (0..=MAX_PAIRING_PEERS)
+            .map(|i| format!("{i:016x}"))
+            .collect();
+        let err = ServerMessage::PairingPeers { peers: too_many }
+            .validate()
+            .unwrap_err();
+        assert!(matches!(err, ProtoError::LimitExceeded(_)));
+
+        // 恰好达到上限可通过
+        let at_limit: Vec<String> = (0..MAX_PAIRING_PEERS)
+            .map(|i| format!("{i:016x}"))
+            .collect();
+        assert!(ServerMessage::PairingPeers { peers: at_limit }
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
     fn hello_roundtrip_and_version_mismatch() {
         let hello = ClientMessage::Hello {
             version: RELAY_PROTOCOL_VERSION,
@@ -622,6 +797,7 @@ mod tests {
                 CandidateEndpoint::lan("192.168.1.20:47890".parse().unwrap()),
                 CandidateEndpoint::lan("[fd00::10]:47890".parse().unwrap()),
             ],
+            pairing_mode: false,
         };
         let encoded = reg.encode_json().unwrap();
         assert_eq!(ClientMessage::decode_json(&encoded).unwrap(), reg);
@@ -735,6 +911,7 @@ mod tests {
         let offer = ClientMessage::SessionOffer {
             session_id: sid.clone(),
             target_did_prefix: "1111222233334444".to_string(),
+            pairing: false,
         };
         assert_eq!(
             ClientMessage::decode_json(&offer.encode_json().unwrap()).unwrap(),

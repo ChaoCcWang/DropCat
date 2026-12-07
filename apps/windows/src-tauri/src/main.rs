@@ -203,6 +203,17 @@ async fn connect_pairing(
 }
 
 #[tauri::command]
+async fn connect_pairing_via_relay(
+    state: State<'_, Arc<AppState>>,
+    did_prefix: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.connect_pairing_via_relay(&did_prefix))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn confirm_pairing(
     state: State<'_, Arc<AppState>>,
     attempt_id: u64,
@@ -463,7 +474,46 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// 只允许运行一个抛猫实例：重复启动时激活已有窗口并退出本进程，
+/// 避免两个进程争抢监听端口（第二个实例会退回随机端口）与设备身份/存储状态。
+#[cfg(windows)]
+fn ensure_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let mutex_name: Vec<u16> = "Local\\DropCat.SingleInstance\0".encode_utf16().collect();
+    unsafe { SetLastError(0) };
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+    // 句柄不主动关闭：保持到进程退出，由系统回收。
+    if handle.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        // 无法创建互斥量时放行，避免误拦启动。
+        return true;
+    }
+
+    // 已有实例在运行（可能最小化到托盘），把它带回前台后退出。
+    let title: Vec<u16> = "抛猫\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn ensure_single_instance() -> bool {
+    true
+}
+
 fn main() {
+    if !ensure_single_instance() {
+        return;
+    }
     let app_state = AppState::initialize_default().expect("初始化抛猫核心服务失败");
     let stop_poller = Arc::new(AtomicBool::new(false));
     let stop_poller_setup = Arc::clone(&stop_poller);
@@ -488,6 +538,7 @@ fn main() {
             discovery_scan_plan,
             discovered_candidates,
             connect_pairing,
+            connect_pairing_via_relay,
             confirm_pairing,
             reject_pairing,
             clear_pairing,

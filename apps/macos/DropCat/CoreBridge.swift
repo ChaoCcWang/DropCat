@@ -755,6 +755,19 @@ private final class RelayTestReceiver {
     var detail: String = ""
 }
 
+private final class RelayPairingPeersReceiver {
+    var peers: [String] = []
+}
+
+private let receiveRelayPairingPeer: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?
+) -> Void = { context, prefixPtr in
+    guard let context, let prefixPtr else { return }
+    let rec = Unmanaged<RelayPairingPeersReceiver>.fromOpaque(context).takeUnretainedValue()
+    rec.peers.append(String(cString: prefixPtr))
+}
+
 private let receiveRelayTestResult: @convention(c) (
     UnsafeMutableRawPointer?,
     UInt8,
@@ -991,6 +1004,15 @@ private final class SerialCoreHandle: @unchecked Sendable {
                 return -2
             }
             return ipPort.withCString { dropcat_core_connect_pairing(active, $0) }
+        }
+    }
+
+    func connectPairingCandidates(path: String, ipPorts: String) -> Int32 {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return -2
+            }
+            return ipPorts.withCString { dropcat_core_connect_pairing_candidates(active, $0) }
         }
     }
 
@@ -1366,6 +1388,40 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
+    func relayPairingPeers() -> [String] {
+        queue.sync {
+            guard let existing = handle else {
+                return []
+            }
+            let receiver = RelayPairingPeersReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_relay_pairing_peers(existing, receiveRelayPairingPeer, context)
+            }
+            return code == 0 ? receiver.peers : []
+        }
+    }
+
+    func relayPairingSupport() -> Bool {
+        queue.sync {
+            guard let existing = handle else {
+                return false
+            }
+            var available: UInt8 = 0
+            let code = dropcat_core_relay_pairing_support(existing, &available)
+            return code == 0 && available != 0
+        }
+    }
+
+    func connectPairingViaRelay(path: String, didPrefix: String) -> Int32 {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return -2
+            }
+            return didPrefix.withCString { dropcat_core_connect_pairing_via_relay(active, $0) }
+        }
+    }
+
     static func testRelayConnection(url: String) -> RelayTestOutcome {
         let receiver = RelayTestReceiver()
         let context = Unmanaged.passUnretained(receiver).toOpaque()
@@ -1589,6 +1645,8 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var appSettings: AppSettingsModel = .defaults
     @Published private(set) var relayStatus: RelayStatusModel = .disabled
     @Published private(set) var relayCandidates: [RelayCandidateInfo] = []
+    @Published private(set) var relayPairingPeers: [String] = []
+    @Published private(set) var relayPairingAvailable: Bool = false
     @Published private(set) var relayTestOutcome: RelayTestOutcome?
     @Published private(set) var isTestingRelay: Bool = false
     @Published private(set) var loginItemStatus: SystemCapabilityStatus = .disabled
@@ -1604,6 +1662,9 @@ final class CoreBridge: ObservableObject {
     var onlineDeviceIDs: Set<String> {
         Set(onlineDevices.map(\.deviceId))
     }
+
+    /// 本机设备 ID 前缀，供配对模式页面与对端核对。
+    var localDeviceIDPrefix: String? { localDeviceIdPrefix }
 
     private let coreHandle = SerialCoreHandle()
     private let discoveryBrowser = LanDiscoveryBrowser()
@@ -1740,7 +1801,11 @@ final class CoreBridge: ObservableObject {
             instanceToken: pairingInstanceToken,
             hasPairedDevices: hasAvailablePairedDevices
         )
-        awdlState = awdlController.state
+        // 该函数在 200ms 轮询路径中频繁调用；值未变化时不要赋值，避免无意义地触发全局视图重绘。
+        let newState = awdlController.state
+        if awdlState != newState {
+            awdlState = newState
+        }
     }
 
     private var lastAwdlUpgradeAttemptAt: [String: Date] = [:]
@@ -2147,8 +2212,8 @@ final class CoreBridge: ObservableObject {
     private func syncRuntimeSnapshot(databaseURL: URL?) async {
         let currentGeneration = runtimeGeneration
         let handle = coreHandle
-        let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates) = await Task.detached(priority: .userInitiated) {
-            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo]) in
+        let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates, currentRelayPairingPeers, currentRelayPairingAvailable) = await Task.detached(priority: .userInitiated) {
+            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [String], Bool) in
             let summaryList: [DeviceConversationSummary]?
             if let path = try? Self.resolveDatabaseURL(databaseURL) {
                 summaryList = handle.conversationSummaries(path: path.path)
@@ -2167,7 +2232,9 @@ final class CoreBridge: ObservableObject {
                 summaryList,
                 map,
                 handle.relayStatus(),
-                handle.relayCandidates()
+                handle.relayCandidates(),
+                handle.relayPairingPeers(),
+                handle.relayPairingSupport()
             )
         }.value
         guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
@@ -2176,6 +2243,12 @@ final class CoreBridge: ObservableObject {
         }
         if relayCandidates != currentRelayCandidates {
             relayCandidates = currentRelayCandidates
+        }
+        if relayPairingPeers != currentRelayPairingPeers {
+            relayPairingPeers = currentRelayPairingPeers
+        }
+        if relayPairingAvailable != currentRelayPairingAvailable {
+            relayPairingAvailable = currentRelayPairingAvailable
         }
         let rewrittenPairing = ActivePairingState(
             phase: pairing.phase,
@@ -2395,7 +2468,10 @@ final class CoreBridge: ObservableObject {
         case .changed, .resyncRequired:
             refreshHistory(databaseURL: targetURL)
         case .upToDate(let current):
-            lastEventSequence = current
+            // 每 200ms 轮询都会走到这里；序号未变化时不发布，避免驱动整个界面无谓重绘。
+            if lastEventSequence != current {
+                lastEventSequence = current
+            }
         case .failed:
             deviceHistory = .failed
         }
@@ -2476,6 +2552,10 @@ final class CoreBridge: ObservableObject {
     ) async -> Bool {
         if let databaseURL {
             activeDatabaseURL = databaseURL
+        }
+        // 进入新的配对会话前清除上次已结束的配对快照，避免重新开启配对模式时再次弹出历史设备。
+        if activePairing.phase == .failed || activePairing.phase == .completed {
+            await clearActivePairing()
         }
         let targetURL = databaseURL ?? activeDatabaseURL
         let handle = coreHandle
@@ -2774,15 +2854,39 @@ final class CoreBridge: ObservableObject {
                 Self.writeLog(level: 2, tag: "bonjour", "拦截点击本机 Bonjour 候选：\(candidate.displayName)")
                 return
             }
-            guard let endpoint = details.bestEndpoint else {
-                runtimeNotice = "无法解析候选设备“\(candidate.displayName)”：\(BonjourResolveError.noReachableAddress.localizedDescription)"
+            // 链路本地 IPv6 缺少 scope id 无法直连，按优先级排列后逐个尝试，避免首选地址不可达即配对失败。
+            let ordered = LanDiscoveryBrowser.orderedConnectEndpoints(details.endpoints)
+            let remote = ordered.filter { !isSelfEndpoint($0) }
+            guard !remote.isEmpty else {
+                if details.endpoints.isEmpty {
+                    runtimeNotice = "无法解析候选设备“\(candidate.displayName)”：\(BonjourResolveError.noReachableAddress.localizedDescription)"
+                } else if ordered.isEmpty {
+                    runtimeNotice = "候选设备“\(candidate.displayName)”仅通告了无法直接连接的链路本地 IPv6 地址，请检查对端网络或改用手动 IP。"
+                } else {
+                    runtimeNotice = "候选设备“\(candidate.displayName)”解析到的地址均指向本机，已忽略。"
+                }
                 return
             }
-            runtimeNotice = "已解析候选地址 \(endpoint.formatted)，正在发起双向 TLS 1.3 安全握手…"
-            if let override = pairingConnectOverride {
-                _ = await override(endpoint)
+            Self.writeLog(
+                tag: "bonjour",
+                "解析候选“\(candidate.displayName)”得到 \(details.endpoints.count) 个地址，按顺序尝试：\(remote.map(\.formatted).joined(separator: ", "))"
+            )
+            if remote.allSatisfy({ LanDiscoveryBrowser.isLinkLocalEndpoint($0) }) {
+                Self.writeLog(
+                    level: 2,
+                    tag: "bonjour",
+                    "候选“\(candidate.displayName)”仅通告链路本地地址，可能表示对端未获取局域网 IP 或被网络隔离"
+                )
+            }
+            if remote.count == 1 {
+                runtimeNotice = "已解析候选地址 \(remote[0].formatted)，正在发起双向 TLS 1.3 安全握手…"
             } else {
-                await connectPairing(endpoint: endpoint)
+                runtimeNotice = "已解析 \(remote.count) 个候选地址（\(remote.map(\.formatted).joined(separator: "、"))），正在依次发起双向 TLS 1.3 握手…"
+            }
+            if let override = pairingConnectOverride {
+                _ = await override(remote[0])
+            } else {
+                await connectPairing(endpoints: remote)
             }
         case .failure(let error):
             runtimeNotice = "无法解析候选设备“\(candidate.displayName)”：\(error.localizedDescription)"
@@ -2861,6 +2965,101 @@ final class CoreBridge: ObservableObject {
             return false
         default:
             runtimeNotice = "无法发起配对：当前已有进行中的配对或局域网运行时未就绪。"
+            return false
+        }
+    }
+
+    /// 在配对模式下按顺序尝试多个候选地址的首次配对；TCP 连接失败时由核心自动改用下一个地址。
+    @discardableResult
+    func connectPairing(endpoints: [ManualEndpoint], databaseURL: URL? = nil) async -> Bool {
+        guard pairingModeActive else {
+            runtimeNotice = "当前未开启配对模式，已阻止发起未授权首次配对。"
+            return false
+        }
+        guard listenPort > 0 else {
+            runtimeNotice = "局域网安全监听尚未启动，请等待初始化完成或检查本机身份状态。"
+            return false
+        }
+        let targets = endpoints.filter { !isSelfEndpoint($0) }
+        guard !targets.isEmpty else {
+            runtimeNotice = "候选地址均指向本机设备，不能与自己配对。"
+            return false
+        }
+        if targets.count < endpoints.count {
+            Self.writeLog(level: 2, tag: "pairing", "已过滤 \(endpoints.count - targets.count) 个指向本机的候选地址")
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ipPorts = targets.map(\.formatted).joined(separator: ",")
+        let code = await Task.detached(priority: .userInitiated) { () -> Int32 in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.connectPairingCandidates(path: path.path, ipPorts: ipPorts)
+            } catch {
+                return -2
+            }
+        }.value
+
+        switch code {
+        case 0:
+            if targets.count > 1 {
+                runtimeNotice = "已发起配对握手，正在依次尝试 \(targets.count) 个候选地址，请等待双端短码确认…"
+            } else {
+                runtimeNotice = "已向 \(targets[0].formatted) 发起双向 TLS 1.3 配对握手，请等待双端短码确认…"
+            }
+            await syncRuntimeSnapshot(databaseURL: targetURL)
+            return true
+        case -1:
+            runtimeNotice = "无法发起配对：目标地址无效或本机未处于有效配对模式。"
+            return false
+        default:
+            runtimeNotice = "无法发起配对：当前已有进行中的配对或局域网运行时未就绪。"
+            return false
+        }
+    }
+
+    /// 经 Relay 向同一中继上处于配对模式的设备前缀发起首次配对。
+    @discardableResult
+    func connectPairingViaRelay(prefix: String, databaseURL: URL? = nil) async -> Bool {
+        guard pairingModeActive else {
+            runtimeNotice = "当前未开启配对模式，已阻止发起未授权首次配对。"
+            return false
+        }
+        guard relayPairingAvailable else {
+            runtimeNotice = "中继未连接或服务端协议版本过旧，无法使用中继配对；请检查设置或升级 Relay 服务端。"
+            return false
+        }
+        guard relayPairingPeers.contains(prefix) else {
+            runtimeNotice = "该设备已不在中继配对候选列表中，请刷新后重试。"
+            return false
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let code = await Task.detached(priority: .userInitiated) { () -> Int32 in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.connectPairingViaRelay(path: path.path, didPrefix: prefix)
+            } catch {
+                return -2
+            }
+        }.value
+
+        switch code {
+        case 0:
+            runtimeNotice = "已通过中继向设备 \(prefix.prefix(8))… 发起配对握手，请等待双端短码确认…"
+            await syncRuntimeSnapshot(databaseURL: targetURL)
+            return true
+        case -1:
+            runtimeNotice = "无法经中继发起配对：目标前缀无效、不在候选列表或本机配对模式已失效。"
+            return false
+        default:
+            runtimeNotice = "无法经中继发起配对：中继未连接或当前已有进行中的配对。"
             return false
         }
     }
@@ -3410,6 +3609,8 @@ final class CoreBridge: ObservableObject {
         }
         relayStatus = coreHandle.relayStatus()
         relayCandidates = coreHandle.relayCandidates()
+        relayPairingPeers = coreHandle.relayPairingPeers()
+        relayPairingAvailable = coreHandle.relayPairingSupport()
         autoAcceptPendingOffersIfConfigured()
         if let (restoredURL, accessed) = MacSystemIntegration.restoreDirectoryBookmark() {
             downloadDirectoryNotice = accessed ? "已恢复目录授权：\(restoredURL.path)" : "自定义目录授权已失效，请重新选择"
@@ -3480,6 +3681,8 @@ final class CoreBridge: ObservableObject {
             }
             relayStatus = handle.relayStatus()
             relayCandidates = handle.relayCandidates()
+            relayPairingPeers = handle.relayPairingPeers()
+            relayPairingAvailable = handle.relayPairingSupport()
         }
         return ok
     }

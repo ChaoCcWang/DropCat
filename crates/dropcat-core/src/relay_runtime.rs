@@ -20,9 +20,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dropcat_relay_proto::{
-    derive_did_prefix, encode_session_id_hex, validate_session_id_hex, BinaryDataFrame,
-    ClientMessage, RelayErrorCode, ServerMessage, MAX_BINARY_FRAME_BYTES, MAX_BINARY_PAYLOAD_BYTES,
-    MAX_CONTROL_FRAME_BYTES, RELAY_PROTOCOL_VERSION, SESSION_ID_LEN,
+    derive_did_prefix, encode_session_id_hex, validate_did_prefix, validate_session_id_hex,
+    BinaryDataFrame, ClientMessage, RelayErrorCode, ServerMessage, MAX_BINARY_FRAME_BYTES,
+    MAX_BINARY_PAYLOAD_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_PAIRING_PEERS, RELAY_PROTOCOL_VERSION,
+    SESSION_ID_LEN,
 };
 use rustls::pki_types::ServerName;
 use tungstenite::protocol::{Message, WebSocket, WebSocketConfig};
@@ -113,6 +114,10 @@ pub struct RelayStatus {
     pub matched_peers: usize,
     pub last_error_code: Option<RelayErrorCode>,
     pub last_error: Option<String>,
+    /// 协商得到的服务端协议版本（未连接时为 0）。
+    pub server_version: u16,
+    /// 服务端是否支持 v2 配对（已连接且 `server_version >= 2`）。
+    pub pairing_available: bool,
 }
 
 impl Default for RelayStatus {
@@ -128,6 +133,8 @@ impl Default for RelayStatus {
             matched_peers: 0,
             last_error_code: None,
             last_error: None,
+            server_version: 0,
+            pairing_available: false,
         }
     }
 }
@@ -150,6 +157,12 @@ pub trait RelayCandidateSource: Send + Sync {
     fn open_data_bridge(&self, _device_id_hex: &str) -> Result<SocketAddr, CoreError> {
         Err(CoreError::Unavailable)
     }
+    /// 为配对模式下发现的中继候选（16 位前缀）建立首次配对握手桥接。
+    fn open_pairing_bridge(&self, _target_prefix: &str) -> Result<SocketAddr, CoreError> {
+        Err(CoreError::Unavailable)
+    }
+    /// 配对终态后主动关闭对应的中继配对桥接（非中继地址安全无操作）。
+    fn close_pairing_bridge(&self, _bridge_addr: SocketAddr) {}
 }
 
 #[derive(Clone, Debug, Default)]
@@ -165,6 +178,7 @@ enum Command {
     SendOffer {
         session_id: [u8; SESSION_ID_LEN],
         target_did_prefix: String,
+        pairing: bool,
     },
     CloseSession {
         session_id: [u8; SESSION_ID_LEN],
@@ -185,7 +199,10 @@ enum BridgeDataMsg {
 }
 
 struct ActiveSessionEntry {
+    /// 登记到 `TransportRegistry` 的端口；配对桥接为 0（不参与链路分类）。
     registered_port: u16,
+    /// 本机回环监听端口（用于按回环地址查找会话）。
+    bridge_port: u16,
     to_bridge_tx: Sender<BridgeDataMsg>,
     ready_tx: Option<Sender<Result<(), String>>>,
     stop_flag: Arc<AtomicBool>,
@@ -197,6 +214,8 @@ struct RelayShared {
     candidates: Mutex<HashMap<String, Vec<dropcat_relay_proto::CandidateEndpoint>>>,
     /// `did_prefix -> 完整设备 ID`，仅为本地已配对设备建立映射。
     paired: Mutex<HashMap<String, String>>,
+    /// 同一 Relay 上同样处于配对模式的设备前缀（服务端全量推送，退出配对模式即清空）。
+    pairing_peers: Mutex<HashSet<String>>,
     service: Arc<CoreService>,
     local_did_hex: String,
     local_listen_port: u16,
@@ -222,6 +241,7 @@ impl RelayShared {
             status: Mutex::new(RelayStatus::default()),
             candidates: Mutex::new(HashMap::new()),
             paired: Mutex::new(HashMap::new()),
+            pairing_peers: Mutex::new(HashSet::new()),
             service,
             local_did_hex,
             local_listen_port,
@@ -339,6 +359,10 @@ impl RelayShared {
         self.update_status(|s| {
             s.state = state;
             s.online = state == RelayConnectionState::Connected;
+            if state != RelayConnectionState::Connected {
+                s.server_version = 0;
+                s.pairing_available = false;
+            }
             if state != RelayConnectionState::Unreachable
                 && state != RelayConnectionState::TlsError
                 && state != RelayConnectionState::RateLimited
@@ -354,7 +378,60 @@ impl RelayShared {
         if let Ok(mut guard) = self.candidates.lock() {
             guard.clear();
         }
+        self.clear_pairing_peers();
         let _ = self.service.notify_change();
+    }
+
+    /// 本机是否处于有效配对模式（由核心服务单调计时判定）。
+    fn pairing_mode_active(&self) -> bool {
+        self.service.is_pairing_mode_active_now()
+    }
+
+    fn store_pairing_peers(&self, peers: Vec<String>) {
+        if !self.pairing_mode_active() {
+            return;
+        }
+        let local_prefix = derive_did_prefix(&self.local_did_hex).ok();
+        let mut sanitized: Vec<String> = peers
+            .into_iter()
+            .filter(|peer| {
+                validate_did_prefix(peer).is_ok()
+                    && local_prefix.as_deref() != Some(peer.as_str())
+            })
+            .collect();
+        sanitized.sort();
+        sanitized.dedup();
+        sanitized.truncate(MAX_PAIRING_PEERS);
+        if let Ok(mut guard) = self.pairing_peers.lock() {
+            *guard = sanitized.into_iter().collect();
+        }
+        let _ = self.service.notify_change();
+    }
+
+    fn clear_pairing_peers(&self) {
+        if let Ok(mut guard) = self.pairing_peers.lock() {
+            if !guard.is_empty() {
+                guard.clear();
+                let _ = self.service.notify_change();
+            }
+        }
+    }
+
+    fn pairing_peers_snapshot(&self) -> Vec<String> {
+        let mut peers: Vec<String> = self
+            .pairing_peers
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        peers.sort();
+        peers
+    }
+
+    fn has_pairing_peer(&self, prefix: &str) -> bool {
+        self.pairing_peers
+            .lock()
+            .map(|g| g.contains(prefix))
+            .unwrap_or(false)
     }
 
     fn refresh_paired(&self) -> (Vec<String>, HashMap<String, String>) {
@@ -584,6 +661,60 @@ impl RelayRuntime {
         if !self.shared.is_paired_or_allowed_for_test(&target_prefix) {
             return Err(CoreError::IdentityVerificationFailed);
         }
+        self.open_bridge(
+            target_prefix,
+            Some(target_device_id.to_string()),
+            false,
+        )
+    }
+
+    /// 为配对模式候选（16 位前缀）打开首次配对握手桥接。
+    ///
+    /// 仅在本机配对模式有效、服务端为 v2 且目标出现在 `PairingPeers` 列表中时可用；
+    /// 配对桥接不登记 `TransportRegistry`（不影响链路分类与文件准入规则）。
+    pub fn open_pairing_bridge(&self, target_prefix: &str) -> Result<SocketAddr, CoreError> {
+        if validate_did_prefix(target_prefix).is_err() {
+            return Err(CoreError::InvalidInput);
+        }
+        if !self.shared.pairing_mode_active() {
+            return Err(CoreError::InvalidInput);
+        }
+        if !self.shared.status().online || !self.shared.status().pairing_available {
+            return Err(CoreError::Unavailable);
+        }
+        if !self.shared.has_pairing_peer(target_prefix) {
+            return Err(CoreError::IdentityVerificationFailed);
+        }
+        self.open_bridge(target_prefix.to_string(), None, true)
+    }
+
+    /// 配对终态后关闭指定回环地址对应的中继配对会话。
+    pub fn close_pairing_bridge(&self, bridge_addr: SocketAddr) {
+        let session_id = self.shared.sessions.lock().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(_, entry)| entry.bridge_port == bridge_addr.port())
+                .map(|(sid, _)| *sid)
+        });
+        let Some(session_id) = session_id else {
+            return;
+        };
+        self.shared
+            .close_session_entry(&session_id, Some("pairing finished"));
+        if let Some(tx) = self.commands.lock().ok().and_then(|g| g.clone()) {
+            let _ = tx.send(Command::CloseSession {
+                session_id,
+                reason: None,
+            });
+        }
+    }
+
+    fn open_bridge(
+        &self,
+        target_prefix: String,
+        target_device_id: Option<String>,
+        pairing: bool,
+    ) -> Result<SocketAddr, CoreError> {
         let cmd_tx = self
             .commands
             .lock()
@@ -604,13 +735,18 @@ impl RelayRuntime {
         let bridge_addr = listener.local_addr().map_err(|_| CoreError::Unavailable)?;
         let bridge_port = bridge_addr.port();
 
-        if !self.shared.transport_registry.register(
-            bridge_port,
-            TransportKind::Relay,
-            Some(target_device_id.to_string()),
-        ) {
-            return Err(CoreError::Unavailable);
-        }
+        let registered_port = if pairing {
+            0
+        } else {
+            if !self.shared.transport_registry.register(
+                bridge_port,
+                TransportKind::Relay,
+                target_device_id,
+            ) {
+                return Err(CoreError::Unavailable);
+            }
+            bridge_port
+        };
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (to_bridge_tx, to_bridge_rx) = mpsc::channel::<BridgeDataMsg>();
@@ -618,17 +754,22 @@ impl RelayRuntime {
 
         {
             let Ok(mut sessions) = self.shared.sessions.lock() else {
-                self.shared.transport_registry.unregister(bridge_port);
+                if registered_port != 0 {
+                    self.shared.transport_registry.unregister(registered_port);
+                }
                 return Err(CoreError::Unavailable);
             };
             if sessions.len() >= MAX_CLIENT_RELAY_SESSIONS {
-                self.shared.transport_registry.unregister(bridge_port);
+                if registered_port != 0 {
+                    self.shared.transport_registry.unregister(registered_port);
+                }
                 return Err(CoreError::Unavailable);
             }
             sessions.insert(
                 session_id,
                 ActiveSessionEntry {
-                    registered_port: bridge_port,
+                    registered_port,
+                    bridge_port,
                     to_bridge_tx,
                     ready_tx: Some(ready_tx),
                     stop_flag: Arc::clone(&stop_flag),
@@ -640,6 +781,7 @@ impl RelayRuntime {
             .send(Command::SendOffer {
                 session_id,
                 target_did_prefix: target_prefix.clone(),
+                pairing,
             })
             .is_err()
         {
@@ -652,7 +794,10 @@ impl RelayRuntime {
             Ok(Ok(())) => {
                 log_info(
                     "relay",
-                    format!("中继数据会话已建立：peer={target_prefix}, bridge_port={bridge_port}"),
+                    format!(
+                        "中继{}已建立：peer={target_prefix}, bridge_port={bridge_port}",
+                        if pairing { "配对会话" } else { "数据会话" }
+                    ),
                 );
                 let shared_for_bridge = Arc::clone(&self.shared);
                 let cmd_for_bridge = cmd_tx.clone();
@@ -663,7 +808,7 @@ impl RelayRuntime {
                             cmd_for_bridge,
                             listener,
                             session_id,
-                            bridge_port,
+                            registered_port,
                             to_bridge_rx,
                             stop_flag,
                         );
@@ -698,6 +843,11 @@ impl RelayRuntime {
                 Err(CoreError::Unavailable)
             }
         }
+    }
+
+    /// 当前 Relay 配对候选（16 位前缀）快照。
+    pub fn pairing_peers_snapshot(&self) -> Vec<String> {
+        self.shared.pairing_peers_snapshot()
     }
 
     pub fn status_snapshot(&self) -> RelayStatus {
@@ -817,6 +967,14 @@ impl RelayCandidateSource for RelayRuntime {
 
     fn open_data_bridge(&self, device_id_hex: &str) -> Result<SocketAddr, CoreError> {
         RelayRuntime::open_data_bridge(self, device_id_hex)
+    }
+
+    fn open_pairing_bridge(&self, target_prefix: &str) -> Result<SocketAddr, CoreError> {
+        RelayRuntime::open_pairing_bridge(self, target_prefix)
+    }
+
+    fn close_pairing_bridge(&self, bridge_addr: SocketAddr) {
+        RelayRuntime::close_pairing_bridge(self, bridge_addr)
     }
 }
 
@@ -1144,55 +1302,80 @@ fn open_session(
     url: &str,
     shared: &RelayShared,
 ) -> Result<(WebSocket<RelayIo>, ServerMessage), (RelayConnectionState, String)> {
-    let io = connect_io(url).map_err(|state| (state, "relay server unreachable".to_string()))?;
-    let (mut ws, _response) = tungstenite::client::client_with_config(url, io, Some(ws_config()))
-        .map_err(|e| {
-        (
-            RelayConnectionState::Unreachable,
-            format!("websocket handshake failed: {e}"),
-        )
-    })?;
-
     let did_prefix = match derive_did_prefix(&shared.local_did_hex) {
         Ok(prefix) => prefix,
         Err(e) => {
             return Err((RelayConnectionState::Unreachable, e.to_string()));
         }
     };
-    send_text(
-        &mut ws,
-        &ClientMessage::Hello {
-            version: RELAY_PROTOCOL_VERSION,
-            did_prefix,
-        },
-    )
-    .map_err(|_| {
-        (
-            RelayConnectionState::Unreachable,
-            "failed to send hello".to_string(),
-        )
-    })?;
 
-    let deadline = Instant::now() + RELAY_CONNECT_TIMEOUT;
-    let response = loop {
-        match read_server(&mut ws, Some(deadline)) {
-            Ok(Some(msg)) => break msg,
-            Ok(None) => continue,
-            Err(state) => {
-                return Err((state, "relay closed connection during hello".to_string()));
+    // 优先使用当前版本握手；若旧服务端拒绝 v2，则降级为 v1 握手并禁用中继配对。
+    let mut last_error: Option<(RelayConnectionState, String)> = None;
+    for version in [RELAY_PROTOCOL_VERSION, relay_proto_min_version()] {
+        let io =
+            connect_io(url).map_err(|state| (state, "relay server unreachable".to_string()))?;
+        let (mut ws, _response) =
+            tungstenite::client::client_with_config(url, io, Some(ws_config())).map_err(|e| {
+                (
+                    RelayConnectionState::Unreachable,
+                    format!("websocket handshake failed: {e}"),
+                )
+            })?;
+
+        send_text(
+            &mut ws,
+            &ClientMessage::Hello {
+                version,
+                did_prefix: did_prefix.clone(),
+            },
+        )
+        .map_err(|_| {
+            (
+                RelayConnectionState::Unreachable,
+                "failed to send hello".to_string(),
+            )
+        })?;
+
+        let deadline = Instant::now() + RELAY_CONNECT_TIMEOUT;
+        let response = loop {
+            match read_server(&mut ws, Some(deadline)) {
+                Ok(Some(msg)) => break msg,
+                Ok(None) => continue,
+                Err(state) => {
+                    return Err((state, "relay closed connection during hello".to_string()));
+                }
+            }
+        };
+        match response {
+            ServerMessage::HelloAck { .. } => return Ok((ws, response)),
+            ServerMessage::Error { code, message } => {
+                if code == RelayErrorCode::VersionMismatch && version > relay_proto_min_version() {
+                    log_info(
+                        "relay",
+                        "Relay 服务端不支持 v2 握手，降级为 v1（中继配对禁用）",
+                    );
+                    last_error = Some((RelayConnectionState::from_error_code(code), message));
+                    continue;
+                }
+                return Err((RelayConnectionState::from_error_code(code), message));
+            }
+            other => {
+                return Err((
+                    RelayConnectionState::Unreachable,
+                    format!("unexpected relay hello response: {other:?}"),
+                ));
             }
         }
-    };
-    match response {
-        ServerMessage::HelloAck { .. } => Ok((ws, response)),
-        ServerMessage::Error { code, message } => {
-            Err((RelayConnectionState::from_error_code(code), message))
-        }
-        other => Err((
-            RelayConnectionState::Unreachable,
-            format!("unexpected relay hello response: {other:?}"),
-        )),
     }
+    Err(last_error.unwrap_or((
+        RelayConnectionState::Unreachable,
+        "relay hello failed".to_string(),
+    )))
+}
+
+/// v1 兼容握手版本（避免在核心内散落魔法数字）。
+fn relay_proto_min_version() -> u16 {
+    dropcat_relay_proto::RELAY_PROTOCOL_VERSION_MIN_SUPPORTED
 }
 
 enum SessionExit {
@@ -1270,8 +1453,9 @@ fn run_session(
         }
     };
 
-    let (heartbeat_interval_secs, daily_budget_bytes, used_bytes_today) =
+    let (heartbeat_interval_secs, daily_budget_bytes, used_bytes_today, server_version) =
         if let ServerMessage::HelloAck {
+            version,
             heartbeat_interval_secs,
             daily_budget_bytes,
             used_bytes_today,
@@ -1282,11 +1466,19 @@ fn run_session(
                 *heartbeat_interval_secs,
                 *daily_budget_bytes,
                 *used_bytes_today,
+                *version,
             )
         } else {
-            (30, 0, 0)
+            (30, 0, 0, RELAY_PROTOCOL_VERSION)
         };
     let heartbeat_interval = Duration::from_secs(heartbeat_interval_secs.max(5));
+    let pairing_supported = server_version >= 2;
+    if !pairing_supported {
+        log_info(
+            "relay",
+            format!("Relay 服务端协议版本为 v{server_version}，中继配对已禁用（请升级服务端）"),
+        );
+    }
 
     shared.update_status(|s| {
         s.state = RelayConnectionState::Connected;
@@ -1294,6 +1486,8 @@ fn run_session(
         s.heartbeat_interval_secs = heartbeat_interval_secs;
         s.daily_budget_bytes = daily_budget_bytes;
         s.used_bytes_today = used_bytes_today;
+        s.server_version = server_version;
+        s.pairing_available = pairing_supported;
         s.last_error = None;
         s.last_error_code = None;
     });
@@ -1304,8 +1498,11 @@ fn run_session(
 
     let mut last_register: Option<Instant> = None;
     let mut last_ping = Instant::now();
-    let mut last_registered: Option<(Vec<String>, Vec<dropcat_relay_proto::CandidateEndpoint>)> =
-        None;
+    let mut last_registered: Option<(
+        Vec<String>,
+        Vec<dropcat_relay_proto::CandidateEndpoint>,
+        bool,
+    )> = None;
     let mut pending_inbound: HashMap<
         [u8; SESSION_ID_LEN],
         (Receiver<BridgeDataMsg>, Arc<AtomicBool>, Option<String>),
@@ -1336,10 +1533,12 @@ fn run_session(
                 Command::SendOffer {
                     session_id,
                     target_did_prefix,
+                    pairing,
                 } => {
                     let msg = ClientMessage::SessionOffer {
                         session_id: encode_session_id_hex(&session_id),
                         target_did_prefix,
+                        pairing,
                     };
                     if let Ok(encoded) = msg.encode_json() {
                         if ws.send(Message::Text(encoded.into())).is_err() {
@@ -1399,16 +1598,23 @@ fn run_session(
             );
         }
 
-        // 2. 刷新已配对订阅与本机候选；全部解除配对时立即断开
+        // 2. 刷新已配对订阅、本机候选与配对模式声明；既无可服务设备也不在配对模式时断开。
         let (prefixes, paired_map) = shared.refresh_paired();
-        if prefixes.is_empty() {
+        let pairing_mode_active = shared.pairing_mode_active();
+        if !pairing_mode_active || !pairing_supported {
+            shared.clear_pairing_peers();
+        }
+        let register_pairing_mode = pairing_mode_active && pairing_supported;
+        if prefixes.is_empty() && !register_pairing_mode {
             let _ = ws.close(None);
             break SessionExit::NoPairedDevices;
         }
         let candidates = shared.local_candidates();
         let changed = last_registered
             .as_ref()
-            .map(|(p, c)| p != &prefixes || c != &candidates)
+            .map(|(p, c, pairing)| {
+                p != &prefixes || c != &candidates || *pairing != register_pairing_mode
+            })
             .unwrap_or(true);
         let due = last_register
             .map(|t| t.elapsed() >= RELAY_REGISTER_REFRESH)
@@ -1419,6 +1625,7 @@ fn run_session(
                 &ClientMessage::Register {
                     subscribed_peers: prefixes.clone(),
                     candidates: candidates.clone(),
+                    pairing_mode: register_pairing_mode,
                 },
             )
             .is_err()
@@ -1428,7 +1635,7 @@ fn run_session(
                     "failed to register with relay".to_string(),
                 );
             }
-            last_registered = Some((prefixes, candidates));
+            last_registered = Some((prefixes, candidates, register_pairing_mode));
             last_register = Some(Instant::now());
         }
 
@@ -1503,15 +1710,26 @@ fn run_session(
                         log_info("relay", format!("对端已从中继下线：peer={did_prefix}"));
                         shared.drop_candidates(&did_prefix);
                     }
+                    ServerMessage::PairingPeers { peers } => {
+                        shared.store_pairing_peers(peers);
+                    }
                     ServerMessage::SessionIncoming {
                         session_id: sid_hex,
                         peer_did_prefix,
+                        pairing,
                     } => {
                         let Ok(sid_bytes) = validate_session_id_hex(&sid_hex) else {
                             continue;
                         };
+                        let peer_allowed = if pairing {
+                            // 首次配对：只要本机仍处于有效配对模式即可接受，
+                            // 信任仍由后续 TLS 1.3 + SAS 双方确认建立。
+                            shared.pairing_mode_active()
+                        } else {
+                            shared.is_paired_or_allowed_for_test(&peer_did_prefix)
+                        };
                         let can_accept = shared.local_listen_port != 0
-                            && shared.is_paired_or_allowed_for_test(&peer_did_prefix)
+                            && peer_allowed
                             && shared
                                 .sessions
                                 .lock()
@@ -1524,7 +1742,7 @@ fn run_session(
                             log_warn(
                                 "relay",
                                 format!(
-                                    "拒绝入站中继数据会话：session={sid_hex}, peer={peer_did_prefix}（未配对或超出本机并发上限）"
+                                    "拒绝入站中继数据会话：session={sid_hex}, peer={peer_did_prefix}, pairing={pairing}（未配对/未开启配对模式或超出本机并发上限）"
                                 ),
                             );
                             let _ = send_text(
@@ -1540,17 +1758,23 @@ fn run_session(
                         log_info(
                             "relay",
                             format!(
-                                "接受入站中继数据会话：session={sid_hex}, peer={peer_did_prefix}"
+                                "接受入站中继{}：session={sid_hex}, peer={peer_did_prefix}",
+                                if pairing { "配对会话" } else { "数据会话" }
                             ),
                         );
                         let (to_bridge_tx, to_bridge_rx) = mpsc::channel::<BridgeDataMsg>();
                         let stop_flag = Arc::new(AtomicBool::new(false));
-                        let peer_hint = paired_map.get(&peer_did_prefix).cloned();
+                        let peer_hint = if pairing {
+                            None
+                        } else {
+                            paired_map.get(&peer_did_prefix).cloned()
+                        };
                         if let Ok(mut guard) = shared.sessions.lock() {
                             guard.insert(
                                 sid_bytes,
                                 ActiveSessionEntry {
                                     registered_port: 0,
+                                    bridge_port: 0,
                                     to_bridge_tx,
                                     ready_tx: None,
                                     stop_flag: Arc::clone(&stop_flag),
@@ -1927,15 +2151,15 @@ fn worker_loop(
             continue;
         }
 
-        // 不存在已配对设备时不向 Relay 注册，待命轮询等待配对或配置变更。
+        // 既无已配对设备也不在配对模式时，不向 Relay 注册，待命轮询等待状态变化。
         let (prefixes, _) = shared.refresh_paired();
-        if prefixes.is_empty() {
+        if prefixes.is_empty() && !shared.pairing_mode_active() {
             shared.clear_candidates();
             shared.update_status(|s| {
                 s.state = RelayConnectionState::NotConfigured;
                 s.online = false;
                 s.matched_peers = 0;
-                s.last_error = Some("暂无已配对设备，暂不连接中继".to_string());
+                s.last_error = Some("暂无已配对设备且未开启配对模式，暂不连接中继".to_string());
                 s.last_error_code = None;
             });
             match rx.recv_timeout(Duration::from_millis(500)) {
@@ -2489,6 +2713,7 @@ mod tests {
             candidates: vec![dropcat_relay_proto::CandidateEndpoint::lan(
                 "192.168.1.50:47890".parse().unwrap(),
             )],
+            pairing_mode: false,
         }
         .encode_json()
         .unwrap();
@@ -2583,8 +2808,183 @@ mod tests {
     }
 
     #[test]
-    fn tls_config_declares_http1_alpn_and_only_tls13() {
-        let cfg = tls_config().unwrap();
+    fn pairing_mode_connects_without_paired_devices_and_clears_on_exit() {
+        let (addr, _tokio_rt, shutdown_tx) = spawn_in_process_relay();
+        let ws_url = format!("ws://{addr}/ws");
+
+        let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let prefix_b = derive_did_prefix(id_b).unwrap();
+        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
+        // 双端均无已配对设备，仅 A 先开启配对模式。
+        svc_a
+            .enter_pairing_mode(Duration::from_secs(60))
+            .unwrap();
+
+        let rt_a = RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a.to_string(),
+            47890,
+            TransportRegistry::new(),
+        );
+        let rt_b = RelayRuntime::start(
+            Arc::clone(&svc_b),
+            id_b.to_string(),
+            47891,
+            TransportRegistry::new(),
+        );
+        *rt_a.shared.local_candidates_override.lock().unwrap() = Some(Vec::new());
+        *rt_b.shared.local_candidates_override.lock().unwrap() = Some(Vec::new());
+
+        rt_a.configure(true, Some(ws_url.clone()));
+        rt_b.configure(true, Some(ws_url.clone()));
+
+        // A 单独处于配对模式：B 未开启配对模式，因此 A 看不到任何候选，也无法发起配对。
+        assert!(wait_until(Duration::from_secs(5), || {
+            let status = rt_a.status_snapshot();
+            status.online && status.pairing_available && status.server_version == 2
+        }));
+        assert!(rt_a.pairing_peers_snapshot().is_empty());
+        assert!(matches!(
+            rt_a.open_pairing_bridge(&prefix_b),
+            Err(CoreError::IdentityVerificationFailed)
+        ));
+        // B 没有配对设备且未开配对模式，保持待命未连接。
+        assert!(!rt_b.status_snapshot().online);
+
+        // B 随后开启配对模式：双方重新注册并互相收到 16 位配对候选。
+        svc_b
+            .enter_pairing_mode(Duration::from_secs(60))
+            .unwrap();
+        rt_b.notify_refresh();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.status_snapshot().online
+                && rt_b.status_snapshot().online
+                && rt_a.status_snapshot().pairing_available
+                && rt_b.status_snapshot().pairing_available
+                && rt_a.pairing_peers_snapshot() == vec![prefix_b.clone()]
+                && rt_b.pairing_peers_snapshot() == vec![derive_did_prefix(id_a).unwrap()]
+        }));
+
+        // 3.3：目标不在配对列表时不可打开桥接；在列表时可打开。
+        assert!(matches!(
+            rt_a.open_pairing_bridge("ffffffffffffffff"),
+            Err(CoreError::IdentityVerificationFailed)
+        ));
+        let bridge = rt_a.open_pairing_bridge(&prefix_b).unwrap();
+        assert!(bridge.ip().is_loopback());
+        rt_a.close_pairing_bridge(bridge);
+
+        // 退出配对模式后撤销声明并清空对端配对候选。
+        svc_b.exit_pairing_mode().unwrap();
+        rt_b.notify_refresh();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_a.pairing_peers_snapshot().is_empty()
+        }));
+        // B 不再处于配对模式，A 也不能再向该候选打开配对桥接。
+        assert!(matches!(
+            rt_a.open_pairing_bridge(&prefix_b),
+            Err(CoreError::IdentityVerificationFailed) | Err(CoreError::InvalidInput)
+        ));
+        // 本机退出配对模式后直接拒绝。
+        svc_a.exit_pairing_mode().unwrap();
+        assert_eq!(
+            rt_a.open_pairing_bridge(&prefix_b),
+            Err(CoreError::InvalidInput)
+        );
+
+        rt_a.stop();
+        rt_b.stop();
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn v1_server_downgrade_disables_relay_pairing() {
+        // 模拟旧版 v1 服务端：拒绝 v2 Hello，仅接受 v1 并回显 version 1。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_ref.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let Ok(mut ws) = tungstenite::accept(stream) else {
+                    continue;
+                };
+                let Ok(msg) = ws.read() else { continue };
+                let Message::Text(text) = msg else { continue };
+                let Ok(ClientMessage::Hello { version, .. }) =
+                    ClientMessage::decode_json(text.as_str())
+                else {
+                    continue;
+                };
+                let response = if version >= 2 {
+                    ServerMessage::Error {
+                        code: RelayErrorCode::VersionMismatch,
+                        message: "v1 server only".to_string(),
+                    }
+                } else {
+                    ServerMessage::HelloAck {
+                        version: 1,
+                        heartbeat_interval_secs: 5,
+                        ttl_secs: 15,
+                        daily_budget_bytes: 1024,
+                        used_bytes_today: 0,
+                    }
+                };
+                let _ = ws.send(Message::Text(response.encode_json().unwrap().into()));
+                let _ = ws.flush();
+                if version < 2 {
+                    // 保持 v1 会话存活，直到客户端主动断开。
+                    loop {
+                        match ws.read() {
+                            Ok(Message::Close(_)) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
+        svc_a
+            .enter_pairing_mode(Duration::from_secs(60))
+            .unwrap();
+        let rt_a = RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a.to_string(),
+            47890,
+            TransportRegistry::new(),
+        );
+        *rt_a.shared.local_candidates_override.lock().unwrap() = Some(Vec::new());
+        rt_a.configure(true, Some(format!("ws://{addr}/ws")));
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            let status = rt_a.status_snapshot();
+            status.online && status.server_version == 1 && !status.pairing_available
+        }));
+
+        // 服务端为 v1：不发起配对会话（直接拒绝）。
+        assert_eq!(
+            rt_a.open_pairing_bridge("bbbbbbbbbbbbbbbb"),
+            Err(CoreError::Unavailable)
+        );
+
+        rt_a.stop();
+        stop.store(true, Ordering::SeqCst);
+        let _ = thread::spawn(move || {
+            let _ = TcpStream::connect(addr);
+        });
+        let _ = server.join();
+    }
+
+    #[test]
+    fn tls_config_declares_http1_alpn_and_only_tls13() {        let cfg = tls_config().unwrap();
         // 我们将 rustls 限定为 TLS 1.3（未启用 tls12 feature），并显式声明 http/1.1 ALPN，
         // 避免部分公网链路上的中间设备重置无 ALPN 的 ClientHello。
         assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);

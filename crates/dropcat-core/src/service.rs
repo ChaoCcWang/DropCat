@@ -1222,6 +1222,12 @@ pub unsafe extern "C" fn dropcat_core_enter_pairing_mode(
         .enter_pairing_mode(Duration::from_secs(duration_secs))
     {
         Ok((seq, remaining)) => {
+            if let Ok(relay_guard) = handle.relay.lock() {
+                if let Some(relay) = relay_guard.as_ref() {
+                    // 进入配对模式立即向 Relay 声明并开始接收配对在线列表。
+                    relay.notify_refresh();
+                }
+            }
             if !out_remaining_ms.is_null() {
                 *out_remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
             }
@@ -1254,6 +1260,12 @@ pub unsafe extern "C" fn dropcat_core_exit_pairing_mode(
     }
     match handle.service.exit_pairing_mode() {
         Ok(seq) => {
+            if let Ok(relay_guard) = handle.relay.lock() {
+                if let Some(relay) = relay_guard.as_ref() {
+                    // 退出配对模式立即撤销声明、关闭配对会话并清空配对候选。
+                    relay.notify_refresh();
+                }
+            }
             if !out_sequence.is_null() {
                 *out_sequence = seq.0;
             }
@@ -1450,6 +1462,46 @@ pub unsafe extern "C" fn dropcat_core_connect_pairing(
         Err(CoreError::InvalidInput) => -1,
         Err(_) => -2,
     }
+}
+
+/// 对多个候选 `ip_port`（逗号分隔）依次发起首次配对：TCP 连接失败时自动尝试下一个地址。
+/// 返回 0 表示已发起后台连接，-1 参数无效或无有效候选地址，-2 网络未启动或当前已有配对在进行。
+///
+/// # Safety
+/// `handle` 与 `ip_ports` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_connect_pairing_candidates(
+    handle: *const DropCatCoreHandle,
+    ip_ports: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if ip_ports.is_null() {
+        return -1;
+    }
+    let Ok(raw) = CStr::from_ptr(ip_ports).to_str() else {
+        return -1;
+    };
+    let addrs = parse_socket_addr_list(raw);
+    if addrs.is_empty() {
+        return -1;
+    }
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.connect_pairing_candidates(addrs) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 解析逗号分隔的 `host:port` 候选列表，忽略空白与无法解析的条目。
+fn parse_socket_addr_list(raw: &str) -> Vec<std::net::SocketAddr> {
+    raw.split(',')
+        .filter_map(|item| item.trim().parse::<std::net::SocketAddr>().ok())
+        .collect()
 }
 
 /// 对已配对设备发起固定 SPKI 双向 TLS 1.3 重连；`ip_port` 为 NULL 或空串时回退到最近记录地址。
@@ -2759,6 +2811,99 @@ pub unsafe extern "C" fn dropcat_core_relay_candidates(
     0
 }
 
+/// 枚举当前经 Relay 发现的配对模式候选（仅 16 位设备 ID 前缀，未授信输入）。
+///
+/// 回调参数：`(ctx, did_prefix)`。
+///
+/// # Safety
+/// `handle` 与 `callback` 在本次调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_relay_pairing_peers(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let peers = handle
+        .relay
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| r.pairing_peers_snapshot()))
+        .unwrap_or_default();
+    let encoded: Result<Vec<_>, _> = peers
+        .into_iter()
+        .map(CString::new)
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(encoded) = encoded else {
+        return -3;
+    };
+    for prefix in encoded {
+        callback(context, prefix.as_ptr());
+    }
+    0
+}
+
+/// 经 Relay 向配对模式候选（16 位前缀）发起首次配对。
+/// 返回 0 已发起，-1 参数无效/未处于配对模式/目标不在配对候选，-2 中继未连接或运行未启动。
+///
+/// # Safety
+/// `handle` 与 `did_prefix` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_connect_pairing_via_relay(
+    handle: *const DropCatCoreHandle,
+    did_prefix: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if did_prefix.is_null() {
+        return -1;
+    }
+    let Ok(prefix) = CStr::from_ptr(did_prefix).to_str() else {
+        return -1;
+    };
+    if dropcat_relay_proto::validate_did_prefix(prefix).is_err() {
+        return -1;
+    }
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.connect_pairing_via_relay(prefix) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 查询服务端是否支持中继配对（已连接 v2 Relay）；未启动网络或旧服务端写 0。
+///
+/// # Safety
+/// `handle` 必须有效；`out_available` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_relay_pairing_support(
+    handle: *const DropCatCoreHandle,
+    out_available: *mut u8,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let available = handle
+        .relay
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| r.status_snapshot().pairing_available))
+        .unwrap_or(false);
+    if !out_available.is_null() {
+        *out_available = u8::from(available);
+    }
+    0
+}
+
 /// 一次性测试 Relay URL 的连接可达性、TLS 证书与协议版本；不改变现有长连接。
 ///
 /// 回调参数：`(ctx, result_code, detail)`；函数返回 0 表示完成测试（诊断结果由 `result_code` 给出）。
@@ -2867,6 +3012,21 @@ pub unsafe extern "C" fn dropcat_core_pairing_mode_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_pairing_candidate_address_lists_and_skips_invalid_entries() {
+        let addrs = parse_socket_addr_list(" 192.168.1.9:47890, [fe80::1]:54080 ,bad,127.0.0.1:1,");
+        assert_eq!(
+            addrs,
+            vec![
+                "192.168.1.9:47890".parse().unwrap(),
+                "[fe80::1]:54080".parse().unwrap(),
+                "127.0.0.1:1".parse().unwrap(),
+            ]
+        );
+        assert!(parse_socket_addr_list("").is_empty());
+        assert!(parse_socket_addr_list("not-an-address").is_empty());
+    }
 
     #[test]
     fn service_tracks_sequence_and_signals_resync_on_gap_or_restart() {
@@ -3749,5 +3909,177 @@ mod tests {
         unsafe {
             dropcat_core_destroy(handle);
         }
+    }
+
+    #[test]
+    fn ffi_relay_pairing_peers_support_and_connect_return_codes() {
+        use crate::tls_identity::tests::TestExternalP256Signer;
+
+        extern "C" fn sign_with_test_signer(
+            ctx: *mut c_void,
+            msg: *const u8,
+            msg_len: usize,
+            out_sig: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32 {
+            let signer = unsafe { &*(ctx as *const TestExternalP256Signer) };
+            let data = unsafe { std::slice::from_raw_parts(msg, msg_len) };
+            let Ok(sig) = signer.sign_sha256_der(data) else {
+                return -2;
+            };
+            if sig.len() > out_cap {
+                return -2;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(sig.as_ptr(), out_sig, sig.len());
+                *out_len = sig.len();
+            }
+            0
+        }
+
+        extern "C" fn collect_prefix(ctx: *mut c_void, prefix: *const c_char) {
+            let out = unsafe { &mut *(ctx as *mut Vec<String>) };
+            out.push(
+                unsafe { CStr::from_ptr(prefix) }
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+
+        extern "C" fn collect_status(
+            ctx: *mut c_void,
+            _state: u8,
+            _enabled: u8,
+            online: u8,
+            _used: u64,
+            _budget: u64,
+            _matched: u32,
+            _err: *const c_char,
+        ) {
+            unsafe { *(ctx as *mut u8) = online };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("relay-pairing-ffi.db");
+        let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+
+        // 进程内 Relay 服务端。
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (addr, shutdown_tx) = tokio_rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg = dropcat_relay::RelayConfig {
+                listen_addr: addr.to_string(),
+                ..dropcat_relay::RelayConfig::default()
+            };
+            let state = Arc::new(dropcat_relay::RelayState::new(cfg).unwrap());
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = dropcat_relay::serve(listener, state, async move {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            (addr, tx)
+        });
+
+        // 重新创建句柄并启动网络（无已配对设备）。
+        let handle = unsafe { dropcat_core_create(db_c.as_ptr()) };
+        assert!(!handle.is_null());
+        let signer = TestExternalP256Signer::generate();
+        let spki = signer.spki_der().to_vec();
+        let name = CString::new("FfiRelayPairing").unwrap();
+        let mut out_port = 0u16;
+        assert_eq!(
+            unsafe {
+                dropcat_core_start_network(
+                    handle,
+                    spki.as_ptr(),
+                    spki.len(),
+                    Some(sign_with_test_signer),
+                    Arc::as_ptr(&signer) as *mut c_void,
+                    name.as_ptr(),
+                    0,
+                    &mut out_port,
+                )
+            },
+            0
+        );
+
+        let ws_url = format!("ws://{addr}/ws");
+        let url_c = CString::new(ws_url.as_str()).unwrap();
+        let mut seq = 0u64;
+        assert_eq!(
+            unsafe { dropcat_core_save_relay_settings(handle, 1, url_c.as_ptr(), &mut seq) },
+            0
+        );
+        assert_eq!(
+            unsafe { dropcat_core_enter_pairing_mode(handle, 60, std::ptr::null_mut(), &mut seq) },
+            0
+        );
+
+        // 等待 Relay 上线并确认服务端支持 v2 配对。
+        let mut support = 0u8;
+        let connected = (0..100).any(|_| {
+            let mut online = 0u8;
+            let _ = unsafe {
+                dropcat_core_relay_status(
+                    handle,
+                    Some(collect_status),
+                    (&mut online as *mut u8).cast(),
+                )
+            };
+            let code =
+                unsafe { dropcat_core_relay_pairing_support(handle, &mut support) };
+            if code != 0 || online == 0 || support == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                false
+            } else {
+                true
+            }
+        });
+        assert!(connected, "relay pairing support should become available");
+
+        // 无双配对候选时快照为空；非法前缀与不在列表中的前缀均返回 -1。
+        let mut peers: Vec<String> = Vec::new();
+        assert_eq!(
+            unsafe {
+                dropcat_core_relay_pairing_peers(
+                    handle,
+                    Some(collect_prefix),
+                    (&mut peers as *mut Vec<String>).cast(),
+                )
+            },
+            0
+        );
+        assert!(peers.is_empty());
+
+        let invalid = CString::new("not-hex").unwrap();
+        assert_eq!(
+            unsafe { dropcat_core_connect_pairing_via_relay(handle, invalid.as_ptr()) },
+            -1
+        );
+        let absent = CString::new("ffffffffffffffff").unwrap();
+        assert_eq!(
+            unsafe { dropcat_core_connect_pairing_via_relay(handle, absent.as_ptr()) },
+            -1
+        );
+
+        assert_eq!(
+            unsafe { dropcat_core_exit_pairing_mode(handle, &mut seq) },
+            0
+        );
+        assert_eq!(
+            unsafe { dropcat_core_stop_network(handle) },
+            0
+        );
+        unsafe { dropcat_core_destroy(handle) };
+        let _ = shutdown_tx.send(());
     }
 }
