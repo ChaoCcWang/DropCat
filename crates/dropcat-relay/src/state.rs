@@ -4,16 +4,25 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use dropcat_relay_proto::{
-    validate_did_prefix, CandidateEndpoint, RelayErrorCode, ServerMessage,
-    MAX_CANDIDATES_PER_DEVICE, MAX_SUBSCRIBED_PEERS, RELAY_PROTOCOL_VERSION,
+    validate_did_prefix, validate_session_id_hex, BinaryDataFrame, CandidateEndpoint,
+    RelayErrorCode, ServerMessage, MAX_BINARY_PAYLOAD_BYTES, MAX_CANDIDATES_PER_DEVICE,
+    MAX_SUBSCRIBED_PEERS, RELAY_PROTOCOL_VERSION, SESSION_ID_LEN,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::config::RelayConfig;
 
-/// 每个连接的有界出站队列长度，防止慢客户端耗尽服务端内存。
+/// 每个连接的有界出站控制队列长度，防止慢客户端耗尽服务端内存。
 pub const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
+/// 每个连接的有界二进制数据转发队列长度（每帧上限 64 KiB），超过即触发背压关闭会话。
+pub const OUTBOUND_DATA_CHANNEL_CAPACITY: usize = 128;
+
+#[derive(Debug, Clone)]
+pub enum OutboundFrame {
+    Control(ServerMessage),
+    Binary(Vec<u8>),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthSuccess {
@@ -50,6 +59,31 @@ impl StateError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TokenRateBucket {
+    window_start: Instant,
+    bytes_in_window: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionPhase {
+    Pending,
+    Ready,
+}
+
+struct RelayDataSession {
+    session_id_hex: String,
+    initiator_conn_id: u64,
+    initiator_did_prefix: String,
+    initiator_token_index: usize,
+    responder_conn_id: u64,
+    responder_did_prefix: String,
+    responder_token_index: usize,
+    phase: SessionPhase,
+    created_at: Instant,
+    bytes_forwarded: u64,
+}
+
 struct DeviceConnection {
     conn_id: u64,
     token_index: usize,
@@ -59,6 +93,7 @@ struct DeviceConnection {
     observed_ip: Option<String>,
     last_seen: Instant,
     outbound: mpsc::Sender<ServerMessage>,
+    data_outbound: mpsc::Sender<Vec<u8>>,
 }
 
 struct InnerState {
@@ -72,6 +107,14 @@ struct InnerState {
     token_connections: HashMap<usize, usize>,
     /// 每个 `(token_index, did_prefix)` 当日已使用字节数（内存态，重启清零）。
     used_bytes_today: HashMap<(usize, String), u64>,
+    /// 每个 `token_index` 当日已使用字节数（内存态，重启清零）。
+    used_bytes_today_by_token: HashMap<usize, u64>,
+    /// 每个 `token_index` 的 1 秒滑动速率窗口桶。
+    token_rate_buckets: HashMap<usize, TokenRateBucket>,
+    /// 活跃数据会话：`[u8; 16] session_id -> RelayDataSession`。
+    sessions: HashMap<[u8; SESSION_ID_LEN], RelayDataSession>,
+    /// 每台设备当前参与的活跃会话集合（用于 O(1) 计数和断线清理）。
+    conn_sessions: HashMap<u64, HashSet<[u8; SESSION_ID_LEN]>>,
 }
 
 /// 纯内存态 Relay 信令状态机；无数据库、无落盘，进程重启即清空。
@@ -93,6 +136,10 @@ impl RelayState {
                 did_to_conn: HashMap::new(),
                 token_connections: HashMap::new(),
                 used_bytes_today: HashMap::new(),
+                used_bytes_today_by_token: HashMap::new(),
+                token_rate_buckets: HashMap::new(),
+                sessions: HashMap::new(),
+                conn_sessions: HashMap::new(),
             }),
         })
     }
@@ -143,6 +190,7 @@ impl RelayState {
         did_prefix: &str,
         observed_ip: Option<String>,
         outbound: mpsc::Sender<ServerMessage>,
+        data_outbound: mpsc::Sender<Vec<u8>>,
         now: Instant,
     ) -> Result<AuthSuccess, StateError> {
         if version != RELAY_PROTOCOL_VERSION {
@@ -186,12 +234,18 @@ impl RelayState {
                 ));
             }
 
-            // 如果旧连接存在，先将其摘除并通知旧连接被接管
+            // 如果旧连接存在，先将其摘除并清理其关联的数据会话
             if let Some(old_id) = existing_same_did {
                 if let Some(old_entry) = guard.connections.remove(&old_id) {
                     if let Some(cnt) = guard.token_connections.get_mut(&old_entry.token_index) {
                         *cnt = cnt.saturating_sub(1);
                     }
+                    close_sessions_for_conn(
+                        &mut guard,
+                        old_id,
+                        RelayErrorCode::PeerUnavailable,
+                        &mut notifications,
+                    );
                     // 通知旧的互相匹配对端先视为旧会话下线（新会话随后 Register 会再推送）
                     for peer_did in &old_entry.subscribed_peers {
                         if let Some(&peer_conn_id) = guard.did_to_conn.get(peer_did) {
@@ -238,6 +292,7 @@ impl RelayState {
                     observed_ip: stored_observed_ip,
                     last_seen: now,
                     outbound,
+                    data_outbound,
                 },
             );
 
@@ -438,7 +493,542 @@ impl RelayState {
         })
     }
 
-    /// 连接断开时清理内存态并向互相匹配的对端广播 `PeerOffline`。
+    /// 发起方申请创建数据会话（`SessionOffer`）：要求双方在线且互相订阅、未达并发与预算上限。
+    pub fn offer_session(
+        &self,
+        conn_id: u64,
+        session_id_hex: &str,
+        target_did_prefix: &str,
+        now: Instant,
+    ) -> Result<(), StateError> {
+        let session_id = validate_session_id_hex(session_id_hex)
+            .map_err(|e| StateError::new(RelayErrorCode::InvalidFrame, e.to_string()))?;
+        if let Err(e) = validate_did_prefix(target_did_prefix) {
+            return Err(StateError::new(RelayErrorCode::InvalidFrame, e.to_string()));
+        }
+
+        let notify: (mpsc::Sender<ServerMessage>, ServerMessage);
+        {
+            let mut guard = self.inner.lock().expect("relay state mutex poisoned");
+            let Some(me) = guard.connections.get(&conn_id) else {
+                return Err(StateError::new(
+                    RelayErrorCode::ProtocolViolation,
+                    "connection is not authenticated",
+                ));
+            };
+            let my_did = me.did_prefix.clone();
+            let my_token = me.token_index;
+            let my_subs_target = me.subscribed_peers.contains(target_did_prefix);
+
+            if target_did_prefix == my_did {
+                return Err(StateError::new(
+                    RelayErrorCode::SessionRejected,
+                    "cannot open relay session to self",
+                ));
+            }
+            if !my_subs_target {
+                return Err(StateError::new(
+                    RelayErrorCode::PeerUnavailable,
+                    "target peer is not subscribed",
+                ));
+            }
+            if guard.sessions.contains_key(&session_id) {
+                return Err(StateError::new(
+                    RelayErrorCode::SessionRejected,
+                    "session_id already exists",
+                ));
+            }
+            let Some(&peer_conn_id) = guard.did_to_conn.get(target_did_prefix) else {
+                return Err(StateError::new(
+                    RelayErrorCode::PeerUnavailable,
+                    "target peer is offline",
+                ));
+            };
+            let Some(peer) = guard.connections.get(&peer_conn_id) else {
+                return Err(StateError::new(
+                    RelayErrorCode::PeerUnavailable,
+                    "target peer is offline",
+                ));
+            };
+            if !peer.subscribed_peers.contains(&my_did) {
+                return Err(StateError::new(
+                    RelayErrorCode::PeerUnavailable,
+                    "mutual subscription is required for relay sessions",
+                ));
+            }
+            let peer_token = peer.token_index;
+            let peer_outbound = peer.outbound.clone();
+
+            // 预算检查（双方设备日预算 + 双方令牌日预算）
+            if self.is_budget_exhausted_locked(&guard, my_token, &my_did, peer_token, target_did_prefix)
+            {
+                return Err(StateError::new(
+                    RelayErrorCode::BudgetExceeded,
+                    "relay daily byte budget exhausted",
+                ));
+            }
+
+            // 每设备并发数据会话上限检查
+            let my_active = guard
+                .conn_sessions
+                .get(&conn_id)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            if my_active >= self.config.max_sessions_per_device {
+                return Err(StateError::new(
+                    RelayErrorCode::RateLimited,
+                    "per-device concurrent relay session limit exceeded",
+                ));
+            }
+            let peer_active = guard
+                .conn_sessions
+                .get(&peer_conn_id)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            if peer_active >= self.config.max_sessions_per_device {
+                return Err(StateError::new(
+                    RelayErrorCode::RateLimited,
+                    "peer concurrent relay session limit exceeded",
+                ));
+            }
+
+            guard.sessions.insert(
+                session_id,
+                RelayDataSession {
+                    session_id_hex: session_id_hex.to_string(),
+                    initiator_conn_id: conn_id,
+                    initiator_did_prefix: my_did.clone(),
+                    initiator_token_index: my_token,
+                    responder_conn_id: peer_conn_id,
+                    responder_did_prefix: target_did_prefix.to_string(),
+                    responder_token_index: peer_token,
+                    phase: SessionPhase::Pending,
+                    created_at: now,
+                    bytes_forwarded: 0,
+                },
+            );
+            guard
+                .conn_sessions
+                .entry(conn_id)
+                .or_default()
+                .insert(session_id);
+            guard
+                .conn_sessions
+                .entry(peer_conn_id)
+                .or_default()
+                .insert(session_id);
+
+            notify = (
+                peer_outbound,
+                ServerMessage::SessionIncoming {
+                    session_id: session_id_hex.to_string(),
+                    peer_did_prefix: my_did,
+                },
+            );
+        }
+
+        let _ = notify.0.try_send(notify.1);
+        Ok(())
+    }
+
+    /// 接收方应答数据会话（`SessionAnswer`）：仅允许该会话真正的被呼叫方应答，防止劫持。
+    pub fn answer_session(
+        &self,
+        conn_id: u64,
+        session_id_hex: &str,
+        accepted: bool,
+        reason: Option<RelayErrorCode>,
+    ) -> Result<(), StateError> {
+        let session_id = validate_session_id_hex(session_id_hex)
+            .map_err(|e| StateError::new(RelayErrorCode::InvalidFrame, e.to_string()))?;
+
+        let mut notifications: Vec<(mpsc::Sender<ServerMessage>, ServerMessage)> = Vec::new();
+        {
+            let mut guard = self.inner.lock().expect("relay state mutex poisoned");
+            let Some(session_snapshot) = guard.sessions.get(&session_id).map(|s| {
+                (
+                    s.phase,
+                    s.initiator_conn_id,
+                    s.initiator_did_prefix.clone(),
+                    s.responder_conn_id,
+                    s.responder_did_prefix.clone(),
+                )
+            }) else {
+                return Err(StateError::new(
+                    RelayErrorCode::SessionNotFound,
+                    "relay session not found",
+                ));
+            };
+
+            let (phase, init_conn, init_did, resp_conn, resp_did) = session_snapshot;
+            if conn_id != resp_conn {
+                return Err(StateError::new(
+                    RelayErrorCode::ProtocolViolation,
+                    "only the intended responder may answer this session",
+                ));
+            }
+            if phase != SessionPhase::Pending {
+                return Err(StateError::new(
+                    RelayErrorCode::ProtocolViolation,
+                    "session already answered",
+                ));
+            }
+
+            if !accepted {
+                remove_session_locked(&mut guard, &session_id);
+                let close_reason = reason.unwrap_or(RelayErrorCode::SessionRejected);
+                if let Some(init_entry) = guard.connections.get(&init_conn) {
+                    notifications.push((
+                        init_entry.outbound.clone(),
+                        ServerMessage::SessionClosed {
+                            session_id: session_id_hex.to_string(),
+                            reason: close_reason,
+                        },
+                    ));
+                }
+            } else {
+                if let Some(sess) = guard.sessions.get_mut(&session_id) {
+                    sess.phase = SessionPhase::Ready;
+                }
+                let budget = self.config.session_budget_bytes;
+                if let Some(init_entry) = guard.connections.get(&init_conn) {
+                    notifications.push((
+                        init_entry.outbound.clone(),
+                        ServerMessage::SessionReady {
+                            session_id: session_id_hex.to_string(),
+                            peer_did_prefix: resp_did,
+                            session_budget_bytes: budget,
+                        },
+                    ));
+                }
+                if let Some(resp_entry) = guard.connections.get(&resp_conn) {
+                    notifications.push((
+                        resp_entry.outbound.clone(),
+                        ServerMessage::SessionReady {
+                            session_id: session_id_hex.to_string(),
+                            peer_did_prefix: init_did,
+                            session_budget_bytes: budget,
+                        },
+                    ));
+                }
+            }
+        }
+
+        dispatch_notifications(notifications);
+        Ok(())
+    }
+
+    /// 任一方主动关闭数据会话（`SessionClose`）：校验归属权后通知对端关闭。
+    pub fn close_session(
+        &self,
+        conn_id: u64,
+        session_id_hex: &str,
+        reason: Option<RelayErrorCode>,
+    ) -> Result<(), StateError> {
+        let session_id = validate_session_id_hex(session_id_hex)
+            .map_err(|e| StateError::new(RelayErrorCode::InvalidFrame, e.to_string()))?;
+
+        let mut notifications = Vec::new();
+        {
+            let mut guard = self.inner.lock().expect("relay state mutex poisoned");
+            let Some(sess) = guard.sessions.get(&session_id) else {
+                return Ok(());
+            };
+            if conn_id != sess.initiator_conn_id && conn_id != sess.responder_conn_id {
+                return Err(StateError::new(
+                    RelayErrorCode::ProtocolViolation,
+                    "connection is not a participant of this session",
+                ));
+            }
+            let other_conn_id = if conn_id == sess.initiator_conn_id {
+                sess.responder_conn_id
+            } else {
+                sess.initiator_conn_id
+            };
+            remove_session_locked(&mut guard, &session_id);
+            if let Some(other) = guard.connections.get(&other_conn_id) {
+                notifications.push((
+                    other.outbound.clone(),
+                    ServerMessage::SessionClosed {
+                        session_id: session_id_hex.to_string(),
+                        reason: reason.unwrap_or(RelayErrorCode::PeerUnavailable),
+                    },
+                ));
+            }
+        }
+        dispatch_notifications(notifications);
+        Ok(())
+    }
+
+    /// 透明转发二进制数据帧：校验发送方身份（防会话劫持）、状态就绪、单帧上限、
+    /// 会话/设备/令牌字节预算、令牌速率限制以及有界队列背压。
+    pub fn forward_binary_frame(
+        &self,
+        sender_conn_id: u64,
+        raw_frame: &[u8],
+        now: Instant,
+    ) -> Result<(), StateError> {
+        let decoded = BinaryDataFrame::decode(raw_frame)
+            .map_err(|e| StateError::new(e.to_error_code(), e.to_string()))?;
+        let payload_len = decoded.payload.len();
+        if payload_len > MAX_BINARY_PAYLOAD_BYTES {
+            return Err(StateError::new(
+                RelayErrorCode::FrameTooLarge,
+                "binary frame payload exceeds limit",
+            ));
+        }
+
+        let mut close_notifications: Vec<(mpsc::Sender<ServerMessage>, ServerMessage)> = Vec::new();
+        let forward_target: Option<(mpsc::Sender<Vec<u8>>, Vec<u8>, String, u64, u64)>;
+
+        {
+            let mut guard = self.inner.lock().expect("relay state mutex poisoned");
+            let Some(sess) = guard.sessions.get(&decoded.session_id) else {
+                return Err(StateError::new(
+                    RelayErrorCode::SessionNotFound,
+                    "unknown relay session",
+                ));
+            };
+            if sender_conn_id != sess.initiator_conn_id && sender_conn_id != sess.responder_conn_id
+            {
+                // 防会话劫持：第三方连接伪造 session_id 注入帧直接拒绝
+                return Err(StateError::new(
+                    RelayErrorCode::ProtocolViolation,
+                    "sender does not own relay session",
+                ));
+            }
+            if sess.phase != SessionPhase::Ready {
+                return Err(StateError::new(
+                    RelayErrorCode::ProtocolViolation,
+                    "relay session is not ready yet",
+                ));
+            }
+
+            let session_id_hex = sess.session_id_hex.clone();
+            let init_conn = sess.initiator_conn_id;
+            let resp_conn = sess.responder_conn_id;
+            let init_did = sess.initiator_did_prefix.clone();
+            let resp_did = sess.responder_did_prefix.clone();
+            let init_tok = sess.initiator_token_index;
+            let resp_tok = sess.responder_token_index;
+            let (sender_tok, sender_did, target_conn_id) = if sender_conn_id == init_conn {
+                (init_tok, init_did.clone(), resp_conn)
+            } else {
+                (resp_tok, resp_did.clone(), init_conn)
+            };
+
+            let charge_bytes = payload_len as u64;
+            let next_session_bytes = sess.bytes_forwarded.saturating_add(charge_bytes);
+            if next_session_bytes > self.config.session_budget_bytes
+                || self.would_exceed_daily_budget_locked(
+                    &guard,
+                    init_tok,
+                    &init_did,
+                    resp_tok,
+                    &resp_did,
+                    charge_bytes,
+                )
+            {
+                remove_session_locked(&mut guard, &decoded.session_id);
+                for cid in [init_conn, resp_conn] {
+                    if let Some(c) = guard.connections.get(&cid) {
+                        close_notifications.push((
+                            c.outbound.clone(),
+                            ServerMessage::SessionClosed {
+                                session_id: session_id_hex.clone(),
+                                reason: RelayErrorCode::BudgetExceeded,
+                            },
+                        ));
+                    }
+                }
+                forward_target = None;
+            } else if !self.consume_rate_limit_locked(&mut guard, sender_tok, charge_bytes, now) {
+                remove_session_locked(&mut guard, &decoded.session_id);
+                for cid in [init_conn, resp_conn] {
+                    if let Some(c) = guard.connections.get(&cid) {
+                        close_notifications.push((
+                            c.outbound.clone(),
+                            ServerMessage::SessionClosed {
+                                session_id: session_id_hex.clone(),
+                                reason: RelayErrorCode::RateLimited,
+                            },
+                        ));
+                    }
+                }
+                forward_target = None;
+            } else {
+                // 记账并投递至对端有界二进制队列
+                if let Some(sess_mut) = guard.sessions.get_mut(&decoded.session_id) {
+                    sess_mut.bytes_forwarded = next_session_bytes;
+                }
+                let sender_dev_key = (sender_tok, sender_did);
+                *guard.used_bytes_today.entry(sender_dev_key).or_insert(0) += charge_bytes;
+                if init_tok == resp_tok {
+                    *guard.used_bytes_today_by_token.entry(init_tok).or_insert(0) += charge_bytes;
+                } else {
+                    *guard.used_bytes_today_by_token.entry(init_tok).or_insert(0) += charge_bytes;
+                    *guard.used_bytes_today_by_token.entry(resp_tok).or_insert(0) += charge_bytes;
+                }
+
+                let target_tx = guard
+                    .connections
+                    .get(&target_conn_id)
+                    .map(|c| c.data_outbound.clone());
+                forward_target = target_tx.map(|tx| {
+                    (
+                        tx,
+                        raw_frame.to_vec(),
+                        session_id_hex.clone(),
+                        init_conn,
+                        resp_conn,
+                    )
+                });
+            }
+        }
+
+        if !close_notifications.is_empty() {
+            let terminated_reason = if close_notifications.iter().any(|(_, m)| {
+                matches!(
+                    m,
+                    ServerMessage::SessionClosed {
+                        reason: RelayErrorCode::RateLimited,
+                        ..
+                    }
+                )
+            }) {
+                RelayErrorCode::RateLimited
+            } else {
+                RelayErrorCode::BudgetExceeded
+            };
+            dispatch_notifications(close_notifications);
+            return Err(StateError::new(
+                terminated_reason,
+                "relay session terminated due to budget or rate limit",
+            ));
+        }
+
+        let Some((tx, frame_bytes, session_id_hex, init_conn, resp_conn)) = forward_target else {
+            return Err(StateError::new(
+                RelayErrorCode::PeerUnavailable,
+                "target peer connection gone",
+            ));
+        };
+
+        if let Err(err) = tx.try_send(frame_bytes) {
+            // 有界队列满或接收方断开 -> 立即关闭该会话并通知双方，避免阻塞整个服务器
+            let mut guard = self.inner.lock().expect("relay state mutex poisoned");
+            remove_session_locked(&mut guard, &decoded.session_id);
+            let reason = match err {
+                mpsc::error::TrySendError::Full(_) => RelayErrorCode::RateLimited,
+                mpsc::error::TrySendError::Closed(_) => RelayErrorCode::PeerUnavailable,
+            };
+            let mut notifications = Vec::new();
+            for cid in [init_conn, resp_conn] {
+                if let Some(c) = guard.connections.get(&cid) {
+                    notifications.push((
+                        c.outbound.clone(),
+                        ServerMessage::SessionClosed {
+                            session_id: session_id_hex.clone(),
+                            reason,
+                        },
+                    ));
+                }
+            }
+            drop(guard);
+            dispatch_notifications(notifications);
+            return Err(StateError::new(
+                reason,
+                "target outbound queue full or closed; session closed",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn is_budget_exhausted_locked(
+        &self,
+        guard: &InnerState,
+        init_tok: usize,
+        init_did: &str,
+        resp_tok: usize,
+        resp_did: &str,
+    ) -> bool {
+        self.would_exceed_daily_budget_locked(guard, init_tok, init_did, resp_tok, resp_did, 1)
+    }
+
+    fn would_exceed_daily_budget_locked(
+        &self,
+        guard: &InnerState,
+        init_tok: usize,
+        init_did: &str,
+        resp_tok: usize,
+        resp_did: &str,
+        add_bytes: u64,
+    ) -> bool {
+        let dev_cap = self.config.daily_budget_bytes_per_device;
+        let tok_cap = self.config.daily_budget_bytes_per_token;
+        let init_dev_used = guard
+            .used_bytes_today
+            .get(&(init_tok, init_did.to_string()))
+            .copied()
+            .unwrap_or(0);
+        if init_dev_used.saturating_add(add_bytes) > dev_cap {
+            return true;
+        }
+        let resp_dev_used = guard
+            .used_bytes_today
+            .get(&(resp_tok, resp_did.to_string()))
+            .copied()
+            .unwrap_or(0);
+        if resp_dev_used.saturating_add(add_bytes) > dev_cap {
+            return true;
+        }
+        let init_tok_used = guard
+            .used_bytes_today_by_token
+            .get(&init_tok)
+            .copied()
+            .unwrap_or(0);
+        if init_tok_used.saturating_add(add_bytes) > tok_cap {
+            return true;
+        }
+        let resp_tok_used = guard
+            .used_bytes_today_by_token
+            .get(&resp_tok)
+            .copied()
+            .unwrap_or(0);
+        if resp_tok_used.saturating_add(add_bytes) > tok_cap {
+            return true;
+        }
+        false
+    }
+
+    fn consume_rate_limit_locked(
+        &self,
+        guard: &mut InnerState,
+        token_index: usize,
+        bytes: u64,
+        now: Instant,
+    ) -> bool {
+        let limit = self.config.max_bytes_per_sec_per_token;
+        let bucket = guard
+            .token_rate_buckets
+            .entry(token_index)
+            .or_insert_with(|| TokenRateBucket {
+                window_start: now,
+                bytes_in_window: 0,
+            });
+        if now.saturating_duration_since(bucket.window_start) >= std::time::Duration::from_secs(1) {
+            bucket.window_start = now;
+            bucket.bytes_in_window = 0;
+        }
+        if bucket.bytes_in_window.saturating_add(bytes) > limit {
+            return false;
+        }
+        bucket.bytes_in_window += bytes;
+        true
+    }
+
+    /// 连接断开时清理内存态并向互相匹配的对端广播 `PeerOffline`，同时关闭该连接参与的所有数据会话。
     pub fn disconnect(&self, conn_id: u64) {
         let mut notifications: Vec<(mpsc::Sender<ServerMessage>, ServerMessage)> = Vec::new();
         {
@@ -452,6 +1042,12 @@ impl RelayState {
             if let Some(cnt) = guard.token_connections.get_mut(&removed.token_index) {
                 *cnt = cnt.saturating_sub(1);
             }
+            close_sessions_for_conn(
+                &mut guard,
+                conn_id,
+                RelayErrorCode::PeerUnavailable,
+                &mut notifications,
+            );
             for peer_did in &removed.subscribed_peers {
                 if let Some(&peer_conn_id) = guard.did_to_conn.get(peer_did) {
                     if let Some(peer_entry) = guard.connections.get(&peer_conn_id) {
@@ -486,7 +1082,50 @@ impl RelayState {
         for conn_id in expired_ids {
             self.disconnect(conn_id);
         }
+        self.prune_expired_pending_sessions(now);
         count
+    }
+
+    /// 清理超时未应答的挂起数据会话，防止只发 Offer 不 Answer 占用并发槽位。
+    pub fn prune_expired_pending_sessions(&self, now: Instant) -> usize {
+        let timeout = self.config.session_handshake_timeout();
+        let mut notifications = Vec::new();
+        let expired: Vec<[u8; SESSION_ID_LEN]>;
+        {
+            let mut guard = self.inner.lock().expect("relay state mutex poisoned");
+            expired = guard
+                .sessions
+                .iter()
+                .filter(|(_, s)| {
+                    s.phase == SessionPhase::Pending
+                        && now.saturating_duration_since(s.created_at) > timeout
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for sid in &expired {
+                if let Some(sess) = remove_session_locked(&mut guard, sid) {
+                    for cid in [sess.initiator_conn_id, sess.responder_conn_id] {
+                        if let Some(c) = guard.connections.get(&cid) {
+                            notifications.push((
+                                c.outbound.clone(),
+                                ServerMessage::SessionClosed {
+                                    session_id: sess.session_id_hex.clone(),
+                                    reason: RelayErrorCode::SessionRejected,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        dispatch_notifications(notifications);
+        expired.len()
+    }
+
+    /// 当前活跃数据会话数（用于运维监控和测试）。
+    pub fn active_session_count(&self) -> usize {
+        let guard = self.inner.lock().expect("relay state mutex poisoned");
+        guard.sessions.len()
     }
 
     /// 当前在线已鉴权设备数（用于 `/healthz` 和运维指标，不含隐私数据）。
@@ -502,6 +1141,57 @@ impl RelayState {
     }
 }
 
+fn remove_session_locked(
+    guard: &mut InnerState,
+    session_id: &[u8; SESSION_ID_LEN],
+) -> Option<RelayDataSession> {
+    let sess = guard.sessions.remove(session_id)?;
+    for cid in [sess.initiator_conn_id, sess.responder_conn_id] {
+        if let Some(set) = guard.conn_sessions.get_mut(&cid) {
+            set.remove(session_id);
+            if set.is_empty() {
+                guard.conn_sessions.remove(&cid);
+            }
+        }
+    }
+    Some(sess)
+}
+
+fn close_sessions_for_conn(
+    guard: &mut InnerState,
+    conn_id: u64,
+    reason: RelayErrorCode,
+    notifications: &mut Vec<(mpsc::Sender<ServerMessage>, ServerMessage)>,
+) {
+    let Some(session_ids) = guard.conn_sessions.remove(&conn_id) else {
+        return;
+    };
+    for sid in session_ids {
+        if let Some(sess) = guard.sessions.remove(&sid) {
+            let other_conn = if sess.initiator_conn_id == conn_id {
+                sess.responder_conn_id
+            } else {
+                sess.initiator_conn_id
+            };
+            if let Some(set) = guard.conn_sessions.get_mut(&other_conn) {
+                set.remove(&sid);
+                if set.is_empty() {
+                    guard.conn_sessions.remove(&other_conn);
+                }
+            }
+            if let Some(other) = guard.connections.get(&other_conn) {
+                notifications.push((
+                    other.outbound.clone(),
+                    ServerMessage::SessionClosed {
+                        session_id: sess.session_id_hex,
+                        reason,
+                    },
+                ));
+            }
+        }
+    }
+}
+
 fn dispatch_notifications(notifications: Vec<(mpsc::Sender<ServerMessage>, ServerMessage)>) {
     for (tx, msg) in notifications {
         // 非阻塞投递；若某慢客户端队列已满则跳过该条通知，避免阻塞整个服务端状态机。
@@ -512,6 +1202,7 @@ fn dispatch_notifications(notifications: Vec<(mpsc::Sender<ServerMessage>, Serve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dropcat_relay_proto::encode_session_id_hex;
     use std::time::Duration;
 
     fn test_config() -> RelayConfig {
@@ -533,6 +1224,7 @@ mod tests {
         let now = Instant::now();
         let conn_id = state.try_reserve_connection().unwrap();
         let (tx, _rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx, _drx) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
 
         let bad_token = state
             .authenticate_hello(
@@ -542,6 +1234,7 @@ mod tests {
                 "aaaaaaaaaaaaaaaa",
                 None,
                 tx.clone(),
+                dtx.clone(),
                 now,
             )
             .unwrap_err();
@@ -555,6 +1248,7 @@ mod tests {
                 "aaaaaaaaaaaaaaaa",
                 None,
                 tx,
+                dtx,
                 now,
             )
             .unwrap_err();
@@ -572,6 +1266,7 @@ mod tests {
 
         let id_a = state.try_reserve_connection().unwrap();
         let (tx_a, mut rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx_a, _drx_a) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
         state
             .authenticate_hello(
                 id_a,
@@ -580,12 +1275,14 @@ mod tests {
                 "aaaaaaaaaaaaaaaa",
                 None,
                 tx_a,
+                dtx_a,
                 now,
             )
             .unwrap();
 
         let id_b = state.try_reserve_connection().unwrap();
         let (tx_b, mut rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx_b, _drx_b) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
         state
             .authenticate_hello(
                 id_b,
@@ -594,12 +1291,14 @@ mod tests {
                 "bbbbbbbbbbbbbbbb",
                 None,
                 tx_b,
+                dtx_b,
                 now,
             )
             .unwrap();
 
         let id_stranger = state.try_reserve_connection().unwrap();
         let (tx_s, mut rx_s) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx_s, _drx_s) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
         state
             .authenticate_hello(
                 id_stranger,
@@ -608,6 +1307,7 @@ mod tests {
                 "cccccccccccccccc",
                 None,
                 tx_s,
+                dtx_s,
                 now,
             )
             .unwrap();
@@ -690,6 +1390,7 @@ mod tests {
         // tok-alpha 最多 2 个并发连接
         let id1 = state.try_reserve_connection().unwrap();
         let (tx1, mut rx1) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx1, _drx1) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
         state
             .authenticate_hello(
                 id1,
@@ -698,12 +1399,14 @@ mod tests {
                 "1111111111111111",
                 None,
                 tx1,
+                dtx1,
                 t0,
             )
             .unwrap();
 
         let id2 = state.try_reserve_connection().unwrap();
         let (tx2, _rx2) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx2, _drx2) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
         state
             .authenticate_hello(
                 id2,
@@ -712,6 +1415,7 @@ mod tests {
                 "2222222222222222",
                 None,
                 tx2,
+                dtx2,
                 t0,
             )
             .unwrap();
@@ -719,6 +1423,7 @@ mod tests {
         // 第 3 个使用 tok-alpha 的不同设备应被 per-token 限制拒绝
         let id3 = state.try_reserve_connection().unwrap();
         let (tx3, _rx3) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx3, _drx3) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
         let err = state
             .authenticate_hello(
                 id3,
@@ -727,6 +1432,7 @@ mod tests {
                 "3333333333333333",
                 None,
                 tx3,
+                dtx3,
                 t0,
             )
             .unwrap_err();
@@ -764,5 +1470,280 @@ mod tests {
         }
         // 已在线 1 个，所以最多还能预占 3 个
         assert_eq!(reserved, 3);
+    }
+
+    fn setup_pair(
+        cfg: RelayConfig,
+    ) -> (
+        RelayState,
+        u64,
+        mpsc::Receiver<ServerMessage>,
+        mpsc::Receiver<Vec<u8>>,
+        u64,
+        mpsc::Receiver<ServerMessage>,
+        mpsc::Receiver<Vec<u8>>,
+        u64,
+        mpsc::Receiver<ServerMessage>,
+        mpsc::Receiver<Vec<u8>>,
+    ) {
+        let state = RelayState::new(cfg).unwrap();
+        let now = Instant::now();
+
+        let id_a = state.try_reserve_connection().unwrap();
+        let (tx_a, rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx_a, drx_a) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
+        state
+            .authenticate_hello(
+                id_a,
+                RELAY_PROTOCOL_VERSION,
+                "tok-alpha",
+                "aaaaaaaaaaaaaaaa",
+                None,
+                tx_a,
+                dtx_a,
+                now,
+            )
+            .unwrap();
+
+        let id_b = state.try_reserve_connection().unwrap();
+        let (tx_b, rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx_b, drx_b) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
+        state
+            .authenticate_hello(
+                id_b,
+                RELAY_PROTOCOL_VERSION,
+                "tok-alpha",
+                "bbbbbbbbbbbbbbbb",
+                None,
+                tx_b,
+                dtx_b,
+                now,
+            )
+            .unwrap();
+
+        let id_c = state.try_reserve_connection().unwrap();
+        let (tx_c, rx_c) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (dtx_c, drx_c) = mpsc::channel(OUTBOUND_DATA_CHANNEL_CAPACITY);
+        state
+            .authenticate_hello(
+                id_c,
+                RELAY_PROTOCOL_VERSION,
+                "tok-beta",
+                "cccccccccccccccc",
+                None,
+                tx_c,
+                dtx_c,
+                now,
+            )
+            .unwrap();
+
+        state
+            .register(id_a, vec!["bbbbbbbbbbbbbbbb".to_string()], vec![], now)
+            .unwrap();
+        state
+            .register(id_b, vec!["aaaaaaaaaaaaaaaa".to_string()], vec![], now)
+            .unwrap();
+
+        (
+            state, id_a, rx_a, drx_a, id_b, rx_b, drx_b, id_c, rx_c, drx_c,
+        )
+    }
+
+    #[test]
+    fn session_hijack_and_disconnect_cleanup() {
+        let mut cfg = test_config();
+        cfg.max_connections_total = 8;
+        cfg.max_connections_per_token = 4;
+        let (state, id_a, mut rx_a, mut drx_a, id_b, mut rx_b, mut drx_b, id_c, _rx_c, _drx_c) =
+            setup_pair(cfg);
+        let now = Instant::now();
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        let sid_bytes = [0x42u8; SESSION_ID_LEN];
+        let sid_hex = encode_session_id_hex(&sid_bytes);
+
+        // C 未与 A 互相订阅，不能向 A 发起会话；B 未与 C 互订也不行
+        let err_unpaired = state
+            .offer_session(id_c, &sid_hex, "aaaaaaaaaaaaaaaa", now)
+            .unwrap_err();
+        assert_eq!(err_unpaired.code, RelayErrorCode::PeerUnavailable);
+
+        // A -> B 发起会话
+        state
+            .offer_session(id_a, &sid_hex, "bbbbbbbbbbbbbbbb", now)
+            .unwrap();
+        assert_eq!(
+            rx_b.try_recv().unwrap(),
+            ServerMessage::SessionIncoming {
+                session_id: sid_hex.clone(),
+                peer_did_prefix: "aaaaaaaaaaaaaaaa".to_string(),
+            }
+        );
+
+        // 第三方 C 企图劫持应答 -> 拒绝
+        let err_hijack_ans = state
+            .answer_session(id_c, &sid_hex, true, None)
+            .unwrap_err();
+        assert_eq!(err_hijack_ans.code, RelayErrorCode::ProtocolViolation);
+
+        // 发起方 A 企图自答 -> 拒绝
+        let err_self_ans = state
+            .answer_session(id_a, &sid_hex, true, None)
+            .unwrap_err();
+        assert_eq!(err_self_ans.code, RelayErrorCode::ProtocolViolation);
+
+        // 会话尚未 Ready 前发二进制帧 -> 拒绝
+        let frame_ab = BinaryDataFrame {
+            session_id: sid_bytes,
+            payload: b"hello".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            state
+                .forward_binary_frame(id_a, &frame_ab, now)
+                .unwrap_err()
+                .code,
+            RelayErrorCode::ProtocolViolation
+        );
+
+        // B 同意建立会话 -> 双方收到 SessionReady
+        state.answer_session(id_b, &sid_hex, true, None).unwrap();
+        assert!(matches!(
+            rx_a.try_recv().unwrap(),
+            ServerMessage::SessionReady { .. }
+        ));
+        assert!(matches!(
+            rx_b.try_recv().unwrap(),
+            ServerMessage::SessionReady { .. }
+        ));
+
+        // 第三方 C 伪造 session_id 注入数据帧 -> 拒绝（防会话劫持）
+        let err_hijack_data = state.forward_binary_frame(id_c, &frame_ab, now).unwrap_err();
+        assert_eq!(err_hijack_data.code, RelayErrorCode::ProtocolViolation);
+
+        // A <-> B 透明转发双向数据成功
+        state.forward_binary_frame(id_a, &frame_ab, now).unwrap();
+        assert_eq!(drx_b.try_recv().unwrap(), frame_ab);
+
+        let frame_ba = BinaryDataFrame {
+            session_id: sid_bytes,
+            payload: b"world".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        state.forward_binary_frame(id_b, &frame_ba, now).unwrap();
+        assert_eq!(drx_a.try_recv().unwrap(), frame_ba);
+
+        // B 断线后会话被清理，A 收到 SessionClosed
+        state.disconnect(id_b);
+        assert_eq!(state.active_session_count(), 0);
+        let mut closed_seen = false;
+        while let Ok(msg) = rx_a.try_recv() {
+            if matches!(msg, ServerMessage::SessionClosed { .. }) {
+                closed_seen = true;
+            }
+        }
+        assert!(closed_seen);
+    }
+
+    #[test]
+    fn budget_rate_limit_and_concurrent_session_limits() {
+        let cfg = RelayConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            tokens: vec!["tok-alpha".to_string(), "tok-beta".to_string()],
+            max_connections_total: 8,
+            max_connections_per_token: 4,
+            max_sessions_per_device: 1,
+            session_budget_bytes: 10,
+            daily_budget_bytes_per_device: 15,
+            daily_budget_bytes_per_token: 20,
+            max_bytes_per_sec_per_token: 8,
+            ..RelayConfig::default()
+        };
+        let (state, id_a, mut rx_a, _drx_a, id_b, mut rx_b, _drx_b, _id_c, _rx_c, _drx_c) =
+            setup_pair(cfg);
+        let now = Instant::now();
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        let sid1 = [0x01u8; SESSION_ID_LEN];
+        let sid1_hex = encode_session_id_hex(&sid1);
+        state
+            .offer_session(id_a, &sid1_hex, "bbbbbbbbbbbbbbbb", now)
+            .unwrap();
+        state.answer_session(id_b, &sid1_hex, true, None).unwrap();
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        // 并发会话上限 max_sessions_per_device = 1 -> 第二条会话被 RateLimited 拒绝
+        let sid2 = [0x02u8; SESSION_ID_LEN];
+        let err_conc = state
+            .offer_session(id_a, &encode_session_id_hex(&sid2), "bbbbbbbbbbbbbbbb", now)
+            .unwrap_err();
+        assert_eq!(err_conc.code, RelayErrorCode::RateLimited);
+
+        // 发送 6 字节 OK（速率限制 8 B/s），再发送 4 字节在同一秒触发速率超限（6+4 > 8）并关闭会话
+        let f6 = BinaryDataFrame {
+            session_id: sid1,
+            payload: vec![1u8; 6],
+        }
+        .encode()
+        .unwrap();
+        state.forward_binary_frame(id_a, &f6, now).unwrap();
+
+        let f4 = BinaryDataFrame {
+            session_id: sid1,
+            payload: vec![2u8; 4],
+        }
+        .encode()
+        .unwrap();
+        let err_rate = state.forward_binary_frame(id_a, &f4, now).unwrap_err();
+        assert_eq!(err_rate.code, RelayErrorCode::RateLimited);
+        assert_eq!(state.active_session_count(), 0);
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            ServerMessage::SessionClosed {
+                session_id: sid1_hex,
+                reason: RelayErrorCode::RateLimited,
+            }
+        );
+
+        // 1 秒之后另开会话测试会话/日预算耗尽（还剩 15 - 6 = 9 字节日预算，会话上限 10）
+        let t_next = now + Duration::from_secs(2);
+        let sid3 = [0x03u8; SESSION_ID_LEN];
+        let sid3_hex = encode_session_id_hex(&sid3);
+        state
+            .offer_session(id_a, &sid3_hex, "bbbbbbbbbbbbbbbb", t_next)
+            .unwrap();
+        state.answer_session(id_b, &sid3_hex, true, None).unwrap();
+        while rx_a.try_recv().is_ok() {}
+
+        // 一次发 8 字节 OK，再在 2 秒后发 2 字节使累计 6 + 8 + 2 = 16 > 15（日预算耗尽）
+        let f8 = BinaryDataFrame {
+            session_id: sid3,
+            payload: vec![3u8; 8],
+        }
+        .encode()
+        .unwrap();
+        state.forward_binary_frame(id_a, &f8, t_next).unwrap();
+
+        let t_next2 = t_next + Duration::from_secs(2);
+        let f2 = BinaryDataFrame {
+            session_id: sid3,
+            payload: vec![4u8; 2],
+        }
+        .encode()
+        .unwrap();
+        let err_budget = state.forward_binary_frame(id_a, &f2, t_next2).unwrap_err();
+        assert_eq!(err_budget.code, RelayErrorCode::BudgetExceeded);
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            ServerMessage::SessionClosed {
+                session_id: sid3_hex,
+                reason: RelayErrorCode::BudgetExceeded,
+            }
+        );
     }
 }

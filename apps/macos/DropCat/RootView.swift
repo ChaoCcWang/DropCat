@@ -88,6 +88,7 @@ struct RootView: View {
                     history: core.deviceHistory,
                     onlineDevices: core.onlineDevices,
                     onlineDeviceIDs: core.onlineDeviceIDs,
+                    relayCandidates: core.relayCandidates,
                     conversationSummaries: core.conversationSummaries,
                     unreadCounts: core.unreadCounts,
                     runtimeNotice: core.runtimeNotice,
@@ -208,6 +209,22 @@ struct RootView: View {
                     awdlP2PEnabled: core.awdlP2PEnabled,
                     awdlState: core.awdlState,
                     setAwdlP2PEnabled: { enabled in core.setAwdlP2PEnabled(enabled) },
+                    relayStatus: core.relayStatus,
+                    hasRelayToken: core.hasRelayToken,
+                    relayTestOutcome: core.relayTestOutcome,
+                    isTestingRelay: core.isTestingRelay,
+                    saveRelaySettings: { enabled, url in
+                        Task { _ = await core.saveRelaySettings(enabled: enabled, url: url) }
+                    },
+                    saveRelayToken: { token in
+                        Task { _ = await core.saveRelayToken(token) }
+                    },
+                    clearRelayToken: {
+                        Task { _ = await core.clearRelayToken() }
+                    },
+                    testRelayConnection: { url, token in
+                        Task { await core.testRelayConnection(url: url, tokenInput: token) }
+                    },
                     setLaunchAtLogin: { enabled in Task { await core.setLaunchAtLogin(enabled) } },
                     requestNotifications: { Task { await core.requestNotificationPermission() } },
                     setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
@@ -290,6 +307,7 @@ private struct DevicesView: View {
     let history: DeviceHistoryState
     let onlineDevices: [OnlinePeerInfo]
     let onlineDeviceIDs: Set<String>
+    let relayCandidates: [RelayCandidateInfo]
     let conversationSummaries: [String: DeviceConversationSummary]
     let unreadCounts: [String: Int]
     let runtimeNotice: String?
@@ -635,6 +653,7 @@ private struct DevicesView: View {
                                             }
                                         }
 
+                                        let deviceRelayCandidates = relayCandidates.filter { $0.deviceId == device.id }
                                         HStack(alignment: .center, spacing: 8) {
                                             VStack(alignment: .leading, spacing: 2) {
                                                 if isOnline, let onlineInfo {
@@ -643,6 +662,15 @@ private struct DevicesView: View {
                                                             .font(.caption2)
                                                             .foregroundColor(.accentColor)
                                                         Text("联通方式：\(onlineInfo.transportBadgeLabel)")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                } else if !deviceRelayCandidates.isEmpty {
+                                                    HStack(spacing: 4) {
+                                                        Image(systemName: "network")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.accentColor)
+                                                        Text("中继发现：\(deviceRelayCandidates.count) 个候选地址")
                                                             .font(.caption)
                                                             .foregroundColor(.secondary)
                                                     }
@@ -661,7 +689,7 @@ private struct DevicesView: View {
                                             Spacer(minLength: 6)
 
                                             if device.pairingState == .available {
-                                                if !isOnline && device.address != nil {
+                                                if !isOnline && (device.address != nil || !deviceRelayCandidates.isEmpty) {
                                                     Button {
                                                         connectPaired(device.id)
                                                     } label: {
@@ -1003,6 +1031,21 @@ private struct ChatView: View {
             }
 
             Divider()
+
+            if isOnline && onlineInfo?.transportKind == .relay {
+                HStack(spacing: 6) {
+                    Image(systemName: "cloud")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                    Text("当前通过公网中继（仅支持单文件小于 200 MB；大文件请改用直连、AWDL 或有线）")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
+            }
 
             if isOnline {
                 HStack(spacing: 8) {
@@ -2192,6 +2235,14 @@ private struct SettingsView: View {
     let awdlP2PEnabled: Bool
     let awdlState: AwdlTransportState
     let setAwdlP2PEnabled: (Bool) -> Void
+    let relayStatus: RelayStatusModel
+    let hasRelayToken: Bool
+    let relayTestOutcome: RelayTestOutcome?
+    let isTestingRelay: Bool
+    let saveRelaySettings: (Bool, String) -> Void
+    let saveRelayToken: (String) -> Void
+    let clearRelayToken: () -> Void
+    let testRelayConnection: (String, String) -> Void
     let setLaunchAtLogin: (Bool) -> Void
     let requestNotifications: () -> Void
     let setCustomDownloadDirectory: (URL?) -> Void
@@ -2206,6 +2257,8 @@ private struct SettingsView: View {
     let openUpdateDownload: (AppReleaseInfo) -> Void
 
     @State private var draftDeviceName = ""
+    @State private var draftRelayURL = ""
+    @State private var draftRelayToken = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2316,6 +2369,134 @@ private struct SettingsView: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+
+                    SettingsSection(title: "中继发现") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "network")
+                                .frame(width: 20)
+                                .foregroundColor(appSettings.relayEnabled ? .accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("启用公网中继发现（仅已配对设备）")
+                                Text("默认关闭。开启后通过 WSS 仅交换已配对设备的候选地址；优先走 AWDL 与局域网直连，绝不上报聊天内容、文件名或备注。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 8) {
+                                    Text("连接状态：\(relayStatus.state.displayText)")
+                                        .font(.caption)
+                                        .foregroundColor(relayStatus.online ? .green : .secondary)
+                                    if relayStatus.online {
+                                        Text("已匹配 \(relayStatus.matchedPeers) 台设备")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                if relayStatus.dailyBudgetBytes > 0 {
+                                    Text("今日流量：\(formatByteSize(Int64(min(relayStatus.usedBytesToday, UInt64(Int64.max))))) / \(formatByteSize(Int64(min(relayStatus.dailyBudgetBytes, UInt64(Int64.max)))))")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                if let err = relayStatus.lastError, !err.isEmpty, !relayStatus.online, appSettings.relayEnabled {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { appSettings.relayEnabled },
+                                set: { enabled in
+                                    let urlToUse = draftRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        ? appSettings.relayURL
+                                        : draftRelayURL
+                                    saveRelaySettings(enabled, urlToUse)
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        Divider()
+                            .padding(.leading, 46)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "link")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("中继服务地址（WSS）")
+                                TextField("wss://relay.example.com/ws", text: $draftRelayURL)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            Button("保存") {
+                                saveRelaySettings(appSettings.relayEnabled, draftRelayURL)
+                            }
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        Divider()
+                            .padding(.leading, 46)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "key.fill")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text("访问令牌（存入系统钥匙串，不回显）")
+                                    Text(hasRelayToken ? "已配置" : "未配置")
+                                        .font(.caption2)
+                                        .foregroundColor(hasRelayToken ? .green : .secondary)
+                                }
+                                SecureField(hasRelayToken ? "已保存，输入新令牌可覆盖" : "输入 Relay 访问令牌", text: $draftRelayToken)
+                                    .textFieldStyle(.roundedBorder)
+                                HStack(spacing: 8) {
+                                    Button("保存令牌") {
+                                        let tok = draftRelayToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !tok.isEmpty else { return }
+                                        saveRelayToken(tok)
+                                        draftRelayToken = ""
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(draftRelayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                    if hasRelayToken {
+                                        Button("清除令牌") {
+                                            clearRelayToken()
+                                            draftRelayToken = ""
+                                        }
+                                        .controlSize(.small)
+                                    }
+
+                                    Button(isTestingRelay ? "测试中…" : "测试连接") {
+                                        let urlToTest = draftRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                            ? appSettings.relayURL
+                                            : draftRelayURL
+                                        testRelayConnection(urlToTest, draftRelayToken)
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(isTestingRelay)
+                                }
+                                if let outcome = relayTestOutcome {
+                                    Text(outcome.message)
+                                        .font(.caption)
+                                        .foregroundColor(outcome.ok ? .green : .orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)
@@ -2629,10 +2810,16 @@ private struct SettingsView: View {
         }
         .onAppear {
             draftDeviceName = appSettings.deviceName ?? ""
+            draftRelayURL = appSettings.relayURL
             refreshNetwork()
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 refreshIdentity()
                 refreshSettings()
+            }
+        }
+        .onChange(of: appSettings.relayURL) { newURL in
+            if draftRelayURL.isEmpty && !newURL.isEmpty {
+                draftRelayURL = newURL
             }
         }
     }

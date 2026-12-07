@@ -1,10 +1,14 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 默认回环传输登记条目过期时间；用于兜底清理未显式注销的孤立桥接端口。
 pub const DEFAULT_REGISTRATION_TTL: Duration = Duration::from_secs(120);
+
+/// Relay 数据中继单文件硬上限（200 MiB = 209,715,200 字节；达到或超过即拒绝，严禁部分传输）。
+pub const MAX_RELAY_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
 /// 传输通道类型，全项目严格遵循 `Awdl > Lan > Relay` 优先级。
 #[repr(u8)]
@@ -224,6 +228,171 @@ impl TransportRegistry {
             map.clear();
         }
     }
+}
+
+/// 预绑定回环源端口并登记到 `TransportRegistry` 后再连接目标回环端口，
+/// 返回 `(已连接的 TcpStream, 已登记的本地源端口)`；连接失败时自动清理登记。
+///
+/// 通过“先绑定并登记源端口，再 connect”彻底消除“会话先到达 accept_loop、登记后到”的竞态。
+#[cfg(target_os = "macos")]
+pub fn connect_loopback_with_registered_source(
+    target: SocketAddr,
+    target_registry: &TransportRegistry,
+    kind: TransportKind,
+    peer_hint: Option<String>,
+) -> io::Result<(TcpStream, u16)> {
+    use std::os::fd::FromRawFd;
+    let SocketAddr::V4(v4_target) = target else {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "ipv4 only"));
+    };
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut local: libc::sockaddr_in = std::mem::zeroed();
+        local.sin_family = libc::AF_INET as libc::sa_family_t;
+        local.sin_port = 0;
+        local.sin_addr = libc::in_addr {
+            s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+        };
+        if libc::bind(
+            fd,
+            (&local as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let mut bound: libc::sockaddr_in = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        if libc::getsockname(
+            fd,
+            (&mut bound as *mut libc::sockaddr_in).cast(),
+            &mut len,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let src_port = u16::from_be(bound.sin_port);
+        target_registry.register(src_port, kind, peer_hint);
+
+        let mut remote: libc::sockaddr_in = std::mem::zeroed();
+        remote.sin_family = libc::AF_INET as libc::sa_family_t;
+        remote.sin_port = v4_target.port().to_be();
+        remote.sin_addr = libc::in_addr {
+            s_addr: u32::from_be_bytes(v4_target.ip().octets()).to_be(),
+        };
+        if libc::connect(
+            fd,
+            (&remote as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            target_registry.unregister(src_port);
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok((TcpStream::from_raw_fd(fd), src_port))
+    }
+}
+
+#[cfg(windows)]
+pub fn connect_loopback_with_registered_source(
+    target: SocketAddr,
+    target_registry: &TransportRegistry,
+    kind: TransportKind,
+    peer_hint: Option<String>,
+) -> io::Result<(TcpStream, u16)> {
+    use std::os::windows::io::FromRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, closesocket, connect, getsockname, socket, AF_INET, IN_ADDR, IN_ADDR_0,
+        INVALID_SOCKET, SOCKADDR, SOCKADDR_IN, SOCK_STREAM,
+    };
+    let SocketAddr::V4(v4_target) = target else {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "ipv4 only"));
+    };
+    unsafe {
+        let sock = socket(AF_INET as i32, SOCK_STREAM, 0);
+        if sock == INVALID_SOCKET {
+            return Err(io::Error::last_os_error());
+        }
+        let local = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        if bind(
+            sock,
+            (&local as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            closesocket(sock);
+            return Err(err);
+        }
+        let mut bound: SOCKADDR_IN = std::mem::zeroed();
+        let mut len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+        if getsockname(
+            sock,
+            (&mut bound as *mut SOCKADDR_IN).cast::<SOCKADDR>(),
+            &mut len,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            closesocket(sock);
+            return Err(err);
+        }
+        let src_port = u16::from_be(bound.sin_port);
+        target_registry.register(src_port, kind, peer_hint);
+
+        let remote = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: v4_target.port().to_be(),
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_be_bytes(v4_target.ip().octets()).to_be(),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        if connect(
+            sock,
+            (&remote as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            target_registry.unregister(src_port);
+            closesocket(sock);
+            return Err(err);
+        }
+        Ok((TcpStream::from_raw_socket(sock as _), src_port))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn connect_loopback_with_registered_source(
+    target: SocketAddr,
+    target_registry: &TransportRegistry,
+    kind: TransportKind,
+    peer_hint: Option<String>,
+) -> io::Result<(TcpStream, u16)> {
+    let stream = TcpStream::connect(target)?;
+    let src_port = stream.local_addr()?.port();
+    target_registry.register(src_port, kind, peer_hint);
+    Ok((stream, src_port))
 }
 
 #[cfg(test)]

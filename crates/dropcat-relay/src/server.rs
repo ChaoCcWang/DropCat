@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::state::{RelayState, OUTBOUND_CHANNEL_CAPACITY};
+use crate::state::{RelayState, OUTBOUND_CHANNEL_CAPACITY, OUTBOUND_DATA_CHANNEL_CAPACITY};
 
 #[derive(Clone)]
 struct ServerAppState {
@@ -170,6 +170,7 @@ async fn handle_socket(
     };
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<ServerMessage>(OUTBOUND_CHANNEL_CAPACITY);
+    let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_DATA_CHANNEL_CAPACITY);
     let auth = match state.authenticate_hello(
         conn_id,
         hello_msg.0,
@@ -177,6 +178,7 @@ async fn handle_socket(
         &hello_msg.2,
         observed_ip,
         outbound_tx,
+        data_tx,
         Instant::now(),
     ) {
         Ok(auth) => auth,
@@ -230,6 +232,16 @@ async fn handle_socket(
                     None => break,
                 }
             }
+            data_frame = data_rx.recv() => {
+                match data_frame {
+                    Some(bytes) => {
+                        if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
@@ -269,17 +281,54 @@ async fn handle_socket(
                                 let _ = send_server_msg(&mut ws_tx, &err).await;
                                 break;
                             }
-                            Ok(
-                                ClientMessage::SessionOffer { .. }
-                                | ClientMessage::SessionAnswer { .. }
-                                | ClientMessage::SessionClose { .. },
-                            ) => {
-                                let err = ServerMessage::Error {
-                                    code: RelayErrorCode::SessionRejected,
-                                    message: "relay data sessions are not enabled on this signaling-only build".to_string(),
-                                };
-                                if send_server_msg(&mut ws_tx, &err).await.is_err() {
-                                    break;
+                            Ok(ClientMessage::SessionOffer {
+                                session_id,
+                                target_did_prefix,
+                            }) => {
+                                if let Err(err) = state.offer_session(
+                                    conn_id,
+                                    &session_id,
+                                    &target_did_prefix,
+                                    Instant::now(),
+                                ) {
+                                    let closed = ServerMessage::SessionClosed {
+                                        session_id,
+                                        reason: err.code,
+                                    };
+                                    if send_server_msg(&mut ws_tx, &closed).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(ClientMessage::SessionAnswer {
+                                session_id,
+                                accepted,
+                                reason,
+                            }) => {
+                                if let Err(err) = state.answer_session(
+                                    conn_id,
+                                    &session_id,
+                                    accepted,
+                                    reason,
+                                ) {
+                                    if send_server_msg(&mut ws_tx, &err.into_server_message())
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(ClientMessage::SessionClose { session_id, reason }) => {
+                                if let Err(err) =
+                                    state.close_session(conn_id, &session_id, reason)
+                                {
+                                    if send_server_msg(&mut ws_tx, &err.into_server_message())
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                             Err(proto_err) => {
@@ -293,13 +342,16 @@ async fn handle_socket(
                             }
                         }
                     }
-                    Some(Ok(Message::Binary(_))) => {
-                        let err = ServerMessage::Error {
-                            code: RelayErrorCode::SessionNotFound,
-                            message: "no active relay data session".to_string(),
-                        };
-                        if send_server_msg(&mut ws_tx, &err).await.is_err() {
-                            break;
+                    Some(Ok(Message::Binary(raw))) => {
+                        if let Err(err) =
+                            state.forward_binary_frame(conn_id, raw.as_ref(), Instant::now())
+                        {
+                            if send_server_msg(&mut ws_tx, &err.into_server_message())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {

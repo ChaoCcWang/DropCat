@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import SystemConfiguration
 
 struct CoreStatus: Equatable {
@@ -183,7 +184,7 @@ enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
         case .lan:
             return "局域网"
         case .relay:
-            return "中继"
+            return "中继（小文件）"
         }
     }
 
@@ -214,7 +215,7 @@ struct PeerTransportPath: Equatable, Identifiable, Sendable {
         case .lan:
             return "局域网 · \(address)"
         case .relay:
-            return "中继"
+            return "中继（小文件）"
         }
     }
 
@@ -257,7 +258,7 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
             let base = address.isEmpty ? "局域网" : "局域网 · \(address)"
             return manualOverride ? "\(base)（手动）" : base
         case .relay:
-            return manualOverride ? "中继（手动）" : "中继"
+            return manualOverride ? "中继（小文件·手动）" : "中继（小文件）"
         }
     }
 }
@@ -373,6 +374,10 @@ struct AppSettingsModel: Equatable, Sendable {
     var backgroundOnClose: Bool
     /// 接收文件前是否弹确认；关闭后自动保存到默认下载目录。
     var fileTransferPrompt: Bool
+    /// 是否启用公网 Relay 中继发现（默认关闭）。
+    var relayEnabled: Bool = false
+    /// 公网 Relay 服务地址（不含访问令牌）。
+    var relayURL: String = ""
 
     static let defaults = AppSettingsModel(
         deviceName: nil,
@@ -382,8 +387,142 @@ struct AppSettingsModel: Equatable, Sendable {
         messageNotifications: true,
         launchAtLogin: false,
         backgroundOnClose: true,
-        fileTransferPrompt: true
+        fileTransferPrompt: true,
+        relayEnabled: false,
+        relayURL: ""
     )
+}
+
+enum RelayConnectionStateModel: UInt8, Equatable, Sendable {
+    case disabled = 0
+    case notConfigured = 1
+    case connecting = 2
+    case connected = 3
+    case unreachable = 4
+    case tlsError = 5
+    case unauthorized = 6
+    case versionMismatch = 7
+    case rateLimited = 8
+    case invalidURL = 9
+    case stopped = 10
+
+    var displayText: String {
+        switch self {
+        case .disabled: return "已关闭"
+        case .notConfigured: return "未完成配置或暂无已配对设备"
+        case .connecting: return "连接中…"
+        case .connected: return "已连接"
+        case .unreachable: return "无法连接服务器（自动重连中）"
+        case .tlsError: return "TLS 证书校验失败"
+        case .unauthorized: return "访问令牌无效"
+        case .versionMismatch: return "协议版本不匹配"
+        case .rateLimited: return "超出服务端并发或速率限制"
+        case .invalidURL: return "中继地址格式无效（公网须使用 wss://）"
+        case .stopped: return "已停止"
+        }
+    }
+}
+
+struct RelayStatusModel: Equatable, Sendable {
+    let state: RelayConnectionStateModel
+    let enabled: Bool
+    let online: Bool
+    let usedBytesToday: UInt64
+    let dailyBudgetBytes: UInt64
+    let matchedPeers: UInt32
+    let lastError: String?
+
+    static let disabled = RelayStatusModel(
+        state: .disabled,
+        enabled: false,
+        online: false,
+        usedBytesToday: 0,
+        dailyBudgetBytes: 0,
+        matchedPeers: 0,
+        lastError: nil
+    )
+}
+
+struct RelayCandidateInfo: Equatable, Sendable, Identifiable {
+    let deviceId: String
+    let didPrefix: String
+    let kind: String
+    let address: String
+
+    var id: String { "\(deviceId)|\(kind)|\(address)" }
+}
+
+struct RelayTestOutcome: Equatable, Sendable {
+    let ok: Bool
+    let code: UInt8
+    let message: String
+}
+
+/// 通过 macOS 钥匙串安全保存 Relay 访问令牌，绝不写入 SQLite、日志或界面回显。
+enum RelayTokenKeychainStore {
+    private static let service = "com.dropcat.desktop.relay"
+    private static let account = "relay-token"
+
+    static func loadToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data,
+              let token = String(data: data, encoding: .utf8),
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    static func hasToken() -> Bool {
+        loadToken() != nil
+    }
+
+    @discardableResult
+    static func saveToken(_ token: String) -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            return deleteToken()
+        }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    @discardableResult
+    static func deleteToken() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
 }
 
 struct DeviceConversationSummary: Equatable, Sendable {
@@ -614,6 +753,89 @@ private let receiveSettings: @convention(c) (
         backgroundOnClose: bgClose != 0,
         fileTransferPrompt: fileTransferPrompt != 0
     )
+}
+
+private final class RelaySettingsReceiver {
+    var enabled: Bool = false
+    var url: String = ""
+}
+
+private let receiveRelaySettings: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UInt8,
+    UnsafePointer<CChar>?
+) -> Void = { context, enabled, urlPtr in
+    guard let context else { return }
+    let rec = Unmanaged<RelaySettingsReceiver>.fromOpaque(context).takeUnretainedValue()
+    rec.enabled = enabled != 0
+    rec.url = urlPtr.map { String(cString: $0) } ?? ""
+}
+
+private final class RelayStatusReceiver {
+    var status: RelayStatusModel = .disabled
+}
+
+private let receiveRelayStatus: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UInt8,
+    UInt8,
+    UInt8,
+    UInt64,
+    UInt64,
+    UInt32,
+    UnsafePointer<CChar>?
+) -> Void = { context, stateCode, enabled, online, usedBytes, budgetBytes, matchedPeers, errPtr in
+    guard let context else { return }
+    let rec = Unmanaged<RelayStatusReceiver>.fromOpaque(context).takeUnretainedValue()
+    let errText = errPtr.map { String(cString: $0) }
+    rec.status = RelayStatusModel(
+        state: RelayConnectionStateModel(rawValue: stateCode) ?? .unreachable,
+        enabled: enabled != 0,
+        online: online != 0,
+        usedBytesToday: usedBytes,
+        dailyBudgetBytes: budgetBytes,
+        matchedPeers: matchedPeers,
+        lastError: errText?.isEmpty == false ? errText : nil
+    )
+}
+
+private final class RelayCandidatesReceiver {
+    var candidates: [RelayCandidateInfo] = []
+}
+
+private let receiveRelayCandidate: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?
+) -> Void = { context, devIdPtr, prefixPtr, kindPtr, addrPtr in
+    guard let context, let devIdPtr, let prefixPtr, let kindPtr, let addrPtr else { return }
+    let rec = Unmanaged<RelayCandidatesReceiver>.fromOpaque(context).takeUnretainedValue()
+    rec.candidates.append(
+        RelayCandidateInfo(
+            deviceId: String(cString: devIdPtr),
+            didPrefix: String(cString: prefixPtr),
+            kind: String(cString: kindPtr),
+            address: String(cString: addrPtr)
+        )
+    )
+}
+
+private final class RelayTestReceiver {
+    var code: UInt8 = UInt8(DROPCAT_RELAY_TEST_PROTOCOL_ERROR)
+    var detail: String = ""
+}
+
+private let receiveRelayTestResult: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UInt8,
+    UnsafePointer<CChar>?
+) -> Void = { context, code, detailPtr in
+    guard let context else { return }
+    let rec = Unmanaged<RelayTestReceiver>.fromOpaque(context).takeUnretainedValue()
+    rec.code = code
+    rec.detail = detailPtr.map { String(cString: $0) } ?? ""
 }
 
 private final class ConversationSummariesReceiver {
@@ -1052,10 +1274,16 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
-    func sendFiles(path: String, peerId: String, filePaths: [String]) -> String? {
+    enum SendFilesOutcome {
+        case ok(String)
+        case relayFileTooLarge
+        case failed
+    }
+
+    func sendFiles(path: String, peerId: String, filePaths: [String]) -> SendFilesOutcome {
         queue.sync {
             guard !filePaths.isEmpty, let active = ensureOpenLocked(path: path) else {
-                return nil
+                return .failed
             }
             let cStrings = filePaths.map { strdup($0) }
             defer {
@@ -1079,9 +1307,12 @@ private final class SerialCoreHandle: @unchecked Sendable {
                     }
                 }
             }
-            guard code == 0 else { return nil }
+            if code == DROPCAT_SEND_FILES_ERR_RELAY_TOO_LARGE {
+                return .relayFileTooLarge
+            }
+            guard code == 0 else { return .failed }
             let reqId = String(cString: reqBuf)
-            return reqId.isEmpty ? nil : reqId
+            return reqId.isEmpty ? .failed : .ok(reqId)
         }
     }
 
@@ -1159,8 +1390,120 @@ private final class SerialCoreHandle: @unchecked Sendable {
             let code = withExtendedLifetime(receiver) {
                 dropcat_core_settings(active, receiveSettings, context)
             }
-            return code == 0 ? receiver.settings : nil
+            guard code == 0 else { return nil }
+            let relayRec = RelaySettingsReceiver()
+            let relayCtx = Unmanaged.passUnretained(relayRec).toOpaque()
+            let relayCode = withExtendedLifetime(relayRec) {
+                dropcat_core_get_relay_settings(active, receiveRelaySettings, relayCtx)
+            }
+            var model = receiver.settings
+            if relayCode == 0 {
+                model.relayEnabled = relayRec.enabled
+                model.relayURL = relayRec.url
+            }
+            return model
         }
+    }
+
+    func saveRelaySettings(path: String, enabled: Bool, url: String) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            let code: Int32 = trimmed.withCString { urlPtr in
+                dropcat_core_save_relay_settings(
+                    active,
+                    enabled ? 1 : 0,
+                    trimmed.isEmpty ? nil : urlPtr,
+                    &sequence
+                )
+            }
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
+    func setRelayToken(path: String, token: String?) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return false
+            }
+            if let token, !token.isEmpty {
+                return token.withCString { ptr in
+                    dropcat_core_set_relay_token(active, ptr) == 0
+                }
+            } else {
+                return dropcat_core_set_relay_token(active, nil) == 0
+            }
+        }
+    }
+
+    func relayStatus() -> RelayStatusModel {
+        queue.sync {
+            guard let existing = handle else {
+                return .disabled
+            }
+            let receiver = RelayStatusReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_relay_status(existing, receiveRelayStatus, context)
+            }
+            return code == 0 ? receiver.status : .disabled
+        }
+    }
+
+    func relayCandidates() -> [RelayCandidateInfo] {
+        queue.sync {
+            guard let existing = handle else {
+                return []
+            }
+            let receiver = RelayCandidatesReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_relay_candidates(existing, receiveRelayCandidate, context)
+            }
+            return code == 0 ? receiver.candidates : []
+        }
+    }
+
+    static func testRelayConnection(url: String, token: String) -> RelayTestOutcome {
+        let receiver = RelayTestReceiver()
+        let context = Unmanaged.passUnretained(receiver).toOpaque()
+        let ret: Int32 = withExtendedLifetime(receiver) {
+            url.withCString { urlPtr in
+                token.withCString { tokPtr in
+                    dropcat_core_test_relay_connection(urlPtr, tokPtr, receiveRelayTestResult, context)
+                }
+            }
+        }
+        guard ret == 0 else {
+            return RelayTestOutcome(ok: false, code: UInt8(DROPCAT_RELAY_TEST_PROTOCOL_ERROR), message: "测试请求参数无效")
+        }
+        let localized: String
+        switch Int32(receiver.code) {
+        case DROPCAT_RELAY_TEST_OK:
+            localized = "连接成功，TLS 证书与访问令牌均有效"
+        case DROPCAT_RELAY_TEST_UNREACHABLE:
+            localized = "无法连接中继服务器，请检查域名、端口与网络"
+        case DROPCAT_RELAY_TEST_TLS_ERROR:
+            localized = "TLS 证书校验失败，请确认服务端证书受系统信任且与域名匹配"
+        case DROPCAT_RELAY_TEST_UNAUTHORIZED:
+            localized = "访问令牌无效或未填写"
+        case DROPCAT_RELAY_TEST_VERSION_MISMATCH:
+            localized = "Relay 协议版本不匹配，请升级客户端或服务端"
+        case DROPCAT_RELAY_TEST_INVALID_URL:
+            localized = "中继地址格式无效（公网地址须使用 wss://，不能含查询参数）"
+        case DROPCAT_RELAY_TEST_RATE_LIMITED:
+            localized = "服务端连接数或速率达到上限，请稍后再试"
+        default:
+            localized = receiver.detail.isEmpty ? "中继握手失败" : "中继握手失败：\(receiver.detail)"
+        }
+        return RelayTestOutcome(
+            ok: Int32(receiver.code) == DROPCAT_RELAY_TEST_OK,
+            code: receiver.code,
+            message: localized
+        )
     }
 
     func saveSettings(path: String, settings: AppSettingsModel) -> (Bool, UInt64?) {
@@ -1347,6 +1690,11 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var notificationTargetPeerId: String?
     @Published private(set) var chatErrorNotice: String?
     @Published private(set) var appSettings: AppSettingsModel = .defaults
+    @Published private(set) var relayStatus: RelayStatusModel = .disabled
+    @Published private(set) var relayCandidates: [RelayCandidateInfo] = []
+    @Published private(set) var hasRelayToken: Bool = RelayTokenKeychainStore.hasToken()
+    @Published private(set) var relayTestOutcome: RelayTestOutcome?
+    @Published private(set) var isTestingRelay: Bool = false
     @Published private(set) var loginItemStatus: SystemCapabilityStatus = .disabled
     @Published private(set) var notificationStatus: SystemCapabilityStatus = .disabled
     @Published private(set) var downloadDirectoryNotice: String?
@@ -1785,6 +2133,8 @@ final class CoreBridge: ObservableObject {
         let boundPort = await Task.detached(priority: .userInitiated) { () -> UInt16? in
             do {
                 let path = try Self.resolveDatabaseURL(targetURL)
+                let storedRelayToken = RelayTokenKeychainStore.loadToken()
+                _ = handle.setRelayToken(path: path.path, token: storedRelayToken)
                 let signCtx = Unmanaged.passUnretained(store).toOpaque()
                 return withExtendedLifetime(store) {
                     handle.startNetwork(
@@ -1856,8 +2206,8 @@ final class CoreBridge: ObservableObject {
     private func syncRuntimeSnapshot(databaseURL: URL?) async {
         let currentGeneration = runtimeGeneration
         let handle = coreHandle
-        let (pairing, peers, offers, summaries, pathsMap) = await Task.detached(priority: .userInitiated) {
-            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]]) in
+        let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates) = await Task.detached(priority: .userInitiated) {
+            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo]) in
             let summaryList: [DeviceConversationSummary]?
             if let path = try? Self.resolveDatabaseURL(databaseURL) {
                 summaryList = handle.conversationSummaries(path: path.path)
@@ -1869,9 +2219,23 @@ final class CoreBridge: ObservableObject {
             for p in currentPeers {
                 map[p.deviceId] = handle.peerPaths(deviceId: p.deviceId)
             }
-            return (handle.activePairing(), currentPeers, handle.pendingFileOffers(), summaryList, map)
+            return (
+                handle.activePairing(),
+                currentPeers,
+                handle.pendingFileOffers(),
+                summaryList,
+                map,
+                handle.relayStatus(),
+                handle.relayCandidates()
+            )
         }.value
         guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
+        if relayStatus != currentRelayStatus {
+            relayStatus = currentRelayStatus
+        }
+        if relayCandidates != currentRelayCandidates {
+            relayCandidates = currentRelayCandidates
+        }
         let rewrittenPairing = ActivePairingState(
             phase: pairing.phase,
             attemptId: pairing.attemptId,
@@ -2986,24 +3350,29 @@ final class CoreBridge: ObservableObject {
         let targetURL = databaseURL ?? activeDatabaseURL
         let handle = coreHandle
         let filePaths = fileURLs.map(\.path)
-        let reqId = await Task.detached(priority: .userInitiated) { () -> String? in
+        let outcome = await Task.detached(priority: .userInitiated) { () -> SerialCoreHandle.SendFilesOutcome in
             do {
                 let path = try Self.resolveDatabaseURL(targetURL)
                 return handle.sendFiles(path: path.path, peerId: peerId, filePaths: filePaths)
             } catch {
-                return nil
+                return .failed
             }
         }.value
 
-        guard let reqId else {
+        switch outcome {
+        case .ok(let reqId):
+            chatErrorNotice = nil
+            if selectedChatPeerId == peerId {
+                await refreshActiveChatMessages(databaseURL: targetURL)
+            }
+            return reqId
+        case .relayFileTooLarge:
+            chatErrorNotice = "文件超过中继小文件上限（200 MB），请改用直连、AWDL 或有线后再试。"
+            return nil
+        case .failed:
             chatErrorNotice = "无法发起文件传输请求，请确认所选均为普通文件且对方处于在线状态。"
             return nil
         }
-        chatErrorNotice = nil
-        if selectedChatPeerId == peerId {
-            await refreshActiveChatMessages(databaseURL: targetURL)
-        }
-        return reqId
     }
 
     @discardableResult
@@ -3063,6 +3432,9 @@ final class CoreBridge: ObservableObject {
         if let loaded {
             appSettings = loaded
         }
+        hasRelayToken = RelayTokenKeychainStore.hasToken()
+        relayStatus = coreHandle.relayStatus()
+        relayCandidates = coreHandle.relayCandidates()
         autoAcceptPendingOffersIfConfigured()
         if let (restoredURL, accessed) = MacSystemIntegration.restoreDirectoryBookmark() {
             downloadDirectoryNotice = accessed ? "已恢复目录授权：\(restoredURL.path)" : "自定义目录授权已失效，请重新选择"
@@ -3097,6 +3469,91 @@ final class CoreBridge: ObservableObject {
             }
         }
         return ok
+    }
+
+    @discardableResult
+    func saveRelaySettings(enabled: Bool, url: String, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (ok, seq) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64?) in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.saveRelaySettings(path: path.path, enabled: enabled, url: cleanURL)
+            } catch {
+                return (false, nil)
+            }
+        }.value
+        if ok {
+            var updated = appSettings
+            updated.relayEnabled = enabled
+            updated.relayURL = cleanURL
+            appSettings = updated
+            if let seq {
+                lastEventSequence = seq
+            }
+            relayStatus = handle.relayStatus()
+            relayCandidates = handle.relayCandidates()
+        }
+        return ok
+    }
+
+    @discardableResult
+    func saveRelayToken(_ token: String, databaseURL: URL? = nil) async -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return await clearRelayToken(databaseURL: databaseURL)
+        }
+        let saved = RelayTokenKeychainStore.saveToken(trimmed)
+        guard saved else { return false }
+        hasRelayToken = true
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let injected = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.setRelayToken(path: path.path, token: trimmed)
+            } catch {
+                return false
+            }
+        }.value
+        relayStatus = handle.relayStatus()
+        return injected
+    }
+
+    @discardableResult
+    func clearRelayToken(databaseURL: URL? = nil) async -> Bool {
+        _ = RelayTokenKeychainStore.deleteToken()
+        hasRelayToken = false
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let cleared = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.setRelayToken(path: path.path, token: nil)
+            } catch {
+                return false
+            }
+        }.value
+        relayStatus = handle.relayStatus()
+        relayCandidates = handle.relayCandidates()
+        return cleared
+    }
+
+    func testRelayConnection(url: String, tokenInput: String) async {
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInput = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveToken = trimmedInput.isEmpty ? (RelayTokenKeychainStore.loadToken() ?? "") : trimmedInput
+        isTestingRelay = true
+        relayTestOutcome = nil
+        let outcome = await Task.detached(priority: .userInitiated) { () -> RelayTestOutcome in
+            SerialCoreHandle.testRelayConnection(url: cleanURL, token: effectiveToken)
+        }.value
+        isTestingRelay = false
+        relayTestOutcome = outcome
     }
 
     func setLaunchAtLogin(_ enabled: Bool, databaseURL: URL? = nil) async {

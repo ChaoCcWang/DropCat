@@ -1174,6 +1174,26 @@ final class AwdlPeerToPeerTests: XCTestCase {
         )
         XCTAssertEqual(manualLan.transportBadgeLabel, "局域网 · 192.168.1.9:47890（手动）")
 
+        let relayInfo = OnlinePeerInfo(
+            deviceId: "d2",
+            displayName: "Win",
+            address: "relay",
+            transportKind: .relay,
+            manualOverride: false,
+            hasActiveFileTransfer: false
+        )
+        XCTAssertEqual(relayInfo.transportBadgeLabel, "中继（小文件）")
+
+        let manualRelay = OnlinePeerInfo(
+            deviceId: "d2",
+            displayName: "Win",
+            address: "relay",
+            transportKind: .relay,
+            manualOverride: true,
+            hasActiveFileTransfer: false
+        )
+        XCTAssertEqual(manualRelay.transportBadgeLabel, "中继（小文件·手动）")
+
         let lanPath = PeerTransportPath(
             transportKind: .lan,
             address: "192.168.1.9:47890",

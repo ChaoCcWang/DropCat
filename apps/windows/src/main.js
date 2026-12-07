@@ -347,25 +347,36 @@ const reconnectButton = (device, online, busy) => device?.pairing_state === 'ava
 function formatTransportBadge(online) {
   if (!online) return '';
   const kind = String(online.transport_kind || 'lan').toLowerCase();
+  if (kind === 'relay') {
+    return online.manual_override ? '中继（小文件·手动）' : '中继（小文件）';
+  }
   const base = kind === 'awdl' ? 'AWDL 点对点'
-    : kind === 'relay' ? '中继'
-      : online.address ? `局域网 · ${online.address}` : '局域网';
+    : online.address ? `局域网 · ${online.address}` : '局域网';
   return online.manual_override ? `${base}（手动）` : base;
 }
 
 function formatTransportPathTitle(path) {
   const kind = String(path.transport_kind || 'lan').toLowerCase();
   if (kind === 'awdl') return 'AWDL 点对点';
-  if (kind === 'relay') return '中继';
+  if (kind === 'relay') return '中继（小文件）';
   return `局域网 · ${path.address}`;
+}
+
+function relayCandidatesForDevice(state, deviceId) {
+  return (state.snapshot?.relay_candidates ?? []).filter((item) => item.device_id === deviceId);
 }
 
 function renderDevice(device, state) {
   const { id, pairing_state: pairingState } = device;
   const online = onlineInfo(state, device);
+  const relayCands = relayCandidatesForDevice(state, id);
   const editable = state.note?.id === id;
   const removing = state.unpairId === id;
-  const address = online ? `联通方式：${formatTransportBadge(online)}` : device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
+  const address = online
+    ? `联通方式：${formatTransportBadge(online)}`
+    : relayCands.length > 0
+      ? `中继发现：${relayCands.length} 个候选地址`
+      : device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
   const label = formatDeviceTitle(device);
   const unread = state.unreadCounts?.get(id) ?? 0;
   const preview = device.latest_preview ? String(device.latest_preview) : '';
@@ -387,7 +398,7 @@ function renderDevice(device, state) {
       <div class="device-address" title="${e(address)}">${e(address)}</div>
       ${pairingState !== 'available' ? `<div class="device-warning">${e(pairingLabels.get(pairingState) ?? '未建立信任')}</div>` : ''}
     </div><div class="device-actions">
-      ${reconnectButton(device, online, state.busy.has('reconnect'))}
+      ${pairingState === 'available' && !online && (device.last_known_address || relayCands.length > 0) ? iconButton('重新连接', 'refresh', 'reconnect', { id, blocked: state.busy.has('reconnect') }) : ''}
       ${pairingState === 'available' ? iconButton('解除配对', 'close', 'ask-unpair', { id, css: 'danger', blocked: state.busy.has('unpair') }) : ''}
       <span class="chevron-icon">${icon('forward')}</span>
     </div></div>
@@ -549,7 +560,11 @@ function renderChatTimeline(state) {
 
 function renderChatComposer(state) {
   const chat = state.chat;
-  return onlineInfo(state, chatDevice(state)) ? `<form class="chat-composer" data-form="message">
+  const online = onlineInfo(state, chatDevice(state));
+  const relayBanner = online && String(online.transport_kind || '').toLowerCase() === 'relay'
+    ? '<div class="chat-relay-banner" role="status">当前通过公网中继（仅支持单文件小于 200 MB；大文件请改用直连或有线）</div>'
+    : '';
+  return online ? `${relayBanner}<form class="chat-composer" data-form="message">
     ${iconButton('选择文件', 'clip', 'pick-files', { css: 'bordered', blocked: chat.busy })}
     <input class="text-input" id="chat-text" aria-label="消息" placeholder="输入要加密发送的消息…" value="${e(chat.draft)}" autocomplete="off">
     ${submit('发送', chat.busy || !chat.draft.trim(), 'send-message-button')}
@@ -564,7 +579,7 @@ const settingToggle = (label, key, value, blocked, description = '') => settingR
 const toggleNames = new Map([
   ['background_on_close', '关闭窗口后后台驻留托盘'], ['pairing_notifications', '配对通知'],
   ['file_notifications', '文件通知'], ['message_notifications', '消息通知'],
-  ['file_transfer_prompt', '接收文件前确认'],
+  ['file_transfer_prompt', '接收文件前确认'], ['relay_enabled', '启用公网中继发现'],
 ]);
 
 function settingList(entries, format, empty, error) {
@@ -604,10 +619,34 @@ function renderSettings(state) {
       settingText(settings?.file_transfer_prompt === false
         ? '自动接收并保存到默认保存位置；同名自动重命名不覆盖'
         : '每次接收前确认；同名自动重命名不覆盖'));
+  const relayStatus = snapshot?.relay_status;
+  const hasRelayToken = Boolean(state.hasRelayTokenOverride ?? snapshot?.has_relay_token);
+  const relayTesting = state.busy.has('relay-test');
+  const relayTokenBusy = state.busy.has('relay-token');
+  const relayUrlValue = state.relayUrlDraft ?? settings?.relay_url ?? '';
+  const relayStatusDesc = settingText('默认关闭。开启后通过 WSS 仅交换已配对设备的候选地址；优先局域网直连，不上报消息、文件名或备注。')
+    + settingText(`连接状态：${relayStatus?.state_label ?? (settings?.relay_enabled ? '连接中…' : '已关闭')}${relayStatus?.online ? ` · 已匹配 ${relayStatus.matched_peers ?? 0} 台设备` : ''}`)
+    + (relayStatus?.daily_budget_bytes > 0 ? settingText(`今日流量：${formatBytes(relayStatus.used_bytes_today ?? 0)} / ${formatBytes(relayStatus.daily_budget_bytes)}`) : '')
+    + (relayStatus?.last_error && !relayStatus.online && settings?.relay_enabled ? settingText(relayStatus.last_error, 'warning') : '');
+  const relayUrlControl = `<form class="setting-inline-form" data-form="relay-url">
+    <input class="text-input" id="relay-url" aria-label="中继服务地址" value="${e(relayUrlValue)}" placeholder="wss://relay.example.com/ws" spellcheck="false" autocomplete="off"${disabled(!settings)}>${submit('保存', !settings || settingsBusy)}
+  </form>`;
+  const relayTokenControl = `<form class="setting-inline-form" data-form="relay-token">
+    <input class="text-input" id="relay-token" type="password" aria-label="中继访问令牌" value="${e(state.relayTokenDraft ?? '')}" placeholder="${hasRelayToken ? '已保存（DPAPI 加密），输入新令牌覆盖' : '输入 Relay 访问令牌'}" autocomplete="off">${submit('保存令牌', relayTokenBusy || !(state.relayTokenDraft ?? '').trim())}
+  </form>
+  <div class="update-inline-actions">
+    ${hasRelayToken ? button('清除令牌', 'clear-relay-token', { css: small, blocked: relayTokenBusy }) : ''}
+    ${button(relayTesting ? '测试中…' : '测试连接', 'test-relay', { css: small, blocked: relayTesting })}
+  </div>
+  ${state.relayTest ? settingText(state.relayTest.message, state.relayTest.ok ? '' : 'warning') : ''}`;
+  const relayGroup = settingToggle('启用公网中继发现（仅已配对设备）', 'relay_enabled', Boolean(settings?.relay_enabled), !settings || settingsBusy, relayStatusDesc)
+    + settingRow('中继服务地址（WSS）', relayUrlControl)
+    + settingRow(`访问令牌（Windows DPAPI 加密，不回显 · ${hasRelayToken ? '已配置' : '未配置'}）`, relayTokenControl);
+
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
-    + Array.from(toggleNames, ([key, label]) => settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('')
+    + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('')
     + settingRow('Windows 防火墙', settingText(currentFirewallHint(state)));
-  const appVersion = state.core?.app_version || '0.1.6';
+  const appVersion = state.core?.app_version || '0.1.7';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -626,7 +665,7 @@ function renderSettings(state) {
     + settingRow('软件更新（GitHub Release）', updateDesc, updateControls);
   return `${state.settingsError ? notice({ text: '无法读取设置，请刷新后重试。', error: true }) : ''}
     ${state.settingsError ? button('刷新设置', 'refresh-settings', { blocked: state.settingsLoading }) : ''}
-    ${settingGroup('设备', deviceGroup)}${settingGroup('文件', fileGroup)}${settingGroup('系统', systemGroup)}
+    ${settingGroup('设备', deviceGroup)}${settingGroup('中继发现', relayGroup)}${settingGroup('文件', fileGroup)}${settingGroup('系统', systemGroup)}
     ${settingGroup('日志与诊断', settingRow('运行日志文件', settingText(logPath ?? '不可用'), button('打开日志目录', 'open-log', { css: small, blocked: !logPath || state.busy.has('open-log') })))}
     ${settingGroup('关于', aboutGroup)}`;
 }
@@ -1221,7 +1260,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       return;
     }
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.6';
+    const currentVersion = state.core?.app_version || '0.1.7';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -1316,7 +1355,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         break;
       case 'cancel-note': state.note = null; render(); break;
       case 'reconnect':
-        if (device?.pairing_state === 'available' && device.last_known_address && !onlineInfo(state, device)) {
+        if (device?.pairing_state === 'available' && (device.last_known_address || relayCandidatesForDevice(state, id).length > 0) && !onlineInfo(state, device)) {
           const failure = '重新连接失败，请确认对端在线且地址可达。';
           void perform('reconnect', failure, async () => {
             await requireSuccess('connect_paired', { deviceId: id, ipPort: null }, failure);
@@ -1456,6 +1495,26 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         if (path) void perform('open-log', '无法打开日志目录。', () => requireSuccess('open_in_explorer', { path }, '无法打开日志目录。'));
         break;
       }
+      case 'clear-relay-token':
+        void perform('relay-token', '无法清除中继访问令牌。', async () => {
+          const has = await call('set_relay_token', { token: null });
+          if (closing) return;
+          state.hasRelayTokenOverride = Boolean(has);
+          state.relayTokenDraft = '';
+          state.relayTest = null;
+          await refreshState();
+        });
+        break;
+      case 'test-relay': {
+        const url = (state.relayUrlDraft ?? state.settings?.relay_url ?? '').trim();
+        const tokenInput = (state.relayTokenDraft ?? '').trim() || null;
+        void perform('relay-test', '无法测试中继连接。', async () => {
+          state.relayTest = null;
+          const res = await call('test_relay_connection', { relayUrl: url, tokenInput });
+          if (!closing) state.relayTest = res;
+        });
+        break;
+      }
       case 'check-updates':
         void checkUpdates(true);
         break;
@@ -1484,6 +1543,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const { id, value } = event.target;
     if (id === 'device-note' && state.note) state.note.text = value;
     if (id === 'device-name') state.nameDraft = value;
+    if (id === 'relay-url') state.relayUrlDraft = value;
+    if (id === 'relay-token') {
+      state.relayTokenDraft = value;
+      const btn = root.querySelector('form[data-form="relay-token"] button[type="submit"]');
+      if (btn) btn.disabled = state.busy.has('relay-token') || !value.trim();
+    }
     if (id === 'manual-host') state.manual.host = value;
     if (id === 'manual-port') state.manual.port = value;
     if (id === 'chat-text' && state.chat) {
@@ -1530,6 +1595,23 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         await saveSettings({ device_name: draft.trim() || null });
         if (!closing && stillHere() && state.nameDraft === draft) state.nameDraft = null;
       });
+    } else if (form === 'relay-url' && state.settings && !state.settingsLoading) {
+      const draft = state.relayUrlDraft ?? state.settings.relay_url ?? '';
+      void perform('settings', '无法保存中继服务地址。', async (stillHere) => {
+        await saveSettings({ relay_url: draft.trim() || null });
+        if (!closing && stillHere() && state.relayUrlDraft === draft) state.relayUrlDraft = null;
+      });
+    } else if (form === 'relay-token') {
+      const token = (state.relayTokenDraft ?? '').trim();
+      if (token) {
+        void perform('relay-token', '无法保存中继访问令牌。', async () => {
+          const has = await call('set_relay_token', { token });
+          if (closing) return;
+          state.hasRelayTokenOverride = Boolean(has);
+          state.relayTokenDraft = '';
+          await refreshState();
+        });
+      }
     }
   }
 

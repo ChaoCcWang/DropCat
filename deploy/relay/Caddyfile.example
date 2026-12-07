@@ -2,16 +2,20 @@
 relay.example.com {
     encode zstd gzip
 
-    # 健康检查与 WebSocket 信令入口
+    # 健康检查与 WebSocket 信令入口（必须用 handle 块，避免 respond 在指令顺序上早于 reverse_proxy）
     @relay path /ws /healthz
-    reverse_proxy @relay 127.0.0.1:8443 {
-        header_up X-Real-IP {remote_host}
-        transport http {
-            read_timeout 0
-            write_timeout 0
+    handle @relay {
+        reverse_proxy 127.0.0.1:8443 {
+            header_up X-Real-IP {remote_host}
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
         }
     }
 
     # 其他路径统一拒绝
-    respond 404
+    handle {
+        respond 404
+    }
 }

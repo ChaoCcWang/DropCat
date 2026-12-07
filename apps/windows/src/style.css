@@ -1392,6 +1392,15 @@ progress.file-progress::-moz-progress-bar {
   line-height: 1.5;
 }
 
+.chat-relay-banner {
+  padding: 6px 12px;
+  background: rgba(245, 158, 11, 0.12);
+  border-top: 1px solid rgba(245, 158, 11, 0.28);
+  font-size: 11px;
+  color: #92400e;
+  line-height: 1.4;
+}
+
 /* Settings */
 .settings-group {
   display: flex;

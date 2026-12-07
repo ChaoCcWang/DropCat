@@ -1325,6 +1325,7 @@ pub unsafe extern "C" fn dropcat_core_start_network(
         Arc::clone(&handle.service),
         rt.local_device_id().to_string(),
         rt.listen_port(),
+        rt.transport_registry(),
     );
     if let Ok(tok_guard) = handle.relay_token.lock() {
         if let Some(token) = tok_guard.as_ref() {
@@ -2158,8 +2159,11 @@ pub unsafe extern "C" fn dropcat_core_clear_history(
     }
 }
 
+/// FFI 文件发送错误码：经 Relay 发送的文件达到或超过 200 MiB 上限。
+pub const SEND_FILES_ERR_RELAY_FILE_TOO_LARGE: i32 = -3;
+
 /// 向已认证在线设备发送多文件接收请求；`paths` 为 NUL 结尾的本地文件 UTF-8 路径数组。
-/// 任一路径为目录、符号链接或不存在时整批拒绝并返回 -1。确认前绝不发送文件内容。
+/// 任一路径为目录、符号链接或不存在时整批拒绝并返回 -1；经 Relay 会话发送达到或超过 200 MiB 返回 -3。确认前绝不发送文件内容。
 ///
 /// # Safety
 /// `handle`、`peer_id` 与 `paths[0..path_count]` 必须有效。
@@ -2212,6 +2216,7 @@ pub unsafe extern "C" fn dropcat_core_send_files(
             0
         }
         Err(CoreError::InvalidInput) => -1,
+        Err(CoreError::RelayFileTooLarge) => SEND_FILES_ERR_RELAY_FILE_TOO_LARGE,
         Err(_) => -2,
     }
 }

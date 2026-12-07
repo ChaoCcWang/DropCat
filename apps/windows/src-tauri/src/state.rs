@@ -8,6 +8,10 @@ use dropcat_core::lan_runtime::{
     ActivePairingSnapshot, LanRuntime, OnlinePeerSnapshot, PeerPathSnapshot, DEFAULT_LISTEN_PORT,
 };
 use dropcat_core::network_info::{build_discovery_scan_schedule, DiscoveryScanBudget};
+use dropcat_core::relay_runtime::{
+    test_connection as test_relay_connection_core, RelayCandidateSource, RelayConnectionState,
+    RelayRuntime, RelayStatus, RelayTestResult,
+};
 use dropcat_core::service::CoreService;
 use dropcat_core::transport::{ConnectIntent, TransportKind};
 use dropcat_core::{DeviceId, PROTOCOL_VERSION};
@@ -19,7 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::discovery::{collect_local_ips, normalize_ip, DiscoveredCandidateDto, LanDiscoveryManager};
 use crate::identity::{
-    default_protection_backend, IdentitySnapshot, KeyProtectionBackend, WindowsIdentityStore,
+    default_protection_backend, IdentitySnapshot, KeyProtectionBackend, RelayTokenStore,
+    WindowsIdentityStore,
 };
 use crate::platform::{
     default_download_dir, default_log_file_path, firewall_hint_text, query_login_item_status,
@@ -118,6 +123,61 @@ pub struct PendingFileOfferDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct RelayStatusDto {
+    pub state: String,
+    pub state_label: String,
+    pub enabled: bool,
+    pub online: bool,
+    pub used_bytes_today: u64,
+    pub daily_budget_bytes: u64,
+    pub matched_peers: usize,
+    pub last_error: Option<String>,
+}
+
+impl From<RelayStatus> for RelayStatusDto {
+    fn from(s: RelayStatus) -> Self {
+        let state_label = match s.state {
+            RelayConnectionState::Disabled => "已关闭",
+            RelayConnectionState::NotConfigured => "未完成配置或暂无已配对设备",
+            RelayConnectionState::Connecting => "连接中…",
+            RelayConnectionState::Connected => "已连接",
+            RelayConnectionState::Unreachable => "无法连接服务器（自动重连中）",
+            RelayConnectionState::TlsError => "TLS 证书校验失败",
+            RelayConnectionState::Unauthorized => "访问令牌无效",
+            RelayConnectionState::VersionMismatch => "协议版本不匹配",
+            RelayConnectionState::RateLimited => "超出服务端并发或速率限制",
+            RelayConnectionState::InvalidUrl => "中继地址格式无效（公网须使用 wss://）",
+            RelayConnectionState::Stopped => "已停止",
+        };
+        Self {
+            state: s.state.as_str().to_owned(),
+            state_label: state_label.to_owned(),
+            enabled: s.enabled,
+            online: s.online,
+            used_bytes_today: s.used_bytes_today,
+            daily_budget_bytes: s.daily_budget_bytes,
+            matched_peers: s.matched_peers,
+            last_error: s.last_error,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelayCandidateDto {
+    pub device_id: String,
+    pub did_prefix: String,
+    pub kind: String,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelayTestResultDto {
+    pub ok: bool,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct AppSnapshotDto {
     pub protocol_major: u16,
     pub protocol_minor: u16,
@@ -128,6 +188,9 @@ pub struct AppSnapshotDto {
     pub active_pairing: ActivePairingDto,
     pub online_devices: Vec<OnlinePeerDto>,
     pub pending_file_offers: Vec<PendingFileOfferDto>,
+    pub relay_status: RelayStatusDto,
+    pub relay_candidates: Vec<RelayCandidateDto>,
+    pub has_relay_token: bool,
     pub log_file_path: String,
     pub default_download_dir: String,
     pub effective_download_dir: String,
@@ -264,8 +327,10 @@ pub struct AppState {
     log_file_path: PathBuf,
     service: Arc<CoreService>,
     identity_store: WindowsIdentityStore,
+    relay_token_store: RelayTokenStore,
     identity_snapshot: Mutex<IdentitySnapshot>,
     runtime: Mutex<Option<Arc<LanRuntime>>>,
+    relay: Mutex<Option<Arc<RelayRuntime>>>,
     discovery: LanDiscoveryManager,
     preferred_port: u16,
     enable_mdns: bool,
@@ -300,16 +365,31 @@ impl AppState {
         let service = Arc::new(
             CoreService::open(&db_path).map_err(|_| "无法打开本地数据库（可能版本不兼容或路径不可写）".to_owned())?,
         );
-        let identity_store = WindowsIdentityStore::new(&data_dir, protection_backend);
+        let identity_store =
+            WindowsIdentityStore::new(&data_dir, Arc::clone(&protection_backend));
+        let relay_token_store = RelayTokenStore::new(&data_dir, protection_backend);
         let loaded = identity_store.load_or_initialize();
         let display_name = resolve_display_name(&service);
 
-        let runtime = if let Some(signer) = loaded.signer {
+        let (runtime, relay) = if let Some(signer) = loaded.signer {
             match LanRuntime::start(Arc::clone(&service), signer, display_name, preferred_port) {
-                Ok(rt) => Some(rt),
+                Ok(rt) => {
+                    let relay = RelayRuntime::start(
+                        Arc::clone(&service),
+                        rt.local_device_id().to_string(),
+                        rt.listen_port(),
+                        rt.transport_registry(),
+                    );
+                    if let Some(tok) = relay_token_store.load_token() {
+                        relay.set_token(Some(tok.as_str().to_owned()));
+                    }
+                    let source: Arc<dyn RelayCandidateSource> = relay.clone();
+                    rt.set_relay_candidate_source(Some(source));
+                    (Some(rt), Some(relay))
+                }
                 Err(_) => {
                     log_warn("win", "无法启动局域网 TLS 1.3 监听运行时");
-                    None
+                    (None, None)
                 }
             }
         } else {
@@ -317,7 +397,7 @@ impl AppState {
                 "win",
                 format!("设备长期身份不可用：{}", loaded.snapshot.detail),
             );
-            None
+            (None, None)
         };
 
         Ok(Arc::new(Self {
@@ -325,8 +405,10 @@ impl AppState {
             log_file_path,
             service,
             identity_store,
+            relay_token_store,
             identity_snapshot: Mutex::new(loaded.snapshot),
             runtime: Mutex::new(runtime),
+            relay: Mutex::new(relay),
             discovery: LanDiscoveryManager::new(),
             preferred_port,
             enable_mdns,
@@ -350,13 +432,23 @@ impl AppState {
 
     pub fn shutdown(&self) {
         self.discovery.stop();
+        if let Ok(mut relay_guard) = self.relay.lock() {
+            if let Some(relay) = relay_guard.take() {
+                relay.stop();
+            }
+        }
         if let Ok(mut guard) = self.runtime.lock() {
             if let Some(rt) = guard.take() {
+                rt.set_relay_candidate_source(None);
                 rt.stop();
             }
         }
         let _ = self.service.exit_pairing_mode();
         log_info("win", "抛猫 Windows 应用已完成核心资源释放");
+    }
+
+    fn current_relay(&self) -> Option<Arc<RelayRuntime>> {
+        self.relay.lock().ok().and_then(|g| g.clone())
     }
 
     fn current_runtime(&self) -> Option<Arc<LanRuntime>> {
@@ -432,6 +524,27 @@ impl AppState {
         let default_dl = default_download_dir();
         let effective_dl = self.effective_download_dir();
 
+        let current_relay = self.current_relay();
+        let relay_status: RelayStatusDto = current_relay
+            .as_ref()
+            .map(|r| RelayStatusDto::from(r.status_snapshot()))
+            .unwrap_or_else(|| RelayStatusDto::from(RelayStatus::default()));
+        let relay_candidates: Vec<RelayCandidateDto> = current_relay
+            .as_ref()
+            .map(|r| {
+                r.candidates_with_device_ids()
+                    .into_iter()
+                    .map(|(device_id, did_prefix, kind, address)| RelayCandidateDto {
+                        device_id,
+                        did_prefix,
+                        kind,
+                        address,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_relay_token = self.relay_token_store.has_token();
+
         AppSnapshotDto {
             protocol_major: PROTOCOL_VERSION.major,
             protocol_minor: PROTOCOL_VERSION.minor,
@@ -442,6 +555,9 @@ impl AppState {
             active_pairing,
             online_devices,
             pending_file_offers,
+            relay_status,
+            relay_candidates,
+            has_relay_token,
             log_file_path: self.log_file_path.display().to_string(),
             default_download_dir: default_dl.display().to_string(),
             effective_download_dir: effective_dl.display().to_string(),
@@ -463,8 +579,14 @@ impl AppState {
 
     pub fn reset_identity(&self) -> IdentitySnapshot {
         self.discovery.stop();
+        if let Ok(mut relay_guard) = self.relay.lock() {
+            if let Some(prev) = relay_guard.take() {
+                prev.stop();
+            }
+        }
         if let Ok(mut guard) = self.runtime.lock() {
             if let Some(prev) = guard.take() {
+                prev.set_relay_candidate_source(None);
                 prev.stop();
             }
         }
@@ -477,6 +599,20 @@ impl AppState {
             if let Ok(rt) =
                 LanRuntime::start(Arc::clone(&self.service), signer, name, self.preferred_port)
             {
+                let relay = RelayRuntime::start(
+                    Arc::clone(&self.service),
+                    rt.local_device_id().to_string(),
+                    rt.listen_port(),
+                    rt.transport_registry(),
+                );
+                if let Some(tok) = self.relay_token_store.load_token() {
+                    relay.set_token(Some(tok.as_str().to_owned()));
+                }
+                let source: Arc<dyn RelayCandidateSource> = relay.clone();
+                rt.set_relay_candidate_source(Some(source));
+                if let Ok(mut relay_guard) = self.relay.lock() {
+                    *relay_guard = Some(relay);
+                }
                 if let Ok(mut guard) = self.runtime.lock() {
                     *guard = Some(rt);
                 }
@@ -838,8 +974,12 @@ impl AppState {
         let rt = self
             .current_runtime()
             .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
-        rt.send_files(peer_id, path_bufs)
-            .map_err(|_| "无法发起文件传输请求，请确认所选均为普通文件且对方在线。".to_owned())
+        rt.send_files(peer_id, path_bufs).map_err(|err| match err {
+            dropcat_core::CoreError::RelayFileTooLarge => {
+                "文件超过中继小文件上限（200 MB），请改用直连、AWDL 或有线后再试。".to_owned()
+            }
+            _ => "无法发起文件传输请求，请确认所选均为普通文件且对方在线。".to_owned(),
+        })
     }
 
     pub fn accept_file_offer(
@@ -879,6 +1019,8 @@ impl AppState {
     pub fn save_settings(&self, settings: SettingsDto) -> Result<bool, String> {
         let stored = StoredSettings::from(settings);
         let custom_name = stored.device_name.clone();
+        let relay_enabled = stored.relay_enabled;
+        let relay_url = stored.relay_url.clone();
         self.service
             .with_storage(|s| s.save_settings(&stored), true)
             .map_err(|e| format!("保存设置失败：{e}"))?;
@@ -886,7 +1028,71 @@ impl AppState {
             let effective = custom_name.unwrap_or_else(|| resolve_display_name(&self.service));
             rt.set_display_name(effective);
         }
+        if let Some(relay) = self.current_relay() {
+            relay.configure(relay_enabled, relay_url);
+        }
         Ok(true)
+    }
+
+    pub fn set_relay_token(&self, token: Option<String>) -> Result<bool, String> {
+        let trimmed = token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let has_token = match trimmed.as_deref() {
+            Some(tok) => self.relay_token_store.save_token(tok)?,
+            None => {
+                self.relay_token_store.delete_token()?;
+                false
+            }
+        };
+        if let Some(relay) = self.current_relay() {
+            relay.set_token(trimmed);
+        }
+        Ok(has_token)
+    }
+
+    pub fn test_relay_connection(
+        &self,
+        relay_url: String,
+        token_input: Option<String>,
+    ) -> RelayTestResultDto {
+        let effective_token = token_input
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.relay_token_store.load_token().map(|t| t.as_str().to_owned()))
+            .unwrap_or_default();
+        let (result, detail) = test_relay_connection_core(&relay_url, &effective_token);
+        let message = match result {
+            RelayTestResult::Ok => "连接成功，TLS 证书与访问令牌均有效".to_owned(),
+            RelayTestResult::Unreachable => "无法连接中继服务器，请检查域名、端口与网络".to_owned(),
+            RelayTestResult::TlsError => {
+                "TLS 证书校验失败，请确认服务端证书受系统信任且与域名匹配".to_owned()
+            }
+            RelayTestResult::Unauthorized => "访问令牌无效或未填写".to_owned(),
+            RelayTestResult::VersionMismatch => {
+                "Relay 协议版本不匹配，请升级客户端或服务端".to_owned()
+            }
+            RelayTestResult::InvalidUrl => {
+                "中继地址格式无效（公网地址须使用 wss://，不能含查询参数）".to_owned()
+            }
+            RelayTestResult::RateLimited => "服务端连接数或速率达到上限，请稍后再试".to_owned(),
+            RelayTestResult::ProtocolError => {
+                if detail.is_empty() {
+                    "中继握手失败".to_owned()
+                } else {
+                    format!("中继握手失败：{detail}")
+                }
+            }
+        };
+        RelayTestResultDto {
+            ok: result == RelayTestResult::Ok,
+            code: result.as_str().to_owned(),
+            message,
+        }
     }
 
     pub fn set_launch_at_login(&self, enabled: bool) -> Result<LoginItemStatusDto, String> {

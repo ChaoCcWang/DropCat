@@ -14,6 +14,9 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_TOKEN: usize = 64;
 pub const DEFAULT_MAX_SESSIONS_PER_DEVICE: usize = 4;
 pub const DEFAULT_SESSION_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_DAILY_BUDGET_BYTES_PER_DEVICE: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_DAILY_BUDGET_BYTES_PER_TOKEN: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES_PER_SEC_PER_TOKEN: u64 = 10 * 1024 * 1024;
+pub const DEFAULT_SESSION_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -28,6 +31,9 @@ pub struct RelayConfig {
     pub max_sessions_per_device: usize,
     pub session_budget_bytes: u64,
     pub daily_budget_bytes_per_device: u64,
+    pub daily_budget_bytes_per_token: u64,
+    pub max_bytes_per_sec_per_token: u64,
+    pub session_handshake_timeout_secs: u64,
     pub expose_observed_ip: bool,
 }
 
@@ -44,6 +50,9 @@ impl Default for RelayConfig {
             max_sessions_per_device: DEFAULT_MAX_SESSIONS_PER_DEVICE,
             session_budget_bytes: DEFAULT_SESSION_BUDGET_BYTES,
             daily_budget_bytes_per_device: DEFAULT_DAILY_BUDGET_BYTES_PER_DEVICE,
+            daily_budget_bytes_per_token: DEFAULT_DAILY_BUDGET_BYTES_PER_TOKEN,
+            max_bytes_per_sec_per_token: DEFAULT_MAX_BYTES_PER_SEC_PER_TOKEN,
+            session_handshake_timeout_secs: DEFAULT_SESSION_HANDSHAKE_TIMEOUT_SECS,
             expose_observed_ip: false,
         }
     }
@@ -65,6 +74,14 @@ impl fmt::Debug for RelayConfig {
             .field(
                 "daily_budget_bytes_per_device",
                 &self.daily_budget_bytes_per_device,
+            )
+            .field(
+                "daily_budget_bytes_per_token",
+                &self.daily_budget_bytes_per_token,
+            )
+            .field(
+                "max_bytes_per_sec_per_token",
+                &self.max_bytes_per_sec_per_token,
             )
             .field("expose_observed_ip", &self.expose_observed_ip)
             .finish()
@@ -109,6 +126,12 @@ impl RelayConfig {
         if self.max_connections_per_token == 0 {
             return Err("max_connections_per_token must be > 0".to_string());
         }
+        if self.max_sessions_per_device == 0 {
+            return Err("max_sessions_per_device must be > 0".to_string());
+        }
+        if self.max_bytes_per_sec_per_token == 0 {
+            return Err("max_bytes_per_sec_per_token must be > 0".to_string());
+        }
         Ok(())
     }
 
@@ -118,6 +141,10 @@ impl RelayConfig {
 
     pub fn hello_timeout(&self) -> Duration {
         Duration::from_secs(self.hello_timeout_secs)
+    }
+
+    pub fn session_handshake_timeout(&self) -> Duration {
+        Duration::from_secs(self.session_handshake_timeout_secs.max(1))
     }
 }
 

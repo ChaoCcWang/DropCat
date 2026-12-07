@@ -22,7 +22,7 @@ use crate::platform::{
 };
 use crate::state::{
     AppSnapshotDto, AppState, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
-    PairingModeDto, SettingsDto,
+    PairingModeDto, RelayTestResultDto, SettingsDto,
 };
 
 #[derive(Clone, serde::Serialize)]
@@ -388,6 +388,29 @@ async fn save_settings(
 }
 
 #[tauri::command]
+async fn set_relay_token(
+    state: State<'_, Arc<AppState>>,
+    token: Option<String>,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.set_relay_token(token))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn test_relay_connection(
+    state: State<'_, Arc<AppState>>,
+    relay_url: String,
+    token_input: Option<String>,
+) -> Result<RelayTestResultDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.test_relay_connection(relay_url, token_input))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn set_launch_at_login(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
@@ -495,6 +518,8 @@ fn main() {
             open_release_url,
             get_settings,
             save_settings,
+            set_relay_token,
+            test_relay_connection,
             set_launch_at_login,
             network_addresses,
             network_macs,

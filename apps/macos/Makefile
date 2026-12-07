@@ -2,7 +2,7 @@ PROJECT := DropCat.xcodeproj
 SCHEME := DropCat
 DERIVED_DATA ?= $(CURDIR)/.build
 DIST_DIR ?= $(CURDIR)/dist
-APP_VERSION ?= 0.1.6
+APP_VERSION ?= 0.1.7
 APP_BUNDLE_NAME := DropCat
 APP_DISPLAY_NAME := 抛猫
 SIGN_IDENTITY ?= "Developer ID Application: chao Wang (83UAUWR23C)"
@@ -18,7 +18,7 @@ build: generate
 
 release: generate
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -configuration Release -derivedDataPath "$(DERIVED_DATA)" ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
-	lipo "$(DERIVED_DATA)/Build/Products/Release/DropCat.app/Contents/MacOS/DropCat" -verify_arch arm64 x86_64
+	@archs=$$(lipo -archs "$(DERIVED_DATA)/Build/Products/Release/DropCat.app/Contents/MacOS/DropCat"); echo "$$archs" | grep -qw arm64 && echo "$$archs" | grep -qw x86_64
 	# actool 生成的 AppIcon.icns 只包含到 256px；用完整 10 档 PNG 重新生成，保证程序退出后
 	# Finder/Launchpad/通知等仍能从包内读到完整尺寸图标。
 	rm -rf "$(DERIVED_DATA)/AppIcon.iconset"
@@ -70,7 +70,7 @@ test: generate
 # 同时检查 Swift 和 Rust 的 arm64 / x86_64 链接，不代表旧系统实机运行验证。
 check-universal: generate
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -configuration Debug -derivedDataPath "$(DERIVED_DATA)" ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
-	lipo "$(DERIVED_DATA)/Build/Products/Debug/DropCat.app/Contents/MacOS/DropCat" -verify_arch arm64 x86_64
+	@archs=$$(lipo -archs "$(DERIVED_DATA)/Build/Products/Debug/DropCat.app/Contents/MacOS/DropCat"); echo "$$archs" | grep -qw arm64 && echo "$$archs" | grep -qw x86_64
 
 clean: generate
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -configuration Debug -derivedDataPath "$(DERIVED_DATA)" clean

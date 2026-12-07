@@ -874,3 +874,79 @@ test('GitHub release updater parses semver, validates URLs, shows banner and ope
 
   h.win.triggerBeforeUnload();
 });
+
+test('relay settings, token storage non-echo, connection test, relay badge and 200MB error message work', async () => {
+  const h = createHarness({
+    handlers: {
+      set_relay_token: ({ token }) => Boolean(token),
+      test_relay_connection: () => ({ ok: true, code: 'ok', message: '连接成功，TLS 证书与访问令牌均有效' }),
+      send_files: () => { throw '文件超过中继小文件上限（200 MB），请改用直连、AWDL 或有线后再试。'; },
+    },
+  });
+  h.state.snapshot.relay_status = {
+    state: 'connected',
+    state_label: '已连接',
+    enabled: true,
+    online: true,
+    used_bytes_today: 1024 * 1024,
+    daily_budget_bytes: 512 * 1024 * 1024,
+    matched_peers: 1,
+    last_error: null,
+  };
+  h.state.snapshot.relay_candidates = [{
+    device_id: 'dev-offline',
+    did_prefix: '2222222222222222',
+    kind: 'lan',
+    address: '10.0.0.8:47890',
+  }];
+  h.state.snapshot.online_devices = [{
+    device_id: 'dev-online',
+    display_name: 'MacBook',
+    address: '127.0.0.1:50001',
+    transport_kind: 'relay',
+    manual_override: false,
+    has_active_file_transfer: false,
+    paths: [{ transport_kind: 'relay', address: 'relay', verified: true, rtt_ms: null, is_active: true }],
+  }];
+  await h.app.ready;
+  await flush();
+
+  const homeHtml = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(homeHtml, /联通方式：中继（小文件）/);
+  assert.match(homeHtml, /中继发现：1 个候选地址/);
+
+  // Navigate to chat and verify relay small-file banner + 200 MB error notice
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-footer').innerHTML, /当前通过公网中继（仅支持单文件小于 200 MB/);
+  h.root.querySelector('button[data-action="pick-files"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-notice').innerHTML, /超过中继小文件上限（200 MB），请改用直连、AWDL 或有线/);
+
+  // Navigate to settings and verify Relay config, secret token non-echo, and connection test
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  const urlInput = h.root.querySelector('#relay-url');
+  urlInput.value = 'wss://relay.chaocc.cn:19443/ws';
+  urlInput.dispatch('input');
+  h.root.querySelector('form[data-form="relay-url"]').dispatch('submit');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'save_settings' && c.args.settings.relay_url === 'wss://relay.chaocc.cn:19443/ws'));
+
+  const tokInput = h.root.querySelector('#relay-token');
+  tokInput.value = 'super-secret-token-xyz';
+  tokInput.dispatch('input');
+  h.root.querySelector('form[data-form="relay-token"]').dispatch('submit');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'set_relay_token' && c.args.token === 'super-secret-token-xyz'));
+  // Saved token must be cleared from draft and never echoed into HTML
+  assert.doesNotMatch(h.root.innerHTML, /super-secret-token-xyz/);
+
+  h.root.querySelector('button[data-action="test-relay"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /连接成功，TLS 证书与访问令牌均有效/);
+
+  h.win.triggerBeforeUnload();
+});

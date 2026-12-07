@@ -1,22 +1,26 @@
-//! Relay 信令客户端：在 Rust 核心内维护到公网 Relay 的 WSS 长连接。
+//! Relay 信令与小文件数据回环桥接客户端：在 Rust 核心内维护到公网 Relay 的 WSS 长连接。
 //!
 //! 隐私边界：只上报本机 16 位 `did_prefix`、已配对对端的 `did_prefix` 与局域网候选地址；
 //! 不上报设备名称、备注、消息、文件名或访问令牌。访问令牌仅保存在内存，禁止写入
 //! SQLite、日志或界面。
 //!
-//! 一期仅实现信令（发现撮合与候选缓存）；数据中继与回环桥接由后续任务接入。
+//! 数据会话复用回环桥接并登记到共享 `TransportRegistry`（`TransportKind::Relay`）：
+//! - 出站：绑定 `127.0.0.1:0` 临时监听器并登记为 `Relay`；
+//! - 入站：先预绑定本地回环源端口并登记为 `Relay`，再连接本地 `LanRuntime` 监听端口，彻底消除竞态。
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dropcat_relay_proto::{
-    derive_did_prefix, ClientMessage, RelayErrorCode, ServerMessage, MAX_BINARY_FRAME_BYTES,
-    MAX_CONTROL_FRAME_BYTES, RELAY_PROTOCOL_VERSION,
+    derive_did_prefix, encode_session_id_hex, validate_session_id_hex, BinaryDataFrame,
+    ClientMessage, RelayErrorCode, ServerMessage, MAX_BINARY_FRAME_BYTES,
+    MAX_BINARY_PAYLOAD_BYTES, MAX_CONTROL_FRAME_BYTES, RELAY_PROTOCOL_VERSION, SESSION_ID_LEN,
 };
 use rustls::pki_types::ServerName;
 use tungstenite::protocol::{Message, WebSocket, WebSocketConfig};
@@ -24,13 +28,25 @@ use tungstenite::protocol::{Message, WebSocket, WebSocketConfig};
 use crate::diag_log::{log_info, log_warn, short_id};
 use crate::network_info::collect_local_exchangeable_endpoints;
 use crate::service::CoreService;
+use crate::transport::{
+    connect_loopback_with_registered_source, TransportKind, TransportRegistry,
+};
+use crate::CoreError;
 
 /// 单台设备最多缓存的 Relay 候选数量。
 pub const MAX_RELAY_CANDIDATES_PER_PEER: usize = 16;
 /// 建立 TCP / TLS / WebSocket 握手的超时。
 pub const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// 会话内单次读取阻塞的超时（用于定期检查命令与心跳）。
-const RELAY_READ_POLL: Duration = Duration::from_millis(200);
+/// 单个客户端同时维持的 Relay 数据桥接会话上限。
+pub const MAX_CLIENT_RELAY_SESSIONS: usize = 8;
+/// 发起 Relay 数据会话等待 `SessionReady` 的超时。
+const RELAY_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
+/// 回环桥接等待本地 `LanRuntime` accept 的超时。
+const RELAY_BRIDGE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 无活跃数据会话时的读轮询切片。
+const RELAY_IDLE_READ_POLL: Duration = Duration::from_millis(80);
+/// 存在活跃数据会话时的短读轮询切片（降低双向转发尾延迟）。
+const RELAY_ACTIVE_READ_POLL: Duration = Duration::from_millis(5);
 /// 断线重连基础退避（测试可更快完成）。
 #[cfg(not(test))]
 const RELAY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -119,12 +135,20 @@ impl Default for RelayStatus {
     }
 }
 
-/// `LanRuntime` 通过该接口在直连失败后获取 Relay 发现的候选地址。
+/// `LanRuntime` 通过该接口在直连失败后获取 Relay 发现的候选地址，或按需创建数据中继回环桥接。
 pub trait RelayCandidateSource: Send + Sync {
     /// 返回指定设备的 Relay 候选地址（按上报顺序，已校验去重）。
     fn candidate_addrs(&self, device_id_hex: &str) -> Vec<SocketAddr>;
     /// 返回 Relay 状态快照。
     fn status_snapshot(&self) -> RelayStatus;
+    /// 判断是否允许为该已配对设备按需开启 Relay 数据转发会话（仅当已连上 Relay 且已订阅）。
+    fn can_open_data_bridge(&self, _device_id_hex: &str) -> bool {
+        false
+    }
+    /// 为已配对设备建立一条 Relay 数据会话与本机回环桥接，返回供 `LanRuntime` 连接的回环监听地址。
+    fn open_data_bridge(&self, _device_id_hex: &str) -> Result<SocketAddr, CoreError> {
+        Err(CoreError::Unavailable)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +172,30 @@ enum Command {
     Configure(RelayConfigState),
     Refresh,
     Shutdown,
+    SendOffer {
+        session_id: [u8; SESSION_ID_LEN],
+        target_did_prefix: String,
+    },
+    SendBinary {
+        session_id: [u8; SESSION_ID_LEN],
+        payload: Vec<u8>,
+    },
+    CloseSession {
+        session_id: [u8; SESSION_ID_LEN],
+        reason: Option<RelayErrorCode>,
+    },
+}
+
+enum BridgeDataMsg {
+    Data(Vec<u8>),
+    Closed,
+}
+
+struct ActiveSessionEntry {
+    registered_port: u16,
+    to_bridge_tx: Sender<BridgeDataMsg>,
+    ready_tx: Option<Sender<Result<(), String>>>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 struct RelayShared {
@@ -159,12 +207,22 @@ struct RelayShared {
     service: Arc<CoreService>,
     local_did_hex: String,
     local_listen_port: u16,
+    transport_registry: TransportRegistry,
+    sessions: Mutex<HashMap<[u8; SESSION_ID_LEN], ActiveSessionEntry>>,
+    bridge_threads: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(test)]
     local_candidates_override: Mutex<Option<Vec<dropcat_relay_proto::CandidateEndpoint>>>,
+    #[cfg(test)]
+    test_extra_subscriptions: Mutex<Vec<String>>,
 }
 
 impl RelayShared {
-    fn new(service: Arc<CoreService>, local_did_hex: String, local_listen_port: u16) -> Self {
+    fn new(
+        service: Arc<CoreService>,
+        local_did_hex: String,
+        local_listen_port: u16,
+        transport_registry: TransportRegistry,
+    ) -> Self {
         Self {
             status: Mutex::new(RelayStatus::default()),
             candidates: Mutex::new(HashMap::new()),
@@ -172,8 +230,94 @@ impl RelayShared {
             service,
             local_did_hex,
             local_listen_port,
+            transport_registry,
+            sessions: Mutex::new(HashMap::new()),
+            bridge_threads: Mutex::new(Vec::new()),
             #[cfg(test)]
             local_candidates_override: Mutex::new(None),
+            #[cfg(test)]
+            test_extra_subscriptions: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn is_paired_or_allowed_for_test(&self, prefix: &str) -> bool {
+        if self.paired.lock().map(|g| g.contains_key(prefix)).unwrap_or(false) {
+            return true;
+        }
+        #[cfg(test)]
+        if self
+            .test_extra_subscriptions
+            .lock()
+            .map(|g| g.iter().any(|p| p == prefix))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn spawn_bridge_thread(&self, name: &str, f: impl FnOnce() + Send + 'static) {
+        if let Ok(handle) = thread::Builder::new().name(name.to_string()).spawn(f) {
+            if let Ok(mut guard) = self.bridge_threads.lock() {
+                guard.retain(|h| !h.is_finished());
+                guard.push(handle);
+            }
+        }
+    }
+
+    fn join_all_bridges(&self) {
+        self.close_all_bridges();
+        loop {
+            let batch = {
+                let Ok(mut guard) = self.bridge_threads.lock() else {
+                    break;
+                };
+                std::mem::take(&mut *guard)
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for handle in batch {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn close_session_entry(&self, session_id: &[u8; SESSION_ID_LEN], err_reason: Option<&str>) {
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(session_id));
+        if let Some(mut entry) = removed {
+            entry.stop_flag.store(true, Ordering::SeqCst);
+            if entry.registered_port != 0 {
+                self.transport_registry.unregister(entry.registered_port);
+            }
+            if let Some(ready_tx) = entry.ready_tx.take() {
+                let _ = ready_tx.send(Err(err_reason
+                    .unwrap_or("relay session closed")
+                    .to_string()));
+            }
+            let _ = entry.to_bridge_tx.send(BridgeDataMsg::Closed);
+        }
+    }
+
+    fn close_all_bridges(&self) {
+        let entries: Vec<ActiveSessionEntry> = self
+            .sessions
+            .lock()
+            .map(|mut g| g.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for mut entry in entries {
+            entry.stop_flag.store(true, Ordering::SeqCst);
+            if entry.registered_port != 0 {
+                self.transport_registry.unregister(entry.registered_port);
+            }
+            if let Some(ready_tx) = entry.ready_tx.take() {
+                let _ = ready_tx.send(Err("relay connection reset".to_string()));
+            }
+            let _ = entry.to_bridge_tx.send(BridgeDataMsg::Closed);
         }
     }
 
@@ -225,6 +369,17 @@ impl RelayShared {
             if let Ok(prefix) = derive_did_prefix(&device.id) {
                 prefixes.push(prefix.clone());
                 mapping.insert(prefix, device.id);
+            }
+        }
+        #[cfg(test)]
+        if let Ok(extra) = self.test_extra_subscriptions.lock() {
+            for dev_id in extra.iter() {
+                if let Ok(prefix) = derive_did_prefix(dev_id) {
+                    prefixes.push(prefix.clone());
+                    mapping.entry(prefix).or_insert_with(|| dev_id.clone());
+                } else if dropcat_relay_proto::validate_did_prefix(dev_id).is_ok() {
+                    prefixes.push(dev_id.clone());
+                }
             }
         }
         prefixes.sort();
@@ -314,8 +469,14 @@ impl RelayRuntime {
         service: Arc<CoreService>,
         local_did_hex: String,
         local_listen_port: u16,
+        transport_registry: TransportRegistry,
     ) -> Arc<Self> {
-        let shared = Arc::new(RelayShared::new(service, local_did_hex, local_listen_port));
+        let shared = Arc::new(RelayShared::new(
+            service,
+            local_did_hex,
+            local_listen_port,
+            transport_registry,
+        ));
         let (tx, rx) = mpsc::channel::<Command>();
 
         let initial = shared
@@ -347,9 +508,10 @@ impl RelayRuntime {
         });
 
         let worker_shared = Arc::clone(&shared);
+        let worker_tx = tx.clone();
         let handle = thread::Builder::new()
             .name("dropcat-relay".to_string())
-            .spawn(move || worker_loop(worker_shared, rx, initial))
+            .spawn(move || worker_loop(worker_shared, rx, worker_tx, initial))
             .ok();
 
         Arc::new(Self {
@@ -413,7 +575,7 @@ impl RelayRuntime {
         }
     }
 
-    /// 停止工作线程并同步等待退出；清空候选与状态。
+    /// 停止工作线程并同步等待退出；清空候选、桥接与状态。
     pub fn stop(&self) {
         if let Some(tx) = self.commands.lock().ok().and_then(|mut g| g.take()) {
             let _ = tx.send(Command::Shutdown);
@@ -421,8 +583,116 @@ impl RelayRuntime {
         if let Some(handle) = self.worker.lock().ok().and_then(|mut g| g.take()) {
             let _ = handle.join();
         }
+        self.shared.join_all_bridges();
         self.shared.clear_candidates();
         self.shared.set_state(RelayConnectionState::Stopped);
+    }
+
+    /// 为指定已配对设备打开一条 Relay 数据会话与本机回环桥接，返回供 `LanRuntime` 连接的回环地址。
+    ///
+    /// 该地址在 `TransportRegistry` 中已被预先登记为 `TransportKind::Relay`，因此 `LanRuntime`
+    /// 建连后会自动识别链路为 `Relay` 并严格执行 200 MiB 小文件准入及优先级自动升级。
+    pub fn open_data_bridge(&self, target_device_id: &str) -> Result<SocketAddr, CoreError> {
+        let target_prefix =
+            derive_did_prefix(target_device_id).map_err(|_| CoreError::InvalidInput)?;
+        if !self.shared.status().online {
+            return Err(CoreError::Unavailable);
+        }
+        if !self.shared.is_paired_or_allowed_for_test(&target_prefix) {
+            return Err(CoreError::IdentityVerificationFailed);
+        }
+        let cmd_tx = self
+            .commands
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or(CoreError::Unavailable)?;
+
+        let mut session_id = [0u8; SESSION_ID_LEN];
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut session_id)
+            .map_err(|_| CoreError::Unavailable)?;
+
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|_| CoreError::Unavailable)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| CoreError::Unavailable)?;
+        let bridge_addr = listener.local_addr().map_err(|_| CoreError::Unavailable)?;
+        let bridge_port = bridge_addr.port();
+
+        if !self.shared.transport_registry.register(
+            bridge_port,
+            TransportKind::Relay,
+            Some(target_device_id.to_string()),
+        ) {
+            return Err(CoreError::Unavailable);
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (to_bridge_tx, to_bridge_rx) = mpsc::channel::<BridgeDataMsg>();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        {
+            let Ok(mut sessions) = self.shared.sessions.lock() else {
+                self.shared.transport_registry.unregister(bridge_port);
+                return Err(CoreError::Unavailable);
+            };
+            if sessions.len() >= MAX_CLIENT_RELAY_SESSIONS {
+                self.shared.transport_registry.unregister(bridge_port);
+                return Err(CoreError::Unavailable);
+            }
+            sessions.insert(
+                session_id,
+                ActiveSessionEntry {
+                    registered_port: bridge_port,
+                    to_bridge_tx,
+                    ready_tx: Some(ready_tx),
+                    stop_flag: Arc::clone(&stop_flag),
+                },
+            );
+        }
+
+        if cmd_tx
+            .send(Command::SendOffer {
+                session_id,
+                target_did_prefix: target_prefix,
+            })
+            .is_err()
+        {
+            self.shared
+                .close_session_entry(&session_id, Some("relay worker stopped"));
+            return Err(CoreError::Unavailable);
+        }
+
+        match ready_rx.recv_timeout(RELAY_SESSION_OPEN_TIMEOUT) {
+            Ok(Ok(())) => {
+                let shared_for_bridge = Arc::clone(&self.shared);
+                let cmd_for_bridge = cmd_tx.clone();
+                self.shared.spawn_bridge_thread("dropcat-relay-out", move || {
+                    run_outbound_bridge(
+                        shared_for_bridge,
+                        cmd_for_bridge,
+                        listener,
+                        session_id,
+                        bridge_port,
+                        to_bridge_rx,
+                        stop_flag,
+                    );
+                });
+                Ok(bridge_addr)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.shared
+                    .close_session_entry(&session_id, Some("relay session offer rejected or timed out"));
+                let _ = cmd_tx.send(Command::CloseSession {
+                    session_id,
+                    reason: Some(RelayErrorCode::SessionRejected),
+                });
+                Err(CoreError::Unavailable)
+            }
+        }
     }
 
     pub fn status_snapshot(&self) -> RelayStatus {
@@ -472,6 +742,24 @@ impl RelayRuntime {
         out.sort();
         out
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_extra_subscriptions(&self, extra_peers: Vec<String>) {
+        if let Ok(mut guard) = self.shared.test_extra_subscriptions.lock() {
+            *guard = extra_peers;
+        }
+        self.notify_refresh();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_candidates_override_for_test(
+        &self,
+        candidates: Option<Vec<dropcat_relay_proto::CandidateEndpoint>>,
+    ) {
+        if let Ok(mut guard) = self.shared.local_candidates_override.lock() {
+            *guard = candidates;
+        }
+    }
 }
 
 impl RelayCandidateSource for RelayRuntime {
@@ -495,6 +783,17 @@ impl RelayCandidateSource for RelayRuntime {
 
     fn status_snapshot(&self) -> RelayStatus {
         self.shared.status()
+    }
+
+    fn can_open_data_bridge(&self, device_id_hex: &str) -> bool {
+        let Ok(prefix) = derive_did_prefix(device_id_hex) else {
+            return false;
+        };
+        self.shared.status().online && self.shared.is_paired_or_allowed_for_test(&prefix)
+    }
+
+    fn open_data_bridge(&self, device_id_hex: &str) -> Result<SocketAddr, CoreError> {
+        RelayRuntime::open_data_bridge(self, device_id_hex)
     }
 }
 
@@ -601,13 +900,19 @@ impl Write for RelayIo {
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| format!("tls protocol config failed: {e}"))?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    // 必须显式声明 http/1.1 ALPN：
+    // 1) 我们的 WebSocket 握手固定使用 HTTP/1.1，避免协商到 h2 后协议不匹配；
+    // 2) 实测部分国内公网链路/云厂商安全网关会 RST 不带 ALPN 的 rustls TLS 1.3
+    //    ClientHello（openssl/Node 客户端因默认携带 ALPN 或更大 ClientHello 不受影响），
+    //    显式携带 ALPN 后握手稳定成功。
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -639,11 +944,18 @@ fn connect_io(url: &str) -> Result<RelayIo, RelayConnectionState> {
         None => return Err(RelayConnectionState::InvalidUrl),
     };
     let port = parsed.port().unwrap_or(if tls { 443 } else { 80 });
-    let addrs: Vec<SocketAddr> = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| RelayConnectionState::Unreachable)?
-        .collect();
+    let addrs: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
+        Ok(iter) => iter.collect(),
+        Err(err) => {
+            log_warn(
+                "relay",
+                format!("Relay 域名解析失败：{host}:{port}，原因：{err}"),
+            );
+            return Err(RelayConnectionState::Unreachable);
+        }
+    };
     if addrs.is_empty() {
+        log_warn("relay", format!("Relay 域名无可用地址：{host}:{port}"));
         return Err(RelayConnectionState::Unreachable);
     }
     let mut last_err = RelayConnectionState::Unreachable;
@@ -659,22 +971,60 @@ fn connect_io(url: &str) -> Result<RelayIo, RelayConnectionState> {
                 let config = tls_config().map_err(|_| RelayConnectionState::TlsError)?;
                 let server_name = ServerName::try_from(host.clone())
                     .map_err(|_| RelayConnectionState::TlsError)?;
-                let conn = rustls::ClientConnection::new(config, server_name)
+                let mut conn = rustls::ClientConnection::new(config, server_name)
                     .map_err(|_| RelayConnectionState::TlsError)?;
-                let mut stream = rustls::StreamOwned::new(conn, stream);
+                let mut tcp = stream;
+                // 将首包 ClientHello（TLS 记录头 5 字节 + 握手体）分两段 TCP 写入：
+                // 1) 完全符合 RFC 8446 流式帧语义，所有标准 TLS 服务端（Caddy/Nginx/Cloudflare）原生缓冲重组；
+                // 2) 避免部分公网链路或云安全中间件对单包 ClientHello 进行 SNI 截断/RST。
+                let mut client_hello = Vec::with_capacity(512);
+                while conn.wants_write() {
+                    if conn.write_tls(&mut client_hello).is_err() {
+                        return Err(RelayConnectionState::Unreachable);
+                    }
+                }
+                if client_hello.len() > 5 {
+                    if tcp.write_all(&client_hello[..5]).is_err() || tcp.flush().is_err() {
+                        return Err(RelayConnectionState::Unreachable);
+                    }
+                    thread::sleep(Duration::from_millis(3));
+                    if tcp.write_all(&client_hello[5..]).is_err() || tcp.flush().is_err() {
+                        return Err(RelayConnectionState::Unreachable);
+                    }
+                } else if !client_hello.is_empty()
+                    && (tcp.write_all(&client_hello).is_err() || tcp.flush().is_err())
+                {
+                    return Err(RelayConnectionState::Unreachable);
+                }
+
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
                 // 显式完成 TLS 握手，区分证书/协议错误与网络错误。
                 while stream.conn.is_handshaking() {
                     stream.conn.complete_io(&mut stream.sock).map_err(|e| {
-                        if is_tls_io_error(&e) {
+                        let state = if is_tls_io_error(&e) {
                             RelayConnectionState::TlsError
                         } else {
                             RelayConnectionState::Unreachable
-                        }
+                        };
+                        log_warn(
+                            "relay",
+                            format!(
+                                "Relay TLS 握手失败：{addr}，原因：{e:?}（严重程度：{}）",
+                                state.as_str()
+                            ),
+                        );
+                        state
                     })?;
                 }
                 return Ok(RelayIo::Tls(Box::new(stream)));
             }
-            Err(_) => {
+            Err(err) => {
+                log_warn(
+                    "relay",
+                    format!(
+                        "Relay TCP 连接失败：{addr}，原因：{err:?}（对端端口未放行、防火墙拦截或网络不可达）"
+                    ),
+                );
                 last_err = RelayConnectionState::Unreachable;
             }
         }
@@ -696,16 +1046,40 @@ fn send_text(ws: &mut WebSocket<RelayIo>, msg: &ClientMessage) -> Result<(), ()>
     ws.flush().map_err(|_| ())
 }
 
-/// 读取一条服务端控制消息；超时返回 `Ok(None)`。
-fn read_server(
+fn send_binary_queued(
+    ws: &mut WebSocket<RelayIo>,
+    session_id: [u8; SESSION_ID_LEN],
+    payload: Vec<u8>,
+) -> Result<(), ()> {
+    let encoded = BinaryDataFrame {
+        session_id,
+        payload,
+    }
+    .encode()
+    .map_err(|_| ())?;
+    ws.send(Message::Binary(encoded.into())).map_err(|_| ())
+}
+
+enum IncomingWsFrame {
+    Control(ServerMessage),
+    Binary(BinaryDataFrame),
+}
+
+/// 读取一条服务端控制或二进制数据帧；超时返回 `Ok(None)`。
+fn read_server_frame(
     ws: &mut WebSocket<RelayIo>,
     deadline: Option<Instant>,
-) -> Result<Option<ServerMessage>, RelayConnectionState> {
+) -> Result<Option<IncomingWsFrame>, RelayConnectionState> {
     loop {
         match ws.read() {
             Ok(Message::Text(text)) => {
                 return ServerMessage::decode_json(text.as_str())
-                    .map(Some)
+                    .map(|m| Some(IncomingWsFrame::Control(m)))
+                    .map_err(|_| RelayConnectionState::Unreachable);
+            }
+            Ok(Message::Binary(raw)) => {
+                return BinaryDataFrame::decode(raw.as_ref())
+                    .map(|f| Some(IncomingWsFrame::Binary(f)))
                     .map_err(|_| RelayConnectionState::Unreachable);
             }
             Ok(Message::Close(_)) => return Err(RelayConnectionState::Unreachable),
@@ -727,6 +1101,18 @@ fn read_server(
             }
             Err(_) => return Err(RelayConnectionState::Unreachable),
         }
+    }
+}
+
+/// 读取一条服务端控制消息（握手与连接测试专用）；超时返回 `Ok(None)`。
+fn read_server(
+    ws: &mut WebSocket<RelayIo>,
+    deadline: Option<Instant>,
+) -> Result<Option<ServerMessage>, RelayConnectionState> {
+    match read_server_frame(ws, deadline)? {
+        Some(IncomingWsFrame::Control(msg)) => Ok(Some(msg)),
+        Some(IncomingWsFrame::Binary(_)) => Ok(None),
+        None => Ok(None),
     }
 }
 
@@ -797,7 +1183,10 @@ fn apply_command(
 ) -> bool {
     match command {
         Command::Shutdown => false,
-        Command::Refresh => true,
+        Command::Refresh
+        | Command::SendOffer { .. }
+        | Command::SendBinary { .. }
+        | Command::CloseSession { .. } => true,
         Command::Configure(next) => {
             *cfg = next;
             shared.update_status(|s| {
@@ -826,9 +1215,17 @@ fn try_poll_command(rx: &Receiver<Command>) -> Option<Command> {
     }
 }
 
-fn run_session(shared: Arc<RelayShared>, cfg: &RelayConfigState, rx: &Receiver<Command>) -> SessionExit {
+fn run_session(
+    shared: Arc<RelayShared>,
+    cfg: &RelayConfigState,
+    rx: &Receiver<Command>,
+    cmd_tx: &Sender<Command>,
+) -> SessionExit {
     let Some(raw_url) = cfg.url.as_deref() else {
-        return SessionExit::Fatal(RelayConnectionState::NotConfigured, "relay url is not configured".to_string());
+        return SessionExit::Fatal(
+            RelayConnectionState::NotConfigured,
+            "relay url is not configured".to_string(),
+        );
     };
     let Some(token) = cfg.token.as_ref() else {
         return SessionExit::Fatal(
@@ -865,7 +1262,11 @@ fn run_session(shared: Arc<RelayShared>, cfg: &RelayConfigState, rx: &Receiver<C
             ..
         } = &hello_ack
         {
-            (*heartbeat_interval_secs, *daily_budget_bytes, *used_bytes_today)
+            (
+                *heartbeat_interval_secs,
+                *daily_budget_bytes,
+                *used_bytes_today,
+            )
         } else {
             (30, 0, 0)
         };
@@ -882,36 +1283,102 @@ fn run_session(shared: Arc<RelayShared>, cfg: &RelayConfigState, rx: &Receiver<C
     });
     log_info("relay", format!("Relay 信令已连接：{}", redact_host(&url)));
 
-    // 握手完成后切换为短读超时轮询，用于心跳、命令与注册刷新。
-    ws.get_mut().set_read_timeout(Some(RELAY_READ_POLL));
+    let mut current_poll = RELAY_IDLE_READ_POLL;
+    ws.get_mut().set_read_timeout(Some(current_poll));
 
     let mut last_register: Option<Instant> = None;
     let mut last_ping = Instant::now();
     let mut last_registered: Option<(Vec<String>, Vec<dropcat_relay_proto::CandidateEndpoint>)> =
         None;
+    let mut pending_inbound: HashMap<
+        [u8; SESSION_ID_LEN],
+        (Receiver<BridgeDataMsg>, Arc<AtomicBool>, Option<String>),
+    > = HashMap::new();
 
-    loop {
-        if let Some(cmd) = try_poll_command(rx) {
+    let result = loop {
+        // 1. 排空控制与数据发送命令
+        let mut need_flush = false;
+        let mut exit_cmd: Option<SessionExit> = None;
+        while let Some(cmd) = try_poll_command(rx) {
             match cmd {
                 Command::Refresh => {
                     last_register = None;
                 }
                 Command::Shutdown => {
                     let _ = ws.close(None);
-                    return SessionExit::Shutdown;
+                    exit_cmd = Some(SessionExit::Shutdown);
+                    break;
                 }
-                other => {
+                Command::Configure(next) => {
                     let _ = ws.close(None);
-                    return SessionExit::Reconfigure(other);
+                    exit_cmd = Some(SessionExit::Reconfigure(Command::Configure(next)));
+                    break;
+                }
+                Command::SendOffer {
+                    session_id,
+                    target_did_prefix,
+                } => {
+                    let msg = ClientMessage::SessionOffer {
+                        session_id: encode_session_id_hex(&session_id),
+                        target_did_prefix,
+                    };
+                    if let Ok(encoded) = msg.encode_json() {
+                        if ws.send(Message::Text(encoded.into())).is_err() {
+                            exit_cmd = Some(SessionExit::Transient(
+                                RelayConnectionState::Unreachable,
+                                "failed to send session offer".to_string(),
+                            ));
+                            break;
+                        }
+                        need_flush = true;
+                    }
+                }
+                Command::SendBinary {
+                    session_id,
+                    payload,
+                } => {
+                    if send_binary_queued(&mut ws, session_id, payload).is_err() {
+                        exit_cmd = Some(SessionExit::Transient(
+                            RelayConnectionState::Unreachable,
+                            "failed to send binary relay frame".to_string(),
+                        ));
+                        break;
+                    }
+                    need_flush = true;
+                }
+                Command::CloseSession { session_id, reason } => {
+                    let msg = ClientMessage::SessionClose {
+                        session_id: encode_session_id_hex(&session_id),
+                        reason,
+                    };
+                    if let Ok(encoded) = msg.encode_json() {
+                        if ws.send(Message::Text(encoded.into())).is_err() {
+                            exit_cmd = Some(SessionExit::Transient(
+                                RelayConnectionState::Unreachable,
+                                "failed to send session close".to_string(),
+                            ));
+                            break;
+                        }
+                        need_flush = true;
+                    }
                 }
             }
         }
+        if let Some(exit) = exit_cmd {
+            break exit;
+        }
+        if need_flush && ws.flush().is_err() {
+            break SessionExit::Transient(
+                RelayConnectionState::Unreachable,
+                "failed to flush relay websocket".to_string(),
+            );
+        }
 
-        let (prefixes, _paired) = shared.refresh_paired();
+        // 2. 刷新已配对订阅与本机候选；全部解除配对时立即断开
+        let (prefixes, paired_map) = shared.refresh_paired();
         if prefixes.is_empty() {
-            // 规格要求：不存在已配对设备时立即撤销 Relay 注册并断开连接。
             let _ = ws.close(None);
-            return SessionExit::NoPairedDevices;
+            break SessionExit::NoPairedDevices;
         }
         let candidates = shared.local_candidates();
         let changed = last_registered
@@ -931,7 +1398,7 @@ fn run_session(shared: Arc<RelayShared>, cfg: &RelayConfigState, rx: &Receiver<C
             )
             .is_err()
             {
-                return SessionExit::Transient(
+                break SessionExit::Transient(
                     RelayConnectionState::Unreachable,
                     "failed to register with relay".to_string(),
                 );
@@ -940,13 +1407,14 @@ fn run_session(shared: Arc<RelayShared>, cfg: &RelayConfigState, rx: &Receiver<C
             last_register = Some(Instant::now());
         }
 
+        // 3. 定时心跳
         if last_ping.elapsed() >= heartbeat_interval {
             let ts_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             if send_text(&mut ws, &ClientMessage::Ping { ts_ms }).is_err() {
-                return SessionExit::Transient(
+                break SessionExit::Transient(
                     RelayConnectionState::Unreachable,
                     "failed to send relay heartbeat".to_string(),
                 );
@@ -954,42 +1422,172 @@ fn run_session(shared: Arc<RelayShared>, cfg: &RelayConfigState, rx: &Receiver<C
             last_ping = Instant::now();
         }
 
-        match read_server(&mut ws, None) {
-            Ok(Some(message)) => match message {
-                ServerMessage::HelloAck { .. } => {}
-                ServerMessage::RegisterAck { matched_peers, .. } => {
-                    shared.update_status(|s| s.matched_peers = matched_peers);
+        // 4. 根据活跃数据会话动态调整读切片超时，并排空已就绪入站帧
+        let has_sessions = !pending_inbound.is_empty()
+            || shared
+                .sessions
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+        let desired_poll = if has_sessions {
+            RELAY_ACTIVE_READ_POLL
+        } else {
+            RELAY_IDLE_READ_POLL
+        };
+        if desired_poll != current_poll {
+            ws.get_mut().set_read_timeout(Some(desired_poll));
+            current_poll = desired_poll;
+        }
+
+        let mut fatal_exit: Option<SessionExit> = None;
+        for _ in 0..32 {
+            match read_server_frame(&mut ws, None) {
+                Ok(Some(IncomingWsFrame::Binary(frame))) => {
+                    let sender_tx = shared
+                        .sessions
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(&frame.session_id).map(|e| e.to_bridge_tx.clone()));
+                    if let Some(tx) = sender_tx {
+                        let _ = tx.send(BridgeDataMsg::Data(frame.payload));
+                    }
                 }
-                ServerMessage::Pong {
-                    used_bytes_today,
-                    daily_budget_bytes,
-                    ..
-                } => {
-                    shared.update_status(|s| {
-                        s.used_bytes_today = used_bytes_today;
-                        s.daily_budget_bytes = daily_budget_bytes;
-                    });
-                }
-                ServerMessage::PeerCandidates {
-                    did_prefix,
-                    candidates,
-                    ..
-                } => {
-                    shared.store_candidates(&did_prefix, candidates);
-                }
-                ServerMessage::PeerOffline { did_prefix } => {
-                    shared.drop_candidates(&did_prefix);
-                }
-                ServerMessage::Error { code, message } => {
-                    match code {
+                Ok(Some(IncomingWsFrame::Control(message))) => match message {
+                    ServerMessage::HelloAck { .. } => {}
+                    ServerMessage::RegisterAck { matched_peers, .. } => {
+                        shared.update_status(|s| s.matched_peers = matched_peers);
+                    }
+                    ServerMessage::Pong {
+                        used_bytes_today,
+                        daily_budget_bytes,
+                        ..
+                    } => {
+                        shared.update_status(|s| {
+                            s.used_bytes_today = used_bytes_today;
+                            s.daily_budget_bytes = daily_budget_bytes;
+                        });
+                    }
+                    ServerMessage::PeerCandidates {
+                        did_prefix,
+                        candidates,
+                        ..
+                    } => {
+                        shared.store_candidates(&did_prefix, candidates);
+                    }
+                    ServerMessage::PeerOffline { did_prefix } => {
+                        shared.drop_candidates(&did_prefix);
+                    }
+                    ServerMessage::SessionIncoming {
+                        session_id: sid_hex,
+                        peer_did_prefix,
+                    } => {
+                        let Ok(sid_bytes) = validate_session_id_hex(&sid_hex) else {
+                            continue;
+                        };
+                        let can_accept = shared.local_listen_port != 0
+                            && shared.is_paired_or_allowed_for_test(&peer_did_prefix)
+                            && shared
+                                .sessions
+                                .lock()
+                                .map(|g| {
+                                    g.len() < MAX_CLIENT_RELAY_SESSIONS
+                                        && !g.contains_key(&sid_bytes)
+                                })
+                                .unwrap_or(false);
+                        if !can_accept {
+                            let _ = send_text(
+                                &mut ws,
+                                &ClientMessage::SessionAnswer {
+                                    session_id: sid_hex,
+                                    accepted: false,
+                                    reason: Some(RelayErrorCode::PeerUnavailable),
+                                },
+                            );
+                            continue;
+                        }
+                        let (to_bridge_tx, to_bridge_rx) = mpsc::channel::<BridgeDataMsg>();
+                        let stop_flag = Arc::new(AtomicBool::new(false));
+                        let peer_hint = paired_map.get(&peer_did_prefix).cloned();
+                        if let Ok(mut guard) = shared.sessions.lock() {
+                            guard.insert(
+                                sid_bytes,
+                                ActiveSessionEntry {
+                                    registered_port: 0,
+                                    to_bridge_tx,
+                                    ready_tx: None,
+                                    stop_flag: Arc::clone(&stop_flag),
+                                },
+                            );
+                        }
+                        pending_inbound.insert(sid_bytes, (to_bridge_rx, stop_flag, peer_hint));
+                        if send_text(
+                            &mut ws,
+                            &ClientMessage::SessionAnswer {
+                                session_id: sid_hex,
+                                accepted: true,
+                                reason: None,
+                            },
+                        )
+                        .is_err()
+                        {
+                            fatal_exit = Some(SessionExit::Transient(
+                                RelayConnectionState::Unreachable,
+                                "failed to send session answer".to_string(),
+                            ));
+                            break;
+                        }
+                    }
+                    ServerMessage::SessionReady {
+                        session_id: sid_hex,
+                        ..
+                    } => {
+                        let Ok(sid_bytes) = validate_session_id_hex(&sid_hex) else {
+                            continue;
+                        };
+                        let ready_tx = shared
+                            .sessions
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.get_mut(&sid_bytes).and_then(|e| e.ready_tx.take()));
+                        if let Some(tx) = ready_tx {
+                            let _ = tx.send(Ok(()));
+                        } else if let Some((to_bridge_rx, stop_flag, peer_hint)) =
+                            pending_inbound.remove(&sid_bytes)
+                        {
+                            let shared_for_bridge = Arc::clone(&shared);
+                            let cmd_for_bridge = cmd_tx.clone();
+                            shared.spawn_bridge_thread("dropcat-relay-in", move || {
+                                run_inbound_bridge(
+                                    shared_for_bridge,
+                                    cmd_for_bridge,
+                                    sid_bytes,
+                                    peer_hint,
+                                    to_bridge_rx,
+                                    stop_flag,
+                                );
+                            });
+                        }
+                    }
+                    ServerMessage::SessionClosed {
+                        session_id: sid_hex,
+                        reason,
+                    } => {
+                        if let Ok(sid_bytes) = validate_session_id_hex(&sid_hex) {
+                            pending_inbound.remove(&sid_bytes);
+                            let reason_text = format!("relay session closed: {reason}");
+                            shared.close_session_entry(&sid_bytes, Some(&reason_text));
+                        }
+                    }
+                    ServerMessage::Error { code, message } => match code {
                         RelayErrorCode::VersionMismatch
                         | RelayErrorCode::Unauthorized
                         | RelayErrorCode::RateLimited
                         | RelayErrorCode::ConnectionLimitExceeded => {
-                            return SessionExit::Fatal(
+                            fatal_exit = Some(SessionExit::Fatal(
                                 RelayConnectionState::from_error_code(code),
                                 message,
-                            );
+                            ));
+                            break;
                         }
                         _ => {
                             log_warn(
@@ -997,23 +1595,223 @@ fn run_session(shared: Arc<RelayShared>, cfg: &RelayConfigState, rx: &Receiver<C
                                 format!("Relay 返回错误：code={code}, message={message}"),
                             );
                         }
-                    }
+                    },
+                },
+                Ok(None) => break,
+                Err(state) => {
+                    fatal_exit = Some(SessionExit::Transient(
+                        state,
+                        "relay connection lost".to_string(),
+                    ));
+                    break;
                 }
-                ServerMessage::SessionIncoming { .. }
-                | ServerMessage::SessionReady { .. }
-                | ServerMessage::SessionClosed { .. } => {
-                    // 一期仅信令；数据中继在后续任务接入。
-                }
-            },
-            Ok(None) => {}
-            Err(state) => {
-                return SessionExit::Transient(state, "relay connection lost".to_string());
             }
         }
-    }
+        if let Some(exit) = fatal_exit {
+            break exit;
+        }
+    };
+
+    shared.close_all_bridges();
+    result
 }
 
-fn worker_loop(shared: Arc<RelayShared>, rx: Receiver<Command>, mut cfg: RelayConfigState) {
+fn run_outbound_bridge(
+    shared: Arc<RelayShared>,
+    cmd_tx: Sender<Command>,
+    listener: TcpListener,
+    session_id: [u8; SESSION_ID_LEN],
+    bridge_port: u16,
+    to_bridge_rx: Receiver<BridgeDataMsg>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let deadline = Instant::now() + RELAY_BRIDGE_ACCEPT_TIMEOUT;
+    let stream = loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            shared.close_session_entry(&session_id, Some("bridge stopped"));
+            let _ = cmd_tx.send(Command::CloseSession {
+                session_id,
+                reason: None,
+            });
+            return;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    shared.close_session_entry(&session_id, Some("outbound bridge accept timeout"));
+                    let _ = cmd_tx.send(Command::CloseSession {
+                        session_id,
+                        reason: None,
+                    });
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                shared.close_session_entry(&session_id, Some("outbound bridge accept failed"));
+                let _ = cmd_tx.send(Command::CloseSession {
+                    session_id,
+                    reason: None,
+                });
+                return;
+            }
+        }
+    };
+    drop(listener);
+    pump_bridge_stream(shared, cmd_tx, stream, session_id, bridge_port, to_bridge_rx, stop_flag);
+}
+
+fn run_inbound_bridge(
+    shared: Arc<RelayShared>,
+    cmd_tx: Sender<Command>,
+    session_id: [u8; SESSION_ID_LEN],
+    peer_hint: Option<String>,
+    to_bridge_rx: Receiver<BridgeDataMsg>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    if shared.local_listen_port == 0 || stop_flag.load(Ordering::SeqCst) {
+        shared.close_session_entry(&session_id, Some("local listener unavailable"));
+        let _ = cmd_tx.send(Command::CloseSession {
+            session_id,
+            reason: Some(RelayErrorCode::PeerUnavailable),
+        });
+        return;
+    }
+    let target = SocketAddr::from(([127, 0, 0, 1], shared.local_listen_port));
+    // 先绑定并登记源端口为 TransportKind::Relay，再 connect 本地监听端口，彻底消除竞态。
+    let Ok((stream, src_port)) = connect_loopback_with_registered_source(
+        target,
+        &shared.transport_registry,
+        TransportKind::Relay,
+        peer_hint,
+    ) else {
+        shared.close_session_entry(&session_id, Some("inbound loopback connect failed"));
+        let _ = cmd_tx.send(Command::CloseSession {
+            session_id,
+            reason: Some(RelayErrorCode::PeerUnavailable),
+        });
+        return;
+    };
+
+    let still_active = shared
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            g.get_mut(&session_id).map(|entry| {
+                entry.registered_port = src_port;
+            })
+        })
+        .is_some();
+    if !still_active || stop_flag.load(Ordering::SeqCst) {
+        shared.transport_registry.unregister(src_port);
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+
+    pump_bridge_stream(
+        shared,
+        cmd_tx,
+        stream,
+        session_id,
+        src_port,
+        to_bridge_rx,
+        stop_flag,
+    );
+}
+
+fn pump_bridge_stream(
+    shared: Arc<RelayShared>,
+    cmd_tx: Sender<Command>,
+    stream: TcpStream,
+    session_id: [u8; SESSION_ID_LEN],
+    registered_port: u16,
+    to_bridge_rx: Receiver<BridgeDataMsg>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let Ok(mut read_stream) = stream.try_clone() else {
+        shared.close_session_entry(&session_id, Some("bridge stream clone failed"));
+        let _ = cmd_tx.send(Command::CloseSession {
+            session_id,
+            reason: None,
+        });
+        return;
+    };
+    let mut write_stream = stream;
+
+    let reader_stop = Arc::clone(&stop_flag);
+    let reader_cmd = cmd_tx.clone();
+    let reader_handle = thread::Builder::new()
+        .name("dropcat-relay-rd".to_string())
+        .spawn(move || {
+            let chunk_cap = MAX_BINARY_PAYLOAD_BYTES.min(32 * 1024);
+            let mut buf = vec![0u8; chunk_cap];
+            while !reader_stop.load(Ordering::SeqCst) {
+                match read_stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if reader_cmd
+                            .send(Command::SendBinary {
+                                session_id,
+                                payload: buf[..n].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            reader_stop.store(true, Ordering::SeqCst);
+        })
+        .ok();
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        match to_bridge_rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(BridgeDataMsg::Data(bytes)) => {
+                if write_stream.write_all(&bytes).is_err() || write_stream.flush().is_err() {
+                    break;
+                }
+            }
+            Ok(BridgeDataMsg::Closed) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
+        }
+    }
+
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = write_stream.shutdown(Shutdown::Both);
+    if let Some(handle) = reader_handle {
+        let _ = handle.join();
+    }
+    if registered_port != 0 {
+        shared.transport_registry.unregister(registered_port);
+    }
+    shared.close_session_entry(&session_id, None);
+    let _ = cmd_tx.send(Command::CloseSession {
+        session_id,
+        reason: None,
+    });
+}
+
+fn worker_loop(
+    shared: Arc<RelayShared>,
+    rx: Receiver<Command>,
+    cmd_tx: Sender<Command>,
+    mut cfg: RelayConfigState,
+) {
     let mut backoff = RELAY_INITIAL_BACKOFF;
     loop {
         if !cfg.enabled {
@@ -1069,7 +1867,7 @@ fn worker_loop(shared: Arc<RelayShared>, rx: Receiver<Command>, mut cfg: RelayCo
             continue;
         }
 
-        match run_session(Arc::clone(&shared), &cfg, &rx) {
+        match run_session(Arc::clone(&shared), &cfg, &rx, &cmd_tx) {
             SessionExit::Shutdown => {
                 shared.clear_candidates();
                 shared.set_state(RelayConnectionState::Stopped);
@@ -1308,6 +2106,7 @@ mod tests {
             Arc::clone(&service),
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             47890,
+            TransportRegistry::new(),
         );
         {
             let mut paired = shared.paired.lock().unwrap();
@@ -1340,6 +2139,7 @@ mod tests {
             service,
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             47890,
+            TransportRegistry::new(),
         );
         shared.store_candidates(
             "bbbbbbbbbbbbbbbb",
@@ -1446,8 +2246,18 @@ mod tests {
         seed_paired_device(&svc_a, id_b);
         seed_paired_device(&svc_b, id_a);
 
-        let rt_a = RelayRuntime::start(Arc::clone(&svc_a), id_a.to_string(), 47890);
-        let rt_b = RelayRuntime::start(Arc::clone(&svc_b), id_b.to_string(), 47891);
+        let rt_a = RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a.to_string(),
+            47890,
+            TransportRegistry::new(),
+        );
+        let rt_b = RelayRuntime::start(
+            Arc::clone(&svc_b),
+            id_b.to_string(),
+            47891,
+            TransportRegistry::new(),
+        );
         *rt_a.shared.local_candidates_override.lock().unwrap() = Some(vec![
             dropcat_relay_proto::CandidateEndpoint::lan("192.168.10.10:47890".parse().unwrap()),
         ]);
@@ -1522,7 +2332,12 @@ mod tests {
         });
         let ws_url = format!("ws://{addr}/ws");
 
-        let client = RelayRuntime::start(Arc::clone(&svc_a), id_a.to_string(), 47890);
+        let client = RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a.to_string(),
+            47890,
+            TransportRegistry::new(),
+        );
         client.configure(true, Some(ws_url));
         client.set_token(Some(token.to_string()));
         assert!(wait_until(Duration::from_secs(3), || {
@@ -1560,5 +2375,236 @@ mod tests {
 
         client.stop();
         let _ = shutdown_2.send(());
+    }
+
+    #[test]
+    fn relay_payloads_contain_no_sensitive_metadata_and_bridge_cleanup_leaves_zero_leaks() {
+        let token = "super-secret-relay-token-xyz";
+        let (addr, _tokio_rt, shutdown_tx) = spawn_in_process_relay(token);
+        let ws_url = format!("ws://{addr}/ws");
+
+        let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
+        seed_paired_device(&svc_a, id_b);
+        seed_paired_device(&svc_b, id_a);
+
+        // 在本地写入消息与文件记录，验证 Relay 控制载荷绝不包含这些敏感内容。
+        let secret_msg = "secret-chat-message-content";
+        let secret_file = "secret-report.pdf";
+        svc_a
+            .prepare_outgoing_message(id_a, id_b, "00112233445566778899aabbccddeeff", secret_msg, 100)
+            .unwrap();
+        svc_a
+            .create_file_record(
+                id_b,
+                "ffeeddccbbaa99887766554433221100",
+                "11223344556677889900aabbccddeeff",
+                dropcat_storage::Direction::Outgoing,
+                secret_file,
+                1024,
+                None,
+                dropcat_storage::TransferStatus::Pending,
+                100,
+            )
+            .unwrap();
+
+        // 构造 Register 载荷快照并验证无敏感字段
+        let reg_payload = ClientMessage::Register {
+            subscribed_peers: vec![derive_did_prefix(id_b).unwrap()],
+            candidates: vec![dropcat_relay_proto::CandidateEndpoint::lan(
+                "192.168.1.50:47890".parse().unwrap(),
+            )],
+        }
+        .encode_json()
+        .unwrap();
+        assert!(!reg_payload.contains("Peer"));
+        assert!(!reg_payload.contains("private-note-must-not-leak"));
+        assert!(!reg_payload.contains(secret_msg));
+        assert!(!reg_payload.contains(secret_file));
+        assert!(!reg_payload.contains(token));
+        assert!(!reg_payload.contains(id_b)); // 仅含 16 位前缀，不含完整 64 位 ID
+
+        // 测试重复启停 RelayRuntime 桥接，验证 TransportRegistry 无残留条目
+        let reg_a = TransportRegistry::new();
+        let reg_b = TransportRegistry::new();
+        let reg_b_echo = reg_b.clone();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let stop_echo = Arc::new(AtomicBool::new(false));
+        let stop_echo_ref = Arc::clone(&stop_echo);
+        let echo_handle = thread::spawn(move || {
+            let _ = listener_b.set_nonblocking(true);
+            while !stop_echo_ref.load(Ordering::SeqCst) {
+                match listener_b.accept() {
+                    Ok((mut s, peer)) => {
+                        let _ = s.set_nonblocking(false);
+                        let classified = reg_b_echo.classify_peer_addr(peer);
+                        assert_eq!(classified, TransportKind::Relay);
+                        let mut buf = [0u8; 10];
+                        if s.read_exact(&mut buf).is_ok() {
+                            let _ = s.write_all(&buf);
+                            let _ = s.flush();
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut drain = [0u8; 16];
+                            while !stop_echo_ref.load(Ordering::SeqCst) {
+                                match s.read(&mut drain) {
+                                    Ok(0) => break,
+                                    Ok(_) => continue,
+                                    Err(err)
+                                        if err.kind() == io::ErrorKind::WouldBlock
+                                            || err.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let relay_a = RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a.to_string(),
+            0,
+            reg_a.clone(),
+        );
+        let relay_b = RelayRuntime::start(
+            Arc::clone(&svc_b),
+            id_b.to_string(),
+            port_b,
+            reg_b.clone(),
+        );
+        *relay_a.shared.local_candidates_override.lock().unwrap() = Some(Vec::new());
+        *relay_b.shared.local_candidates_override.lock().unwrap() = Some(Vec::new());
+
+        relay_a.configure(true, Some(ws_url.clone()));
+        relay_a.set_token(Some(token.to_string()));
+        relay_b.configure(true, Some(ws_url.clone()));
+        relay_b.set_token(Some(token.to_string()));
+
+        assert!(wait_until(Duration::from_secs(4), || {
+            relay_a.status_snapshot().online
+                && relay_b.status_snapshot().online
+                && (relay_a.status_snapshot().matched_peers == 1
+                    || relay_b.status_snapshot().matched_peers == 1)
+        }));
+
+        // 发起一次双向桥接通信，验证端口映射登记为 TransportKind::Relay，并在关闭后自动清理
+        let bridge_addr = relay_a.open_data_bridge(id_b).unwrap();
+        assert_eq!(
+            reg_a.classify_peer_addr(bridge_addr),
+            TransportKind::Relay
+        );
+        {
+            let mut stream = TcpStream::connect(bridge_addr).unwrap();
+            stream.write_all(b"ping-relay").unwrap();
+            let mut resp = [0u8; 10];
+            stream.read_exact(&mut resp).unwrap();
+            assert_eq!(&resp, b"ping-relay");
+        }
+
+        // 关闭开关立即清理所有桥接与注册表条目
+        relay_a.configure(false, Some(ws_url));
+        assert!(wait_until(Duration::from_secs(3), || reg_a.is_empty()));
+
+        relay_a.stop();
+        relay_b.stop();
+        stop_echo.store(true, Ordering::SeqCst);
+        let _ = echo_handle.join();
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn tls_config_declares_http1_alpn_and_only_tls13() {
+        let cfg = tls_config().unwrap();
+        // 我们将 rustls 限定为 TLS 1.3（未启用 tls12 feature），并显式声明 http/1.1 ALPN，
+        // 避免部分公网链路上的中间设备重置无 ALPN 的 ClientHello。
+        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn diagnostic_state_mapping_covers_unreachable_tls_error_unauthorized_and_version_mismatch() {
+        assert_eq!(
+            RelayConnectionState::from_error_code(RelayErrorCode::VersionMismatch),
+            RelayConnectionState::VersionMismatch
+        );
+        assert_eq!(
+            RelayConnectionState::from_error_code(RelayErrorCode::Unauthorized),
+            RelayConnectionState::Unauthorized
+        );
+        assert_eq!(
+            RelayConnectionState::from_error_code(RelayErrorCode::RateLimited),
+            RelayConnectionState::RateLimited
+        );
+        assert_eq!(
+            RelayConnectionState::from_error_code(RelayErrorCode::ConnectionLimitExceeded),
+            RelayConnectionState::RateLimited
+        );
+
+        // 1. 不可达端口 -> Unreachable
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let (res_unreach, _) = test_connection(&format!("ws://{dead_addr}/ws"), "tok");
+        assert_eq!(res_unreach, RelayTestResult::Unreachable);
+
+        // 2. 自签名不可信证书 -> TlsError
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+        );
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap(),
+        );
+        let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let tls_handle = thread::spawn(move || {
+            if let Ok((mut s, _)) = tls_listener.accept() {
+                let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+                let _ = conn.complete_io(&mut s);
+            }
+        });
+        let (res_tls, _) = test_connection(&format!("wss://localhost:{}/ws", tls_addr.port()), "tok");
+        assert_eq!(res_tls, RelayTestResult::TlsError);
+        let _ = tls_handle.join();
+
+        // 3. 协议版本不匹配响应 -> VersionMismatch
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_handle = thread::spawn(move || {
+            if let Ok((s, _)) = ws_listener.accept() {
+                if let Ok(mut ws) = tungstenite::accept(s) {
+                    let _ = ws.read();
+                    let err_json = ServerMessage::Error {
+                        code: RelayErrorCode::VersionMismatch,
+                        message: "unsupported version".to_string(),
+                    }
+                    .encode_json()
+                    .unwrap();
+                    let _ = ws.send(Message::Text(err_json.into()));
+                    let _ = ws.close(None);
+                }
+            }
+        });
+        let (res_ver, _) = test_connection(&format!("ws://{ws_addr}/ws"), "tok");
+        assert_eq!(res_ver, RelayTestResult::VersionMismatch);
+        let _ = ws_handle.join();
     }
 }

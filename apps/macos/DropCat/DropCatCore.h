@@ -336,6 +336,9 @@ int32_t dropcat_core_clear_history(
     uint64_t *out_sequence
 );
 
+// 文件发送专用错误码：经中继连接发送的文件达到或超过 200 MiB（209,715,200 字节）上限。
+#define DROPCAT_SEND_FILES_ERR_RELAY_TOO_LARGE (-3)
+
 // 文件传输状态码。
 enum {
     DROPCAT_TRANSFER_PENDING = 0,

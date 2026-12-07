@@ -32,7 +32,7 @@ use crate::tls_identity::{
     export_tls_secret, extract_authenticated_peer, validate_p256_spki, ExternalP256Signer,
     PeerCertPolicy, TLS_PAIRING_EXPORTER_LABEL,
 };
-use crate::transport::{ConnectIntent, TransportKind, TransportRegistry};
+use crate::transport::{ConnectIntent, TransportKind, TransportRegistry, MAX_RELAY_FILE_BYTES};
 use crate::wire::{
     encode_frame, try_decode_buffered, EndpointAddr, FileOfferEntry, WireFrame,
     MAX_FILES_PER_OFFER, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
@@ -973,12 +973,12 @@ impl LanRuntime {
         if paths.is_empty() || paths.len() > MAX_FILES_PER_OFFER {
             return Err(CoreError::InvalidInput);
         }
-        let outgoing = {
+        let (outgoing, transport_kind) = {
             let guard = self.online_peers.lock().map_err(|_| CoreError::Unavailable)?;
             let Some(entry) = guard.get(peer_id) else {
                 return Err(CoreError::Unavailable);
             };
-            entry.outgoing.clone()
+            (entry.outgoing.clone(), entry.transport_kind)
         };
 
         let request_id_bytes = generate_message_id_bytes()?;
@@ -990,6 +990,20 @@ impl LanRuntime {
         for path in paths {
             let (safe_name, size) =
                 validate_outgoing_regular_file(&path).map_err(|_| CoreError::InvalidInput)?;
+            // 经 Relay 会话发送文件前执行单文件 < 200 MiB 硬准入校验：
+            // 任一文件达到或超过上限时拒绝整个请求，不写数据库记录也不产生任何中继字节。
+            if transport_kind == TransportKind::Relay && size >= MAX_RELAY_FILE_BYTES {
+                log_warn(
+                    "file",
+                    format!(
+                        "拒绝经 Relay 发送超限文件：peer={}, size={}B, limit={}B",
+                        short_id(peer_id),
+                        size,
+                        MAX_RELAY_FILE_BYTES
+                    ),
+                );
+                return Err(CoreError::RelayFileTooLarge);
+            }
             let file_id = generate_message_id_bytes()?;
             let file_id_hex = hex_encode_16(&file_id);
             offer_entries.push(FileOfferEntry {
@@ -1366,16 +1380,17 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
     }
 }
 
-/// 严格分层的重连候选计划：优先尝试局域网直连候选，全部失败后再回退到 Relay 发现候选。
+/// 严格分层的重连候选计划：优先尝试局域网直连候选，全部失败后再回退到 Relay 发现候选，最后按需启用 Relay 数据会话兜底。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReconnectCandidatePlan {
     pub lan_addrs: Vec<SocketAddr>,
     pub relay_addrs: Vec<SocketAddr>,
+    pub data_bridge_available: bool,
 }
 
 impl ReconnectCandidatePlan {
     pub fn is_empty(&self) -> bool {
-        self.lan_addrs.is_empty() && self.relay_addrs.is_empty()
+        self.lan_addrs.is_empty() && self.relay_addrs.is_empty() && !self.data_bridge_available
     }
 }
 
@@ -1392,6 +1407,7 @@ fn plan_reconnect_candidates(
     let lan_addrs = collect_reconnect_endpoints(rt, peer_id, fallback_last_known);
     let mut seen: HashSet<SocketAddr> = lan_addrs.iter().copied().collect();
     let mut relay_addrs = Vec::new();
+    let mut data_bridge_available = false;
     let source = rt
         .relay_candidate_source
         .lock()
@@ -1406,10 +1422,12 @@ fn plan_reconnect_candidates(
                 }
             }
         }
+        data_bridge_available = source.can_open_data_bridge(peer_id);
     }
     ReconnectCandidatePlan {
         lan_addrs,
         relay_addrs,
+        data_bridge_available,
     }
 }
 
@@ -1427,6 +1445,7 @@ fn spawn_reconnect_plan(
             expected_spki,
             plan.lan_addrs,
             plan.relay_addrs,
+            plan.data_bridge_available,
             intent,
         )
     } else if !plan.relay_addrs.is_empty() {
@@ -1436,11 +1455,73 @@ fn spawn_reconnect_plan(
             expected_spki,
             plan.relay_addrs,
             Vec::new(),
+            plan.data_bridge_available,
             intent,
         )
+    } else if plan.data_bridge_available {
+        spawn_relay_data_bridge_reconnect(rt, peer_id, expected_spki, intent)
     } else {
         Err(CoreError::InvalidInput)
     }
+}
+
+fn spawn_relay_data_bridge_reconnect(
+    rt: &Arc<LanRuntime>,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
+    intent: ConnectIntent,
+) -> Result<(), CoreError> {
+    let peer_id_str = peer_id.to_string();
+    let acquired = rt
+        .reconnect_inflight
+        .lock()
+        .map(|mut set| set.insert(peer_id_str.clone()))
+        .unwrap_or(false);
+    if !acquired {
+        return Ok(());
+    }
+    let worker_rt = Arc::clone(rt);
+    let conn_id = rt.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let remaining = Arc::new(AtomicUsize::new(1));
+    let won = Arc::new(AtomicBool::new(false));
+    let res = rt.spawn_worker("dropcat-relay-paired-out", move || {
+        let guard = RaceInflightGuard {
+            set: Arc::clone(&worker_rt.reconnect_inflight),
+            key: peer_id_str.clone(),
+            remaining,
+            won: Arc::clone(&won),
+            fallback: None,
+            released: false,
+        };
+        let source = worker_rt
+            .relay_candidate_source
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(source) = source else {
+            return;
+        };
+        let Ok(bridge_addr) = source.open_data_bridge(&peer_id_str) else {
+            return;
+        };
+        run_outbound_paired(
+            &worker_rt,
+            conn_id,
+            peer_id,
+            expected_spki,
+            bridge_addr,
+            intent,
+            Some(won),
+            Some(guard),
+        );
+    });
+    if res.is_err() {
+        if let Ok(mut set) = rt.reconnect_inflight.lock() {
+            set.remove(&peer_id.to_string());
+        }
+        return Err(CoreError::Unavailable);
+    }
+    Ok(())
 }
 
 fn collect_reconnect_endpoints(
@@ -1481,7 +1562,7 @@ fn spawn_concurrent_reconnect(
     addrs: Vec<SocketAddr>,
     intent: ConnectIntent,
 ) -> Result<(), CoreError> {
-    spawn_concurrent_reconnect_inner(rt, peer_id, expected_spki, addrs, Vec::new(), intent)
+    spawn_concurrent_reconnect_inner(rt, peer_id, expected_spki, addrs, Vec::new(), false, intent)
 }
 
 fn spawn_concurrent_reconnect_inner(
@@ -1490,6 +1571,7 @@ fn spawn_concurrent_reconnect_inner(
     expected_spki: Vec<u8>,
     mut addrs: Vec<SocketAddr>,
     relay_fallback_addrs: Vec<SocketAddr>,
+    data_bridge_fallback: bool,
     intent: ConnectIntent,
 ) -> Result<(), CoreError> {
     addrs.truncate(MAX_CONCURRENT_RECONNECT_ATTEMPTS);
@@ -1515,7 +1597,7 @@ fn spawn_concurrent_reconnect_inner(
 
     let won = Arc::new(AtomicBool::new(false));
     let remaining = Arc::new(AtomicUsize::new(addrs.len()));
-    let fallback_payload = if relay_fallback_addrs.is_empty() {
+    let fallback_payload = if relay_fallback_addrs.is_empty() && !data_bridge_fallback {
         None
     } else {
         Some(Arc::new(Mutex::new(Some(RelayFallbackTask {
@@ -1523,6 +1605,7 @@ fn spawn_concurrent_reconnect_inner(
             peer_id,
             expected_spki: expected_spki.clone(),
             addrs: relay_fallback_addrs,
+            data_bridge_fallback,
             intent,
         }))))
     };
@@ -1576,6 +1659,7 @@ struct RelayFallbackTask {
     peer_id: DeviceId,
     expected_spki: Vec<u8>,
     addrs: Vec<SocketAddr>,
+    data_bridge_fallback: bool,
     intent: ConnectIntent,
 }
 
@@ -1599,7 +1683,7 @@ impl RaceInflightGuard {
             if let Ok(mut guard) = self.set.lock() {
                 guard.remove(&self.key);
             }
-            // 仅当本轮直连候选全部失败时，才触发 Relay 候选回退重连。
+            // 仅当本轮直连候选全部失败时，才触发 Relay 候选回退或 Relay 数据会话兜底。
             if !self.won.load(Ordering::SeqCst) {
                 if let Some(fb) = self.fallback.as_ref() {
                     if let Ok(mut slot) = fb.lock() {
@@ -1612,22 +1696,39 @@ impl RaceInflightGuard {
                                     .map(|g| g.contains_key(&self.key))
                                     .unwrap_or(false);
                                 if !already_online {
-                                    log_info(
-                                        "lan",
-                                        format!(
-                                            "局域网直连候选全部失败，回退尝试 Relay 发现候选：peer={}, count={}",
-                                            short_id(&self.key),
-                                            task.addrs.len()
-                                        ),
-                                    );
-                                    let _ = spawn_concurrent_reconnect_inner(
-                                        &task.rt,
-                                        task.peer_id,
-                                        task.expected_spki,
-                                        task.addrs,
-                                        Vec::new(),
-                                        task.intent,
-                                    );
+                                    if !task.addrs.is_empty() {
+                                        log_info(
+                                            "lan",
+                                            format!(
+                                                "局域网直连候选全部失败，回退尝试 Relay 发现候选：peer={}, count={}",
+                                                short_id(&self.key),
+                                                task.addrs.len()
+                                            ),
+                                        );
+                                        let _ = spawn_concurrent_reconnect_inner(
+                                            &task.rt,
+                                            task.peer_id,
+                                            task.expected_spki,
+                                            task.addrs,
+                                            Vec::new(),
+                                            task.data_bridge_fallback,
+                                            task.intent,
+                                        );
+                                    } else if task.data_bridge_fallback {
+                                        log_info(
+                                            "lan",
+                                            format!(
+                                                "直连与 Relay 局域网候选均失败，按需启用 Relay 数据会话兜底：peer={}",
+                                                short_id(&self.key)
+                                            ),
+                                        );
+                                        let _ = spawn_relay_data_bridge_reconnect(
+                                            &task.rt,
+                                            task.peer_id,
+                                            task.expected_spki,
+                                            task.intent,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2970,7 +3071,15 @@ fn run_authenticated_session_loop(
                     );
                 }
                 WireFrame::FileOffer { request_id, files } => {
-                    handle_incoming_file_offer(rt, &peer_key, &peer_name, request_id, files, &tx);
+                    handle_incoming_file_offer(
+                        rt,
+                        &peer_key,
+                        &peer_name,
+                        transport_kind,
+                        request_id,
+                        files,
+                        &tx,
+                    );
                 }
                 WireFrame::FileOfferResponse {
                     request_id,
@@ -3433,6 +3542,7 @@ fn handle_incoming_file_offer(
     rt: &LanRuntime,
     peer_key: &str,
     peer_name: &str,
+    transport_kind: TransportKind,
     request_id: [u8; 16],
     files: Vec<FileOfferEntry>,
     tx: &mpsc::Sender<WireFrame>,
@@ -3442,6 +3552,25 @@ fn handle_incoming_file_offer(
             request_id,
             accepted: false,
             reason_code: 4,
+        });
+        return;
+    }
+    // 接收端双重校验：经 Relay 会话收到任一 >= 200 MiB 文件时立即以专用 reason_code=5 拒绝，
+    // 不写 SQLite 记录也不落盘。
+    if transport_kind == TransportKind::Relay
+        && files.iter().any(|entry| entry.size >= MAX_RELAY_FILE_BYTES)
+    {
+        log_warn(
+            "file",
+            format!(
+                "接收端拒绝经 Relay 发来的超限 FileOffer：peer={}",
+                short_id(peer_key)
+            ),
+        );
+        let _ = tx.send(WireFrame::FileOfferResponse {
+            request_id,
+            accepted: false,
+            reason_code: 5,
         });
         return;
     }
@@ -3526,9 +3655,10 @@ fn handle_file_offer_response(
                 2 => "对方确认超时",
                 3 => "对方磁盘剩余空间不足",
                 4 => "文件请求校验未通过",
+                5 => "超过中继小文件上限（200 MB），请改用直连、AWDL 或有线",
                 _ => "对方未接受文件请求",
             };
-            let status = if reason_code == 3 || reason_code == 4 {
+            let status = if reason_code == 3 || reason_code == 4 || reason_code == 5 {
                 StoredTransferStatus::Failed
             } else {
                 StoredTransferStatus::Rejected
@@ -5483,6 +5613,405 @@ mod tests {
 
         rt_a2.stop();
         rt_b.stop();
+    }
+
+    fn spawn_test_relay_server(
+        token: &str,
+    ) -> (
+        SocketAddr,
+        Arc<dropcat_relay::RelayState>,
+        tokio::runtime::Runtime,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = dropcat_relay::RelayConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            tokens: vec![token.to_string()],
+            heartbeat_interval_secs: 5,
+            ttl_secs: 15,
+            ..dropcat_relay::RelayConfig::default()
+        };
+        let state = Arc::new(dropcat_relay::RelayState::new(cfg).unwrap());
+        let state_srv = Arc::clone(&state);
+        let (addr, shutdown_tx) = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = dropcat_relay::serve(listener, state_srv, async move {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            (addr, tx)
+        });
+        (addr, state, rt, shutdown_tx)
+    }
+
+    #[test]
+    fn relay_end_to_end_pairing_reconnect_1mib_transfer_and_auto_upgrade_leaves_relay() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let save_dir_b = dir_b.path().join("downloads");
+        std::fs::create_dir(&save_dir_b).unwrap();
+
+        let token = "e2e-relay-bridge-token";
+        let (relay_addr, relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server(token);
+        let ws_url = format!("ws://{relay_addr}/ws");
+
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "MacA".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "WinB".into(),
+            0,
+        )
+        .unwrap();
+        // 禁止本地局域网地址交换，保证初次会话纯走 Relay 通道
+        *rt_a.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        *rt_b.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+
+        let id_a = rt_a.local_device_id();
+        let id_b = rt_b.local_device_id();
+        let id_a_str = id_a.to_string();
+        let id_b_str = id_b.to_string();
+
+        let relay_a = crate::relay_runtime::RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a_str.clone(),
+            rt_a.listen_port(),
+            rt_a.transport_registry(),
+        );
+        let relay_b = crate::relay_runtime::RelayRuntime::start(
+            Arc::clone(&svc_b),
+            id_b_str.clone(),
+            rt_b.listen_port(),
+            rt_b.transport_registry(),
+        );
+        relay_a.set_local_candidates_override_for_test(Some(Vec::new()));
+        relay_b.set_local_candidates_override_for_test(Some(Vec::new()));
+        relay_a.set_test_extra_subscriptions(vec![id_b_str.clone()]);
+        relay_b.set_test_extra_subscriptions(vec![id_a_str.clone()]);
+
+        relay_a.configure(true, Some(ws_url.clone()));
+        relay_a.set_token(Some(token.to_string()));
+        relay_b.configure(true, Some(ws_url.clone()));
+        relay_b.set_token(Some(token.to_string()));
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            relay_a.status_snapshot().online
+                && relay_b.status_snapshot().online
+                && (relay_a.status_snapshot().matched_peers == 1
+                    || relay_b.status_snapshot().matched_peers == 1)
+        }));
+
+        // 1. 两个真实 LanRuntime 经 Relay 数据会话完成首次 TLS 1.3 + Matrix SAS 配对
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        let pairing_bridge = relay_a.open_data_bridge(&id_b_str).unwrap();
+        assert_eq!(
+            rt_a.transport_registry().classify_peer_addr(pairing_bridge),
+            TransportKind::Relay
+        );
+        rt_a.connect_pairing(pairing_bridge).unwrap();
+
+        assert!(wait_until(Duration::from_secs(6), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase
+                    == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+        let snap_a = rt_a.active_pairing_snapshot();
+        let snap_b = rt_b.active_pairing_snapshot();
+        assert_eq!(snap_a.sas_code, snap_b.sas_code);
+        rt_a.confirm_active_pairing(snap_a.attempt_id).unwrap();
+        rt_b.confirm_active_pairing(snap_b.attempt_id).unwrap();
+        assert!(wait_until(Duration::from_secs(6), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+                && rt_b.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
+        }));
+
+        // 关闭测试白名单并清除未持久化的回环地址后重启 A，验证已配对设备自动经 Relay 重连
+        relay_a.set_test_extra_subscriptions(Vec::new());
+        relay_b.set_test_extra_subscriptions(Vec::new());
+        relay_a.stop();
+        rt_a.stop();
+        svc_a
+            .with_storage(
+                |s| {
+                    s.clear_device_endpoints(&id_b_str)?;
+                    let mut dev = s.device(&id_b_str)?.unwrap();
+                    dev.last_known_address = None;
+                    s.save_device(&dev)?;
+                    Ok(())
+                },
+                true,
+            )
+            .unwrap();
+
+        let rt_a2 = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "MacA".into(),
+            0,
+        )
+        .unwrap();
+        *rt_a2.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        let relay_a2 = crate::relay_runtime::RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a_str.clone(),
+            rt_a2.listen_port(),
+            rt_a2.transport_registry(),
+        );
+        relay_a2.set_local_candidates_override_for_test(Some(Vec::new()));
+        relay_a2.configure(true, Some(ws_url));
+        relay_a2.set_token(Some(token.to_string()));
+        rt_a2.set_relay_candidate_source(Some(relay_a2.clone()));
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            relay_a2.status_snapshot().online
+                && relay_b.status_snapshot().online
+                && relay_a2.can_open_data_bridge(&id_b_str)
+        }));
+
+        // 2. 通过 connect_paired_auto 经 Relay 数据会话兜底完成固定 SPKI mTLS 重连
+        rt_a2.connect_paired_auto(id_b).unwrap();
+        assert!(wait_until(Duration::from_secs(8), || {
+            rt_a2
+                .online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Relay)
+                && rt_b
+                    .online_peers()
+                    .iter()
+                    .any(|p| p.device_id == id_a_str && p.transport_kind == TransportKind::Relay)
+        }));
+        assert!(relay_state.active_session_count() >= 1);
+
+        // 3. 经 Relay 数据通道完成 1 MiB 小文件端到端加密传输
+        let small_file = dir_a.path().join("sample-1mib.bin");
+        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        std::fs::write(&small_file, &payload).unwrap();
+        let req_id = rt_a2.send_files(&id_b_str, vec![small_file]).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_b.pending_file_offers()
+                .iter()
+                .any(|o| o.request_id == req_id)
+        }));
+        rt_b.accept_file_offer(&req_id, &save_dir_b).unwrap();
+
+        assert!(wait_until(Duration::from_secs(15), || {
+            svc_a
+                .files_for_peer(&id_b_str)
+                .map(|(files, _)| {
+                    files
+                        .iter()
+                        .any(|f| f.request_id == req_id && f.status == StoredTransferStatus::Completed)
+                })
+                .unwrap_or(false)
+                && svc_b
+                    .files_for_peer(&id_a_str)
+                    .map(|(files, _)| {
+                        files.iter().any(|f| {
+                            f.request_id == req_id && f.status == StoredTransferStatus::Completed
+                        })
+                    })
+                    .unwrap_or(false)
+        }));
+        let received = std::fs::read(save_dir_b.join("sample-1mib.bin")).unwrap();
+        assert_eq!(received, payload);
+
+        // 4. 随后发现局域网直连可达 -> 经多路径探活与自动升级脱离 Relay，Relay 数据会话被释放
+        rt_a2.allow_loopback_probe_for_test.store(true, Ordering::SeqCst);
+        let b_lan_addr = SocketAddr::from(([127, 0, 0, 1], rt_b.listen_port()));
+        handle_incoming_peer_endpoints(
+            &rt_a2,
+            id_b,
+            &id_b_str,
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            TransportKind::Relay,
+            rt_b.listen_port(),
+            vec![EndpointAddr {
+                ip: b_lan_addr.ip(),
+                hint: crate::wire::EndpointHint::Lan,
+            }],
+        );
+        assert!(wait_until(Duration::from_secs(6), || {
+            rt_a2
+                .online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Lan)
+                && rt_b
+                    .online_peers()
+                    .iter()
+                    .any(|p| p.device_id == id_a_str && p.transport_kind == TransportKind::Lan)
+        }));
+        assert!(wait_until(Duration::from_secs(5), || {
+            relay_state.active_session_count() == 0 && rt_a2.transport_registry().is_empty()
+        }));
+
+        relay_a2.stop();
+        relay_b.stop();
+        rt_a2.stop();
+        rt_b.stop();
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn relay_200mib_admission_rejects_oversized_on_sender_and_receiver_without_disk_or_relay_bytes() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let save_dir_b = dir_b.path().join("downloads");
+        std::fs::create_dir(&save_dir_b).unwrap();
+
+        let token = "admission-test-token";
+        let (relay_addr, _relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server(token);
+        let ws_url = format!("ws://{relay_addr}/ws");
+
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(Arc::clone(&svc_a), signer_a, "MacA".into(), 0).unwrap();
+        let rt_b = LanRuntime::start(Arc::clone(&svc_b), signer_b, "WinB".into(), 0).unwrap();
+        *rt_a.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        *rt_b.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        let (id_a, id_b) = pair_two_runtimes(&svc_a, &rt_a, &svc_b, &rt_b);
+        let id_a_str = id_a.to_string();
+        let id_b_str = id_b.to_string();
+
+        // 准备稀疏文件：199 MiB（允许）与 200 MiB（必须拒绝）及 1 KiB 普通文件
+        let f_199 = dir_a.path().join("ok-199m.bin");
+        let file_199 = File::create(&f_199).unwrap();
+        file_199.set_len(199 * 1024 * 1024).unwrap();
+        let f_200 = dir_a.path().join("blocked-200m.bin");
+        let file_200 = File::create(&f_200).unwrap();
+        file_200.set_len(MAX_RELAY_FILE_BYTES).unwrap();
+        let f_tiny = dir_a.path().join("tiny.txt");
+        std::fs::write(&f_tiny, b"hello").unwrap();
+
+        // 1. 直连 LAN 会话不受 200 MiB 限制：200 MiB FileOffer 允许发起
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Lan)
+        }));
+        let lan_req = rt_a.send_files(&id_b_str, vec![f_200.clone()]).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_b.pending_file_offers()
+                .iter()
+                .any(|o| o.request_id == lan_req)
+        }));
+        rt_b.reject_file_offer(&lan_req).unwrap();
+
+        // 2. 切换至经真实 Relay 数据会话的 Relay 通道
+        let relay_a = crate::relay_runtime::RelayRuntime::start(
+            Arc::clone(&svc_a),
+            id_a_str.clone(),
+            rt_a.listen_port(),
+            rt_a.transport_registry(),
+        );
+        let relay_b = crate::relay_runtime::RelayRuntime::start(
+            Arc::clone(&svc_b),
+            id_b_str.clone(),
+            rt_b.listen_port(),
+            rt_b.transport_registry(),
+        );
+        relay_a.set_local_candidates_override_for_test(Some(Vec::new()));
+        relay_b.set_local_candidates_override_for_test(Some(Vec::new()));
+        relay_a.configure(true, Some(ws_url.clone()));
+        relay_a.set_token(Some(token.to_string()));
+        relay_b.configure(true, Some(ws_url));
+        relay_b.set_token(Some(token.to_string()));
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            relay_a.status_snapshot().online
+                && relay_b.status_snapshot().online
+                && relay_a.can_open_data_bridge(&id_b_str)
+        }));
+        let bridge_addr = relay_a.open_data_bridge(&id_b_str).unwrap();
+        rt_a.connect_paired_with_intent(id_b, bridge_addr, ConnectIntent::ManualSwitch)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Relay)
+        }));
+
+        // 3. 发送端在 Relay 会话下：199 MiB 通过 FileOffer 准入（仅验准入后由 B 拒绝以免写入 199 MiB）
+        let req_199 = rt_a.send_files(&id_b_str, vec![f_199]).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_b.pending_file_offers()
+                .iter()
+                .any(|o| o.request_id == req_199)
+        }));
+        rt_b.reject_file_offer(&req_199).unwrap();
+
+        let count_before = svc_a.files_for_peer(&id_b_str).unwrap().0.len();
+        let bytes_before = relay_a.status_snapshot().used_bytes_today;
+
+        // 4. 发送端在 Relay 会话下：单文件 == 200 MiB 被立即拒绝，无数据库记录、无 Relay 字节
+        let err_200 = rt_a.send_files(&id_b_str, vec![f_200.clone()]).unwrap_err();
+        assert_eq!(err_200, CoreError::RelayFileTooLarge);
+        assert_eq!(svc_a.files_for_peer(&id_b_str).unwrap().0.len(), count_before);
+        assert_eq!(relay_a.status_snapshot().used_bytes_today, bytes_before);
+
+        // 5. 多文件请求包含 >= 200 MiB 文件时必须整体拒绝，连小文件 tiny.txt 也不能发送
+        let err_multi = rt_a.send_files(&id_b_str, vec![f_tiny, f_200]).unwrap_err();
+        assert_eq!(err_multi, CoreError::RelayFileTooLarge);
+        assert_eq!(svc_a.files_for_peer(&id_b_str).unwrap().0.len(), count_before);
+
+        // 6. 模拟旧版/恶意发送端绕过本地检查直接发原始 FileOffer(200 MiB) 到接收端：
+        // 接收端必须以专用 reason_code=5 拒绝且不写入任何 DB 记录或临时文件
+        let b_count_before = svc_b.files_for_peer(&id_a_str).unwrap().0.len();
+        let raw_tx = rt_a
+            .online_peers
+            .lock()
+            .unwrap()
+            .get(&id_b_str)
+            .unwrap()
+            .outgoing
+            .clone();
+        let malicious_req_id = [0x9Au8; 16];
+        let malicious_req_hex = hex_encode_16(&malicious_req_id);
+        raw_tx
+            .send(WireFrame::FileOffer {
+                request_id: malicious_req_id,
+                files: vec![FileOfferEntry {
+                    file_id: [0x9Bu8; 16],
+                    name: "malicious-200m.bin".to_string(),
+                    size: MAX_RELAY_FILE_BYTES,
+                }],
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(svc_b.files_for_peer(&id_a_str).unwrap().0.len(), b_count_before);
+        assert!(!rt_b
+            .pending_file_offers()
+            .iter()
+            .any(|o| o.request_id == malicious_req_hex));
+        assert_eq!(std::fs::read_dir(&save_dir_b).unwrap().count(), 0);
+
+        relay_a.stop();
+        relay_b.stop();
+        rt_a.stop();
+        rt_b.stop();
+        let _ = shutdown_tx.send(());
     }
 }
 

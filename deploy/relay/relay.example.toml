@@ -20,10 +20,13 @@ hello_timeout_secs = 10
 max_connections_total = 1000
 max_connections_per_token = 64
 
-# 二期数据中继预算与并发参数（一期信令模式仅用于 HelloAck / Pong 额度回传）
+# 数据中继预算、速率与并发参数（纯内存态，重启即清空）
 max_sessions_per_device = 4
-session_budget_bytes = 268435456          # 256 MiB / 会话
-daily_budget_bytes_per_device = 536870912 # 512 MiB / 设备 / 日
+session_budget_bytes = 268435456           # 256 MiB / 会话
+daily_budget_bytes_per_device = 536870912  # 512 MiB / 设备 / 日
+daily_budget_bytes_per_token = 2147483648  # 2 GiB / 令牌 / 日
+max_bytes_per_sec_per_token = 10485760     # 10 MiB/s / 令牌
+session_handshake_timeout_secs = 30
 
 # 是否向互相订阅的对端附带服务端观测到的来源 IP（默认关闭以最小化元数据暴露）
 expose_observed_ip = false

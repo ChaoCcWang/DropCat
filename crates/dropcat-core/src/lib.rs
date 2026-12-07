@@ -235,6 +235,7 @@ pub enum CoreError {
     Unavailable,
     InvalidInput,
     IdentityVerificationFailed,
+    RelayFileTooLarge,
 }
 
 impl fmt::Display for CoreError {
@@ -244,6 +245,9 @@ impl fmt::Display for CoreError {
             Self::Unavailable => "服务当前不可用",
             Self::InvalidInput => "输入无效",
             Self::IdentityVerificationFailed => "设备身份验证失败",
+            Self::RelayFileTooLarge => {
+                "文件达到或超过中继小文件上限（200 MB），请改用直连、AWDL 或有线"
+            }
         };
         f.write_str(message)
     }
