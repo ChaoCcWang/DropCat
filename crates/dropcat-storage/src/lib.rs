@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 
 #[derive(Debug)]
@@ -163,6 +163,10 @@ pub struct Settings {
     pub background_on_close: bool,
     /// 接收文件前是否弹确认；关闭后自动保存到默认下载目录（同名自动重命名）。
     pub file_transfer_prompt: bool,
+    /// 是否启用公网 Relay 中继发现（默认关闭）。
+    pub relay_enabled: bool,
+    /// 可选公网 Relay 服务地址（如 `wss://relay.example.com/ws`）；不含访问令牌。
+    pub relay_url: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -175,6 +179,8 @@ impl Default for Settings {
             launch_at_login: false,
             background_on_close: true,
             file_transfer_prompt: true,
+            relay_enabled: false,
+            relay_url: None,
         }
     }
 }
@@ -237,6 +243,9 @@ impl Storage {
                     }
                 }
             }
+        }
+        if version < 6 {
+            tx.execute_batch(MIGRATION_V6)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -499,7 +508,7 @@ impl Storage {
         Ok(self
             .conn
             .query_row(
-                "SELECT device_name, download_directory, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt FROM settings WHERE id=1",
+                "SELECT device_name, download_directory, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url FROM settings WHERE id=1",
                 [],
                 |r| {
                     Ok(Settings {
@@ -511,6 +520,8 @@ impl Storage {
                         launch_at_login: r.get(5)?,
                         background_on_close: r.get(6)?,
                         file_transfer_prompt: r.get(7)?,
+                        relay_enabled: r.get(8)?,
+                        relay_url: r.get(9)?,
                     })
                 },
             )
@@ -519,8 +530,8 @@ impl Storage {
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO settings (id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET device_name=excluded.device_name, download_directory=excluded.download_directory, notifications_enabled=excluded.notifications_enabled, pairing_notifications=excluded.pairing_notifications, file_notifications=excluded.file_notifications, message_notifications=excluded.message_notifications, launch_at_login=excluded.launch_at_login, background_on_close=excluded.background_on_close, file_transfer_prompt=excluded.file_transfer_prompt",
-            params![settings.device_name, settings.download_directory, settings.pairing_notifications || settings.file_notifications || settings.message_notifications, settings.pairing_notifications, settings.file_notifications, settings.message_notifications, settings.launch_at_login, settings.background_on_close, settings.file_transfer_prompt],
+            "INSERT INTO settings (id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO UPDATE SET device_name=excluded.device_name, download_directory=excluded.download_directory, notifications_enabled=excluded.notifications_enabled, pairing_notifications=excluded.pairing_notifications, file_notifications=excluded.file_notifications, message_notifications=excluded.message_notifications, launch_at_login=excluded.launch_at_login, background_on_close=excluded.background_on_close, file_transfer_prompt=excluded.file_transfer_prompt, relay_enabled=excluded.relay_enabled, relay_url=excluded.relay_url",
+            params![settings.device_name, settings.download_directory, settings.pairing_notifications || settings.file_notifications || settings.message_notifications, settings.pairing_notifications, settings.file_notifications, settings.message_notifications, settings.launch_at_login, settings.background_on_close, settings.file_transfer_prompt, settings.relay_enabled, settings.relay_url],
         )?;
         Ok(())
     }
@@ -762,6 +773,11 @@ CREATE TABLE device_endpoints (
     PRIMARY KEY(device_id, transport_kind, address)
 );
 CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_verified_ms DESC, updated_ms DESC);
+"#;
+
+const MIGRATION_V6: &str = r#"
+ALTER TABLE settings ADD COLUMN relay_enabled INTEGER NOT NULL DEFAULT 0 CHECK(relay_enabled IN (0, 1));
+ALTER TABLE settings ADD COLUMN relay_url TEXT;
 "#;
 
 #[cfg(test)]

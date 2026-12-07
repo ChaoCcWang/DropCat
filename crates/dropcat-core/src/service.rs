@@ -18,6 +18,9 @@ use crate::pairing::{
     RateLimitConfig,
 };
 use crate::pairing_mode::MAX_PAIRING_DURATION;
+use crate::relay_runtime::{
+    test_connection as test_relay_connection_impl, RelayCandidateSource, RelayRuntime,
+};
 use crate::tls_identity::{CallbackExternalSigner, DropCatExternalSignFn, ExternalP256Signer};
 use crate::transport::{ConnectIntent, TransportKind};
 use crate::{CoreError, DeviceId, EventSequence};
@@ -996,6 +999,9 @@ fn format_preview_text(raw: &str) -> String {
 pub struct DropCatCoreHandle {
     service: Arc<CoreService>,
     runtime: Mutex<Option<Arc<LanRuntime>>>,
+    relay: Mutex<Option<Arc<RelayRuntime>>>,
+    /// 仅保存在内存中的 Relay 访问令牌，严禁写入 SQLite 或日志。
+    relay_token: Mutex<Option<zeroize::Zeroizing<String>>>,
 }
 
 /// 打开数据库并创建应用级核心实例；打开失败或遇到较新数据库版本时返回 NULL。
@@ -1020,6 +1026,8 @@ pub unsafe extern "C" fn dropcat_core_create(path: *const c_char) -> *mut DropCa
     Box::into_raw(Box::new(DropCatCoreHandle {
         service: Arc::new(service),
         runtime: Mutex::new(None),
+        relay: Mutex::new(None),
+        relay_token: Mutex::new(None),
     }))
 }
 
@@ -1032,6 +1040,11 @@ pub unsafe extern "C" fn dropcat_core_create(path: *const c_char) -> *mut DropCa
 pub unsafe extern "C" fn dropcat_core_destroy(handle: *mut DropCatCoreHandle) {
     if !handle.is_null() {
         let boxed = Box::from_raw(handle);
+        if let Ok(mut relay_guard) = boxed.relay.lock() {
+            if let Some(relay) = relay_guard.take() {
+                relay.stop();
+            }
+        }
         if let Ok(mut guard) = boxed.runtime.lock() {
             if let Some(rt) = guard.take() {
                 rt.stop();
@@ -1290,6 +1303,11 @@ pub unsafe extern "C" fn dropcat_core_start_network(
     let Ok(mut guard) = handle.runtime.lock() else {
         return -2;
     };
+    if let Ok(mut relay_guard) = handle.relay.lock() {
+        if let Some(prev_relay) = relay_guard.take() {
+            prev_relay.stop();
+        }
+    }
     if let Some(prev) = guard.take() {
         prev.stop();
     }
@@ -1303,6 +1321,21 @@ pub unsafe extern "C" fn dropcat_core_start_network(
         Err(CoreError::InvalidInput) | Err(CoreError::IdentityVerificationFailed) => return -1,
         Err(_) => return -2,
     };
+    let relay = RelayRuntime::start(
+        Arc::clone(&handle.service),
+        rt.local_device_id().to_string(),
+        rt.listen_port(),
+    );
+    if let Ok(tok_guard) = handle.relay_token.lock() {
+        if let Some(token) = tok_guard.as_ref() {
+            relay.set_token(Some(token.as_str().to_string()));
+        }
+    }
+    let candidate_source: Arc<dyn RelayCandidateSource> = relay.clone();
+    rt.set_relay_candidate_source(Some(candidate_source));
+    if let Ok(mut relay_guard) = handle.relay.lock() {
+        *relay_guard = Some(relay);
+    }
     if !out_bound_port.is_null() {
         *out_bound_port = rt.listen_port();
     }
@@ -1319,10 +1352,16 @@ pub unsafe extern "C" fn dropcat_core_stop_network(handle: *const DropCatCoreHan
     let Some(handle) = handle.as_ref() else {
         return -1;
     };
+    if let Ok(mut relay_guard) = handle.relay.lock() {
+        if let Some(relay) = relay_guard.take() {
+            relay.stop();
+        }
+    }
     let Ok(mut guard) = handle.runtime.lock() else {
         return -2;
     };
     if let Some(rt) = guard.take() {
+        rt.set_relay_candidate_source(None);
         rt.stop();
     }
     0
@@ -2528,6 +2567,11 @@ pub unsafe extern "C" fn dropcat_core_save_settings(
     let Ok(download_directory) = opt_str(download_directory) else {
         return -1;
     };
+    let existing = handle
+        .service
+        .with_storage(|s| s.settings(), false)
+        .map(|(s, _)| s)
+        .unwrap_or_default();
     let new_settings = dropcat_storage::Settings {
         device_name: device_name.clone(),
         download_directory,
@@ -2537,6 +2581,8 @@ pub unsafe extern "C" fn dropcat_core_save_settings(
         launch_at_login: launch_at_login != 0,
         background_on_close: background_on_close != 0,
         file_transfer_prompt: file_transfer_prompt != 0,
+        relay_enabled: existing.relay_enabled,
+        relay_url: existing.relay_url,
     };
     let Ok((_, seq)) = handle
         .service
@@ -2551,6 +2597,256 @@ pub unsafe extern "C" fn dropcat_core_save_settings(
     }
     if !out_sequence.is_null() {
         *out_sequence = seq.0;
+    }
+    0
+}
+
+/// 读取 Relay 持久化设置（开关与 URL；不含令牌）。
+///
+/// # Safety
+/// `handle` 与 `callback` 在本次调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_get_relay_settings(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, u8, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let Ok((settings, _)) = handle.service.with_storage(|s| s.settings(), false) else {
+        return -2;
+    };
+    let Ok(url_c) = CString::new(settings.relay_url.unwrap_or_default()) else {
+        return -3;
+    };
+    callback(context, u8::from(settings.relay_enabled), url_c.as_ptr());
+    0
+}
+
+/// 持久化更新 Relay 开关与 URL，并立即作用于运行中的 Relay 客户端（无需重启）。
+///
+/// # Safety
+/// `handle` 必须有效；`relay_url` 可为 NULL 或空字符串（表示清空 URL）。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_save_relay_settings(
+    handle: *const DropCatCoreHandle,
+    relay_enabled: u8,
+    relay_url: *const c_char,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let parsed_url = if relay_url.is_null() {
+        None
+    } else {
+        let Ok(raw) = CStr::from_ptr(relay_url).to_str() else {
+            return -1;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+    let enabled = relay_enabled != 0;
+    let Ok((_, seq)) = handle.service.with_storage(
+        |s| {
+            let mut settings = s.settings()?;
+            settings.relay_enabled = enabled;
+            settings.relay_url = parsed_url.clone();
+            s.save_settings(&settings)
+        },
+        true,
+    ) else {
+        return -2;
+    };
+    if let Ok(relay_guard) = handle.relay.lock() {
+        if let Some(relay) = relay_guard.as_ref() {
+            relay.configure(enabled, parsed_url);
+        }
+    }
+    if !out_sequence.is_null() {
+        *out_sequence = seq.0;
+    }
+    0
+}
+
+/// 仅在内存中设置或清除 Relay 访问令牌（传入 NULL 或空字符串表示清除）；绝不写入 SQLite 或日志。
+///
+/// # Safety
+/// `handle` 必须有效；`token` 若非空必须指向有效的 NUL 结尾 UTF-8 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_set_relay_token(
+    handle: *const DropCatCoreHandle,
+    token: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let next_token = if token.is_null() {
+        None
+    } else {
+        let Ok(raw) = CStr::from_ptr(token).to_str() else {
+            return -1;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(zeroize::Zeroizing::new(trimmed.to_owned()))
+        }
+    };
+    if let Ok(mut tok_guard) = handle.relay_token.lock() {
+        *tok_guard = next_token.clone();
+    } else {
+        return -2;
+    }
+    if let Ok(relay_guard) = handle.relay.lock() {
+        if let Some(relay) = relay_guard.as_ref() {
+            relay.set_token(next_token.map(|t| t.as_str().to_string()));
+        }
+    }
+    0
+}
+
+/// 查询当前 Relay 信令连接状态与当日流量（不含访问令牌）。
+///
+/// 回调参数：`(ctx, state_code, enabled, online, used_bytes_today, daily_budget_bytes, matched_peers, last_error)`。
+///
+/// # Safety
+/// `handle` 与 `callback` 在本次调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_relay_status(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, u8, u8, u8, u64, u64, u32, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let status = handle
+        .relay
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| r.status_snapshot()))
+        .unwrap_or_else(|| {
+            let mut s = crate::relay_runtime::RelayStatus::default();
+            if let Ok((settings, _)) = handle.service.with_storage(|st| st.settings(), false) {
+                s.enabled = settings.relay_enabled;
+                s.url = settings.relay_url;
+                s.state = if settings.relay_enabled {
+                    crate::relay_runtime::RelayConnectionState::Stopped
+                } else {
+                    crate::relay_runtime::RelayConnectionState::Disabled
+                };
+            }
+            s
+        });
+    let Ok(err_c) = CString::new(status.last_error.unwrap_or_default()) else {
+        return -3;
+    };
+    callback(
+        context,
+        status.state as u8,
+        u8::from(status.enabled),
+        u8::from(status.online),
+        status.used_bytes_today,
+        status.daily_budget_bytes,
+        u32::try_from(status.matched_peers).unwrap_or(u32::MAX),
+        err_c.as_ptr(),
+    );
+    0
+}
+
+/// 枚举当前经 Relay 发现的已配对设备候选地址（标注来源为 Relay，视为未授信连接线索）。
+///
+/// 回调参数：`(ctx, device_id, did_prefix, kind, addr)`。
+///
+/// # Safety
+/// `handle` 与 `callback` 在本次调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_relay_candidates(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, *const c_char),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let rows = handle
+        .relay
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| r.candidates_with_device_ids()))
+        .unwrap_or_default();
+    let encoded: Result<Vec<_>, _> = rows
+        .into_iter()
+        .map(|(device_id, prefix, kind, addr)| {
+            Ok((
+                CString::new(device_id)?,
+                CString::new(prefix)?,
+                CString::new(kind)?,
+                CString::new(addr)?,
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(encoded) = encoded else {
+        return -3;
+    };
+    for (device_id, prefix, kind, addr) in encoded {
+        callback(
+            context,
+            device_id.as_ptr(),
+            prefix.as_ptr(),
+            kind.as_ptr(),
+            addr.as_ptr(),
+        );
+    }
+    0
+}
+
+/// 一次性测试 Relay URL 与令牌的连接可达性、TLS 证书与鉴权结果；不改变现有长连接。
+///
+/// 回调参数：`(ctx, result_code, detail)`；函数返回 0 表示完成测试（诊断结果由 `result_code` 给出）。
+///
+/// # Safety
+/// `relay_url`、`token` 与可选的 `callback` 在本次调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_test_relay_connection(
+    relay_url: *const c_char,
+    token: *const c_char,
+    callback: Option<extern "C" fn(*mut c_void, u8, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    if relay_url.is_null() || token.is_null() {
+        return -1;
+    }
+    let Ok(url_str) = CStr::from_ptr(relay_url).to_str() else {
+        return -1;
+    };
+    let Ok(token_str) = CStr::from_ptr(token).to_str() else {
+        return -1;
+    };
+    let (result, detail) = test_relay_connection_impl(url_str, token_str);
+    if let Some(cb) = callback {
+        let Ok(detail_c) = CString::new(detail) else {
+            return -3;
+        };
+        cb(context, result as u8, detail_c.as_ptr());
     }
     0
 }
@@ -3359,6 +3655,162 @@ mod tests {
         unsafe {
             dropcat_core_destroy(ha);
             dropcat_core_destroy(hb);
+        }
+    }
+
+    #[test]
+    fn ffi_relay_settings_token_status_candidates_and_test_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("relay-ffi.db");
+        let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+        let handle = unsafe { dropcat_core_create(db_c.as_ptr()) };
+        assert!(!handle.is_null());
+
+        // 1. 默认设置：relay_enabled=0, relay_url=""
+        extern "C" fn collect_relay_cfg(ctx: *mut c_void, enabled: u8, url: *const c_char) {
+            let out = unsafe { &mut *(ctx as *mut (u8, String)) };
+            out.0 = enabled;
+            out.1 = unsafe { CStr::from_ptr(url) }.to_str().unwrap().to_string();
+        }
+        let mut cfg_out = (99u8, String::new());
+        unsafe {
+            assert_eq!(
+                dropcat_core_get_relay_settings(
+                    handle,
+                    Some(collect_relay_cfg),
+                    (&mut cfg_out as *mut (u8, String)).cast(),
+                ),
+                0
+            );
+        }
+        assert_eq!(cfg_out, (0, String::new()));
+
+        // 2. 启动进程内测试 Relay 服务端，验证 FFI 测试连接接口（有效/无效令牌）
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let token = "ffi-relay-secret-token";
+        let (addr, shutdown_tx) = tokio_rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg = dropcat_relay::RelayConfig {
+                listen_addr: addr.to_string(),
+                tokens: vec![token.to_string()],
+                ..dropcat_relay::RelayConfig::default()
+            };
+            let state = Arc::new(dropcat_relay::RelayState::new(cfg).unwrap());
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = dropcat_relay::serve(listener, state, async move {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            (addr, tx)
+        });
+        let ws_url = format!("ws://{addr}/ws");
+        let url_c = CString::new(ws_url.as_str()).unwrap();
+        let tok_c = CString::new(token).unwrap();
+        let bad_tok_c = CString::new("bad-token").unwrap();
+
+        extern "C" fn collect_test_res(ctx: *mut c_void, code: u8, detail: *const c_char) {
+            let out = unsafe { &mut *(ctx as *mut (u8, String)) };
+            out.0 = code;
+            out.1 = unsafe { CStr::from_ptr(detail) }
+                .to_str()
+                .unwrap()
+                .to_string();
+        }
+        let mut test_ok = (99u8, String::new());
+        let mut test_bad = (99u8, String::new());
+        unsafe {
+            assert_eq!(
+                dropcat_core_test_relay_connection(
+                    url_c.as_ptr(),
+                    tok_c.as_ptr(),
+                    Some(collect_test_res),
+                    (&mut test_ok as *mut (u8, String)).cast(),
+                ),
+                0
+            );
+            assert_eq!(
+                dropcat_core_test_relay_connection(
+                    url_c.as_ptr(),
+                    bad_tok_c.as_ptr(),
+                    Some(collect_test_res),
+                    (&mut test_bad as *mut (u8, String)).cast(),
+                ),
+                0
+            );
+        }
+        assert_eq!(test_ok.0, crate::relay_runtime::RelayTestResult::Ok as u8);
+        assert_eq!(
+            test_bad.0,
+            crate::relay_runtime::RelayTestResult::Unauthorized as u8
+        );
+
+        // 3. 保存 Relay 设置 + 内存注入令牌 -> 确认令牌绝对不落 SQLite
+        let mut seq = 0u64;
+        unsafe {
+            assert_eq!(
+                dropcat_core_save_relay_settings(handle, 1, url_c.as_ptr(), &mut seq),
+                0
+            );
+            assert_eq!(dropcat_core_set_relay_token(handle, tok_c.as_ptr()), 0);
+            assert_eq!(
+                dropcat_core_get_relay_settings(
+                    handle,
+                    Some(collect_relay_cfg),
+                    (&mut cfg_out as *mut (u8, String)).cast(),
+                ),
+                0
+            );
+        }
+        assert_eq!(cfg_out, (1, ws_url));
+        assert!(seq >= 1);
+
+        // 确认 SQLite 数据库文件原始内容中不含明文令牌。
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        assert!(
+            !db_bytes
+                .windows(token.len())
+                .any(|w| w == token.as_bytes()),
+            "relay token must never be persisted to SQLite"
+        );
+
+        // 4. 查询 Relay 状态快照与候选快照（未启动网络运行时返回安全默认值）
+        extern "C" fn collect_status(
+            ctx: *mut c_void,
+            state: u8,
+            enabled: u8,
+            online: u8,
+            _used: u64,
+            _budget: u64,
+            _matched: u32,
+            _err: *const c_char,
+        ) {
+            let out = unsafe { &mut *(ctx as *mut (u8, u8, u8)) };
+            *out = (state, enabled, online);
+        }
+        let mut status_out = (99u8, 99u8, 99u8);
+        unsafe {
+            assert_eq!(
+                dropcat_core_relay_status(
+                    handle,
+                    Some(collect_status),
+                    (&mut status_out as *mut (u8, u8, u8)).cast(),
+                ),
+                0
+            );
+        }
+        assert_eq!(status_out.1, 1);
+        assert_eq!(status_out.2, 0);
+
+        let _ = shutdown_tx.send(());
+        unsafe {
+            dropcat_core_destroy(handle);
         }
     }
 }

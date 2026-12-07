@@ -1,0 +1,32 @@
+[package]
+name = "dropcat-relay"
+version = "0.1.6"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "dropcat_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dropcat-relay"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+clap = { version = "=4.6.10", features = ["derive", "env"] }
+dropcat-relay-proto = { path = "../dropcat-relay-proto" }
+futures-util = "=0.3.34"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.156"
+subtle = "=2.6.1"
+tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "=1.2.3"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+tokio-tungstenite = "=0.29.0"
+
+[workspace]

@@ -24,6 +24,7 @@ use crate::file_transfer::{
 };
 use crate::network_info::{collect_local_exchangeable_endpoints, is_safe_probe_peer_ip};
 use crate::pairing::{PairingAbortReason, PairingCandidate, PairingPhase};
+use crate::relay_runtime::RelayCandidateSource;
 use crate::sas_pairing::{EstablishedPairingSas, InitiatorSas, PairingChannelBinding, ResponderSas};
 use crate::service::CoreService;
 use crate::tls_identity::{
@@ -241,6 +242,7 @@ pub struct LanRuntime {
     file_transfers: Arc<Mutex<FileTransferStore>>,
     transport_registry: TransportRegistry,
     peer_paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
+    relay_candidate_source: Mutex<Option<Arc<dyn RelayCandidateSource>>>,
     #[cfg(test)]
     allow_loopback_probe_for_test: Arc<AtomicBool>,
     #[cfg(test)]
@@ -292,6 +294,7 @@ impl LanRuntime {
             file_transfers: Arc::new(Mutex::new(FileTransferStore::default())),
             transport_registry: TransportRegistry::new(),
             peer_paths: Arc::new(Mutex::new(HashMap::new())),
+            relay_candidate_source: Mutex::new(None),
             #[cfg(test)]
             allow_loopback_probe_for_test: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -339,6 +342,13 @@ impl LanRuntime {
 
     pub fn transport_registry(&self) -> TransportRegistry {
         self.transport_registry.clone()
+    }
+
+    /// 绑定或解绑 Relay 候选来源；Relay 候选仅在局域网直连候选全部失败后参与兜底重连。
+    pub fn set_relay_candidate_source(&self, source: Option<Arc<dyn RelayCandidateSource>>) {
+        if let Ok(mut guard) = self.relay_candidate_source.lock() {
+            *guard = source;
+        }
     }
 
     pub fn local_device_id(&self) -> DeviceId {
@@ -511,15 +521,15 @@ impl LanRuntime {
         }
         let expected_spki = stored.public_key;
         validate_p256_spki(&expected_spki)?;
-        let addrs = collect_reconnect_endpoints(
+        let plan = plan_reconnect_candidates(
             self,
             &peer_id_str,
             stored.last_known_address.as_deref(),
         );
-        if addrs.is_empty() {
+        if plan.is_empty() {
             return Err(CoreError::InvalidInput);
         }
-        spawn_concurrent_reconnect(self, peer_id, expected_spki, addrs, ConnectIntent::Normal)
+        spawn_reconnect_plan(self, peer_id, expected_spki, plan, ConnectIntent::Normal)
     }
 
     /// 向已配对（`Available`）设备发起严格固定 SPKI 的双向 TLS 1.3 重连。
@@ -1315,8 +1325,9 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
                 failure_counts.remove(&dev.id);
                 continue;
             }
-            let addrs = collect_reconnect_endpoints(rt, &dev.id, dev.last_known_address.as_deref());
-            if addrs.is_empty() {
+            let plan =
+                plan_reconnect_candidates(rt, &dev.id, dev.last_known_address.as_deref());
+            if plan.is_empty() {
                 continue;
             }
             let retry_delay = reconnect_backoff(failure_counts.get(&dev.id).copied().unwrap_or(0));
@@ -1338,19 +1349,97 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
             log_info(
                 "lan",
                 format!(
-                    "自动周知并多路径重连已配对设备：peer={}, candidates={}",
+                    "自动周知并多路径重连已配对设备：peer={}, lan_candidates={}, relay_candidates={}",
                     short_id(&dev.id),
-                    addrs.len()
+                    plan.lan_addrs.len(),
+                    plan.relay_addrs.len()
                 ),
             );
-            let _ = spawn_concurrent_reconnect(
+            let _ = spawn_reconnect_plan(
                 rt,
                 peer_id,
                 dev.public_key.clone(),
-                addrs,
+                plan,
                 ConnectIntent::Normal,
             );
         }
+    }
+}
+
+/// 严格分层的重连候选计划：优先尝试局域网直连候选，全部失败后再回退到 Relay 发现候选。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReconnectCandidatePlan {
+    pub lan_addrs: Vec<SocketAddr>,
+    pub relay_addrs: Vec<SocketAddr>,
+}
+
+impl ReconnectCandidatePlan {
+    pub fn is_empty(&self) -> bool {
+        self.lan_addrs.is_empty() && self.relay_addrs.is_empty()
+    }
+}
+
+/// 按 `AWDL > LAN > Relay` 严格优先级对候选通道进行排序（稳定排序保留同级 RTT/先后顺序）。
+pub fn sort_transport_candidates<T>(items: &mut [(TransportKind, T)]) {
+    items.sort_by(|a, b| b.0.priority().cmp(&a.0.priority()));
+}
+
+fn plan_reconnect_candidates(
+    rt: &LanRuntime,
+    peer_id: &str,
+    fallback_last_known: Option<&str>,
+) -> ReconnectCandidatePlan {
+    let lan_addrs = collect_reconnect_endpoints(rt, peer_id, fallback_last_known);
+    let mut seen: HashSet<SocketAddr> = lan_addrs.iter().copied().collect();
+    let mut relay_addrs = Vec::new();
+    let source = rt
+        .relay_candidate_source
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(source) = source {
+        for addr in source.candidate_addrs(peer_id) {
+            if is_usable_auto_reconnect_addr(addr, rt.listen_port) && seen.insert(addr) {
+                relay_addrs.push(addr);
+                if relay_addrs.len() >= MAX_CONCURRENT_RECONNECT_ATTEMPTS {
+                    break;
+                }
+            }
+        }
+    }
+    ReconnectCandidatePlan {
+        lan_addrs,
+        relay_addrs,
+    }
+}
+
+fn spawn_reconnect_plan(
+    rt: &Arc<LanRuntime>,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
+    plan: ReconnectCandidatePlan,
+    intent: ConnectIntent,
+) -> Result<(), CoreError> {
+    if !plan.lan_addrs.is_empty() {
+        spawn_concurrent_reconnect_inner(
+            rt,
+            peer_id,
+            expected_spki,
+            plan.lan_addrs,
+            plan.relay_addrs,
+            intent,
+        )
+    } else if !plan.relay_addrs.is_empty() {
+        spawn_concurrent_reconnect_inner(
+            rt,
+            peer_id,
+            expected_spki,
+            plan.relay_addrs,
+            Vec::new(),
+            intent,
+        )
+    } else {
+        Err(CoreError::InvalidInput)
     }
 }
 
@@ -1384,11 +1473,23 @@ fn collect_reconnect_endpoints(
     result
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn spawn_concurrent_reconnect(
     rt: &Arc<LanRuntime>,
     peer_id: DeviceId,
     expected_spki: Vec<u8>,
+    addrs: Vec<SocketAddr>,
+    intent: ConnectIntent,
+) -> Result<(), CoreError> {
+    spawn_concurrent_reconnect_inner(rt, peer_id, expected_spki, addrs, Vec::new(), intent)
+}
+
+fn spawn_concurrent_reconnect_inner(
+    rt: &Arc<LanRuntime>,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
     mut addrs: Vec<SocketAddr>,
+    relay_fallback_addrs: Vec<SocketAddr>,
     intent: ConnectIntent,
 ) -> Result<(), CoreError> {
     addrs.truncate(MAX_CONCURRENT_RECONNECT_ATTEMPTS);
@@ -1414,6 +1515,17 @@ fn spawn_concurrent_reconnect(
 
     let won = Arc::new(AtomicBool::new(false));
     let remaining = Arc::new(AtomicUsize::new(addrs.len()));
+    let fallback_payload = if relay_fallback_addrs.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(Some(RelayFallbackTask {
+            rt: Arc::clone(rt),
+            peer_id,
+            expected_spki: expected_spki.clone(),
+            addrs: relay_fallback_addrs,
+            intent,
+        }))))
+    };
     let mut spawned = 0usize;
 
     for addr in addrs {
@@ -1422,12 +1534,15 @@ fn spawn_concurrent_reconnect(
         let peer_key = peer_id_str.clone();
         let won_flag = Arc::clone(&won);
         let rem = Arc::clone(&remaining);
+        let fallback_ref = fallback_payload.clone();
         let conn_id = rt.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let res = rt.spawn_worker("dropcat-paired-out", move || {
             let guard = RaceInflightGuard {
                 set: Arc::clone(&worker_rt.reconnect_inflight),
                 key: peer_key,
                 remaining: rem,
+                won: Arc::clone(&won_flag),
+                fallback: fallback_ref,
                 released: false,
             };
             run_outbound_paired(
@@ -1456,10 +1571,20 @@ fn spawn_concurrent_reconnect(
     Ok(())
 }
 
+struct RelayFallbackTask {
+    rt: Arc<LanRuntime>,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
+    addrs: Vec<SocketAddr>,
+    intent: ConnectIntent,
+}
+
 struct RaceInflightGuard {
     set: Arc<Mutex<HashSet<String>>>,
     key: String,
     remaining: Arc<AtomicUsize>,
+    won: Arc<AtomicBool>,
+    fallback: Option<Arc<Mutex<Option<RelayFallbackTask>>>>,
     released: bool,
 }
 
@@ -1473,6 +1598,41 @@ impl RaceInflightGuard {
         if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
             if let Ok(mut guard) = self.set.lock() {
                 guard.remove(&self.key);
+            }
+            // 仅当本轮直连候选全部失败时，才触发 Relay 候选回退重连。
+            if !self.won.load(Ordering::SeqCst) {
+                if let Some(fb) = self.fallback.as_ref() {
+                    if let Ok(mut slot) = fb.lock() {
+                        if let Some(task) = slot.take() {
+                            if !task.rt.shutdown.load(Ordering::SeqCst) {
+                                let already_online = task
+                                    .rt
+                                    .online_peers
+                                    .lock()
+                                    .map(|g| g.contains_key(&self.key))
+                                    .unwrap_or(false);
+                                if !already_online {
+                                    log_info(
+                                        "lan",
+                                        format!(
+                                            "局域网直连候选全部失败，回退尝试 Relay 发现候选：peer={}, count={}",
+                                            short_id(&self.key),
+                                            task.addrs.len()
+                                        ),
+                                    );
+                                    let _ = spawn_concurrent_reconnect_inner(
+                                        &task.rt,
+                                        task.peer_id,
+                                        task.expected_spki,
+                                        task.addrs,
+                                        Vec::new(),
+                                        task.intent,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -5203,6 +5363,125 @@ mod tests {
 
         stop_bridges.store(true, Ordering::SeqCst);
         rt_a.stop();
+        rt_b.stop();
+    }
+
+    struct StubRelaySource {
+        addrs: Mutex<HashMap<String, Vec<SocketAddr>>>,
+    }
+
+    impl RelayCandidateSource for StubRelaySource {
+        fn candidate_addrs(&self, device_id_hex: &str) -> Vec<SocketAddr> {
+            self.addrs
+                .lock()
+                .ok()
+                .and_then(|g| g.get(device_id_hex).cloned())
+                .unwrap_or_default()
+        }
+
+        fn status_snapshot(&self) -> crate::relay_runtime::RelayStatus {
+            crate::relay_runtime::RelayStatus::default()
+        }
+    }
+
+    #[test]
+    fn relay_candidate_priority_ordering_and_fallback_after_lan_failure() {
+        // 1. 严格优先级排序：AWDL > LAN > Relay，同级保持稳定顺序。
+        let mut candidates = vec![
+            (TransportKind::Relay, "relay-1"),
+            (TransportKind::Lan, "lan-1"),
+            (TransportKind::Awdl, "awdl-1"),
+            (TransportKind::Lan, "lan-2"),
+            (TransportKind::Relay, "relay-2"),
+        ];
+        sort_transport_candidates(&mut candidates);
+        assert_eq!(
+            candidates,
+            vec![
+                (TransportKind::Awdl, "awdl-1"),
+                (TransportKind::Lan, "lan-1"),
+                (TransportKind::Lan, "lan-2"),
+                (TransportKind::Relay, "relay-1"),
+                (TransportKind::Relay, "relay-2"),
+            ]
+        );
+
+        // 2. 分层候选规划 + 局域网直连失败后回退到 Relay 发现的候选地址完成固定 SPKI 重连。
+        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+
+        let rt_a = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "MacA".into(),
+            0,
+        )
+        .unwrap();
+        let rt_b = LanRuntime::start(
+            Arc::clone(&svc_b),
+            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
+            "WinB".into(),
+            0,
+        )
+        .unwrap();
+        *rt_a.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        *rt_b.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        let (_id_a, id_b) = pair_two_runtimes(&svc_a, &rt_a, &svc_b, &rt_b);
+        let id_b_str = id_b.to_string();
+        let real_b_addr = SocketAddr::from(([127, 0, 0, 1], rt_b.listen_port()));
+
+        // 构造一个已关闭的死端口模拟局域网缓存端点全部不可达。
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        // 停止 rt_a 并清空 LAN 缓存，仅留死端口在 last_known_address，把真实地址放入 Relay 候选来源。
+        rt_a.stop();
+        svc_a
+            .with_storage(
+                |s| {
+                    s.clear_device_endpoints(&id_b_str)?;
+                    let mut dev = s.device(&id_b_str)?.unwrap();
+                    dev.last_known_address = Some(dead_addr.to_string());
+                    s.save_device(&dev)?;
+                    Ok(())
+                },
+                true,
+            )
+            .unwrap();
+
+        let rt_a2 = LanRuntime::start(
+            Arc::clone(&svc_a),
+            Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>,
+            "MacA".into(),
+            0,
+        )
+        .unwrap();
+        *rt_a2.local_endpoints_override_for_test.lock().unwrap() = Some(Vec::new());
+        let mut relay_map = HashMap::new();
+        relay_map.insert(id_b_str.clone(), vec![dead_addr, real_b_addr]);
+        let relay_source = Arc::new(StubRelaySource {
+            addrs: Mutex::new(relay_map),
+        });
+        rt_a2.set_relay_candidate_source(Some(relay_source));
+
+        // 验证 plan_reconnect_candidates 分层且自动去重（dead_addr 仅在 lan_addrs 中，relay_addrs 仅留 real_b_addr）。
+        let plan = plan_reconnect_candidates(&rt_a2, &id_b_str, Some(&dead_addr.to_string()));
+        assert_eq!(plan.lan_addrs, vec![dead_addr]);
+        assert_eq!(plan.relay_addrs, vec![real_b_addr]);
+
+        // 触发 connect_paired_auto：dead_addr 失败后自动回退到 relay_addrs 中的 real_b_addr 完成 mTLS 重连。
+        rt_a2.connect_paired_auto(id_b).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a2
+                .online_peers()
+                .iter()
+                .any(|p| p.device_id == id_b_str)
+        }));
+
+        rt_a2.stop();
         rt_b.stop();
     }
 }

@@ -183,6 +183,10 @@ pub struct SettingsDto {
     pub launch_at_login: bool,
     pub background_on_close: bool,
     pub file_transfer_prompt: bool,
+    #[serde(default)]
+    pub relay_enabled: bool,
+    #[serde(default)]
+    pub relay_url: Option<String>,
 }
 
 impl From<StoredSettings> for SettingsDto {
@@ -196,6 +200,8 @@ impl From<StoredSettings> for SettingsDto {
             launch_at_login: s.launch_at_login,
             background_on_close: s.background_on_close,
             file_transfer_prompt: s.file_transfer_prompt,
+            relay_enabled: s.relay_enabled,
+            relay_url: s.relay_url,
         }
     }
 }
@@ -217,6 +223,11 @@ impl From<SettingsDto> for StoredSettings {
             launch_at_login: s.launch_at_login,
             background_on_close: s.background_on_close,
             file_transfer_prompt: s.file_transfer_prompt,
+            relay_enabled: s.relay_enabled,
+            relay_url: s.relay_url.and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() { None } else { Some(t.to_owned()) }
+            }),
         }
     }
 }

@@ -5,6 +5,7 @@ pub mod lan_runtime;
 pub mod network_info;
 pub mod pairing;
 pub mod pairing_mode;
+pub mod relay_runtime;
 pub mod sas_pairing;
 pub mod service;
 pub mod tls_identity;

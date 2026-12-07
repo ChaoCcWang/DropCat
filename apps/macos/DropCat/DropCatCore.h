@@ -448,6 +448,82 @@ int32_t dropcat_core_save_settings(
     uint64_t *out_sequence
 );
 
+// Relay 信令连接状态码（对应 Rust `RelayConnectionState`）。
+#define DROPCAT_RELAY_STATE_DISABLED 0
+#define DROPCAT_RELAY_STATE_NOT_CONFIGURED 1
+#define DROPCAT_RELAY_STATE_CONNECTING 2
+#define DROPCAT_RELAY_STATE_CONNECTED 3
+#define DROPCAT_RELAY_STATE_UNREACHABLE 4
+#define DROPCAT_RELAY_STATE_TLS_ERROR 5
+#define DROPCAT_RELAY_STATE_UNAUTHORIZED 6
+#define DROPCAT_RELAY_STATE_VERSION_MISMATCH 7
+#define DROPCAT_RELAY_STATE_RATE_LIMITED 8
+#define DROPCAT_RELAY_STATE_INVALID_URL 9
+#define DROPCAT_RELAY_STATE_STOPPED 10
+
+// Relay 一次性连接测试结果码（对应 Rust `RelayTestResult`）。
+#define DROPCAT_RELAY_TEST_OK 0
+#define DROPCAT_RELAY_TEST_UNREACHABLE 1
+#define DROPCAT_RELAY_TEST_TLS_ERROR 2
+#define DROPCAT_RELAY_TEST_UNAUTHORIZED 3
+#define DROPCAT_RELAY_TEST_VERSION_MISMATCH 4
+#define DROPCAT_RELAY_TEST_INVALID_URL 5
+#define DROPCAT_RELAY_TEST_RATE_LIMITED 6
+#define DROPCAT_RELAY_TEST_PROTOCOL_ERROR 7
+
+int32_t dropcat_core_get_relay_settings(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, uint8_t relay_enabled, const char *relay_url),
+    void *context
+);
+
+int32_t dropcat_core_save_relay_settings(
+    const DropCatCoreHandle *handle,
+    uint8_t relay_enabled,
+    const char *relay_url,
+    uint64_t *out_sequence
+);
+
+// 仅在内存中设置/清除 Relay 访问令牌（传入 NULL 或空字符串即清除），绝不写 SQLite 或日志。
+int32_t dropcat_core_set_relay_token(
+    const DropCatCoreHandle *handle,
+    const char *token
+);
+
+int32_t dropcat_core_relay_status(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        uint8_t state_code,
+        uint8_t enabled,
+        uint8_t online,
+        uint64_t used_bytes_today,
+        uint64_t daily_budget_bytes,
+        uint32_t matched_peers,
+        const char *last_error
+    ),
+    void *context
+);
+
+int32_t dropcat_core_relay_candidates(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        const char *device_id,
+        const char *did_prefix,
+        const char *kind,
+        const char *addr
+    ),
+    void *context
+);
+
+int32_t dropcat_core_test_relay_connection(
+    const char *relay_url,
+    const char *token,
+    void (*callback)(void *context, uint8_t result_code, const char *detail),
+    void *context
+);
+
 // 初始化诊断日志文件并写入脱敏日志（level: 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR）。
 int32_t dropcat_core_init_log(const char *path);
 int32_t dropcat_core_write_log(uint8_t level, const char *tag, const char *message);

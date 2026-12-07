@@ -76,6 +76,8 @@ fn persistence_and_unpair_keep_history() {
         launch_at_login: true,
         background_on_close: false,
         file_transfer_prompt: false,
+        relay_enabled: true,
+        relay_url: Some("wss://relay.example.com/ws".into()),
     };
     store.save_settings(&settings).unwrap();
     store.unpair_device("peer").unwrap();
@@ -171,6 +173,8 @@ fn migrate_v1_preserves_data_and_notification_preference() {
             launch_at_login: true,
             background_on_close: false,
             file_transfer_prompt: true,
+            relay_enabled: false,
+            relay_url: None,
         }
     );
     assert_eq!(store.device("peer").unwrap().unwrap().name, "Laptop");
@@ -736,6 +740,46 @@ fn device_endpoints_crud_rejects_loopback_and_enforces_lru_cap() {
     assert_eq!(
         store.list_device_endpoints(&dev.id).unwrap().len(),
         MAX_ENDPOINTS_PER_DEVICE - 1
+    );
+}
+
+#[test]
+fn v5_migration_adds_relay_settings_with_safe_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("v5.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA_V1).unwrap();
+    conn.execute_batch(MIGRATION_V2).unwrap();
+    conn.execute_batch(MIGRATION_V3).unwrap();
+    conn.execute_batch(MIGRATION_V4).unwrap();
+    conn.execute_batch(MIGRATION_V5).unwrap();
+    conn.pragma_update(None, "user_version", 5).unwrap();
+    conn.execute(
+        "INSERT INTO settings (id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt)
+         VALUES (1, 'MacMini', '/tmp', 1, 1, 1, 1, 0, 1, 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = Storage::open(&db).unwrap();
+    let settings = store.settings().unwrap();
+    assert!(!settings.relay_enabled);
+    assert_eq!(settings.relay_url, None);
+    assert_eq!(settings.device_name.as_deref(), Some("MacMini"));
+
+    let mut updated = settings;
+    updated.relay_enabled = true;
+    updated.relay_url = Some("wss://relay.example.com/ws".to_string());
+    store.save_settings(&updated).unwrap();
+    drop(store);
+
+    let reopened = Storage::open(&db).unwrap();
+    let loaded = reopened.settings().unwrap();
+    assert!(loaded.relay_enabled);
+    assert_eq!(
+        loaded.relay_url.as_deref(),
+        Some("wss://relay.example.com/ws")
     );
 }
 

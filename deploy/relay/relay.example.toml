@@ -1,0 +1,29 @@
+# DropCat Relay 服务端示例配置（TOML）
+# 生产环境请将本文件权限设为 0600，并仅在反向代理（Caddy / Nginx 443 WSS）之后监听本机地址。
+
+# 监听地址（默认 0.0.0.0:8443；置于同机反向代理之后推荐 127.0.0.1:8443）
+listen_addr = "127.0.0.1:8443"
+
+# 访问令牌列表（支持配置多个令牌以实现零中断令牌轮换；请使用高熵随机字符串）
+tokens = [
+  "replace-with-strong-random-token-1",
+]
+
+# 心跳间隔（秒）与在线 TTL（秒，超时自动清理僵尸记录）
+heartbeat_interval_secs = 30
+ttl_secs = 90
+
+# 首帧 Hello 握手超时（秒）
+hello_timeout_secs = 10
+
+# 全局最大并发连接数 & 每令牌最大并发连接数
+max_connections_total = 1000
+max_connections_per_token = 64
+
+# 二期数据中继预算与并发参数（一期信令模式仅用于 HelloAck / Pong 额度回传）
+max_sessions_per_device = 4
+session_budget_bytes = 268435456          # 256 MiB / 会话
+daily_budget_bytes_per_device = 536870912 # 512 MiB / 设备 / 日
+
+# 是否向互相订阅的对端附带服务端观测到的来源 IP（默认关闭以最小化元数据暴露）
+expose_observed_ip = false
