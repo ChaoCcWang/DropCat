@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -176,15 +176,18 @@ enum Command {
         session_id: [u8; SESSION_ID_LEN],
         target_did_prefix: String,
     },
-    SendBinary {
-        session_id: [u8; SESSION_ID_LEN],
-        payload: Vec<u8>,
-    },
     CloseSession {
         session_id: [u8; SESSION_ID_LEN],
         reason: Option<RelayErrorCode>,
     },
 }
+
+struct OutboundBinaryItem {
+    session_id: [u8; SESSION_ID_LEN],
+    payload: Vec<u8>,
+}
+
+const OUTBOUND_BINARY_QUEUE_CAP: usize = 64;
 
 enum BridgeDataMsg {
     Data(Vec<u8>),
@@ -208,6 +211,7 @@ struct RelayShared {
     local_did_hex: String,
     local_listen_port: u16,
     transport_registry: TransportRegistry,
+    data_tx: SyncSender<OutboundBinaryItem>,
     sessions: Mutex<HashMap<[u8; SESSION_ID_LEN], ActiveSessionEntry>>,
     bridge_threads: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(test)]
@@ -222,6 +226,7 @@ impl RelayShared {
         local_did_hex: String,
         local_listen_port: u16,
         transport_registry: TransportRegistry,
+        data_tx: SyncSender<OutboundBinaryItem>,
     ) -> Self {
         Self {
             status: Mutex::new(RelayStatus::default()),
@@ -231,6 +236,7 @@ impl RelayShared {
             local_did_hex,
             local_listen_port,
             transport_registry,
+            data_tx,
             sessions: Mutex::new(HashMap::new()),
             bridge_threads: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -471,11 +477,13 @@ impl RelayRuntime {
         local_listen_port: u16,
         transport_registry: TransportRegistry,
     ) -> Arc<Self> {
+        let (data_tx, data_rx) = mpsc::sync_channel::<OutboundBinaryItem>(OUTBOUND_BINARY_QUEUE_CAP);
         let shared = Arc::new(RelayShared::new(
             service,
             local_did_hex,
             local_listen_port,
             transport_registry,
+            data_tx,
         ));
         let (tx, rx) = mpsc::channel::<Command>();
 
@@ -511,7 +519,7 @@ impl RelayRuntime {
         let worker_tx = tx.clone();
         let handle = thread::Builder::new()
             .name("dropcat-relay".to_string())
-            .spawn(move || worker_loop(worker_shared, rx, worker_tx, initial))
+            .spawn(move || worker_loop(worker_shared, rx, data_rx, worker_tx, initial))
             .ok();
 
         Arc::new(Self {
@@ -1183,10 +1191,7 @@ fn apply_command(
 ) -> bool {
     match command {
         Command::Shutdown => false,
-        Command::Refresh
-        | Command::SendOffer { .. }
-        | Command::SendBinary { .. }
-        | Command::CloseSession { .. } => true,
+        Command::Refresh | Command::SendOffer { .. } | Command::CloseSession { .. } => true,
         Command::Configure(next) => {
             *cfg = next;
             shared.update_status(|s| {
@@ -1219,8 +1224,11 @@ fn run_session(
     shared: Arc<RelayShared>,
     cfg: &RelayConfigState,
     rx: &Receiver<Command>,
+    data_rx: &Receiver<OutboundBinaryItem>,
     cmd_tx: &Sender<Command>,
 ) -> SessionExit {
+    // 丢弃上一条连接遗留的旧二进制数据帧
+    while data_rx.try_recv().is_ok() {}
     let Some(raw_url) = cfg.url.as_deref() else {
         return SessionExit::Fatal(
             RelayConnectionState::NotConfigured,
@@ -1296,10 +1304,13 @@ fn run_session(
     > = HashMap::new();
 
     let result = loop {
-        // 1. 排空控制与数据发送命令
+        // 1. 排空控制命令（至多 32 条）与有界二进制数据帧（至多 16 帧/轮，保障入站读帧与心跳不饿死）
         let mut need_flush = false;
         let mut exit_cmd: Option<SessionExit> = None;
-        while let Some(cmd) = try_poll_command(rx) {
+        for _ in 0..32 {
+            let Some(cmd) = try_poll_command(rx) else {
+                break;
+            };
             match cmd {
                 Command::Refresh => {
                     last_register = None;
@@ -1333,19 +1344,6 @@ fn run_session(
                         need_flush = true;
                     }
                 }
-                Command::SendBinary {
-                    session_id,
-                    payload,
-                } => {
-                    if send_binary_queued(&mut ws, session_id, payload).is_err() {
-                        exit_cmd = Some(SessionExit::Transient(
-                            RelayConnectionState::Unreachable,
-                            "failed to send binary relay frame".to_string(),
-                        ));
-                        break;
-                    }
-                    need_flush = true;
-                }
                 Command::CloseSession { session_id, reason } => {
                     let msg = ClientMessage::SessionClose {
                         session_id: encode_session_id_hex(&session_id),
@@ -1367,10 +1365,29 @@ fn run_session(
         if let Some(exit) = exit_cmd {
             break exit;
         }
-        if need_flush && ws.flush().is_err() {
+        let mut binary_send_err = false;
+        for _ in 0..16 {
+            let Ok(item) = data_rx.try_recv() else {
+                break;
+            };
+            let is_active = shared
+                .sessions
+                .lock()
+                .map(|g| g.contains_key(&item.session_id))
+                .unwrap_or(false);
+            if !is_active {
+                continue;
+            }
+            if send_binary_queued(&mut ws, item.session_id, item.payload).is_err() {
+                binary_send_err = true;
+                break;
+            }
+            need_flush = true;
+        }
+        if binary_send_err || (need_flush && ws.flush().is_err()) {
             break SessionExit::Transient(
                 RelayConnectionState::Unreachable,
-                "failed to flush relay websocket".to_string(),
+                "failed to send binary relay frame".to_string(),
             );
         }
 
@@ -1579,11 +1596,16 @@ fn run_session(
                         }
                     }
                     ServerMessage::Error { code, message } => match code {
-                        RelayErrorCode::VersionMismatch
-                        | RelayErrorCode::Unauthorized
-                        | RelayErrorCode::RateLimited
-                        | RelayErrorCode::ConnectionLimitExceeded => {
+                        RelayErrorCode::VersionMismatch | RelayErrorCode::Unauthorized => {
                             fatal_exit = Some(SessionExit::Fatal(
+                                RelayConnectionState::from_error_code(code),
+                                message,
+                            ));
+                            break;
+                        }
+                        RelayErrorCode::RateLimited
+                        | RelayErrorCode::ConnectionLimitExceeded => {
+                            fatal_exit = Some(SessionExit::Transient(
                                 RelayConnectionState::from_error_code(code),
                                 message,
                             ));
@@ -1746,7 +1768,7 @@ fn pump_bridge_stream(
     let mut write_stream = stream;
 
     let reader_stop = Arc::clone(&stop_flag);
-    let reader_cmd = cmd_tx.clone();
+    let reader_data_tx = shared.data_tx.clone();
     let reader_handle = thread::Builder::new()
         .name("dropcat-relay-rd".to_string())
         .spawn(move || {
@@ -1756,14 +1778,26 @@ fn pump_bridge_stream(
                 match read_stream.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if reader_cmd
-                            .send(Command::SendBinary {
-                                session_id,
-                                payload: buf[..n].to_vec(),
-                            })
-                            .is_err()
-                        {
-                            break;
+                        let mut pending = Some(OutboundBinaryItem {
+                            session_id,
+                            payload: buf[..n].to_vec(),
+                        });
+                        while let Some(item) = pending.take() {
+                            if reader_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            match reader_data_tx.try_send(item) {
+                                Ok(()) => break,
+                                Err(TrySendError::Full(back)) => {
+                                    // 出站 WSS 拥塞时暂停读本地回环 TCP，把背压精准传递给 LanRuntime
+                                    pending = Some(back);
+                                    thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(TrySendError::Disconnected(_)) => {
+                                    reader_stop.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(err)
@@ -1809,6 +1843,7 @@ fn pump_bridge_stream(
 fn worker_loop(
     shared: Arc<RelayShared>,
     rx: Receiver<Command>,
+    data_rx: Receiver<OutboundBinaryItem>,
     cmd_tx: Sender<Command>,
     mut cfg: RelayConfigState,
 ) {
@@ -1867,7 +1902,7 @@ fn worker_loop(
             continue;
         }
 
-        match run_session(Arc::clone(&shared), &cfg, &rx, &cmd_tx) {
+        match run_session(Arc::clone(&shared), &cfg, &rx, &data_rx, &cmd_tx) {
             SessionExit::Shutdown => {
                 shared.clear_candidates();
                 shared.set_state(RelayConnectionState::Stopped);
@@ -2107,6 +2142,7 @@ mod tests {
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             47890,
             TransportRegistry::new(),
+            mpsc::sync_channel(1).0,
         );
         {
             let mut paired = shared.paired.lock().unwrap();
@@ -2140,6 +2176,7 @@ mod tests {
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             47890,
             TransportRegistry::new(),
+            mpsc::sync_channel(1).0,
         );
         shared.store_candidates(
             "bbbbbbbbbbbbbbbb",

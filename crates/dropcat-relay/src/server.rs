@@ -343,14 +343,118 @@ async fn handle_socket(
                         }
                     }
                     Some(Ok(Message::Binary(raw))) => {
-                        if let Err(err) =
-                            state.forward_binary_frame(conn_id, raw.as_ref(), Instant::now())
-                        {
-                            if send_server_msg(&mut ws_tx, &err.into_server_message())
-                                .await
-                                .is_err()
-                            {
-                                break;
+                        match state.prepare_binary_forward(conn_id, raw.as_ref(), Instant::now()) {
+                            Ok(prepared) => {
+                                match prepared.target_tx.try_send(prepared.frame_bytes) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        state.close_session_from_backpressure(
+                                            &prepared.session_id,
+                                            prepared.init_conn,
+                                            prepared.resp_conn,
+                                            &prepared.session_id_hex,
+                                            RelayErrorCode::PeerUnavailable,
+                                        );
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(frame_bytes)) => {
+                                        // 背压等待：暂停从发送方读入 ws_rx，让 TCP 流控自然降速；
+                                        // 同时继续服务本连接自己的出站消息与关机信号，避免死锁。
+                                        let backpressure_deadline =
+                                            tokio::time::sleep(Duration::from_secs(30));
+                                        tokio::pin!(backpressure_deadline);
+                                        let mut pending_frame = Some(frame_bytes);
+                                        let mut abort_conn = false;
+
+                                        while let Some(bytes_to_send) = pending_frame.take() {
+                                            tokio::select! {
+                                                _ = shutdown_rx.changed() => {
+                                                    if *shutdown_rx.borrow() {
+                                                        let _ = ws_tx.send(Message::Close(None)).await;
+                                                        abort_conn = true;
+                                                        break;
+                                                    }
+                                                    pending_frame = Some(bytes_to_send);
+                                                }
+                                                outbound = outbound_rx.recv() => {
+                                                    match outbound {
+                                                        Some(msg) => {
+                                                            if send_server_msg(&mut ws_tx, &msg).await.is_err() {
+                                                                abort_conn = true;
+                                                                break;
+                                                            }
+                                                            pending_frame = Some(bytes_to_send);
+                                                        }
+                                                        None => {
+                                                            abort_conn = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                data_frame = data_rx.recv() => {
+                                                    match data_frame {
+                                                        Some(b) => {
+                                                            if ws_tx.send(Message::Binary(b.into())).await.is_err() {
+                                                                abort_conn = true;
+                                                                break;
+                                                            }
+                                                            pending_frame = Some(bytes_to_send);
+                                                        }
+                                                        None => {
+                                                            abort_conn = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                permit = prepared.target_tx.reserve() => {
+                                                    match permit {
+                                                        Ok(permit) => {
+                                                            permit.send(bytes_to_send);
+                                                        }
+                                                        Err(_) => {
+                                                            state.close_session_from_backpressure(
+                                                                &prepared.session_id,
+                                                                prepared.init_conn,
+                                                                prepared.resp_conn,
+                                                                &prepared.session_id_hex,
+                                                                RelayErrorCode::PeerUnavailable,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                _ = &mut backpressure_deadline => {
+                                                    state.close_session_from_backpressure(
+                                                        &prepared.session_id,
+                                                        prepared.init_conn,
+                                                        prepared.resp_conn,
+                                                        &prepared.session_id_hex,
+                                                        RelayErrorCode::RateLimited,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if abort_conn {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                match err.code {
+                                    // BudgetExceeded / RateLimited 已由 prepare_binary_forward 下发 SessionClosed 结束对应数据会话；
+                                    // SessionNotFound 可能是双方几乎同时关闭会话导致的在途尾帧，均不得撕毁整条信令 WS 连接。
+                                    RelayErrorCode::BudgetExceeded
+                                    | RelayErrorCode::RateLimited
+                                    | RelayErrorCode::SessionNotFound
+                                    | RelayErrorCode::PeerUnavailable => {}
+                                    _ => {
+                                        if send_server_msg(&mut ws_tx, &err.into_server_message())
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

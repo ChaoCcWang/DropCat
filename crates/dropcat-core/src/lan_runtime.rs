@@ -45,7 +45,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const IO_POLL_SLICE: Duration = Duration::from_millis(40);
 const FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
-const PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 256 * 1024;
+const PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 128 * 1024;
+/// 单个会话内允许排在 `FramedTlsTransport` 之前的未写出 `FileChunk` 上限（防止慢中继链路无界堆积与进度卡死）。
+const MAX_QUEUED_FILE_CHUNKS: usize = 16;
 const AUTO_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// 连续重连失败的退避上限；对端长期离线或已解除配对时避免每 5 秒无限重试。
 const AUTO_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -1776,7 +1778,7 @@ fn configure_stream(stream: &TcpStream) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(IO_POLL_SLICE))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(20)))?;
     Ok(())
 }
 
@@ -1837,11 +1839,29 @@ impl FramedTlsTransport {
 
     fn write_encoded_flushing(&mut self, mut data: &[u8]) -> io::Result<()> {
         use std::io::Write;
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !data.is_empty() {
             let written = self.conn.writer().write(data)?;
             data = &data[written..];
             while self.conn.wants_write() {
-                self.conn.write_tls(&mut self.stream)?;
+                match self.conn.write_tls(&mut self.stream) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS 写入返回 0 字节",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if (e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut)
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if written == 0 && !self.conn.wants_write() {
                 return Err(io::Error::new(
@@ -1880,6 +1900,7 @@ impl FramedTlsTransport {
         &mut self,
         incoming: &mut Vec<WireFrame>,
         outgoing_rx: Option<&mpsc::Receiver<WireFrame>>,
+        chunk_inflight: Option<&AtomicUsize>,
     ) -> io::Result<bool> {
         if let Some(rx) = outgoing_rx {
             // 每次轮询最多刷出 8 帧，避免大文件连续发送饿死入站读取与取消控制帧。
@@ -1887,6 +1908,11 @@ impl FramedTlsTransport {
                 let Ok(frame) = rx.try_recv() else {
                     break;
                 };
+                if matches!(frame, WireFrame::FileChunk { .. }) {
+                    if let Some(counter) = chunk_inflight {
+                        counter.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
                 let encoded = encode_frame(&frame)?;
                 self.write_encoded_flushing(&encoded)?;
             }
@@ -2441,7 +2467,7 @@ fn drive_pairing_confirmation_loop(
         }
 
         incoming.clear();
-        match transport.poll_once(&mut incoming, None) {
+        match transport.poll_once(&mut incoming, None, None) {
             Ok(false) => {
                 if completed {
                     break;
@@ -2837,6 +2863,8 @@ fn run_authenticated_session_loop(
         }
     }
     let (tx, rx) = mpsc::channel::<WireFrame>();
+    let chunk_inflight = Arc::new(AtomicUsize::new(0));
+    let session_alive = Arc::new(AtomicBool::new(true));
     let shared_crypto = Arc::new(Mutex::new(crypto));
     {
         let Ok(mut peers) = rt.online_peers.lock() else {
@@ -2997,7 +3025,7 @@ fn run_authenticated_session_loop(
         expire_stale_file_offers(rt, &peer_key, &tx);
 
         incoming.clear();
-        match transport.poll_once(&mut incoming, Some(&rx)) {
+        match transport.poll_once(&mut incoming, Some(&rx), Some(&chunk_inflight)) {
             Ok(true) => {}
             Ok(false) | Err(_) => break,
         }
@@ -3093,6 +3121,8 @@ fn run_authenticated_session_loop(
                         accepted,
                         reason_code,
                         &tx,
+                        Arc::clone(&chunk_inflight),
+                        Arc::clone(&session_alive),
                     );
                 }
                 WireFrame::FileChunk {
@@ -3150,6 +3180,7 @@ fn run_authenticated_session_loop(
         }
     }
 
+    session_alive.store(false, Ordering::SeqCst);
     let was_current = if let Ok(mut peers) = rt.online_peers.lock() {
         if peers.get(&peer_key).is_some_and(|e| e.conn_id == conn_id) {
             peers.remove(&peer_key);
@@ -3630,6 +3661,8 @@ fn handle_file_offer_response(
     accepted: bool,
     reason_code: u8,
     tx: &mpsc::Sender<WireFrame>,
+    chunk_inflight: Arc<AtomicUsize>,
+    session_alive: Arc<AtomicBool>,
 ) {
     let req_hex = hex_encode_16(&request_id);
     if !accepted {
@@ -3718,7 +3751,14 @@ fn handle_file_offer_response(
     let rt_send = Arc::clone(rt);
     let tx_send = tx.clone();
     let _ = rt.spawn_worker("dropcat-file-send", move || {
-        stream_outgoing_files(&rt_send, request_id, items, tx_send);
+        stream_outgoing_files(
+            &rt_send,
+            request_id,
+            items,
+            tx_send,
+            chunk_inflight,
+            session_alive,
+        );
     });
 }
 
@@ -3727,6 +3767,8 @@ fn stream_outgoing_files(
     request_id: [u8; 16],
     items: Vec<OutgoingFileItem>,
     tx: mpsc::Sender<WireFrame>,
+    chunk_inflight: Arc<AtomicUsize>,
+    session_alive: Arc<AtomicBool>,
 ) {
     let mut buf = vec![0u8; MAX_FILE_CHUNK_BYTES];
     for item in items {
@@ -3780,6 +3822,20 @@ fn stream_outgoing_files(
                 }
             };
             hasher.update(&buf[..n]);
+            while chunk_inflight.load(Ordering::Relaxed) >= MAX_QUEUED_FILE_CHUNKS {
+                if rt.shutdown.load(Ordering::SeqCst) || !session_alive.load(Ordering::SeqCst) {
+                    let _ = rt.service.update_file_transfer(
+                        &item.file_id_hex,
+                        StoredTransferStatus::Failed,
+                        sent,
+                        Some("传输连接已断开".into()),
+                        current_unix_millis(),
+                    );
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            chunk_inflight.fetch_add(1, Ordering::Relaxed);
             if tx
                 .send(WireFrame::FileChunk {
                     request_id,
@@ -3788,6 +3844,7 @@ fn stream_outgoing_files(
                 })
                 .is_err()
             {
+                chunk_inflight.fetch_sub(1, Ordering::Relaxed);
                 let _ = rt.service.update_file_transfer(
                     &item.file_id_hex,
                     StoredTransferStatus::Failed,
@@ -5802,9 +5859,11 @@ mod tests {
         }));
         assert!(relay_state.active_session_count() >= 1);
 
-        // 3. 经 Relay 数据通道完成 1 MiB 小文件端到端加密传输
-        let small_file = dir_a.path().join("sample-1mib.bin");
-        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        // 3. 经 Relay 数据通道完成 6 MiB 小文件端到端加密传输（超过旧 4 MiB 队列阈值以验证端到端背压与进度流转）
+        let small_file = dir_a.path().join("sample-6mib.bin");
+        let payload: Vec<u8> = (0..(6 * 1024 * 1024))
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
         std::fs::write(&small_file, &payload).unwrap();
         let req_id = rt_a2.send_files(&id_b_str, vec![small_file]).unwrap();
         assert!(wait_until(Duration::from_secs(5), || {
@@ -5814,7 +5873,7 @@ mod tests {
         }));
         rt_b.accept_file_offer(&req_id, &save_dir_b).unwrap();
 
-        assert!(wait_until(Duration::from_secs(15), || {
+        assert!(wait_until(Duration::from_secs(20), || {
             svc_a
                 .files_for_peer(&id_b_str)
                 .map(|(files, _)| {
@@ -5832,7 +5891,7 @@ mod tests {
                     })
                     .unwrap_or(false)
         }));
-        let received = std::fs::read(save_dir_b.join("sample-1mib.bin")).unwrap();
+        let received = std::fs::read(save_dir_b.join("sample-6mib.bin")).unwrap();
         assert_eq!(received, payload);
 
         // 4. 随后发现局域网直连可达 -> 经多路径探活与自动升级脱离 Relay，Relay 数据会话被释放

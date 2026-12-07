@@ -15,8 +15,17 @@ use crate::config::RelayConfig;
 
 /// 每个连接的有界出站控制队列长度，防止慢客户端耗尽服务端内存。
 pub const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
-/// 每个连接的有界二进制数据转发队列长度（每帧上限 64 KiB），超过即触发背压关闭会话。
-pub const OUTBOUND_DATA_CHANNEL_CAPACITY: usize = 128;
+/// 每个连接的有界二进制数据转发队列长度（每帧上限 64 KiB），配合异步背压平滑限流而不误断传输。
+pub const OUTBOUND_DATA_CHANNEL_CAPACITY: usize = 512;
+
+pub struct PreparedBinaryForward {
+    pub target_tx: mpsc::Sender<Vec<u8>>,
+    pub frame_bytes: Vec<u8>,
+    pub session_id: [u8; SESSION_ID_LEN],
+    pub session_id_hex: String,
+    pub init_conn: u64,
+    pub resp_conn: u64,
+}
 
 #[derive(Debug, Clone)]
 pub enum OutboundFrame {
@@ -760,14 +769,42 @@ impl RelayState {
         Ok(())
     }
 
-    /// 透明转发二进制数据帧：校验发送方身份（防会话劫持）、状态就绪、单帧上限、
-    /// 会话/设备/令牌字节预算、令牌速率限制以及有界队列背压。
+    /// 同步测试辅助：校验、记账并通过 `try_send` 投递；生产路径使用 `prepare_binary_forward` 配合异步背压。
     pub fn forward_binary_frame(
         &self,
         sender_conn_id: u64,
         raw_frame: &[u8],
         now: Instant,
     ) -> Result<(), StateError> {
+        let prepared = self.prepare_binary_forward(sender_conn_id, raw_frame, now)?;
+        if let Err(err) = prepared.target_tx.try_send(prepared.frame_bytes) {
+            let reason = match err {
+                mpsc::error::TrySendError::Full(_) => RelayErrorCode::RateLimited,
+                mpsc::error::TrySendError::Closed(_) => RelayErrorCode::PeerUnavailable,
+            };
+            self.close_session_from_backpressure(
+                &prepared.session_id,
+                prepared.init_conn,
+                prepared.resp_conn,
+                &prepared.session_id_hex,
+                reason,
+            );
+            return Err(StateError::new(
+                reason,
+                "target outbound queue full or closed; session closed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 校验发送方身份（防会话劫持）、状态就绪、单帧上限、会话/设备/令牌字节预算与速率限制，
+    /// 并返回待异步投递的目标有界队列。超限时立即关闭该数据会话并通知双方，不撕毁信令通道。
+    pub fn prepare_binary_forward(
+        &self,
+        sender_conn_id: u64,
+        raw_frame: &[u8],
+        now: Instant,
+    ) -> Result<PreparedBinaryForward, StateError> {
         let decoded = BinaryDataFrame::decode(raw_frame)
             .map_err(|e| StateError::new(e.to_error_code(), e.to_string()))?;
         let payload_len = decoded.payload.len();
@@ -907,42 +944,50 @@ impl RelayState {
             ));
         }
 
-        let Some((tx, frame_bytes, session_id_hex, init_conn, resp_conn)) = forward_target else {
+        let Some((target_tx, frame_bytes, session_id_hex, init_conn, resp_conn)) = forward_target
+        else {
             return Err(StateError::new(
                 RelayErrorCode::PeerUnavailable,
                 "target peer connection gone",
             ));
         };
 
-        if let Err(err) = tx.try_send(frame_bytes) {
-            // 有界队列满或接收方断开 -> 立即关闭该会话并通知双方，避免阻塞整个服务器
+        Ok(PreparedBinaryForward {
+            target_tx,
+            frame_bytes,
+            session_id: decoded.session_id,
+            session_id_hex,
+            init_conn,
+            resp_conn,
+        })
+    }
+
+    /// 当目标客户端在背压超时窗口内仍完全无法消费数据时，仅关闭该数据会话并通知双方。
+    pub fn close_session_from_backpressure(
+        &self,
+        session_id: &[u8; SESSION_ID_LEN],
+        init_conn: u64,
+        resp_conn: u64,
+        session_id_hex: &str,
+        reason: RelayErrorCode,
+    ) {
+        let mut notifications = Vec::new();
+        {
             let mut guard = self.inner.lock().expect("relay state mutex poisoned");
-            remove_session_locked(&mut guard, &decoded.session_id);
-            let reason = match err {
-                mpsc::error::TrySendError::Full(_) => RelayErrorCode::RateLimited,
-                mpsc::error::TrySendError::Closed(_) => RelayErrorCode::PeerUnavailable,
-            };
-            let mut notifications = Vec::new();
+            remove_session_locked(&mut guard, session_id);
             for cid in [init_conn, resp_conn] {
                 if let Some(c) = guard.connections.get(&cid) {
                     notifications.push((
                         c.outbound.clone(),
                         ServerMessage::SessionClosed {
-                            session_id: session_id_hex.clone(),
+                            session_id: session_id_hex.to_string(),
                             reason,
                         },
                     ));
                 }
             }
-            drop(guard);
-            dispatch_notifications(notifications);
-            return Err(StateError::new(
-                reason,
-                "target outbound queue full or closed; session closed",
-            ));
         }
-
-        Ok(())
+        dispatch_notifications(notifications);
     }
 
     fn is_budget_exhausted_locked(
