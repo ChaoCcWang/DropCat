@@ -156,6 +156,39 @@ final class BonjourAdvertisingTests: XCTestCase {
         XCTAssertNil(LanDiscoveryBrowser.selectBestEndpoint(from: [loopbackV4, loopbackV6, unspecifiedV4]))
     }
 
+    func testOrderedConnectEndpointsPrefersRoutableIPv4AndDropsUnusableAddresses() {
+        let endpoints = [
+            ManualEndpoint(host: "fe80::1", port: 47890, isIPv6: true),
+            ManualEndpoint(host: "fd12:3456::9", port: 47890, isIPv6: true),
+            ManualEndpoint(host: "169.254.245.36", port: 54080, isIPv6: false),
+            ManualEndpoint(host: "192.168.0.20", port: 54080, isIPv6: false),
+            ManualEndpoint(host: "192.168.0.20", port: 54080, isIPv6: false),
+            ManualEndpoint(host: "127.0.0.1", port: 47890, isIPv6: false),
+            ManualEndpoint(host: "::1", port: 47890, isIPv6: true),
+        ]
+
+        XCTAssertEqual(
+            LanDiscoveryBrowser.orderedConnectEndpoints(endpoints),
+            [
+                ManualEndpoint(host: "192.168.0.20", port: 54080, isIPv6: false),
+                ManualEndpoint(host: "169.254.245.36", port: 54080, isIPv6: false),
+                ManualEndpoint(host: "fd12:3456::9", port: 47890, isIPv6: true),
+            ]
+        )
+        XCTAssertTrue(LanDiscoveryBrowser.isLinkLocalEndpoint(
+            ManualEndpoint(host: "169.254.245.36", port: 54080, isIPv6: false)
+        ))
+        XCTAssertTrue(LanDiscoveryBrowser.isLinkLocalEndpoint(
+            ManualEndpoint(host: "fe80::1", port: 47890, isIPv6: true)
+        ))
+        XCTAssertFalse(LanDiscoveryBrowser.isLinkLocalEndpoint(
+            ManualEndpoint(host: "192.168.0.20", port: 54080, isIPv6: false)
+        ))
+        XCTAssertTrue(LanDiscoveryBrowser.orderedConnectEndpoints([
+            ManualEndpoint(host: "fe80::1", port: 47890, isIPv6: true)
+        ]).isEmpty)
+    }
+
     func testShouldExcludeSelfMatchesLocalBonjourInstanceToken() {
         XCTAssertTrue(LanDiscoveryBrowser.shouldExcludeSelf(txtInstanceToken: "abc123", localInstanceToken: "abc123"))
         XCTAssertFalse(LanDiscoveryBrowser.shouldExcludeSelf(txtInstanceToken: "peer999", localInstanceToken: "abc123"))

@@ -200,6 +200,27 @@ struct DropCatApp: App {
     @StateObject private var core = CoreBridge()
     @StateObject private var updater = AppUpdater()
 
+    init() {
+        Self.terminateIfDuplicateInstanceRunning()
+    }
+
+    /// 只允许运行一个抛猫实例：重复启动时激活已有实例并退出，
+    /// 避免两个进程争抢同一监听端口（第二个实例会退回随机端口）与配对/设备身份状态。
+    private static func terminateIfDuplicateInstanceRunning() {
+        // XCTest 宿主与正式应用使用同一 bundle id，测试期间跳过该检查。
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+            return
+        }
+        guard let bundleId = Bundle.main.bundleIdentifier else { return }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        guard
+            let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                .first(where: { $0.processIdentifier != currentPID })
+        else { return }
+        existing.activate(options: [.activateAllWindows])
+        exit(0)
+    }
+
     var body: some Scene {
         Window("抛猫", id: MainWindowID.main) {
             MainWindowHostView(core: core, updater: updater, appDelegate: appDelegate)

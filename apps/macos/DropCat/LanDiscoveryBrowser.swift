@@ -272,6 +272,12 @@ final class LanPairingAdvertiser: NSObject, NetServiceDelegate {
         } else {
             publishedDeviceIdPrefix = nil
         }
+        // mDNS 的 A 记录会按网口过滤，跨网段的对端只能看到收到广播的那个网口的地址；
+        // 把本机可路由地址写入 TXT，便于对方直接尝试。
+        let routableAddrs = LanDiscoveryBrowser.localRoutableAddressesTXT()
+        if !routableAddrs.isEmpty {
+            txtDict["addrs"] = Data(routableAddrs.utf8)
+        }
         if !txtDict.isEmpty {
             _ = newService.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
         }
@@ -666,6 +672,94 @@ final class LanDiscoveryBrowser {
         return preferredIPv4 ?? linkLocalIPv4 ?? preferredIPv6 ?? linkLocalIPv6
     }
 
+    /// 判断端点是否为链路本地地址（IPv4 169.254.0.0/16 或 IPv6 fe80::/10）。
+    nonisolated static func isLinkLocalEndpoint(_ endpoint: ManualEndpoint) -> Bool {
+        if endpoint.isIPv6 {
+            guard let ipv6 = IPv6Address(endpoint.host) else { return false }
+            let head = Array(ipv6.rawValue.prefix(2))
+            return head.count == 2 && head[0] == 0xfe && (head[1] & 0xc0) == 0x80
+        }
+        guard let ipv4 = IPv4Address(endpoint.host) else { return false }
+        return ipv4.isLinkLocal
+    }
+
+    /// 本机可路由（非回环、非链路本地）IPv4 地址，用于写入 mDNS TXT 的 `addrs` 跨网段通告。
+    nonisolated static func localRoutableAddresses() -> [String] {
+        var result: [String] = []
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return result }
+        defer { freeifaddrs(first) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            cursor = current.pointee.ifa_next
+            guard
+                let addr = current.pointee.ifa_addr,
+                addr.pointee.sa_family == UInt8(AF_INET)
+            else { continue }
+            var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &sin.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                continue
+            }
+            let host = String(cString: buffer)
+            guard
+                let ipv4 = IPv4Address(host),
+                !ipv4.isLoopback,
+                !ipv4.isLinkLocal,
+                !ipv4.isMulticast,
+                !ipv4.rawValue.allSatisfy({ $0 == 0 })
+            else { continue }
+            if !result.contains(host) {
+                result.append(host)
+            }
+        }
+        return result
+    }
+
+    /// 生成 mDNS TXT `addrs` 值；TXT 单项上限 255 字节，超出时截断。
+    nonisolated static func localRoutableAddressesTXT() -> String {
+        var out = ""
+        for host in localRoutableAddresses() {
+            if out.utf8.count + host.utf8.count + 1 > 250 { break }
+            if !out.isEmpty { out += "," }
+            out += host
+        }
+        return out
+    }
+
+    /// 配对连接的地址尝试顺序：可路由 IPv4 > 链路本地 IPv4 > 可路由 IPv6。
+    /// 链路本地 IPv6 在本应用中没有携带 scope id，无法直接连接，因此不参与尝试。
+    nonisolated static func orderedConnectEndpoints(_ endpoints: [ManualEndpoint]) -> [ManualEndpoint] {
+        var routableIPv4: [ManualEndpoint] = []
+        var linkLocalIPv4: [ManualEndpoint] = []
+        var routableIPv6: [ManualEndpoint] = []
+        var seen = Set<String>()
+        for endpoint in endpoints {
+            guard seen.insert(endpoint.formatted.lowercased()).inserted else { continue }
+            if endpoint.isIPv6 {
+                guard let ipv6 = IPv6Address(endpoint.host) else { continue }
+                if ipv6.isLoopback || ipv6.isMulticast || ipv6.rawValue.allSatisfy({ $0 == 0 }) {
+                    continue
+                }
+                if isLinkLocalEndpoint(endpoint) {
+                    continue
+                }
+                routableIPv6.append(endpoint)
+            } else {
+                guard let ipv4 = IPv4Address(endpoint.host) else { continue }
+                if ipv4.isLoopback || ipv4.isMulticast || ipv4.rawValue.allSatisfy({ $0 == 0 }) {
+                    continue
+                }
+                if ipv4.isLinkLocal {
+                    linkLocalIPv4.append(endpoint)
+                } else {
+                    routableIPv4.append(endpoint)
+                }
+            }
+        }
+        return routableIPv4 + linkLocalIPv4 + routableIPv6
+    }
+
     private static func describeNetworkError(_ error: NWError) -> String {
         switch error {
         case .dns(let code) where code == kDNSServiceErr_PolicyDenied:
@@ -758,8 +852,7 @@ private final class BonjourServiceResolver: NSObject, NetServiceDelegate, @unche
 
     func netServiceDidResolveAddress(_ sender: NetService) {
         let addresses = sender.addresses ?? []
-        let allEndpoints = addresses.compactMap { LanDiscoveryBrowser.parseSocketAddress($0) }
-        let best = LanDiscoveryBrowser.selectBestEndpoint(from: addresses)
+        var allEndpoints = addresses.compactMap { LanDiscoveryBrowser.parseSocketAddress($0) }
         var instToken: String?
         var didPrefix: String?
         if let txtData = sender.txtRecordData() {
@@ -770,7 +863,23 @@ private final class BonjourServiceResolver: NSObject, NetServiceDelegate, @unche
             if let didData = dict["did"] {
                 didPrefix = String(data: didData, encoding: .utf8)
             }
+            // TXT 中的 addrs 是对端主动通告的可路由地址，用于跨网段补齐被 A 记录网口过滤掉的地址。
+            if let extraData = dict["addrs"],
+               let extra = String(data: extraData, encoding: .utf8),
+               sender.port > 0, sender.port <= Int(UInt16.max) {
+                let port = UInt16(sender.port)
+                for item in extra.split(separator: ",") {
+                    let host = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard IPv4Address(host) != nil else { continue }
+                    let endpoint = ManualEndpoint(host: host, port: port, isIPv6: false)
+                    if !allEndpoints.contains(endpoint) {
+                        allEndpoints.append(endpoint)
+                    }
+                }
+            }
         }
+        let best = LanDiscoveryBrowser.orderedConnectEndpoints(allEndpoints).first
+            ?? LanDiscoveryBrowser.selectBestEndpoint(from: addresses)
         if !allEndpoints.isEmpty || instToken != nil || didPrefix != nil {
             finish(with: .success(ResolvedBonjourService(
                 endpoints: allEndpoints,

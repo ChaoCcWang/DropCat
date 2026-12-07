@@ -150,6 +150,7 @@ impl LanDiscoveryManager {
         device_id_prefix: Option<String>,
     ) {
         self.stop();
+        log_local_addresses_for_diagnosis();
         let Ok(daemon) = ServiceDaemon::new() else {
             log_warn("mdns", "无法创建 mDNS/DNS-SD 守护实例，可改用手动 IP/端口连接");
             return;
@@ -170,6 +171,9 @@ impl LanDiscoveryManager {
         let mut props: Vec<(&str, String)> = vec![("inst", instance_token.clone())];
         if let Some(ref did) = device_id_prefix {
             props.push(("did", did.clone()));
+        }
+        if let Some(addrs) = routable_addresses_txt() {
+            props.push(("addrs", addrs));
         }
         let prop_refs: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
@@ -208,11 +212,22 @@ impl LanDiscoveryManager {
                         while !stop_clone.load(Ordering::SeqCst) {
                             match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
                                 Ok(ServiceEvent::ServiceResolved(info)) => {
-                                    let ips: Vec<IpAddr> = info
+                                    let mut ips: Vec<IpAddr> = info
                                         .get_addresses()
                                         .iter()
                                         .map(|a| a.to_ip_addr())
                                         .collect();
+                                    // mDNS 的 A/AAAA 记录按网口过滤，跨网段时本机只能看到对端该网口的地址；
+                                    // TXT 中的 addrs 列出对端所有可路由地址，用于补齐跨网段配对。
+                                    if let Some(extra) = info.get_property_val_str("addrs") {
+                                        for item in extra.split(',') {
+                                            if let Ok(ip) = item.trim().parse::<IpAddr>() {
+                                                if !ips.contains(&ip) {
+                                                    ips.push(ip);
+                                                }
+                                            }
+                                        }
+                                    }
                                     let port = info.get_port();
                                     let txt_inst = info.get_property_val_str("inst");
                                     let txt_did = info.get_property_val_str("did");
@@ -315,6 +330,78 @@ impl LanDiscoveryManager {
 impl Drop for LanDiscoveryManager {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// 记录配对模式开启时本机网口地址：仅存在链路本地地址时，局域网侧通常无法连接本机，便于定位配对失败原因。
+fn log_local_addresses_for_diagnosis() {
+    let Ok(addrs) = dropcat_core::network_info::network_addresses() else {
+        return;
+    };
+    let summary = addrs
+        .iter()
+        .filter(|addr| !addr.is_loopback)
+        .map(|addr| {
+            format!(
+                "{}({}/{})",
+                addr.interface_name, addr.address, addr.prefix_length
+            )
+        })
+        .collect::<Vec<_>>();
+    log_info(
+        "mdns",
+        format!(
+            "配对模式开启时本机网口地址：{}",
+            if summary.is_empty() {
+                "无".to_owned()
+            } else {
+                summary.join(", ")
+            }
+        ),
+    );
+    let has_routable_ipv4 = addrs.iter().any(|addr| match addr.address {
+        IpAddr::V4(v4) => !addr.is_loopback && !v4.is_link_local() && !v4.is_unspecified(),
+        IpAddr::V6(_) => false,
+    });
+    if !has_routable_ipv4 {
+        log_warn(
+            "mdns",
+            "本机没有可路由的局域网 IPv4 地址（仅有链路本地地址或 IPv6），其他设备可能无法通过局域网连接本机；请检查网卡是否已获取 IP",
+        );
+    }
+}
+
+/// 汇总本机可路由（非回环、非链路本地）地址，写入 mDNS TXT 的 `addrs`，
+/// 让其他网段的设备也能发现本机可连接的地址；TXT 单项上限 255 字节，超出时截断。
+fn routable_addresses_txt() -> Option<String> {
+    let addrs = dropcat_core::network_info::network_addresses().ok()?;
+    let mut out = String::new();
+    for addr in addrs {
+        if addr.is_loopback {
+            continue;
+        }
+        let usable = match addr.address {
+            IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_unspecified() && !v4.is_multicast(),
+            IpAddr::V6(v6) => {
+                (v6.segments()[0] & 0xffc0) != 0xfe80 && !v6.is_unspecified() && !v6.is_multicast()
+            }
+        };
+        if !usable {
+            continue;
+        }
+        let text = addr.address.to_string();
+        if out.len() + text.len() + 1 > 250 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&text);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
     }
 }
 

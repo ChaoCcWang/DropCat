@@ -38,6 +38,7 @@
       "nsis": {
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
+        "installMode": "perMachine",
         "installerHooks": "installer.nsh"
       }
     }
