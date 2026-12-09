@@ -1,0 +1,24 @@
+[Unit]
+Description=DropCat Relay Signaling Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dropcat
+Group=dropcat
+ExecStart=/usr/local/bin/dropcat-relay --config /etc/dropcat-relay/relay.toml
+Environment=RUST_LOG=info
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+# 安全加固（纯内存服务无需写磁盘）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/dropcat-relay
+
+[Install]
+WantedBy=multi-user.target

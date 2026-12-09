@@ -1,0 +1,22 @@
+# Caddy 443/WSS 反向代理示例（自动签发与续期 Let's Encrypt 证书）
+relay.example.com {
+    encode zstd gzip
+
+    # 健康检查与 WebSocket 信令入口（必须用 handle 块，避免 respond 在指令顺序上早于 reverse_proxy）
+    # URL 即访问凭证：可把 /ws 改为一段私有随机路径（如 /ws/3f9c...），客户端填写完整 URL 即可。
+    @relay path /ws /healthz
+    handle @relay {
+        reverse_proxy 127.0.0.1:8443 {
+            header_up X-Real-IP {remote_host}
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+
+    # 其他路径统一拒绝
+    handle {
+        respond 404
+    }
+}

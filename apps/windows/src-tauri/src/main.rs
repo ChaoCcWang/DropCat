@@ -1,0 +1,868 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod discovery;
+mod identity;
+mod platform;
+mod state;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent};
+
+use crate::discovery::DiscoveredCandidateDto;
+use crate::identity::IdentitySnapshot;
+use crate::platform::{
+    open_in_file_manager, open_release_url as open_release_link, pick_regular_files,
+    pick_save_directory, LoginItemStatusDto,
+};
+use crate::state::{
+    AppSnapshotDto, AppState, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
+    PairingModeDto, RelayTestResultDto, SettingsDto,
+};
+
+#[derive(Clone, serde::Serialize)]
+struct CoreStatus {
+    protocol_major: u16,
+    protocol_minor: u16,
+    available: bool,
+    app_version: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct StateChangedPayload {
+    sequence: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct FileDropPayload {
+    paths: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct NetworkMac {
+    interface_name: String,
+    mac: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct NetworkAddress {
+    interface_name: String,
+    address: String,
+    prefix_length: u8,
+    is_loopback: bool,
+}
+
+#[tauri::command]
+async fn core_status(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CoreStatus, String> {
+    let version = dropcat_core::PROTOCOL_VERSION;
+    let status = CoreStatus {
+        protocol_major: version.major,
+        protocol_minor: version.minor,
+        available: state.listen_port() > 0,
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    app.emit("core-status", &status)
+        .map_err(|error| error.to_string())?;
+    Ok(status)
+}
+
+#[tauri::command]
+async fn app_snapshot(state: State<'_, Arc<AppState>>) -> Result<AppSnapshotDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.app_snapshot())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn devices_snapshot(state: State<'_, Arc<AppState>>) -> Result<Vec<DeviceDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.devices_snapshot())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_device_note(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+    note: Option<String>,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.update_device_note(&device_id, note))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn unpair_device(state: State<'_, Arc<AppState>>, device_id: String) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.unpair_device(&device_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn connect_paired(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+    ip_port: Option<String>,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.connect_paired(&device_id, ip_port.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn peer_paths(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<Vec<state::PeerPathDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.peer_paths(&device_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn switch_peer_transport(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+    transport_kind: String,
+    ip_port: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.switch_peer_transport(&device_id, &transport_kind, &ip_port)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn enter_pairing_mode(
+    state: State<'_, Arc<AppState>>,
+    duration_seconds: u64,
+) -> Result<PairingModeDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.enter_pairing_mode(duration_seconds))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn exit_pairing_mode(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.exit_pairing_mode())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn discovery_scan_plan(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DiscoveryScanPlanDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.discovery_scan_plan())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn discovered_candidates(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<DiscoveredCandidateDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.discovered_candidates())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn connect_pairing(
+    state: State<'_, Arc<AppState>>,
+    host: String,
+    port: u16,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.connect_pairing(&host, port))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn connect_pairing_via_relay(
+    state: State<'_, Arc<AppState>>,
+    did_prefix: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.connect_pairing_via_relay(&did_prefix))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn confirm_pairing(state: State<'_, Arc<AppState>>, attempt_id: u64) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.confirm_pairing(attempt_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reject_pairing(state: State<'_, Arc<AppState>>, attempt_id: u64) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.reject_pairing(attempt_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_pairing(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.clear_pairing())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reset_identity(state: State<'_, Arc<AppState>>) -> Result<IdentitySnapshot, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.reset_identity())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn messages_list(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+) -> Result<Vec<ChatMessageDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.messages_list(&peer_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn send_message(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    text: String,
+) -> Result<String, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.send_message(&peer_id, &text))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn retry_message(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    message_id: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.retry_message(&peer_id, &message_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_history(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.clear_history(&peer_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_session(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.clear_session(&peer_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_and_open_update(url: String, version: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::download_and_open_installer(&url, &version)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clipboard_file_paths() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(crate::platform::clipboard_file_paths)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn files_list(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+) -> Result<Vec<FileTransferDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.files_list(&peer_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn send_files(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.send_files(&peer_id, paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_files() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(pick_regular_files)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_directory(initial_dir: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pick_save_directory(initial_dir.as_deref().map(Path::new))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn accept_file_offer(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+    save_dir: Option<String>,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.accept_file_offer(&request_id, save_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reject_file_offer(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.reject_file_offer(&request_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_in_explorer(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_in_file_manager(Path::new(&path))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_release_url(url: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_release_link(&url)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.get_settings())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: SettingsDto,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.save_settings(settings))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn test_relay_connection(
+    state: State<'_, Arc<AppState>>,
+    relay_url: String,
+) -> Result<RelayTestResultDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.test_relay_connection(relay_url))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_launch_at_login(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<LoginItemStatusDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.set_launch_at_login(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn system_hostname() -> Result<String, String> {
+    dropcat_core::network_info::system_hostname().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn network_macs() -> Result<Vec<NetworkMac>, String> {
+    dropcat_core::network_info::network_macs()
+        .map(|interfaces| {
+            interfaces
+                .into_iter()
+                .map(|interface| NetworkMac {
+                    interface_name: interface.interface_name,
+                    mac: interface.mac.map(|bytes| {
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(":")
+                    }),
+                })
+                .collect()
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn network_addresses() -> Result<Vec<NetworkAddress>, String> {
+    dropcat_core::network_info::network_addresses()
+        .map(|addresses| {
+            addresses
+                .into_iter()
+                .map(|address| NetworkAddress {
+                    interface_name: address.interface_name,
+                    address: address.address.to_string(),
+                    prefix_length: address.prefix_length,
+                    is_loopback: address.is_loopback,
+                })
+                .collect()
+        })
+        .map_err(|error| error.to_string())
+}
+
+const DEFAULT_WIDTH: f64 = 440.0;
+const DEFAULT_HEIGHT: f64 = 680.0;
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// 只允许运行一个抛猫实例：重复启动时激活已有窗口并退出本进程，
+/// 避免两个进程争抢监听端口（第二个实例会退回随机端口）与设备身份/存储状态。
+#[cfg(windows)]
+fn ensure_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let mutex_name: Vec<u16> = "Local\\DropCat.SingleInstance\0".encode_utf16().collect();
+    unsafe { SetLastError(0) };
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+    // 句柄不主动关闭：保持到进程退出，由系统回收。
+    if handle.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        // 无法创建互斥量时放行，避免误拦启动。
+        return true;
+    }
+
+    // 已有实例在运行（可能最小化到托盘），把它带回前台后退出。
+    let title: Vec<u16> = "抛猫\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn ensure_single_instance() -> bool {
+    true
+}
+
+fn main() {
+    if !ensure_single_instance() {
+        return;
+    }
+    let app_state = AppState::initialize_default().expect("初始化抛猫核心服务失败");
+    let stop_poller = Arc::new(AtomicBool::new(false));
+    let stop_poller_setup = Arc::clone(&stop_poller);
+    let state_for_setup = Arc::clone(&app_state);
+    let state_for_window = Arc::clone(&app_state);
+    let stop_for_exit = Arc::clone(&stop_poller);
+    let state_for_exit = Arc::clone(&app_state);
+
+    tauri::Builder::default()
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            core_status,
+            app_snapshot,
+            devices_snapshot,
+            update_device_note,
+            unpair_device,
+            connect_paired,
+            peer_paths,
+            switch_peer_transport,
+            enter_pairing_mode,
+            exit_pairing_mode,
+            discovery_scan_plan,
+            discovered_candidates,
+            connect_pairing,
+            connect_pairing_via_relay,
+            confirm_pairing,
+            reject_pairing,
+            clear_pairing,
+            reset_identity,
+            messages_list,
+            send_message,
+            retry_message,
+            clear_history,
+            clear_session,
+            clipboard_file_paths,
+            download_and_open_update,
+            files_list,
+            send_files,
+            pick_files,
+            pick_directory,
+            accept_file_offer,
+            reject_file_offer,
+            open_in_explorer,
+            open_release_url,
+            get_settings,
+            save_settings,
+            test_relay_connection,
+            set_launch_at_login,
+            network_addresses,
+            network_macs,
+            system_hostname
+        ])
+        .setup(move |app| {
+            // 1. 适配桌面可用工作区并居中展示 440×680 单栏窗口
+            if let Some(window) = app.get_webview_window("main") {
+                // 窗口宽度上下限与禁用最大化：既限制布局不被拉得过宽，也移除全屏/最大化入口。
+                let _ =
+                    window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(340.0, 420.0))));
+                let _ = window
+                    .set_max_size(Some(tauri::Size::Logical(LogicalSize::new(720.0, 10000.0))));
+                let _ = window.set_maximizable(false);
+                let monitor = match window.current_monitor()? {
+                    Some(monitor) => Some(monitor),
+                    None => window.primary_monitor()?,
+                };
+                if let Some(monitor) = monitor {
+                    let work_area = monitor.work_area();
+                    let scale = monitor.scale_factor();
+                    let width =
+                        DEFAULT_WIDTH.min((work_area.size.width as f64 / scale - 32.0).max(1.0));
+                    let height =
+                        DEFAULT_HEIGHT.min((work_area.size.height as f64 / scale - 64.0).max(1.0));
+                    window.set_size(LogicalSize::new(width, height))?;
+                    let x = work_area.position.x
+                        + ((work_area.size.width as f64 - width * scale) / 2.0).max(0.0) as i32;
+                    let y = work_area.position.y
+                        + ((work_area.size.height as f64 - (height + 64.0) * scale) / 2.0).max(0.0)
+                            as i32;
+                    window.set_position(PhysicalPosition::new(x, y))?;
+                } else {
+                    window.center()?;
+                }
+                #[cfg(windows)]
+                configure_windows_webview(&window);
+                window.show()?;
+            }
+
+            // 2. 构建系统托盘（显示主窗口、开关配对模式、明确退出抛猫）
+            let show_item = MenuItem::with_id(app, "show", "显示抛猫主窗口", true, None::<&str>)?;
+            let pair_on =
+                MenuItem::with_id(app, "pair_on", "开启配对模式（3 分钟）", true, None::<&str>)?;
+            let pair_off = MenuItem::with_id(app, "pair_off", "退出配对模式", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出抛猫", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &pair_on, &pair_off, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("抛猫（DropCat）· 局域网安全文件与消息");
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let st_tray = Arc::clone(&state_for_setup);
+            let stop_tray = Arc::clone(&stop_poller_setup);
+            tray_builder
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "pair_on" => {
+                        let _ = st_tray.enter_pairing_mode(180);
+                        let _ = app.emit(
+                            "dropcat-state-changed",
+                            StateChangedPayload {
+                                sequence: st_tray.current_sequence(),
+                            },
+                        );
+                    }
+                    "pair_off" => {
+                        let _ = st_tray.exit_pairing_mode();
+                        let _ = app.emit(
+                            "dropcat-state-changed",
+                            StateChangedPayload {
+                                sequence: st_tray.current_sequence(),
+                            },
+                        );
+                    }
+                    "quit" => {
+                        stop_tray.store(true, Ordering::SeqCst);
+                        st_tray.shutdown();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            // 3. 启动后台事件推送线程：核心序号、在线状态、配对或文件请求变化时通知前端刷新
+            let handle_for_poll = app.handle().clone();
+            let st_poll = Arc::clone(&state_for_setup);
+            let stop_poll = Arc::clone(&stop_poller_setup);
+            std::thread::Builder::new()
+                .name("dropcat-win-events".into())
+                .spawn(move || {
+                    let mut last_seq = u64::MAX;
+                    let mut last_cand_count = usize::MAX;
+                    while !stop_poll.load(Ordering::SeqCst) {
+                        let seq = st_poll.current_sequence();
+                        let cand_count = st_poll.discovered_candidates().len();
+                        if seq != last_seq || cand_count != last_cand_count {
+                            last_seq = seq;
+                            last_cand_count = cand_count;
+                            let _ = handle_for_poll.emit(
+                                "dropcat-state-changed",
+                                StateChangedPayload { sequence: seq },
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                })?;
+
+            Ok(())
+        })
+        .on_window_event(move |window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if state_for_window.background_on_close() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    stop_for_exit.store(true, Ordering::SeqCst);
+                    state_for_exit.shutdown();
+                }
+            }
+            WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                let path_strings: Vec<String> = paths
+                    .iter()
+                    .filter_map(|p| p.to_str().map(str::to_owned))
+                    .collect();
+                if !path_strings.is_empty() {
+                    let _ = window.emit(
+                        "dropcat-file-drop",
+                        FileDropPayload {
+                            paths: path_strings,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        })
+        .run(tauri::generate_context!())
+        .expect("failed to run DropCat");
+}
+
+#[cfg(windows)]
+fn configure_windows_webview(window: &tauri::WebviewWindow) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2Settings3,
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    };
+    use webview2_com::NavigationCompletedEventHandler;
+    use windows_core::{Interface, HSTRING, PWSTR};
+
+    let _ = window.with_webview(|wv| unsafe {
+        let Ok(core) = wv.controller().CoreWebView2() else {
+            return;
+        };
+        if let Ok(settings) = core.Settings() {
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            let _ = settings.SetIsStatusBarEnabled(false);
+            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+        }
+
+        let showing_fallback = Arc::new(AtomicBool::new(false));
+        let showing_fallback_cb = Arc::clone(&showing_fallback);
+        let handler = NavigationCompletedEventHandler::create(Box::new(
+            move |sender: Option<ICoreWebView2>,
+                  args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+                let Some(core) = sender else {
+                    return Ok(());
+                };
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut ok = windows_core::BOOL::from(false);
+                if args.IsSuccess(&mut ok).is_err() || ok.as_bool() {
+                    showing_fallback_cb.store(false, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let mut status = Default::default();
+                if args.WebErrorStatus(&mut status).is_ok()
+                    && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                {
+                    return Ok(());
+                }
+                if showing_fallback_cb.swap(true, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let mut source_ptr = PWSTR::null();
+                let target_url = if core.Source(&mut source_ptr).is_ok() && !source_ptr.is_null() {
+                    let s = source_ptr.to_string().unwrap_or_default();
+                    if s.starts_with("http://tauri.localhost")
+                        || s.starts_with("https://tauri.localhost")
+                        || s.starts_with("tauri://")
+                    {
+                        s
+                    } else {
+                        "http://tauri.localhost/".to_string()
+                    }
+                } else {
+                    "http://tauri.localhost/".to_string()
+                };
+                let html = build_desktop_error_html(&target_url, status.0);
+                let _ = core.NavigateToString(&HSTRING::from(html));
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        let _ = core.add_NavigationCompleted(&handler, &mut token);
+    });
+}
+
+#[cfg(windows)]
+fn build_desktop_error_html(retry_url: &str, status_code: i32) -> String {
+    let escaped_url = retry_url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>抛猫</title>
+<style>
+  * {{ box-sizing: border-box; user-select: none; -webkit-user-select: none; }}
+  html, body {{
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #f3f5f9; color: #182437;
+    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .panel {{
+    width: min(360px, calc(100vw - 32px));
+    background: #ffffff;
+    border: 1px solid #d9e1ec;
+    border-radius: 14px;
+    padding: 22px 20px;
+    box-shadow: 0 12px 30px rgba(24, 36, 55, 0.10);
+  }}
+  .badge {{
+    width: 40px; height: 40px; border-radius: 10px;
+    background: #fdecec; color: #cf3638;
+    display: grid; place-items: center; margin-bottom: 14px;
+    font-size: 18px; font-weight: 700;
+  }}
+  h1 {{ margin: 0 0 8px; font-size: 16px; font-weight: 700; color: #182437; }}
+  p {{ margin: 0 0 14px; font-size: 12.5px; line-height: 1.6; color: #5b6b82; }}
+  .code {{
+    font-family: Consolas, monospace; font-size: 11px; color: #6c7c93;
+    background: #f6f8fb; border: 1px solid #e4eaf2; border-radius: 8px;
+    padding: 7px 10px; margin-bottom: 16px;
+  }}
+  .actions {{ display: flex; gap: 8px; justify-content: flex-end; }}
+  button {{
+    border: 1px solid #2d6cdf; background: #2d6cdf; color: #fff;
+    border-radius: 8px; padding: 7px 14px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; font-family: inherit;
+  }}
+  button:hover {{ background: #2359bd; }}
+</style>
+</head>
+<body oncontextmenu="return false;">
+  <main class="panel" role="alert">
+    <div class="badge" aria-hidden="true">!</div>
+    <h1>抛猫界面加载受阻</h1>
+    <p>桌面前端资源暂时未能正常加载，本地核心服务未受影响。请点击下方按钮重新载入界面；若反复出现，请重新安装抛猫安装包。</p>
+    <div class="code">错误状态码：WV2-{status_code}</div>
+    <div class="actions">
+      <button type="button" onclick="window.location.replace('{escaped_url}')">重新载入</button>
+    </div>
+  </main>
+</body>
+</html>"#
+    )
+}

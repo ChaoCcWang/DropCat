@@ -1,0 +1,478 @@
+name: macOS Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "应用版本号（例如 0.1.0；留空则读取 Info.plist）"
+        required: false
+        default: ""
+        type: string
+      build_number:
+        description: "CFBundleVersion 构建号（留空则使用 github.run_number）"
+        required: false
+        default: ""
+        type: string
+      arch:
+        description: "构建架构"
+        required: true
+        default: "universal"
+        type: choice
+        options:
+          - universal
+          - arm64
+      create_release:
+        description: "是否发布到 GitHub Release（仅当按 tag 或需要手动发版时勾选）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    name: Build & Package macOS (${{ inputs.arch || 'universal' }})
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 本仓库使用 SHA-256 Git 对象格式；原生 git clone 可自动协商 object-format=sha256，
+          # 避免 actions/checkout@v4 默认初始化 SHA-1 仓库导致 64 位 SHA fetch 失败。
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse HEAD
+
+      - name: Resolve version and build metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+            CREATE_RELEASE="true"
+            ARCH="universal"
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              VERSION="${INPUT_VERSION#v}"
+            else
+              VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apps/macos/DropCat/Info.plist)"
+            fi
+            TAG_NAME="v${VERSION}"
+            if [[ "${INPUT_CREATE_RELEASE}" == "true" ]]; then
+              CREATE_RELEASE="true"
+            else
+              CREATE_RELEASE="false"
+            fi
+            ARCH="${INPUT_ARCH:-universal}"
+          fi
+
+          BUILD_NUMBER="${INPUT_BUILD_NUMBER:-${GITHUB_RUN_NUMBER}}"
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::非法版本号格式：${VERSION}"
+            exit 1
+          fi
+          if [[ ! "${BUILD_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::非法构建号（必须为正整数）：${BUILD_NUMBER}"
+            exit 1
+          fi
+
+          if [[ "${ARCH}" == "universal" ]]; then
+            XCODE_ARCHS="arm64 x86_64"
+            RUST_TARGETS="aarch64-apple-darwin,x86_64-apple-darwin"
+          else
+            XCODE_ARCHS="arm64"
+            RUST_TARGETS="aarch64-apple-darwin"
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG_NAME}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "arch=${ARCH}"
+            echo "xcode_archs=${XCODE_ARCHS}"
+            echo "rust_targets=${RUST_TARGETS}"
+            echo "create_release=${CREATE_RELEASE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved version=${VERSION}, build=${BUILD_NUMBER}, arch=${ARCH}, create_release=${CREATE_RELEASE}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ steps.meta.outputs.rust_targets }}
+
+      - name: Cache Rust cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/dropcat-core -> target
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Run Rust core tests
+        run: cargo test --locked --manifest-path crates/dropcat-core/Cargo.toml
+
+      - name: Generate Xcode project
+        working-directory: apps/macos
+        run: xcodegen generate --spec project.yml
+
+      - name: Run macOS unit tests (updater, layout & bundle metadata)
+        working-directory: apps/macos
+        run: |
+          xcodebuild \
+            -project DropCat.xcodeproj \
+            -scheme DropCat \
+            -configuration Debug \
+            -derivedDataPath "${PWD}/.build" \
+            -destination 'platform=macOS,arch=arm64' \
+            CODE_SIGNING_ALLOWED=NO \
+            -only-testing:DropCatTests/AppUpdaterTests \
+            -only-testing:DropCatTests/WindowLayoutTests \
+            -only-testing:DropCatTests/DiscoveryAndPairingModeTests/testAppBundleDeclaresChineseNameLocalNetworkAndBonjourServices \
+            test
+
+      - name: Build macOS Release app
+        working-directory: apps/macos
+        env:
+          XCODE_ARCHS: ${{ steps.meta.outputs.xcode_archs }}
+          BUILD_ARCH: ${{ steps.meta.outputs.arch }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project DropCat.xcodeproj \
+            -scheme DropCat \
+            -configuration Release \
+            -derivedDataPath "${PWD}/.build" \
+            ARCHS="${XCODE_ARCHS}" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          APP_PATH="${PWD}/.build/Build/Products/Release/DropCat.app"
+          if [[ "${BUILD_ARCH}" == "universal" ]]; then
+            lipo "${APP_PATH}/Contents/MacOS/DropCat" -verify_arch arm64 x86_64
+          else
+            lipo "${APP_PATH}/Contents/MacOS/DropCat" -verify_arch arm64
+          fi
+
+          # 使用完整 10 档 PNG 重新生成 AppIcon.icns，保证包内包含全尺寸图标
+          rm -rf "${PWD}/.build/AppIcon.iconset"
+          mkdir -p "${PWD}/.build/AppIcon.iconset"
+          cp "${PWD}/DropCat/Assets.xcassets/AppIcon.appiconset/"*.png "${PWD}/.build/AppIcon.iconset/"
+          iconutil -c icns "${PWD}/.build/AppIcon.iconset" -o "${APP_PATH}/Contents/Resources/AppIcon.icns"
+
+          # 确保 en.lproj 与 zh_CN.lproj 本地化 InfoPlist.strings 以 binary1 形式存在于包内
+          mkdir -p "${APP_PATH}/Contents/Resources/en.lproj" "${APP_PATH}/Contents/Resources/zh_CN.lproj"
+          plutil -convert binary1 "${PWD}/DropCat/en.lproj/InfoPlist.strings" -o "${APP_PATH}/Contents/Resources/en.lproj/InfoPlist.strings"
+          plutil -convert binary1 "${PWD}/DropCat/zh_CN.lproj/InfoPlist.strings" -o "${APP_PATH}/Contents/Resources/zh_CN.lproj/InfoPlist.strings"
+
+          # 同步本次发布的版本号与构建号
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "${APP_PATH}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${APP_PATH}/Contents/Info.plist"
+          touch "${APP_PATH}"
+
+      - name: Import Apple signing certificate (optional)
+        id: cert
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_INSTALLER_SIGN_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE_BASE64}" || -z "${APPLE_CERTIFICATE_PASSWORD}" || -z "${APPLE_SIGN_IDENTITY}" ]]; then
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "installer_signed=false" >> "${GITHUB_OUTPUT}"
+            echo "未配置 Apple Developer ID 签名 Secrets，将使用 Ad-hoc 签名打包。"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/dropcat-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+
+          echo "${APPLE_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          # 如有 Xcode 内置的 Developer ID G2 中间证书则一并导入，避免信任链缺失
+          XCODE_DEV_DIR="$(xcode-select -p)"
+          G2_CER="${XCODE_DEV_DIR}/../SharedFrameworks/DVTFoundation.framework/Versions/A/Resources/DeveloperIDCA-G2.cer"
+          if [[ -f "${G2_CER}" ]]; then
+            security import "${G2_CER}" -k "${KEYCHAIN_PATH}" -A || true
+          fi
+
+          security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          # 将临时钥匙串加入搜索列表顶部（兼容 macOS 自带 Bash 3.2 的 set -u 空数组限制）
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            clean="$(echo "${line}" | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            [[ -n "${clean}" ]] && EXISTING_KEYCHAINS+=("${clean}")
+          done < <(security list-keychains -d user)
+          if [[ "${#EXISTING_KEYCHAINS[@]}" -gt 0 ]]; then
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+          else
+            security list-keychains -d user -s "${KEYCHAIN_PATH}"
+          fi
+
+          security find-identity -v -p basic "${KEYCHAIN_PATH}"
+
+          RESOLVED_INSTALLER_ID="${APPLE_INSTALLER_SIGN_IDENTITY}"
+          if [[ -z "${RESOLVED_INSTALLER_ID}" ]]; then
+            RESOLVED_INSTALLER_ID="$(security find-identity -v -p basic "${KEYCHAIN_PATH}" | sed -n 's/.*"\(Developer ID Installer:[^"]*\)".*/\1/p' | head -n 1 || true)"
+          fi
+
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+          echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+          if [[ -n "${RESOLVED_INSTALLER_ID}" ]]; then
+            echo "installer_signed=true" >> "${GITHUB_OUTPUT}"
+            echo "installer_identity=${RESOLVED_INSTALLER_ID}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "installer_signed=false" >> "${GITHUB_OUTPUT}"
+            echo "installer_identity=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Sign and package DMG, PKG & ZIP
+        id: pkg
+        working-directory: apps/macos
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          INSTALLER_IDENTITY: ${{ steps.cert.outputs.installer_identity }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+          SIGNED: ${{ steps.cert.outputs.signed }}
+        run: |
+          set -euo pipefail
+          SRC_APP="${PWD}/.build/Build/Products/Release/DropCat.app"
+          DIST_DIR="${PWD}/dist"
+          STAGE_DIR="${DIST_DIR}/stage"
+
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${STAGE_DIR}"
+          ditto "${SRC_APP}" "${STAGE_DIR}/DropCat.app"
+          touch "${STAGE_DIR}/DropCat.app"
+
+          if [[ "${SIGNED}" == "true" ]]; then
+            codesign --force --deep --sign "${APPLE_SIGN_IDENTITY}" --options runtime --timestamp "${STAGE_DIR}/DropCat.app"
+          else
+            codesign --force --deep --sign - "${STAGE_DIR}/DropCat.app"
+          fi
+          codesign --verify --deep --strict --verbose=2 "${STAGE_DIR}/DropCat.app"
+
+          ZIP_NAME="DropCat-${VERSION}-macOS-${ARCH}.zip"
+          DMG_NAME="DropCat-${VERSION}-macOS-${ARCH}.dmg"
+          PKG_NAME="DropCat-${VERSION}-macOS-${ARCH}.pkg"
+
+          ditto -c -k --sequesterRsrc --keepParent "${STAGE_DIR}/DropCat.app" "${DIST_DIR}/${ZIP_NAME}"
+
+          "${PWD}/scripts/build-pkg.sh" \
+            "${STAGE_DIR}/DropCat.app" \
+            "${DIST_DIR}/${PKG_NAME}" \
+            "${VERSION}" \
+            "${INSTALLER_IDENTITY}"
+
+          mkdir -p "${DIST_DIR}/stage-dmg"
+          ditto "${STAGE_DIR}/DropCat.app" "${DIST_DIR}/stage-dmg/DropCat.app"
+          ln -s /Applications "${DIST_DIR}/stage-dmg/Applications"
+          hdiutil create \
+            -volname "抛猫" \
+            -srcfolder "${DIST_DIR}/stage-dmg" \
+            -ov \
+            -format UDZO \
+            "${DIST_DIR}/${DMG_NAME}"
+
+          rm -rf "${STAGE_DIR}" "${DIST_DIR}/stage-dmg"
+
+          {
+            echo "zip_name=${ZIP_NAME}"
+            echo "dmg_name=${DMG_NAME}"
+            echo "pkg_name=${PKG_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Notarize and staple DMG & PKG (optional)
+        id: notarize
+        if: steps.cert.outputs.signed == 'true'
+        working-directory: apps/macos/dist
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          INSTALLER_SIGNED: ${{ steps.cert.outputs.installer_signed }}
+          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          PKG_NAME: ${{ steps.pkg.outputs.pkg_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_ID}" || -z "${APPLE_APP_SPECIFIC_PASSWORD}" || -z "${APPLE_TEAM_ID}" ]]; then
+            echo "notarized=false" >> "${GITHUB_OUTPUT}"
+            echo "未配置 Apple 公证 Secrets，跳过公证步骤。"
+            exit 0
+          fi
+
+          xcrun notarytool submit "${DMG_NAME}" \
+            --apple-id "${APPLE_ID}" \
+            --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+            --team-id "${APPLE_TEAM_ID}" \
+            --wait
+          xcrun stapler staple "${DMG_NAME}"
+          xcrun stapler validate "${DMG_NAME}"
+
+          if [[ "${INSTALLER_SIGNED}" == "true" ]]; then
+            xcrun notarytool submit "${PKG_NAME}" \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait
+            xcrun stapler staple "${PKG_NAME}"
+            xcrun stapler validate "${PKG_NAME}"
+          fi
+          echo "notarized=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate SHA-256 checksums and latest.json manifest
+        working-directory: apps/macos/dist
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          PKG_NAME: ${{ steps.pkg.outputs.pkg_name }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          shasum -a 256 "${DMG_NAME}" "${PKG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
+          DMG_SHA256="$(shasum -a 256 "${DMG_NAME}" | awk '{print $1}')"
+          PKG_SHA256="$(shasum -a 256 "${PKG_NAME}" | awk '{print $1}')"
+          ZIP_SHA256="$(shasum -a 256 "${ZIP_NAME}" | awk '{print $1}')"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export DMG_SHA256 PKG_SHA256 ZIP_SHA256 PUBLISHED_AT
+          python3 - <<'PY' > latest.json
+          import json, os
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          dmg = os.environ["DMG_NAME"]
+          pkg = os.environ["PKG_NAME"]
+          zip_name = os.environ["ZIP_NAME"]
+          payload = {
+              "tag_name": tag,
+              "name": f"抛猫 {tag}",
+              "body": "",
+              "draft": False,
+              "prerelease": os.environ["IS_PRERELEASE"] == "true",
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "published_at": os.environ["PUBLISHED_AT"],
+              "assets": [
+                  {
+                      "name": pkg,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{pkg}",
+                      "sha256": os.environ["PKG_SHA256"],
+                  },
+                  {
+                      "name": dmg,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{dmg}",
+                      "sha256": os.environ["DMG_SHA256"],
+                  },
+                  {
+                      "name": zip_name,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{zip_name}",
+                      "sha256": os.environ["ZIP_SHA256"],
+                  },
+              ],
+          }
+          print(json.dumps(payload, ensure_ascii=False, indent=2))
+          PY
+          cat SHA256SUMS.txt
+          cat latest.json
+          ls -lh
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/developer_id.p12"
+          if [[ -f "${RUNNER_TEMP}/dropcat-signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/dropcat-signing.keychain-db" || true
+          fi
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DropCat-${{ steps.meta.outputs.version }}-macOS-${{ steps.meta.outputs.arch }}
+          retention-days: 30
+          path: |
+            apps/macos/dist/${{ steps.pkg.outputs.dmg_name }}
+            apps/macos/dist/${{ steps.pkg.outputs.pkg_name }}
+            apps/macos/dist/${{ steps.pkg.outputs.zip_name }}
+            apps/macos/dist/SHA256SUMS.txt
+            apps/macos/dist/latest.json
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          DMG: apps/macos/dist/${{ steps.pkg.outputs.dmg_name }}
+          PKG: apps/macos/dist/${{ steps.pkg.outputs.pkg_name }}
+          ZIP: apps/macos/dist/${{ steps.pkg.outputs.zip_name }}
+          SUMS: apps/macos/dist/SHA256SUMS.txt
+          MANIFEST: apps/macos/dist/latest.json
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${DMG}" "${PKG}" "${ZIP}" "${SUMS}" "${MANIFEST}" --clobber
+          elif [[ "${IS_PRERELEASE}" == "true" ]]; then
+            gh release create "${TAG}" \
+              "${DMG}" "${PKG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
+              --title "抛猫 ${TAG}" \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "${TAG}" \
+              "${DMG}" "${PKG}" "${ZIP}" "${SUMS}" "${MANIFEST}" \
+              --title "抛猫 ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Write job summary
+        shell: bash
+        run: |
+          {
+            echo "### 抛猫（DropCat）macOS 打包完成"
+            echo "- 版本：\`${{ steps.meta.outputs.version }}\` (Build \`${{ steps.meta.outputs.build_number }}\`)"
+            echo "- 架构：\`${{ steps.meta.outputs.arch }}\`"
+            echo "- App 签名：\`${{ steps.cert.outputs.signed == 'true' && 'Developer ID Application (Hardened Runtime)' || 'Ad-hoc（未配置签名 Secrets）' }}\`"
+            echo "- PKG 签名：\`${{ steps.cert.outputs.installer_signed == 'true' && 'Developer ID Installer' || '未签名（未检测到 Installer 证书）' }}\`"
+            echo "- 公证状态：\`${{ steps.notarize.outputs.notarized == 'true' && '已公证并 Stapled' || '未公证' }}\`"
+            echo "- 产物：\`${{ steps.pkg.outputs.pkg_name }}\` / \`${{ steps.pkg.outputs.dmg_name }}\` / \`${{ steps.pkg.outputs.zip_name }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

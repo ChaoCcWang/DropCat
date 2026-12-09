@@ -1,0 +1,1108 @@
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use crate::transport::ConnectIntent;
+use crate::{ProtocolVersion, PROTOCOL_VERSION};
+
+const FRAME_MAGIC: [u8; 2] = *b"DC";
+const HEADER_LEN: usize = 11;
+/// 单条控制帧载荷硬上限（64 KiB），防止恶意对端触发大内存分配。
+pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
+/// 单条文本消息明文 UTF-8 上限（32 KiB）。
+pub const MAX_MESSAGE_TEXT_BYTES: usize = 32 * 1024;
+/// 单个文件传输数据块上限（48 KiB），确保连同帧头远低于 64 KiB 硬上限。
+pub const MAX_FILE_CHUNK_BYTES: usize = 48 * 1024;
+/// 单次文件请求允许包含的最大普通文件数量。
+pub const MAX_FILES_PER_OFFER: usize = 64;
+/// 单条 PeerEndpoints 帧允许交换的最大网口地址数量。
+pub const MAX_EXCHANGED_ENDPOINTS: usize = 16;
+const MAX_DISPLAY_NAME_BYTES: usize = 256;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum EndpointHint {
+    Lan = 0,
+    LinkLocal = 1,
+}
+
+impl EndpointHint {
+    const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Lan),
+            1 => Some(Self::LinkLocal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct EndpointAddr {
+    pub ip: IpAddr,
+    pub hint: EndpointHint,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileOfferEntry {
+    pub file_id: [u8; 16],
+    pub name: String,
+    pub size: u64,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameTag {
+    PairingHello = 0x01,
+    PairingCommitment = 0x02,
+    PairingInitiatorPub = 0x03,
+    PairingResponderPub = 0x04,
+    PairingConfirm = 0x05,
+    PairingCommitAck = 0x06,
+    PairingAbort = 0x07,
+    /// 通知对端：本机已主动解除双方配对（对端应立即同步解除并保留历史）。
+    PairingRevoked = 0x08,
+    SessionHello = 0x10,
+    Ping = 0x11,
+    Pong = 0x12,
+    /// 已认证会话内交换本机有效局域网网口列表。
+    PeerEndpoints = 0x13,
+    /// ProbeOnly 连接的轻量保活/延迟探针请求。
+    PathProbe = 0x14,
+    /// ProbeOnly 连接的探针响应。
+    PathProbeAck = 0x15,
+    MessageEncrypted = 0x20,
+    MessageAck = 0x21,
+    FileOffer = 0x30,
+    FileOfferResponse = 0x31,
+    FileChunk = 0x32,
+    FileComplete = 0x33,
+    FileResult = 0x34,
+    /// 接收端已落盘字节数回报，用于让发送端展示真实接收进度。
+    FileProgress = 0x36,
+    FileCancel = 0x35,
+}
+
+impl TryFrom<u8> for FrameTag {
+    type Error = io::Error;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0x01 => Ok(Self::PairingHello),
+            0x02 => Ok(Self::PairingCommitment),
+            0x03 => Ok(Self::PairingInitiatorPub),
+            0x04 => Ok(Self::PairingResponderPub),
+            0x05 => Ok(Self::PairingConfirm),
+            0x06 => Ok(Self::PairingCommitAck),
+            0x07 => Ok(Self::PairingAbort),
+            0x08 => Ok(Self::PairingRevoked),
+            0x10 => Ok(Self::SessionHello),
+            0x11 => Ok(Self::Ping),
+            0x12 => Ok(Self::Pong),
+            0x13 => Ok(Self::PeerEndpoints),
+            0x14 => Ok(Self::PathProbe),
+            0x15 => Ok(Self::PathProbeAck),
+            0x20 => Ok(Self::MessageEncrypted),
+            0x21 => Ok(Self::MessageAck),
+            0x30 => Ok(Self::FileOffer),
+            0x31 => Ok(Self::FileOfferResponse),
+            0x32 => Ok(Self::FileChunk),
+            0x33 => Ok(Self::FileComplete),
+            0x34 => Ok(Self::FileResult),
+            0x35 => Ok(Self::FileCancel),
+            0x36 => Ok(Self::FileProgress),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "未知的控制协议帧类型",
+            )),
+        }
+    }
+}
+
+/// 双向认证 TLS 1.3 隧道内的版本化控制帧。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WireFrame {
+    PairingHello {
+        display_name: String,
+        listen_port: u16,
+    },
+    PairingCommitment {
+        commitment: [u8; 32],
+    },
+    PairingInitiatorPub {
+        ephemeral_pub: [u8; 32],
+    },
+    PairingResponderPub {
+        ephemeral_pub: [u8; 32],
+    },
+    PairingConfirm {
+        proof: [u8; 32],
+    },
+    PairingCommitAck {
+        ack: [u8; 32],
+    },
+    PairingAbort {
+        reason_code: u8,
+    },
+    /// 已主动解除配对的通知帧（仅在已认证连接上或为送达该通知的握手中下发）。
+    PairingRevoked {
+        reason_code: u8,
+    },
+    SessionHello {
+        display_name: String,
+        listen_port: u16,
+        connect_intent: ConnectIntent,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
+    PeerEndpoints {
+        listen_port: u16,
+        addresses: Vec<EndpointAddr>,
+    },
+    PathProbe {
+        nonce: u64,
+    },
+    PathProbeAck {
+        nonce: u64,
+    },
+    /// 经每连接 MessageCryptoSession 二次加密（ChaCha20-Poly1305 AEAD）的文字消息帧。
+    MessageEncrypted {
+        seq: u64,
+        message_id: [u8; 16],
+        ciphertext: Vec<u8>,
+    },
+    /// 接收端完成 SQLite 持久化后回传的幂等确认帧。
+    MessageAck {
+        message_id: [u8; 16],
+    },
+    /// 发起多文件接收请求（确认前绝不发送文件内容）。
+    FileOffer {
+        request_id: [u8; 16],
+        files: Vec<FileOfferEntry>,
+    },
+    /// 接收端对整批文件请求的同意或拒绝响应。
+    FileOfferResponse {
+        request_id: [u8; 16],
+        accepted: bool,
+        reason_code: u8,
+    },
+    /// 双向认证 TLS 隧道内的顺序文件流分块（不做应用层二次加密）。
+    FileChunk {
+        request_id: [u8; 16],
+        file_id: [u8; 16],
+        data: Vec<u8>,
+    },
+    /// 单个文件全部分块发送完成，附带流式 SHA-256 摘要。
+    FileComplete {
+        request_id: [u8; 16],
+        file_id: [u8; 16],
+        sha256: [u8; 32],
+    },
+    /// 接收端落盘校验结果回报（成功或失败原因）。
+    FileResult {
+        request_id: [u8; 16],
+        file_id: [u8; 16],
+        ok: bool,
+        error: String,
+    },
+    /// 接收端已确认落盘的累计字节数（发送端据此显示真实进度）。
+    FileProgress {
+        request_id: [u8; 16],
+        file_id: [u8; 16],
+        transferred: u64,
+    },
+    /// 中止整个文件传输请求。
+    FileCancel {
+        request_id: [u8; 16],
+        reason: String,
+    },
+}
+
+impl WireFrame {
+    fn tag(&self) -> FrameTag {
+        match self {
+            Self::PairingHello { .. } => FrameTag::PairingHello,
+            Self::PairingCommitment { .. } => FrameTag::PairingCommitment,
+            Self::PairingInitiatorPub { .. } => FrameTag::PairingInitiatorPub,
+            Self::PairingResponderPub { .. } => FrameTag::PairingResponderPub,
+            Self::PairingConfirm { .. } => FrameTag::PairingConfirm,
+            Self::PairingCommitAck { .. } => FrameTag::PairingCommitAck,
+            Self::PairingAbort { .. } => FrameTag::PairingAbort,
+            Self::PairingRevoked { .. } => FrameTag::PairingRevoked,
+            Self::SessionHello { .. } => FrameTag::SessionHello,
+            Self::Ping { .. } => FrameTag::Ping,
+            Self::Pong { .. } => FrameTag::Pong,
+            Self::PeerEndpoints { .. } => FrameTag::PeerEndpoints,
+            Self::PathProbe { .. } => FrameTag::PathProbe,
+            Self::PathProbeAck { .. } => FrameTag::PathProbeAck,
+            Self::MessageEncrypted { .. } => FrameTag::MessageEncrypted,
+            Self::MessageAck { .. } => FrameTag::MessageAck,
+            Self::FileOffer { .. } => FrameTag::FileOffer,
+            Self::FileOfferResponse { .. } => FrameTag::FileOfferResponse,
+            Self::FileChunk { .. } => FrameTag::FileChunk,
+            Self::FileComplete { .. } => FrameTag::FileComplete,
+            Self::FileResult { .. } => FrameTag::FileResult,
+            Self::FileProgress { .. } => FrameTag::FileProgress,
+            Self::FileCancel { .. } => FrameTag::FileCancel,
+        }
+    }
+
+    fn encode_payload(&self) -> io::Result<Vec<u8>> {
+        match self {
+            Self::PairingHello {
+                display_name,
+                listen_port,
+            } => {
+                let bytes = display_name.as_bytes();
+                if bytes.len() > MAX_DISPLAY_NAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "展示名称长度超限",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(4 + bytes.len());
+                buf.extend_from_slice(&listen_port.to_be_bytes());
+                buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                buf.extend_from_slice(bytes);
+                Ok(buf)
+            }
+            Self::SessionHello {
+                display_name,
+                listen_port,
+                connect_intent,
+            } => {
+                let bytes = display_name.as_bytes();
+                if bytes.len() > MAX_DISPLAY_NAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "展示名称长度超限",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(5 + bytes.len());
+                buf.extend_from_slice(&listen_port.to_be_bytes());
+                buf.push(connect_intent.to_u8());
+                buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                buf.extend_from_slice(bytes);
+                Ok(buf)
+            }
+            Self::PeerEndpoints {
+                listen_port,
+                addresses,
+            } => {
+                if addresses.len() > MAX_EXCHANGED_ENDPOINTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "网口地址数量超限",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(3 + addresses.len() * 18);
+                buf.extend_from_slice(&listen_port.to_be_bytes());
+                buf.push(addresses.len() as u8);
+                for entry in addresses {
+                    match entry.ip {
+                        IpAddr::V4(v4) => {
+                            buf.push(4);
+                            buf.push(entry.hint.to_u8());
+                            buf.extend_from_slice(&v4.octets());
+                        }
+                        IpAddr::V6(v6) => {
+                            buf.push(6);
+                            buf.push(entry.hint.to_u8());
+                            buf.extend_from_slice(&v6.octets());
+                        }
+                    }
+                }
+                Ok(buf)
+            }
+            Self::PathProbe { nonce } | Self::PathProbeAck { nonce } => {
+                Ok(nonce.to_be_bytes().to_vec())
+            }
+            Self::PairingCommitment { commitment } => Ok(commitment.to_vec()),
+            Self::PairingInitiatorPub { ephemeral_pub }
+            | Self::PairingResponderPub { ephemeral_pub } => Ok(ephemeral_pub.to_vec()),
+            Self::PairingConfirm { proof } => Ok(proof.to_vec()),
+            Self::PairingCommitAck { ack } => Ok(ack.to_vec()),
+            Self::PairingAbort { reason_code } => Ok(vec![*reason_code]),
+            Self::PairingRevoked { reason_code } => Ok(vec![*reason_code]),
+            Self::Ping { nonce } | Self::Pong { nonce } => Ok(nonce.to_be_bytes().to_vec()),
+            Self::MessageEncrypted {
+                seq,
+                message_id,
+                ciphertext,
+            } => {
+                if ciphertext.len() < 16 || 24 + ciphertext.len() > MAX_CONTROL_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "加密消息载荷长度无效",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(24 + ciphertext.len());
+                buf.extend_from_slice(&seq.to_be_bytes());
+                buf.extend_from_slice(message_id);
+                buf.extend_from_slice(ciphertext);
+                Ok(buf)
+            }
+            Self::MessageAck { message_id } => Ok(message_id.to_vec()),
+            Self::FileOffer { request_id, files } => {
+                if files.is_empty() || files.len() > MAX_FILES_PER_OFFER {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "文件列表数量无效",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(18 + files.len() * 48);
+                buf.extend_from_slice(request_id);
+                buf.extend_from_slice(&(files.len() as u16).to_be_bytes());
+                for item in files {
+                    let name_bytes = item.name.as_bytes();
+                    if name_bytes.is_empty()
+                        || name_bytes.len() > crate::file_transfer::MAX_FILE_NAME_BYTES
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "文件名长度无效",
+                        ));
+                    }
+                    buf.extend_from_slice(&item.file_id);
+                    buf.extend_from_slice(&item.size.to_be_bytes());
+                    buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+                    buf.extend_from_slice(name_bytes);
+                }
+                if buf.len() > MAX_CONTROL_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "文件请求元数据超限",
+                    ));
+                }
+                Ok(buf)
+            }
+            Self::FileOfferResponse {
+                request_id,
+                accepted,
+                reason_code,
+            } => {
+                let mut buf = Vec::with_capacity(18);
+                buf.extend_from_slice(request_id);
+                buf.push(u8::from(*accepted));
+                buf.push(*reason_code);
+                Ok(buf)
+            }
+            Self::FileChunk {
+                request_id,
+                file_id,
+                data,
+            } => {
+                if data.is_empty() || data.len() > MAX_FILE_CHUNK_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "文件分块大小无效",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(32 + data.len());
+                buf.extend_from_slice(request_id);
+                buf.extend_from_slice(file_id);
+                buf.extend_from_slice(data);
+                Ok(buf)
+            }
+            Self::FileComplete {
+                request_id,
+                file_id,
+                sha256,
+            } => {
+                let mut buf = Vec::with_capacity(64);
+                buf.extend_from_slice(request_id);
+                buf.extend_from_slice(file_id);
+                buf.extend_from_slice(sha256);
+                Ok(buf)
+            }
+            Self::FileResult {
+                request_id,
+                file_id,
+                ok,
+                error,
+            } => {
+                let err_bytes = error.as_bytes();
+                if err_bytes.len() > 512 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "结果描述过长",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(35 + err_bytes.len());
+                buf.extend_from_slice(request_id);
+                buf.extend_from_slice(file_id);
+                buf.push(u8::from(*ok));
+                buf.extend_from_slice(&(err_bytes.len() as u16).to_be_bytes());
+                buf.extend_from_slice(err_bytes);
+                Ok(buf)
+            }
+            Self::FileProgress {
+                request_id,
+                file_id,
+                transferred,
+            } => {
+                let mut buf = Vec::with_capacity(40);
+                buf.extend_from_slice(request_id);
+                buf.extend_from_slice(file_id);
+                buf.extend_from_slice(&transferred.to_be_bytes());
+                Ok(buf)
+            }
+            Self::FileCancel { request_id, reason } => {
+                let bytes = reason.as_bytes();
+                if bytes.len() > 512 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "取消原因过长",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(18 + bytes.len());
+                buf.extend_from_slice(request_id);
+                buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                buf.extend_from_slice(bytes);
+                Ok(buf)
+            }
+        }
+    }
+
+    fn decode_payload(tag: FrameTag, payload: &[u8]) -> io::Result<Self> {
+        let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg);
+        match tag {
+            FrameTag::PairingHello => {
+                if payload.len() < 4 {
+                    return Err(invalid("Hello 帧长度不足"));
+                }
+                let listen_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let name_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+                if name_len > MAX_DISPLAY_NAME_BYTES || payload.len() != 4 + name_len {
+                    return Err(invalid("Hello 名称长度无效"));
+                }
+                let display_name = std::str::from_utf8(&payload[4..])
+                    .map_err(|_| invalid("Hello 名称不是有效 UTF-8"))?
+                    .to_owned();
+                Ok(Self::PairingHello {
+                    display_name,
+                    listen_port,
+                })
+            }
+            FrameTag::SessionHello => {
+                if payload.len() < 5 {
+                    return Err(invalid("SessionHello 帧长度不足"));
+                }
+                let listen_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let connect_intent = ConnectIntent::from_u8(payload[2])
+                    .ok_or_else(|| invalid("SessionHello 连接意图无效"))?;
+                let name_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+                if name_len > MAX_DISPLAY_NAME_BYTES || payload.len() != 5 + name_len {
+                    return Err(invalid("SessionHello 名称长度无效"));
+                }
+                let display_name = std::str::from_utf8(&payload[5..])
+                    .map_err(|_| invalid("SessionHello 名称不是有效 UTF-8"))?
+                    .to_owned();
+                Ok(Self::SessionHello {
+                    display_name,
+                    listen_port,
+                    connect_intent,
+                })
+            }
+            FrameTag::PeerEndpoints => {
+                if payload.len() < 3 {
+                    return Err(invalid("PeerEndpoints 帧长度不足"));
+                }
+                let listen_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let count = usize::from(payload[2]);
+                if count > MAX_EXCHANGED_ENDPOINTS {
+                    return Err(invalid("PeerEndpoints 地址数量超限"));
+                }
+                let mut offset = 3usize;
+                let mut addresses = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if offset + 2 > payload.len() {
+                        return Err(invalid("PeerEndpoints 条目头截断"));
+                    }
+                    let family = payload[offset];
+                    let hint = EndpointHint::from_u8(payload[offset + 1])
+                        .ok_or_else(|| invalid("PeerEndpoints 提示类型无效"))?;
+                    offset += 2;
+                    let ip = match family {
+                        4 => {
+                            let bytes: [u8; 4] = payload
+                                .get(offset..offset + 4)
+                                .ok_or_else(|| invalid("PeerEndpoints IPv4 截断"))?
+                                .try_into()
+                                .map_err(|_| invalid("PeerEndpoints IPv4 无效"))?;
+                            offset += 4;
+                            IpAddr::V4(Ipv4Addr::from(bytes))
+                        }
+                        6 => {
+                            let bytes: [u8; 16] = payload
+                                .get(offset..offset + 16)
+                                .ok_or_else(|| invalid("PeerEndpoints IPv6 截断"))?
+                                .try_into()
+                                .map_err(|_| invalid("PeerEndpoints IPv6 无效"))?;
+                            offset += 16;
+                            IpAddr::V6(Ipv6Addr::from(bytes))
+                        }
+                        _ => return Err(invalid("PeerEndpoints 地址族无效")),
+                    };
+                    addresses.push(EndpointAddr { ip, hint });
+                }
+                if offset != payload.len() {
+                    return Err(invalid("PeerEndpoints 含多余尾随字节"));
+                }
+                Ok(Self::PeerEndpoints {
+                    listen_port,
+                    addresses,
+                })
+            }
+            FrameTag::PathProbe => {
+                let nonce = u64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| invalid("PathProbe 载荷长度必须为 8 字节"))?,
+                );
+                Ok(Self::PathProbe { nonce })
+            }
+            FrameTag::PathProbeAck => {
+                let nonce = u64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| invalid("PathProbeAck 载荷长度必须为 8 字节"))?,
+                );
+                Ok(Self::PathProbeAck { nonce })
+            }
+            FrameTag::PairingCommitment => {
+                let commitment: [u8; 32] = payload
+                    .try_into()
+                    .map_err(|_| invalid("Commitment 长度必须为 32 字节"))?;
+                Ok(Self::PairingCommitment { commitment })
+            }
+            FrameTag::PairingInitiatorPub => {
+                let ephemeral_pub: [u8; 32] = payload
+                    .try_into()
+                    .map_err(|_| invalid("发起方临时公钥长度必须为 32 字节"))?;
+                Ok(Self::PairingInitiatorPub { ephemeral_pub })
+            }
+            FrameTag::PairingResponderPub => {
+                let ephemeral_pub: [u8; 32] = payload
+                    .try_into()
+                    .map_err(|_| invalid("响应方临时公钥长度必须为 32 字节"))?;
+                Ok(Self::PairingResponderPub { ephemeral_pub })
+            }
+            FrameTag::PairingConfirm => {
+                let proof: [u8; 32] = payload
+                    .try_into()
+                    .map_err(|_| invalid("确认 MAC 长度必须为 32 字节"))?;
+                Ok(Self::PairingConfirm { proof })
+            }
+            FrameTag::PairingCommitAck => {
+                let ack: [u8; 32] = payload
+                    .try_into()
+                    .map_err(|_| invalid("提交确认 MAC 长度必须为 32 字节"))?;
+                Ok(Self::PairingCommitAck { ack })
+            }
+            FrameTag::PairingAbort => {
+                if payload.len() != 1 {
+                    return Err(invalid("中止帧长度无效"));
+                }
+                Ok(Self::PairingAbort {
+                    reason_code: payload[0],
+                })
+            }
+            FrameTag::PairingRevoked => {
+                if payload.len() != 1 {
+                    return Err(invalid("解除配对通知帧长度无效"));
+                }
+                Ok(Self::PairingRevoked {
+                    reason_code: payload[0],
+                })
+            }
+            FrameTag::Ping => {
+                let nonce = u64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| invalid("Ping 载荷长度必须为 8 字节"))?,
+                );
+                Ok(Self::Ping { nonce })
+            }
+            FrameTag::Pong => {
+                let nonce = u64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| invalid("Pong 载荷长度必须为 8 字节"))?,
+                );
+                Ok(Self::Pong { nonce })
+            }
+            FrameTag::MessageEncrypted => {
+                if payload.len() < 24 + 16 {
+                    return Err(invalid("加密消息帧长度不足"));
+                }
+                let seq = u64::from_be_bytes(
+                    payload[0..8]
+                        .try_into()
+                        .map_err(|_| invalid("消息序号无效"))?,
+                );
+                let message_id: [u8; 16] = payload[8..24]
+                    .try_into()
+                    .map_err(|_| invalid("消息 ID 无效"))?;
+                let ciphertext = payload[24..].to_vec();
+                Ok(Self::MessageEncrypted {
+                    seq,
+                    message_id,
+                    ciphertext,
+                })
+            }
+            FrameTag::MessageAck => {
+                let message_id: [u8; 16] = payload
+                    .try_into()
+                    .map_err(|_| invalid("消息确认 ID 长度必须为 16 字节"))?;
+                Ok(Self::MessageAck { message_id })
+            }
+            FrameTag::FileOffer => {
+                if payload.len() < 18 {
+                    return Err(invalid("文件请求帧长度不足"));
+                }
+                let request_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("文件请求 ID 无效"))?;
+                let count = usize::from(u16::from_be_bytes([payload[16], payload[17]]));
+                if count == 0 || count > MAX_FILES_PER_OFFER {
+                    return Err(invalid("文件请求条目数无效"));
+                }
+                let mut cursor = 18usize;
+                let mut files = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if cursor + 26 > payload.len() {
+                        return Err(invalid("文件条目截断"));
+                    }
+                    let file_id: [u8; 16] = payload[cursor..cursor + 16]
+                        .try_into()
+                        .map_err(|_| invalid("文件 ID 无效"))?;
+                    cursor += 16;
+                    let size = u64::from_be_bytes(
+                        payload[cursor..cursor + 8]
+                            .try_into()
+                            .map_err(|_| invalid("文件大小无效"))?,
+                    );
+                    cursor += 8;
+                    let name_len =
+                        usize::from(u16::from_be_bytes([payload[cursor], payload[cursor + 1]]));
+                    cursor += 2;
+                    if name_len == 0
+                        || name_len > crate::file_transfer::MAX_FILE_NAME_BYTES
+                        || cursor + name_len > payload.len()
+                    {
+                        return Err(invalid("文件名长度无效"));
+                    }
+                    let name = std::str::from_utf8(&payload[cursor..cursor + name_len])
+                        .map_err(|_| invalid("文件名不是有效 UTF-8"))?
+                        .to_owned();
+                    cursor += name_len;
+                    files.push(FileOfferEntry {
+                        file_id,
+                        name,
+                        size,
+                    });
+                }
+                if cursor != payload.len() {
+                    return Err(invalid("文件请求帧包含多余字节"));
+                }
+                Ok(Self::FileOffer { request_id, files })
+            }
+            FrameTag::FileOfferResponse => {
+                if payload.len() != 18 {
+                    return Err(invalid("文件响应帧长度无效"));
+                }
+                let request_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("文件请求 ID 无效"))?;
+                Ok(Self::FileOfferResponse {
+                    request_id,
+                    accepted: payload[16] != 0,
+                    reason_code: payload[17],
+                })
+            }
+            FrameTag::FileChunk => {
+                if payload.len() <= 32 || payload.len() - 32 > MAX_FILE_CHUNK_BYTES {
+                    return Err(invalid("文件分块长度无效"));
+                }
+                let request_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("请求 ID 无效"))?;
+                let file_id: [u8; 16] = payload[16..32]
+                    .try_into()
+                    .map_err(|_| invalid("文件 ID 无效"))?;
+                Ok(Self::FileChunk {
+                    request_id,
+                    file_id,
+                    data: payload[32..].to_vec(),
+                })
+            }
+            FrameTag::FileComplete => {
+                if payload.len() != 64 {
+                    return Err(invalid("文件完成摘要帧长度无效"));
+                }
+                let request_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("请求 ID 无效"))?;
+                let file_id: [u8; 16] = payload[16..32]
+                    .try_into()
+                    .map_err(|_| invalid("文件 ID 无效"))?;
+                let sha256: [u8; 32] = payload[32..64]
+                    .try_into()
+                    .map_err(|_| invalid("SHA-256 摘要长度无效"))?;
+                Ok(Self::FileComplete {
+                    request_id,
+                    file_id,
+                    sha256,
+                })
+            }
+            FrameTag::FileResult => {
+                if payload.len() < 35 {
+                    return Err(invalid("文件结果帧长度不足"));
+                }
+                let request_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("请求 ID 无效"))?;
+                let file_id: [u8; 16] = payload[16..32]
+                    .try_into()
+                    .map_err(|_| invalid("文件 ID 无效"))?;
+                let ok = payload[32] != 0;
+                let err_len = usize::from(u16::from_be_bytes([payload[33], payload[34]]));
+                if err_len > 512 || payload.len() != 35 + err_len {
+                    return Err(invalid("结果错误描述长度无效"));
+                }
+                let error = std::str::from_utf8(&payload[35..])
+                    .map_err(|_| invalid("错误描述不是有效 UTF-8"))?
+                    .to_owned();
+                Ok(Self::FileResult {
+                    request_id,
+                    file_id,
+                    ok,
+                    error,
+                })
+            }
+            FrameTag::FileProgress => {
+                if payload.len() != 40 {
+                    return Err(invalid("文件进度帧长度无效"));
+                }
+                let request_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("请求 ID 无效"))?;
+                let file_id: [u8; 16] = payload[16..32]
+                    .try_into()
+                    .map_err(|_| invalid("文件 ID 无效"))?;
+                let transferred = u64::from_be_bytes(
+                    payload[32..40]
+                        .try_into()
+                        .map_err(|_| invalid("文件进度长度无效"))?,
+                );
+                Ok(Self::FileProgress {
+                    request_id,
+                    file_id,
+                    transferred,
+                })
+            }
+            FrameTag::FileCancel => {
+                if payload.len() < 18 {
+                    return Err(invalid("取消帧长度不足"));
+                }
+                let request_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("请求 ID 无效"))?;
+                let len = usize::from(u16::from_be_bytes([payload[16], payload[17]]));
+                if len > 512 || payload.len() != 18 + len {
+                    return Err(invalid("取消原因长度无效"));
+                }
+                let reason = std::str::from_utf8(&payload[18..])
+                    .map_err(|_| invalid("取消原因不是有效 UTF-8"))?
+                    .to_owned();
+                Ok(Self::FileCancel { request_id, reason })
+            }
+        }
+    }
+}
+
+pub fn encode_frame(frame: &WireFrame) -> io::Result<Vec<u8>> {
+    let payload = frame.encode_payload()?;
+    if payload.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "控制帧超过最大允许长度",
+        ));
+    }
+    let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+    buf.extend_from_slice(&FRAME_MAGIC);
+    buf.extend_from_slice(&PROTOCOL_VERSION.major.to_be_bytes());
+    buf.extend_from_slice(&PROTOCOL_VERSION.minor.to_be_bytes());
+    buf.push(frame.tag() as u8);
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&payload);
+    Ok(buf)
+}
+
+/// 从增量缓冲区尝试解析一条完整控制帧；数据不足时返回 `Ok(None)` 且不消耗任何字节。
+pub fn try_decode_buffered(
+    buffer: &mut Vec<u8>,
+) -> io::Result<Option<(ProtocolVersion, WireFrame)>> {
+    if buffer.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    if buffer[0..2] != FRAME_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "控制帧魔数无效",
+        ));
+    }
+    let version = ProtocolVersion {
+        major: u16::from_be_bytes([buffer[2], buffer[3]]),
+        minor: u16::from_be_bytes([buffer[4], buffer[5]]),
+    };
+    if version.major != PROTOCOL_VERSION.major {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "不兼容的协议主版本",
+        ));
+    }
+    let tag = FrameTag::try_from(buffer[6])?;
+    let payload_len = u32::from_be_bytes([buffer[7], buffer[8], buffer[9], buffer[10]]) as usize;
+    if payload_len > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "控制帧长度超过安全上限",
+        ));
+    }
+    let total_len = HEADER_LEN + payload_len;
+    if buffer.len() < total_len {
+        return Ok(None);
+    }
+    let frame = WireFrame::decode_payload(tag, &buffer[HEADER_LEN..total_len])?;
+    buffer.drain(..total_len);
+    Ok(Some((version, frame)))
+}
+
+pub fn write_frame<W: Write>(writer: &mut W, frame: &WireFrame) -> io::Result<()> {
+    let encoded = encode_frame(frame)?;
+    writer.write_all(&encoded)?;
+    writer.flush()
+}
+
+pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(ProtocolVersion, WireFrame)> {
+    let mut header = [0u8; HEADER_LEN];
+    reader.read_exact(&mut header)?;
+    if header[0..2] != FRAME_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "控制帧魔数无效",
+        ));
+    }
+    let version = ProtocolVersion {
+        major: u16::from_be_bytes([header[2], header[3]]),
+        minor: u16::from_be_bytes([header[4], header[5]]),
+    };
+    if version.major != PROTOCOL_VERSION.major {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "不兼容的协议主版本",
+        ));
+    }
+    let tag = FrameTag::try_from(header[6])?;
+    let payload_len = u32::from_be_bytes([header[7], header[8], header[9], header[10]]) as usize;
+    if payload_len > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "控制帧长度超过安全上限",
+        ));
+    }
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload)?;
+    let frame = WireFrame::decode_payload(tag, &payload)?;
+    Ok((version, frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_all_control_frames() {
+        let frames = vec![
+            WireFrame::PairingHello {
+                display_name: "抛猫 MacBook Pro".into(),
+                listen_port: 47890,
+            },
+            WireFrame::PairingCommitment {
+                commitment: [0x11; 32],
+            },
+            WireFrame::PairingInitiatorPub {
+                ephemeral_pub: [0x22; 32],
+            },
+            WireFrame::PairingResponderPub {
+                ephemeral_pub: [0x33; 32],
+            },
+            WireFrame::PairingConfirm { proof: [0x44; 32] },
+            WireFrame::PairingCommitAck { ack: [0x55; 32] },
+            WireFrame::PairingAbort { reason_code: 3 },
+            WireFrame::PairingRevoked { reason_code: 1 },
+            WireFrame::SessionHello {
+                display_name: "抛猫 Mac Studio".into(),
+                listen_port: 47891,
+                connect_intent: ConnectIntent::ManualSwitch,
+            },
+            WireFrame::Ping { nonce: 42 },
+            WireFrame::Pong { nonce: 42 },
+            WireFrame::PeerEndpoints {
+                listen_port: 47890,
+                addresses: vec![
+                    EndpointAddr {
+                        ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)),
+                        hint: EndpointHint::Lan,
+                    },
+                    EndpointAddr {
+                        ip: IpAddr::V4(Ipv4Addr::new(169, 254, 10, 2)),
+                        hint: EndpointHint::LinkLocal,
+                    },
+                    EndpointAddr {
+                        ip: IpAddr::V6("fd12:3456:789a::1".parse().unwrap()),
+                        hint: EndpointHint::Lan,
+                    },
+                ],
+            },
+            WireFrame::PathProbe { nonce: 0x01020304 },
+            WireFrame::PathProbeAck { nonce: 0x01020304 },
+            WireFrame::MessageEncrypted {
+                seq: 7,
+                message_id: [0x66; 16],
+                ciphertext: vec![0xaa; 32],
+            },
+            WireFrame::MessageAck {
+                message_id: [0x66; 16],
+            },
+            WireFrame::FileOffer {
+                request_id: [0x71; 16],
+                files: vec![FileOfferEntry {
+                    file_id: [0x72; 16],
+                    name: "抛猫设计.pdf".into(),
+                    size: 123456,
+                }],
+            },
+            WireFrame::FileOfferResponse {
+                request_id: [0x71; 16],
+                accepted: true,
+                reason_code: 0,
+            },
+            WireFrame::FileChunk {
+                request_id: [0x71; 16],
+                file_id: [0x72; 16],
+                data: vec![0x5a; 1024],
+            },
+            WireFrame::FileComplete {
+                request_id: [0x71; 16],
+                file_id: [0x72; 16],
+                sha256: [0x88; 32],
+            },
+            WireFrame::FileResult {
+                request_id: [0x71; 16],
+                file_id: [0x72; 16],
+                ok: true,
+                error: String::new(),
+            },
+            WireFrame::FileProgress {
+                request_id: [0x71; 16],
+                file_id: [0x72; 16],
+                transferred: 98_765,
+            },
+            WireFrame::FileCancel {
+                request_id: [0x71; 16],
+                reason: "用户取消".into(),
+            },
+        ];
+        let mut buf = Vec::new();
+        for f in &frames {
+            write_frame(&mut buf, f).unwrap();
+        }
+        let mut cursor = io::Cursor::new(buf);
+        for expected in frames {
+            let (ver, actual) = read_frame(&mut cursor).unwrap();
+            assert_eq!(ver, PROTOCOL_VERSION);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_or_bad_magic_or_incompatible_version_frames() {
+        let mut bad_magic = vec![0u8; HEADER_LEN];
+        bad_magic[0..2].copy_from_slice(b"XX");
+        assert!(read_frame(&mut io::Cursor::new(bad_magic)).is_err());
+
+        let mut bad_ver = [0u8; HEADER_LEN];
+        bad_ver[0..2].copy_from_slice(&FRAME_MAGIC);
+        bad_ver[2..4].copy_from_slice(&99u16.to_be_bytes());
+        bad_ver[6] = FrameTag::Ping as u8;
+        assert!(read_frame(&mut io::Cursor::new(bad_ver)).is_err());
+
+        let mut oversized = [0u8; HEADER_LEN];
+        oversized[0..2].copy_from_slice(&FRAME_MAGIC);
+        oversized[2..4].copy_from_slice(&PROTOCOL_VERSION.major.to_be_bytes());
+        oversized[6] = FrameTag::PairingHello as u8;
+        oversized[7..11].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES as u32) + 1).to_be_bytes());
+        assert!(read_frame(&mut io::Cursor::new(oversized)).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_multipath_frames_and_excess_endpoints() {
+        // Exceeding MAX_EXCHANGED_ENDPOINTS on encode fails.
+        let too_many = WireFrame::PeerEndpoints {
+            listen_port: 47890,
+            addresses: (0..=MAX_EXCHANGED_ENDPOINTS)
+                .map(|idx| EndpointAddr {
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, (idx + 1) as u8)),
+                    hint: EndpointHint::Lan,
+                })
+                .collect(),
+        };
+        assert!(encode_frame(&too_many).is_err());
+
+        // Helper to craft a raw frame with valid header.
+        let raw_frame = |tag: FrameTag, payload: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+            buf.extend_from_slice(&FRAME_MAGIC);
+            buf.extend_from_slice(&PROTOCOL_VERSION.major.to_be_bytes());
+            buf.extend_from_slice(&PROTOCOL_VERSION.minor.to_be_bytes());
+            buf.push(tag as u8);
+            buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        // Invalid SessionHello connect_intent.
+        let bad_intent = raw_frame(FrameTag::SessionHello, &[0xbb, 0x12, 99, 0, 1, b'a']);
+        assert!(read_frame(&mut io::Cursor::new(bad_intent)).is_err());
+
+        // PeerEndpoints claiming 17 entries.
+        let bad_count = raw_frame(FrameTag::PeerEndpoints, &[0xbb, 0x12, 17]);
+        assert!(read_frame(&mut io::Cursor::new(bad_count)).is_err());
+
+        // PeerEndpoints with unknown address family.
+        let bad_family = raw_frame(FrameTag::PeerEndpoints, &[0xbb, 0x12, 1, 9, 0, 1, 2, 3, 4]);
+        assert!(read_frame(&mut io::Cursor::new(bad_family)).is_err());
+
+        // PeerEndpoints with trailing garbage bytes.
+        let trailing = raw_frame(
+            FrameTag::PeerEndpoints,
+            &[0xbb, 0x12, 1, 4, 0, 192, 168, 1, 1, 0xff],
+        );
+        assert!(read_frame(&mut io::Cursor::new(trailing)).is_err());
+
+        // PathProbe with wrong length.
+        let bad_probe = raw_frame(FrameTag::PathProbe, &[1, 2, 3]);
+        assert!(read_frame(&mut io::Cursor::new(bad_probe)).is_err());
+        let bad_probe_ack = raw_frame(FrameTag::PathProbeAck, &[1, 2, 3, 4]);
+        assert!(read_frame(&mut io::Cursor::new(bad_probe_ack)).is_err());
+    }
+}

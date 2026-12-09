@@ -1,0 +1,3465 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+private enum Page {
+    case devices
+    case chat(HistoricalDevice)
+    case discovery
+    case manualConnect
+    case settings
+}
+
+struct RootView: View {
+    @State private var page: Page = .devices
+    @ObservedObject var core: CoreBridge
+    @ObservedObject var updater: AppUpdater
+
+    private func resolvedDevice(fallback: HistoricalDevice) -> HistoricalDevice {
+        if case .loaded(let devices) = core.deviceHistory,
+           let live = devices.first(where: { $0.id == fallback.id }) {
+            return live
+        }
+        return fallback
+    }
+
+    /// 配对确认与文件接收确认以浮层形式覆盖在主窗口之上，并带半透明蒙版阻挡底层交互。
+    @ViewBuilder
+    private var modalOverlay: some View {
+        if core.activePairing.phase != .idle {
+            modalBackdrop {
+                PairingConfirmationSheet(
+                    state: core.activePairing,
+                    confirm: { Task { _ = await core.confirmActivePairing() } },
+                    reject: { Task { _ = await core.rejectActivePairing() } },
+                    close: { Task { await core.clearActivePairing() } }
+                )
+            }
+        } else if let offer = core.pendingFileOffers.first {
+            modalBackdrop {
+                IncomingFileOfferSheet(
+                    offer: offer,
+                    defaultDirectory: core.effectiveDownloadDirectoryURL,
+                    accept: { chosenDir in
+                        Task { _ = await core.acceptFileOffer(requestId: offer.requestId, saveDirectory: chosenDir) }
+                    },
+                    reject: {
+                        Task { _ = await core.rejectFileOffer(requestId: offer.requestId) }
+                    }
+                )
+            }
+        }
+    }
+
+    private func modalBackdrop<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let panel = content()
+        return ZStack {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .onTapGesture {}
+            GeometryReader { geo in
+                ScrollView {
+                    VStack {
+                        Spacer(minLength: 0)
+                        panel
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 24)
+                            .frame(maxWidth: 620)
+                        Spacer(minLength: 0)
+                    }
+                    // 最小高度放在居中容器上，避免把面板卡片本身拉满窗口造成大片空白。
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                }
+                .scrollIndicators(.never)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            switch page {
+            case .devices:
+                DevicesView(
+                    openSettings: { page = .settings },
+                    openDiscovery: { page = .discovery },
+                    openManualConnect: { page = .manualConnect },
+                    openChat: { device in
+                        core.markConversationRead(peerId: device.id)
+                        page = .chat(device)
+                    },
+                    status: core.status,
+                    localIdentity: core.localIdentity,
+                    listenPort: core.listenPort,
+                    history: core.deviceHistory,
+                    onlineDevices: core.onlineDevices,
+                    onlineDeviceIDs: core.onlineDeviceIDs,
+                    relayCandidates: core.relayCandidates,
+                    conversationSummaries: core.conversationSummaries,
+                    unreadCounts: core.unreadCounts,
+                    runtimeNotice: core.runtimeNotice,
+                    pairingModeActive: core.pairingModeActive,
+                    pairingRemainingSeconds: core.pairingRemainingSeconds,
+                    exitPairingMode: { Task { await core.exitPairingMode() } },
+                    refreshHistory: { core.refreshHistory() },
+                    connectPaired: { deviceId in
+                        Task { await core.connectPaired(deviceId: deviceId) }
+                    },
+                    unpairDevice: { deviceId in
+                        Task { await core.unpairDevice(deviceId: deviceId) }
+                    },
+                    clearSession: { deviceId in
+                        Task { _ = await core.clearSession(deviceId: deviceId) }
+                    },
+                    updateDeviceNote: { deviceId, note in
+                        await core.updateDeviceNote(deviceId: deviceId, note: note)
+                    },
+                    updateBannerRelease: updater.visibleBannerRelease,
+                    updateInstallState: updater.installState,
+                    startUpdateInstall: { release in updater.startInstallation(release) },
+                    cancelUpdateInstall: { updater.cancelInstallation() },
+                    dismissUpdateInstallError: { updater.dismissInstallError() },
+                    openUpdateDownload: { release in updater.openDownload(release) },
+                    openUpdateDetails: { page = .settings },
+                    dismissUpdateBanner: { version in updater.dismissBanner(for: version) }
+                )
+            case .chat(let fallbackDevice):
+                let device = resolvedDevice(fallback: fallbackDevice)
+                let isOnline = device.pairingState == .available && core.onlineDeviceIDs.contains(device.id)
+                let onlineInfo = core.onlinePeerInfo(for: device.id)
+                let availablePaths = core.availablePaths(for: device.id)
+                ChatView(
+                    device: device,
+                    isOnline: isOnline,
+                    onlineInfo: onlineInfo,
+                    availablePaths: availablePaths,
+                    messages: core.activeChatMessages,
+                    files: core.activeChatFiles,
+                    errorNotice: core.chatErrorNotice,
+                    isSwitchingTransport: core.isSwitchingTransport,
+                    transportNotice: core.chatTransportNotice,
+                    goBack: {
+                        core.closeChat()
+                        page = .devices
+                    },
+                    onOpenChat: {
+                        Task { await core.openChat(peerId: device.id) }
+                    },
+                    onCloseChat: {
+                        core.closeChat()
+                    },
+                    sendMessage: { text in
+                        await core.sendMessage(to: device.id, text: text)
+                    },
+                    sendFiles: { urls in
+                        _ = await core.sendFiles(to: device.id, fileURLs: urls)
+                    },
+                    retryMessage: { messageId in
+                        Task { await core.retryMessage(peerId: device.id, messageId: messageId) }
+                    },
+                    clearHistory: {
+                        Task { await core.clearHistory(peerId: device.id) }
+                    },
+                    clearSession: {
+                        Task {
+                            if await core.clearSession(deviceId: device.id) {
+                                page = .devices
+                            }
+                        }
+                    },
+                    connectPaired: {
+                        Task { await core.connectPaired(deviceId: device.id) }
+                    },
+                    switchTransport: { path in
+                        await core.switchPeerTransport(deviceId: device.id, to: path)
+                    }
+                )
+            case .discovery:
+                DiscoveryView(
+                    goBack: { page = .devices },
+                    openManualConnect: { page = .manualConnect },
+                    openSettings: { page = .settings },
+                    pairingModeActive: core.pairingModeActive,
+                    pairingRemainingSeconds: core.pairingRemainingSeconds,
+                    discoveryStatus: core.discoveryStatus,
+                    awdlP2PEnabled: core.awdlP2PEnabled,
+                    awdlState: core.awdlState,
+                    candidates: core.discoveredCandidates,
+                    scanPlan: core.discoveryScanPlan,
+                    runtimeNotice: core.runtimeNotice,
+                    pairingConnectionInProgress: core.activePairing.phase == .handshaking,
+                    relayStatus: core.relayStatus,
+                    relayEnabled: core.appSettings.relayEnabled,
+                    relayPairingAvailable: core.relayPairingAvailable,
+                    relayPairingPeers: core.relayPairingPeers,
+                    localPrefix: core.localDeviceIDPrefix,
+                    enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
+                    exitPairingMode: { Task { await core.exitPairingMode() } },
+                    refreshScanPlan: { core.refreshDiscoveryScanPlan() },
+                    onSelectCandidate: { candidate in
+                        Task { await core.connectToCandidate(candidate) }
+                    },
+                    onSelectRelayPeer: { prefix in
+                        Task { await core.connectPairingViaRelay(prefix: prefix) }
+                    }
+                )
+            case .manualConnect:
+                ManualConnectView(
+                    goBack: { page = .devices },
+                    openDiscovery: { page = .discovery },
+                    pairingModeActive: core.pairingModeActive,
+                    pairingRemainingSeconds: core.pairingRemainingSeconds,
+                    runtimeNotice: core.runtimeNotice,
+                    enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
+                    connectPairing: { endpoint in
+                        await core.connectPairing(endpoint: endpoint)
+                    }
+                )
+            case .settings:
+                SettingsView(
+                    goBack: { page = .devices },
+                    networkInfo: core.networkInfo,
+                    hostname: core.hostname,
+                    deviceName: core.deviceName,
+                    localIdentity: core.localIdentity,
+                    appSettings: core.appSettings,
+                    effectiveDownloadDir: core.effectiveDownloadDirectoryURL.path,
+                    downloadDirectoryNotice: core.downloadDirectoryNotice,
+                    logFileURL: core.logFileURL,
+                    loginItemStatus: core.loginItemStatus,
+                    notificationStatus: core.notificationStatus,
+                    refreshNetwork: core.refreshNetwork,
+                    refreshIdentity: { core.refreshIdentity() },
+                    refreshSettings: { Task { await core.refreshSettings() } },
+                    saveSettings: { updated in Task { _ = await core.saveSettings(updated) } },
+                    awdlP2PEnabled: core.awdlP2PEnabled,
+                    awdlState: core.awdlState,
+                    setAwdlP2PEnabled: { enabled in core.setAwdlP2PEnabled(enabled) },
+                    relayStatus: core.relayStatus,
+                    relayTestOutcome: core.relayTestOutcome,
+                    isTestingRelay: core.isTestingRelay,
+                    saveRelaySettings: { enabled, url in
+                        Task { _ = await core.saveRelaySettings(enabled: enabled, url: url) }
+                    },
+                    testRelayConnection: { url in
+                        Task { _ = await core.testRelayConnection(url: url) }
+                    },
+                    setLaunchAtLogin: { enabled in Task { await core.setLaunchAtLogin(enabled) } },
+                    setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
+                    appVersion: updater.currentVersion,
+                    updateState: updater.state,
+                    updateInstallState: updater.installState,
+                    checkForUpdates: { updater.checkForUpdatesManually() },
+                    startUpdateInstall: { release in updater.startInstallation(release) },
+                    cancelUpdateInstall: { updater.cancelInstallation() },
+                    dismissUpdateInstallError: { updater.dismissInstallError() },
+                    openReleasePage: { url in updater.openReleasePage(url) },
+                    openUpdateDownload: { release in updater.openDownload(release) }
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay { modalOverlay }
+        .onAppear { core.start() }
+        .onChange(of: core.activePairing.phase) { phase in
+            // 双方确认完成后自动关闭配对确认面板并回到设备列表。
+            guard phase == .completed else { return }
+            page = .devices
+            Task { await core.clearActivePairing() }
+        }
+        .onChange(of: core.notificationTargetPeerId) { targetPeerId in
+            guard let targetPeerId else { return }
+            core.clearNotificationTargetPeerId()
+            if case .loaded(let devices) = core.deviceHistory,
+               let target = devices.first(where: { $0.id == targetPeerId }) {
+                page = .chat(target)
+            }
+        }
+        .onChange(of: updater.openSettingsSignal) { _ in
+            page = .settings
+        }
+    }
+}
+
+private func formatCountdown(_ seconds: Int) -> String {
+    let clamped = max(0, seconds)
+    let minutes = clamped / 60
+    let secs = clamped % 60
+    return String(format: "%02d:%02d", minutes, secs)
+}
+
+private func formatByteSize(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+}
+
+private func updateInstallStatusText(_ state: UpdateInstallState) -> String? {
+    switch state {
+    case .idle:
+        return nil
+    case .downloading(let received, let total):
+        let percent = total > 0 ? Int((state.progressFraction * 100).rounded()) : 0
+        if total > 0 {
+            return "正在下载更新安装包 \(percent)%（\(formatByteSize(received)) / \(formatByteSize(total))）"
+        }
+        return "正在下载更新安装包…（已下载 \(formatByteSize(received))）"
+    case .verifying:
+        return "正在校验安装包完整性（SHA-256）与开发者签名…"
+    case .installing:
+        return "正在请求管理员授权并安装，如系统弹出密码框请输入本机管理员密码…"
+    case .relaunching:
+        return "安装完成，正在自动重新启动抛猫…"
+    case .failed(let message):
+        return message
+    }
+}
+
+private struct DevicesView: View {
+    let openSettings: () -> Void
+    let openDiscovery: () -> Void
+    let openManualConnect: () -> Void
+    let openChat: (HistoricalDevice) -> Void
+    let status: CoreStatus?
+    let localIdentity: LocalIdentityState
+    let listenPort: UInt16
+    let history: DeviceHistoryState
+    let onlineDevices: [OnlinePeerInfo]
+    let onlineDeviceIDs: Set<String>
+    let relayCandidates: [RelayCandidateInfo]
+    let conversationSummaries: [String: DeviceConversationSummary]
+    let unreadCounts: [String: Int]
+    let runtimeNotice: String?
+    let pairingModeActive: Bool
+    let pairingRemainingSeconds: Int
+    let exitPairingMode: () -> Void
+    let refreshHistory: () -> Void
+    let connectPaired: (String) -> Void
+    let unpairDevice: (String) -> Void
+    let clearSession: (String) -> Void
+    let updateDeviceNote: (String, String?) async -> Bool
+    let updateBannerRelease: AppReleaseInfo?
+    let updateInstallState: UpdateInstallState
+    let startUpdateInstall: (AppReleaseInfo) -> Void
+    let cancelUpdateInstall: () -> Void
+    let dismissUpdateInstallError: () -> Void
+    let openUpdateDownload: (AppReleaseInfo) -> Void
+    let openUpdateDetails: () -> Void
+    let dismissUpdateBanner: (String) -> Void
+
+    @State private var editingNoteDeviceId: String?
+    @State private var draftNoteText = ""
+    @State private var confirmUnpairDevice: HistoricalDevice?
+    @State private var confirmClearSessionDevice: HistoricalDevice?
+
+    private func formattedDeviceTitle(_ device: HistoricalDevice) -> String {
+        if let note = device.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            return "\(note) (\(device.name))"
+        }
+        return device.name
+    }
+
+    private func formatShortTime(_ ms: Int64) -> String {
+        guard ms > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+        let formatter = DateFormatter()
+        if Calendar.current.isDateInToday(date) {
+            formatter.dateFormat = "HH:mm"
+        } else {
+            formatter.dateFormat = "M/d HH:mm"
+        }
+        return formatter.string(from: date)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("抛猫")
+                        .font(.system(size: 24, weight: .bold))
+                    HStack(spacing: 8) {
+                        Text("DropCat · 局域网文件与消息")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                        if listenPort > 0 {
+                            Text("本机监听端口：\(listenPort)")
+                                .font(.caption2)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12))
+                                .foregroundColor(.accentColor)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    if case .ready(let identity) = localIdentity {
+                        Text("本机指纹：\(identity.deviceId.prefix(16))…")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+                Button(action: openSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 17, weight: .medium))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("设置")
+                .accessibilityLabel("设置")
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+
+            Divider()
+
+            if pairingModeActive {
+                HStack(spacing: 10) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .foregroundColor(.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("配对模式已开启")
+                            .font(.callout.weight(.semibold))
+                        Text("剩余 \(formatCountdown(pairingRemainingSeconds))，到期自动停止发现未知设备")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("退出", action: exitPairingMode)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(0.08))
+
+                Divider()
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let release = updateBannerRelease {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .center, spacing: 10) {
+                                Image(systemName: updateInstallState == .idle ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
+                                    .foregroundColor(updateInstallState.isFailed ? .orange : .accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(updateInstallState == .idle ? "发现新版本 v\(release.version)" : "抛猫更新")
+                                        .font(.callout.weight(.semibold))
+                                    if let statusText = updateInstallStatusText(updateInstallState) {
+                                        Text(statusText)
+                                            .font(.caption)
+                                            .foregroundColor(updateInstallState.isFailed ? .red : .secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else {
+                                        Text(release.canAutoInstall
+                                             ? "可下载 .pkg 并自动完成安装，全程需要一次管理员授权。"
+                                             : "来自 GitHub Release，可手动下载最新安装包。")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+
+                                switch updateInstallState {
+                                case .idle:
+                                    if release.canAutoInstall {
+                                        Button("下载并安装") {
+                                            startUpdateInstall(release)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    }
+                                    Button("手动下载") {
+                                        openUpdateDownload(release)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    Button("详情", action: openUpdateDetails)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    Button {
+                                        dismissUpdateBanner(release.version)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("暂不提醒此版本")
+                                    .accessibilityLabel("暂不提醒此版本")
+                                case .downloading:
+                                    Button("取消下载", action: cancelUpdateInstall)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                case .verifying, .installing, .relaunching:
+                                    EmptyView()
+                                case .failed:
+                                    Button("重试") {
+                                        startUpdateInstall(release)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    Button("手动下载") {
+                                        openUpdateDownload(release)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    Button("忽略", action: dismissUpdateInstallError)
+                                        .buttonStyle(.plain)
+                                        .controlSize(.small)
+                                }
+                            }
+
+                            if case .downloading = updateInstallState {
+                                ProgressView(value: updateInstallState.progressFraction)
+                                    .progressViewStyle(.linear)
+                                    .tint(.accentColor)
+                            } else if case .verifying = updateInstallState {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if case .installing = updateInstallState {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background((updateInstallState.isFailed ? Color.orange : Color.accentColor).opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    if let runtimeNotice {
+                        Text(runtimeNotice)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.accentColor.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("设备列表")
+                            .font(.headline)
+                        Spacer()
+                        Button(action: openDiscovery) {
+                            Label("配对", systemImage: "plus.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("发现并配对新设备")
+
+                        Button("刷新", action: refreshHistory)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(history == .loading)
+                    }
+
+                    switch history {
+                    case .loading:
+                        Text("正在读取本地设备记录…")
+                            .foregroundColor(.secondary)
+                    case .failed:
+                        Text("无法读取本地设备记录，请检查数据目录并重试。")
+                            .foregroundColor(.secondary)
+                    case .loaded(let devices):
+                        if devices.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("暂无已配对或历史设备。")
+                                    .foregroundColor(.secondary)
+                                Text("点击右上角“配对”按钮可进入发现或手动连接页面。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                            )
+                        } else {
+                            VStack(spacing: 10) {
+                                ForEach(devices) { device in
+                                    let isOnline = device.pairingState == .available && onlineDeviceIDs.contains(device.id)
+                                    let onlineInfo = onlineDevices.first(where: { $0.deviceId == device.id })
+                                    let summary = conversationSummaries[device.id]
+                                    let unread = unreadCounts[device.id] ?? 0
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack(alignment: .center, spacing: 6) {
+                                            Circle()
+                                                .fill(isOnline ? Color.green : Color(nsColor: .tertiaryLabelColor))
+                                                .frame(width: 8, height: 8)
+                                                .accessibilityLabel(isOnline ? "在线" : "离线")
+                                                .help(isOnline ? "已认证在线" : "离线")
+                                            Text(formattedDeviceTitle(device))
+                                                .font(.headline)
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+
+                                            Button {
+                                                if editingNoteDeviceId == device.id {
+                                                    editingNoteDeviceId = nil
+                                                } else {
+                                                    draftNoteText = device.note ?? ""
+                                                    editingNoteDeviceId = device.id
+                                                }
+                                            } label: {
+                                                Image(systemName: "pencil")
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundColor(.secondary)
+                                                    .frame(width: 22, height: 22)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .help("修改备注")
+                                            .accessibilityLabel("修改备注")
+
+                                            Spacer(minLength: 4)
+
+                                            if unread > 0 {
+                                                Text(unread > 99 ? "99+" : "\(unread)")
+                                                    .font(.system(size: 11, weight: .bold))
+                                                    .foregroundColor(.white)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.red)
+                                                    .clipShape(Capsule())
+                                                    .accessibilityLabel("未读消息 \(unread) 条")
+                                            }
+
+                                        }
+
+                                        if editingNoteDeviceId == device.id {
+                                            HStack(spacing: 6) {
+                                                TextField("输入备注（留空清除）", text: $draftNoteText)
+                                                    .textFieldStyle(.roundedBorder)
+                                                    .controlSize(.small)
+                                                Button("保存") {
+                                                    let clean = draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                    let id = device.id
+                                                    editingNoteDeviceId = nil
+                                                    Task {
+                                                        _ = await updateDeviceNote(id, clean.isEmpty ? nil : clean)
+                                                    }
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.small)
+                                                Button("取消") {
+                                                    editingNoteDeviceId = nil
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            }
+                                        }
+
+                                        if let summary, !summary.latestPreview.isEmpty {
+                                            HStack(spacing: 4) {
+                                                Text(summary.latestIsIncoming ? "对方：" : "我：")
+                                                    .font(.callout.weight(.medium))
+                                                    .foregroundColor(summary.latestIsIncoming ? .accentColor : .secondary)
+                                                Text(summary.latestPreview)
+                                                    .font(.callout)
+                                                    .fontWeight(unread > 0 ? .medium : .regular)
+                                                    .foregroundColor(unread > 0 ? .primary : .secondary)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                if summary.latestTimestampMs > 0 {
+                                                    Text(formatShortTime(summary.latestTimestampMs))
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                        }
+
+                                        let deviceRelayCandidates = relayCandidates.filter { $0.deviceId == device.id }
+                                        HStack(alignment: .center, spacing: 8) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                if isOnline, let onlineInfo {
+                                                    HStack(spacing: 4) {
+                                                        Image(systemName: onlineInfo.transportKind.systemImageName)
+                                                            .font(.caption2)
+                                                            .foregroundColor(.accentColor)
+                                                        Text("联通方式：\(onlineInfo.transportBadgeLabel)")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                } else if !deviceRelayCandidates.isEmpty {
+                                                    HStack(spacing: 4) {
+                                                        Image(systemName: "network")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.accentColor)
+                                                        Text("中继发现：\(deviceRelayCandidates.count) 个候选地址")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                } else {
+                                                    Text(device.displayAddress.map { "最后已知地址：\($0)" } ?? "暂无已知地址")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                                if device.pairingState != .available {
+                                                    Text(device.pairingState.displayLabel)
+                                                        .font(.caption2)
+                                                        .foregroundColor(.orange)
+                                                }
+                                            }
+
+                                            Spacer(minLength: 6)
+
+                                            if device.pairingState == .available {
+                                                if !isOnline && (device.address != nil || !deviceRelayCandidates.isEmpty) {
+                                                    Button {
+                                                        connectPaired(device.id)
+                                                    } label: {
+                                                        Image(systemName: "arrow.clockwise")
+                                                            .font(.system(size: 13, weight: .medium))
+                                                            .foregroundColor(.accentColor)
+                                                            .frame(width: 26, height: 26)
+                                                            .contentShape(Rectangle())
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .help("重新连接")
+                                                    .accessibilityLabel("重新连接")
+                                                }
+
+                                                Button {
+                                                    confirmUnpairDevice = device
+                                                } label: {
+                                                    Image(systemName: "xmark.circle")
+                                                        .font(.system(size: 14, weight: .medium))
+                                                        .foregroundColor(.red.opacity(0.85))
+                                                        .frame(width: 26, height: 26)
+                                                        .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .help("解除配对")
+                                                .accessibilityLabel("解除配对")
+                                            } else {
+                                                Button {
+                                                    confirmClearSessionDevice = device
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                        .font(.system(size: 13, weight: .medium))
+                                                        .foregroundColor(.red.opacity(0.85))
+                                                        .frame(width: 26, height: 26)
+                                                        .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .help("清除会话")
+                                                .accessibilityLabel("清除会话")
+                                            }
+
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundColor(.secondary.opacity(0.6))
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(14)
+                                    .background(Color(nsColor: .textBackgroundColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12)
+                                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 12))
+                                    .onTapGesture {
+                                        if editingNoteDeviceId != device.id {
+                                            openChat(device)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text(status.map { "核心协议 \($0.protocolMajor).\($0.protocolMinor)，\(listenPort > 0 ? "双向 TLS 1.3 运行时就绪（端口 \(listenPort)）" : "正在准备安全运行时")" } ?? "核心状态：正在检查…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.top, 4)
+                }
+                .padding(20)
+            }
+        }
+        .alert(
+            "解除配对",
+            isPresented: Binding(
+                get: { confirmUnpairDevice != nil },
+                set: { if !$0 { confirmUnpairDevice = nil } }
+            ),
+            presenting: confirmUnpairDevice
+        ) { target in
+            Button("取消", role: .cancel) { confirmUnpairDevice = nil }
+            Button("确认解除", role: .destructive) {
+                let id = target.id
+                confirmUnpairDevice = nil
+                unpairDevice(id)
+            }
+        } message: { target in
+            Text("解除与“\(formattedDeviceTitle(target))”的配对授权后将立即断开连接，但会保留本地历史消息与已接收文件。")
+        }
+        .alert(
+            "清除会话",
+            isPresented: Binding(
+                get: { confirmClearSessionDevice != nil },
+                set: { if !$0 { confirmClearSessionDevice = nil } }
+            ),
+            presenting: confirmClearSessionDevice
+        ) { target in
+            Button("取消", role: .cancel) { confirmClearSessionDevice = nil }
+            Button("清除会话", role: .destructive) {
+                let id = target.id
+                confirmClearSessionDevice = nil
+                clearSession(id)
+            }
+        } message: { target in
+            Text("将删除与“\(formattedDeviceTitle(target))”的全部聊天与文件记录（磁盘文件保留），并从设备列表移除。此操作不可撤销。")
+        }
+    }
+}
+
+private enum ChatTimelineItem: Identifiable, Equatable {
+    case message(ChatMessage)
+    case file(FileTransferItem)
+
+    var id: String {
+        switch self {
+        case .message(let m): return "msg:\(m.id)"
+        case .file(let f): return "file:\(f.id)"
+        }
+    }
+
+    var createdAtMs: Int64 {
+        switch self {
+        case .message(let m): return m.createdAtMs
+        case .file(let f): return f.createdAtMs
+        }
+    }
+}
+
+/// 消息气泡文本：支持选中，并用中文“全选 / 复制”替换系统默认右键菜单。
+private struct SelectableMessageText: NSViewRepresentable {
+    let text: String
+    let isOutgoing: Bool
+
+    func makeNSView(context: Context) -> CopyableNSTextView {
+        let view = CopyableNSTextView(frame: .zero)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isRichText = false
+        view.drawsBackground = false
+        view.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = false
+        view.textContainer?.lineBreakMode = .byWordWrapping
+        view.isHorizontallyResizable = false
+        view.isVerticallyResizable = true
+        view.setContentHuggingPriority(.required, for: .vertical)
+        return view
+    }
+
+    func updateNSView(_ nsView: CopyableNSTextView, context: Context) {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let color: NSColor = isOutgoing ? .white : .labelColor
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: color]
+        )
+        if nsView.string != text || nsView.textStorage?.length != attributed.length {
+            nsView.textStorage?.setAttributedString(attributed)
+        } else if let storage = nsView.textStorage {
+            storage.addAttributes(
+                [.font: font, .foregroundColor: color],
+                range: NSRange(location: 0, length: storage.length)
+            )
+        }
+        nsView.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: CopyableNSTextView, context: Context) -> CGSize? {
+        let maxWidth: CGFloat
+        if let width = proposal.width, width.isFinite, width > 0 {
+            maxWidth = width
+        } else {
+            maxWidth = 600
+        }
+        return nsView.measure(maxWidth: maxWidth)
+    }
+}
+
+private final class CopyableNSTextView: NSTextView {
+    func measure(maxWidth: CGFloat) -> CGSize {
+        guard let container = textContainer, let layout = layoutManager else {
+            return .zero
+        }
+        container.containerSize = NSSize(width: maxWidth, height: .greatestFiniteMagnitude)
+        layout.ensureLayout(for: container)
+        let glyphCount = layout.numberOfGlyphs
+        guard glyphCount > 0 else { return .zero }
+        let rect = layout.boundingRect(
+            forGlyphRange: NSRange(location: 0, length: glyphCount),
+            in: container
+        )
+        let width = min(maxWidth, ceil(rect.width))
+        let height = ceil(rect.height)
+        let lineHeight = ceil((font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)).boundingRectForFont.height)
+        return CGSize(width: max(1, width), height: max(1, max(height, lineHeight)))
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let selectAllItem = NSMenuItem(title: "全选", action: #selector(selectAllText), keyEquivalent: "")
+        selectAllItem.target = self
+        menu.addItem(selectAllItem)
+        let copyItem = NSMenuItem(title: "复制", action: #selector(copySelectedOrAll), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+        return menu
+    }
+
+    @objc private func selectAllText() {
+        window?.makeFirstResponder(self)
+        selectAll(nil)
+    }
+
+    @objc private func copySelectedOrAll() {
+        if selectedRange().length == 0 {
+            selectAllText()
+        }
+        copy(nil)
+    }
+}
+
+/// 聊天输入框：固定两行高度的多行文本编辑区，Enter 发送、Shift+Enter 换行，
+/// 不自带系统边框与蓝色焦点环。
+private struct ChatInputField: NSViewRepresentable {
+    @Binding var text: String
+    let onSubmit: () -> Void
+    let onFilesReceived: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = ChatInputScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.focusRingType = .none
+
+        let textView = ChatInputTextView(frame: .zero)
+        textView.delegate = context.coordinator
+        textView.onSubmit = { [weak coordinator = context.coordinator] value in
+            coordinator?.submit(value)
+        }
+        textView.onFilesReceived = { [weak coordinator = context.coordinator] urls in
+            coordinator?.receiveFiles(urls)
+        }
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.drawsBackground = false
+        textView.focusRingType = .none
+        textView.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .labelColor
+        textView.textContainerInset = NSSize(width: 6, height: 4)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.autoresizingMask = [.width]
+        textView.registerForDraggedTypes([.fileURL])
+        textView.placeholderText = "输入要加密发送的消息…"
+        textView.string = text
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? ChatInputTextView else { return }
+        textView.onSubmit = { [weak coordinator = context.coordinator] value in
+            coordinator?.submit(value)
+        }
+        textView.onFilesReceived = { [weak coordinator = context.coordinator] urls in
+            coordinator?.receiveFiles(urls)
+        }
+        // 输入法组合（marked text）期间 textView.string 与绑定值不一致，但这段文本
+        // 归输入法所有：此时覆盖 string 会丢弃未提交的候选，导致整个组合过程被取消。
+        // 后台轮询/消息刷新都会触发 updateNSView，因此这里必须让输入法先完成组合。
+        guard !textView.hasMarkedText() else { return }
+        if textView.string != text {
+            textView.string = text
+            textView.needsDisplay = true
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ChatInputField
+
+        init(parent: ChatInputField) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            // 未提交的输入法组合文本不进入绑定：否则草稿里会出现拼音/候选串，
+            // 发送按钮也会被误启用。等 commit 后 NSTextView 会再次回调这里。
+            guard !textView.hasMarkedText() else {
+                textView.needsDisplay = true
+                return
+            }
+            if parent.text != textView.string {
+                parent.text = textView.string
+            }
+            textView.needsDisplay = true
+        }
+
+        func submit(_ value: String) {
+            if parent.text != value {
+                parent.text = value
+            }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            parent.onSubmit()
+        }
+
+        func receiveFiles(_ urls: [URL]) {
+            guard !urls.isEmpty else { return }
+            parent.onFilesReceived(urls)
+        }
+    }
+}
+
+private final class ChatInputScrollView: NSScrollView {
+    override func layout() {
+        super.layout()
+        guard let textView = documentView else { return }
+        let visible = contentView.bounds
+        var frame = textView.frame
+        if frame.width != visible.width {
+            frame.size.width = visible.width
+        }
+        if frame.height < visible.height {
+            frame.size.height = visible.height
+        }
+        if frame != textView.frame {
+            textView.frame = frame
+        }
+    }
+}
+
+private final class ChatInputTextView: NSTextView {
+    var onSubmit: ((String) -> Void)?
+    var onFilesReceived: (([URL]) -> Void)?
+    var placeholderText: String?
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        // 占位符跟随编辑器自身的真实内容（含输入法组合文本），而不是 SwiftUI 的绑定值：
+        // 组合期间绑定值保持不变，若由 SwiftUI 覆盖层绘制占位符会遮住候选串。
+        guard string.isEmpty, let placeholderText, !placeholderText.isEmpty else { return }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: NSColor.placeholderTextColor,
+        ]
+        let origin = textContainerOrigin
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        let size = (placeholderText as NSString).size(withAttributes: attributes)
+        let rect = NSRect(
+            x: origin.x + padding,
+            y: origin.y,
+            width: min(size.width, max(0, bounds.width - origin.x - padding * 2)),
+            height: ceil(size.height)
+        )
+        (placeholderText as NSString).draw(in: rect, withAttributes: attributes)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        if isReturn && !event.modifierFlags.contains(.shift) && !hasMarkedText() {
+            onSubmit?(string)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        let urls = draggedFileURLs(from: NSPasteboard.general)
+        if !urls.isEmpty, let onFilesReceived {
+            onFilesReceived(urls)
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !draggedFileURLs(from: sender.draggingPasteboard).isEmpty { return .copy }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !draggedFileURLs(from: sender.draggingPasteboard).isEmpty { return .copy }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = draggedFileURLs(from: sender.draggingPasteboard)
+        if !urls.isEmpty, let onFilesReceived {
+            onFilesReceived(urls)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+
+    private func draggedFileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] ?? []
+    }
+}
+
+private struct ChatView: View {
+    let device: HistoricalDevice
+    let isOnline: Bool
+    let onlineInfo: OnlinePeerInfo?
+    let availablePaths: [PeerTransportPath]
+    let messages: [ChatMessage]
+    let files: [FileTransferItem]
+    let errorNotice: String?
+    let isSwitchingTransport: Bool
+    let transportNotice: ChatTransportNotice?
+    let goBack: () -> Void
+    let onOpenChat: () -> Void
+    let onCloseChat: () -> Void
+    let sendMessage: (String) async -> String?
+    let sendFiles: ([URL]) async -> Void
+    let retryMessage: (String) -> Void
+    let clearHistory: () -> Void
+    let clearSession: () -> Void
+    let connectPaired: () -> Void
+    let switchTransport: (PeerTransportPath) async -> Bool
+
+    @State private var draftText = ""
+    @State private var showClearAlert = false
+    @State private var showClearSessionAlert = false
+    @State private var showTransportPopover = false
+    @State private var pendingSwitchPath: PeerTransportPath?
+    @State private var showSwitchTransferWarning = false
+    @State private var isDropTargeted = false
+
+    private var deviceTitle: String {
+        if let note = device.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            return "\(note) (\(device.name))"
+        }
+        return device.name
+    }
+
+    private var canSend: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var timelineItems: [ChatTimelineItem] {
+        let merged: [ChatTimelineItem] = messages.map { .message($0) } + files.map { .file($0) }
+        return merged.sorted { lhs, rhs in
+            if lhs.createdAtMs != rhs.createdAtMs {
+                return lhs.createdAtMs < rhs.createdAtMs
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private func formatTimestamp(_ ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    private func formatByteCount(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: goBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("返回设备列表")
+                .accessibilityLabel("返回设备列表")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(deviceTitle)
+                        .font(.system(size: 17, weight: .bold))
+                        .lineLimit(1)
+                    if isOnline, let onlineInfo {
+                        HStack(spacing: 8) {
+                            Button {
+                                showTransportPopover.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: onlineInfo.transportKind.systemImageName)
+                                        .font(.caption2)
+                                    Text(onlineInfo.transportBadgeLabel)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .foregroundColor(.green)
+                            }
+                            .buttonStyle(.plain)
+                            .help("查看或切换联通方式（仅本次会话生效）")
+                            .popover(isPresented: $showTransportPopover, arrowEdge: .bottom) {
+                                transportSwitcherPopoverContent(onlineInfo: onlineInfo)
+                            }
+                            if isSwitchingTransport {
+                                HStack(spacing: 4) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("切换中…")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                    } else {
+                        Text(isOnline ? "已认证在线 · 端到端加密" : "离线（仅可只读浏览历史）")
+                            .font(.caption)
+                            .foregroundColor(isOnline ? .green : .secondary)
+                    }
+                }
+
+                Spacer()
+
+                if !isOnline && device.pairingState == .available && device.address != nil {
+                    Button(action: connectPaired) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("重新连接")
+                    .accessibilityLabel("重新连接")
+                }
+
+                if device.pairingState == .available {
+                    Button("清空记录", role: .destructive) {
+                        showClearAlert = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button("清除会话", role: .destructive) {
+                        showClearSessionAlert = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            if let transportNotice {
+                HStack(spacing: 6) {
+                    if isSwitchingTransport {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Text(transportNotice.text)
+                        .font(.caption)
+                        .foregroundColor(transportNotice.isError ? .red : .accentColor)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((transportNotice.isError ? Color.red : Color.accentColor).opacity(0.08))
+                Divider()
+            }
+
+            if let errorNotice {
+                Text(errorNotice)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08))
+                Divider()
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if timelineItems.isEmpty {
+                            Text("暂无消息或文件记录。可将普通文件拖入窗口发送。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 40)
+                        } else {
+                            ForEach(timelineItems) { item in
+                                switch item {
+                                case .message(let msg):
+                                    HStack {
+                                        if msg.direction == .outgoing {
+                                            Spacer(minLength: 48)
+                                        }
+                                        VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 4) {
+                                            SelectableMessageText(
+                                                text: msg.text,
+                                                isOutgoing: msg.direction == .outgoing
+                                            )
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                                .background(msg.direction == .outgoing ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.30))
+                                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 12)
+                                                        .strokeBorder(
+                                                            msg.direction == .outgoing ? Color.clear : Color(nsColor: .separatorColor),
+                                                            lineWidth: 1
+                                                        )
+                                                )
+
+                                            HStack(spacing: 6) {
+                                                Text(formatTimestamp(msg.createdAtMs))
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                                if msg.direction == .outgoing {
+                                                    Text(msg.status.displayLabel)
+                                                        .font(.caption2)
+                                                        .foregroundColor(msg.status == .failed || msg.status == .unknown ? .orange : .secondary)
+                                                    if isOnline && (msg.status == .failed || msg.status == .unknown) {
+                                                        Button("重试") {
+                                                            retryMessage(msg.messageId)
+                                                        }
+                                                        .buttonStyle(.link)
+                                                        .font(.caption2)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if msg.direction == .incoming {
+                                            Spacer(minLength: 48)
+                                        }
+                                    }
+                                    .id(item.id)
+
+                                case .file(let file):
+                                    FileMessageBubble(
+                                        file: file,
+                                        isOnline: isOnline,
+                                        timestampText: formatTimestamp(file.createdAtMs),
+                                        sizeText: formatByteCount(file.totalBytes),
+                                        transferredText: formatByteCount(file.transferredBytes),
+                                        onOpenFolder: { path in
+                                            let url = URL(fileURLWithPath: path)
+                                            if FileManager.default.fileExists(atPath: path) {
+                                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                                            } else {
+                                                NSWorkspace.shared.open(url.deletingLastPathComponent())
+                                            }
+                                        },
+                                        onResend: { path in
+                                            Task { await sendFiles([URL(fileURLWithPath: path)]) }
+                                        }
+                                    )
+                                    .id(item.id)
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+                .onChange(of: timelineItems.last?.id) { lastId in
+                    if let lastId {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            .overlay {
+                if isDropTargeted && isOnline {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .background(Color.accentColor.opacity(0.08))
+                        .padding(8)
+                        .overlay {
+                            Text("松开以发送普通文件（不支持文件夹）")
+                                .font(.callout.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                        }
+                }
+            }
+            .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleFileDrop(providers: providers)
+            }
+
+            Divider()
+
+            if isOnline && onlineInfo?.transportKind == .relay {
+                HStack(spacing: 6) {
+                    Image(systemName: "cloud")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                    Text("当前通过公网中继（仅支持单文件小于 200 MB；大文件请改用直连、AWDL 或有线）")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
+            }
+
+            if isOnline {
+                VStack(spacing: 6) {
+                    ChatInputField(
+                        text: $draftText,
+                        onSubmit: submitMessage,
+                        onFilesReceived: { urls in
+                            Task { await sendFiles(urls) }
+                        }
+                    )
+                    .frame(height: 56)
+
+                    HStack(spacing: 8) {
+                        Text("Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            submitMessage()
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 26, height: 26)
+                                .background(
+                                    Circle().fill(
+                                        canSend ? Color.accentColor : Color.secondary.opacity(0.35)
+                                    )
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canSend)
+                        .help("发送")
+                        .accessibilityLabel("发送")
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
+                .padding(12)
+                .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                    handleFileDrop(providers: providers)
+                }
+            } else {
+                Text("设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(12)
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
+            }
+        }
+        .onAppear { onOpenChat() }
+        .onDisappear { onCloseChat() }
+        .alert("清空本地聊天记录", isPresented: $showClearAlert) {
+            Button("取消", role: .cancel) {}
+            Button("清空记录", role: .destructive, action: clearHistory)
+        } message: {
+            Text("仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。")
+        }
+        .alert("清除会话", isPresented: $showClearSessionAlert) {
+            Button("取消", role: .cancel) {}
+            Button("清除会话", role: .destructive, action: clearSession)
+        } message: {
+            Text("将删除与“\(deviceTitle)”的全部聊天与文件记录（磁盘文件保留），并从设备列表移除。此操作不可撤销。")
+        }
+        .alert("正在传输文件", isPresented: $showSwitchTransferWarning) {
+            Button("取消", role: .cancel) {
+                pendingSwitchPath = nil
+            }
+            Button("继续切换", role: .destructive) {
+                if let target = pendingSwitchPath {
+                    pendingSwitchPath = nil
+                    Task { _ = await switchTransport(target) }
+                }
+            }
+        } message: {
+            Text("当前有文件正在传输，立即切换联通方式可能会中断传输。是否继续切换？")
+        }
+    }
+
+    @ViewBuilder
+    private func transportSwitcherPopoverContent(onlineInfo: OnlinePeerInfo) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("联通方式（仅本次会话生效）")
+                    .font(.headline)
+                Text("默认按 AWDL > 局域网 > 中继 自动优选，断开重连后恢复。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+
+            Divider()
+
+            if availablePaths.isEmpty {
+                Text("当前仅有活跃连接：\(onlineInfo.transportBadgeLabel)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(availablePaths) { path in
+                        HStack(spacing: 8) {
+                            Image(systemName: path.transportKind.systemImageName)
+                                .font(.system(size: 13))
+                                .foregroundColor(path.isActive ? .green : .secondary)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(path.displayTitle)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(path.verified ? "已验证可达" : "缓存网口")
+                                        .font(.caption2)
+                                        .foregroundColor(path.verified ? .green : .secondary)
+                                    if let rtt = path.rttLabel {
+                                        Text(rtt)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            if path.isActive {
+                                Label("当前", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(.green)
+                            } else if path.verified {
+                                Button(isSwitchingTransport ? "切换中…" : "切换") {
+                                    showTransportPopover = false
+                                    if onlineInfo.hasActiveFileTransfer {
+                                        pendingSwitchPath = path
+                                        showSwitchTransferWarning = true
+                                    } else {
+                                        Task { _ = await switchTransport(path) }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isSwitchingTransport)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+    }
+
+    private func submitMessage() {
+        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draftText = ""
+        Task {
+            let sentId = await sendMessage(text)
+            if sentId == nil && draftText.isEmpty {
+                draftText = text
+            }
+        }
+    }
+
+    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
+        guard isOnline, !providers.isEmpty else { return false }
+        Task {
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await loadFileURL(from: provider) {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty {
+                await sendFiles(urls)
+            }
+        }
+        return true
+    }
+
+    private func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+}
+
+enum FileNameDisplayFormatter {
+    private static let compoundExtensions = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4"]
+    private static let maxExtensionLength = 12
+
+    /// 将文件名拆分为前缀与扩展名后缀，用于单行超长截断时保留后缀名（前缀…后缀名）。
+    static func split(_ fileName: String) -> (stem: String, ext: String) {
+        guard !fileName.isEmpty else { return ("", "") }
+        let lower = fileName.lowercased()
+        for compound in compoundExtensions {
+            if lower.hasSuffix(compound), fileName.count > compound.count {
+                let splitIndex = fileName.index(fileName.endIndex, offsetBy: -compound.count)
+                let stem = String(fileName[..<splitIndex])
+                if !stem.isEmpty && stem != "." {
+                    return (stem, String(fileName[splitIndex...]))
+                }
+            }
+        }
+        guard let dotIndex = fileName.lastIndex(of: "."),
+              dotIndex != fileName.startIndex else {
+            return (fileName, "")
+        }
+        let ext = String(fileName[dotIndex...])
+        guard ext.count > 1,
+              ext.count <= maxExtensionLength,
+              !ext.contains(where: { $0.isWhitespace }) else {
+            return (fileName, "")
+        }
+        return (String(fileName[..<dotIndex]), ext)
+    }
+}
+
+private struct FileMessageBubble: View {
+    let file: FileTransferItem
+    let isOnline: Bool
+    let timestampText: String
+    let sizeText: String
+    let transferredText: String
+    let onOpenFolder: (String) -> Void
+    let onResend: (String) -> Void
+
+    private var isOutgoing: Bool {
+        file.direction == .outgoing
+    }
+
+    private var isTransferring: Bool {
+        file.status == .transferring || file.status == .accepted
+    }
+
+    private var progressFraction: Double {
+        guard file.totalBytes > 0 else {
+            return file.status == .completed ? 1.0 : 0.0
+        }
+        return min(1.0, max(0.0, Double(file.transferredBytes) / Double(file.totalBytes)))
+    }
+
+    private var statusBadgeText: String {
+        switch file.status {
+        case .pending:
+            return "等待确认"
+        case .accepted:
+            return "准备传输"
+        case .transferring:
+            let pct = Int((progressFraction * 100).rounded())
+            return "传输中 \(pct)%"
+        case .completed:
+            return "完成"
+        case .rejected:
+            return "拒绝"
+        case .failed:
+            return "失败"
+        }
+    }
+
+    private var statusBadgeColor: Color {
+        switch file.status {
+        case .completed:
+            return .green
+        case .rejected:
+            return .orange
+        case .failed:
+            return .red
+        case .transferring, .accepted:
+            return Color(red: 0.25, green: 0.68, blue: 0.42)
+        case .pending:
+            return .secondary
+        }
+    }
+
+    var body: some View {
+        HStack {
+            if isOutgoing {
+                Spacer(minLength: 40)
+            }
+            VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: isOutgoing ? "arrow.up.doc.fill" : "arrow.down.doc.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(statusBadgeColor)
+                            .frame(width: 28, height: 28)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            let nameParts = FileNameDisplayFormatter.split(file.fileName)
+                            Group {
+                                if nameParts.ext.isEmpty {
+                                    Text(nameParts.stem)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                } else {
+                                    HStack(spacing: 0) {
+                                        Text(nameParts.stem)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Text(nameParts.ext)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                            .layoutPriority(1)
+                                    }
+                                }
+                            }
+                            .font(.callout.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .help(file.fileName)
+
+                            HStack(spacing: 6) {
+                                Text(sizeText)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                if file.status == .transferring && file.totalBytes > 0 {
+                                    Text("· \(Int((progressFraction * 100).rounded()))%")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(statusBadgeText)
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(statusBadgeColor.opacity(0.14))
+                            .foregroundColor(statusBadgeColor)
+                            .clipShape(Capsule())
+                    }
+
+                    if isTransferring {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.green.opacity(0.14))
+                                Capsule()
+                                    .fill(Color(red: 0.45, green: 0.86, blue: 0.58))
+                                    .frame(width: max(6, geo.size.width * progressFraction))
+                            }
+                        }
+                        .frame(height: 6)
+                    }
+
+                    if let err = file.error, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundColor(file.status == .rejected ? .orange : .red)
+                    }
+
+                    HStack(spacing: 10) {
+                        if let path = file.localPath, (file.status == .completed || isOutgoing) {
+                            Button {
+                                onOpenFolder(path)
+                            } label: {
+                                Label("打开目录", systemImage: "folder")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+
+                        if isOnline && isOutgoing && (file.status == .failed || file.status == .rejected),
+                           let path = file.localPath {
+                            Button {
+                                onResend(path)
+                            } label: {
+                                Label("重新发送", systemImage: "arrow.clockwise")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(12)
+                .frame(minWidth: 230, maxWidth: 290, alignment: .leading)
+                .background(isOutgoing ? Color(nsColor: .textBackgroundColor) : Color(nsColor: .separatorColor).opacity(0.30))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(
+                            isOutgoing ? Color.accentColor.opacity(0.35) : Color(nsColor: .separatorColor),
+                            lineWidth: 1
+                        )
+                )
+
+                HStack(spacing: 6) {
+                    Text(timestampText)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Text(isOutgoing ? "发出文件" : "收到文件")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+            if !isOutgoing {
+                Spacer(minLength: 40)
+            }
+        }
+    }
+}
+
+private struct IncomingFileOfferSheet: View {
+    let offer: PendingFileOffer
+    let defaultDirectory: URL
+    let accept: (URL) -> Void
+    let reject: () -> Void
+
+    @State private var selectedDirectory: URL?
+
+    private var activeDirectory: URL {
+        selectedDirectory ?? defaultDirectory
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.doc.fill")
+                    .font(.title2)
+                    .foregroundColor(.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("收到文件传输请求")
+                        .font(.title3.weight(.bold))
+                    Text("来自已认证设备：\(offer.peerName)")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+            }
+
+            Divider()
+
+            Text("共 \(offer.files.count) 个文件，合计 \(ByteCountFormatter.string(fromByteCount: Int64(min(offer.totalBytes, UInt64(Int64.max))), countStyle: .file))（确认前不会写入文件内容，同名文件将自动重命名保留原文件）：")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(offer.files) { file in
+                        HStack {
+                            Image(systemName: "doc")
+                                .foregroundColor(.secondary)
+                            Text(file.fileName)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(min(file.size, UInt64(Int64.max))), countStyle: .file))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            // 按文件数量自适应高度（单文件时不再占满 160pt），超过 160pt 后滚动。
+            .frame(height: min(CGFloat(offer.files.count) * 34 + 20, 160))
+            .padding(10)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("保存位置")
+                        .font(.caption.weight(.medium))
+                    Text(activeDirectory.path)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+                Button("选择其他位置…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.canCreateDirectories = true
+                    panel.allowsMultipleSelection = false
+                    panel.directoryURL = activeDirectory
+                    if panel.runModal() == .OK, let url = panel.url {
+                        selectedDirectory = url
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            HStack {
+                Button("拒绝", role: .destructive, action: reject)
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button("确认接收全部") {
+                    accept(activeDirectory)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1.5)
+        )
+    }
+}
+
+private struct DiscoveryView: View {
+    let goBack: () -> Void
+    let openManualConnect: () -> Void
+    let openSettings: () -> Void
+    let pairingModeActive: Bool
+    let pairingRemainingSeconds: Int
+    let discoveryStatus: LanDiscoveryStatus
+    let awdlP2PEnabled: Bool
+    let awdlState: AwdlTransportState
+    let candidates: [DiscoveredCandidate]
+    let scanPlan: DiscoveryScanPlanState
+    let runtimeNotice: String?
+    /// 当前是否真的有一次配对握手在进行；只依据该状态展示“连接中”，避免失败后徽标一直残留。
+    let pairingConnectionInProgress: Bool
+    let relayStatus: RelayStatusModel
+    let relayEnabled: Bool
+    let relayPairingAvailable: Bool
+    let relayPairingPeers: [RelayPairingPeerInfo]
+    let localPrefix: String?
+    let enterPairingMode: () -> Void
+    let exitPairingMode: () -> Void
+    let refreshScanPlan: () -> Void
+    let onSelectCandidate: (DiscoveredCandidate) -> Void
+    let onSelectRelayPeer: (String) -> Void
+
+    @State private var connectingCandidateId: String?
+
+    /// 已在 Relay 配对候选中展示的同一设备不再重复出现在局域网候选列表。
+    private var lanCandidates: [DiscoveredCandidate] {
+        let relayPrefixes = Set(relayPairingPeers.map { $0.didPrefix.lowercased() })
+        let relayNames = Set(
+            relayPairingPeers.compactMap { peer -> String? in
+                let name = (peer.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return name.isEmpty ? nil : name
+            }
+        )
+        return candidates.filter { candidate in
+            if let did = candidate.deviceIdPrefix?.lowercased(), !did.isEmpty,
+               relayPrefixes.contains(did) {
+                return false
+            }
+            if (candidate.deviceIdPrefix?.isEmpty ?? true), relayNames.contains(candidate.displayName) {
+                return false
+            }
+            return true
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: goBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("返回设备列表")
+                .accessibilityLabel("返回设备列表")
+
+                Text("发现并配对设备")
+                    .font(.system(size: 20, weight: .bold))
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 18)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 配对模式单调计时与开关卡片
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .center) {
+                            Image(systemName: pairingModeActive ? "dot.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+                                .font(.title2)
+                                .foregroundColor(pairingModeActive ? .accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pairingModeActive ? "配对模式已开启" : "配对模式未开启")
+                                    .font(.headline)
+                                Text(pairingModeActive
+                                     ? "剩余有效时间 \(formatCountdown(pairingRemainingSeconds))（单调计时，防系统时间回拨）"
+                                     : "仅在双方均开启配对模式时才允许发现未知设备与配对握手")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+
+                        if pairingModeActive {
+                            ProgressView(value: Double(min(pairingRemainingSeconds, 180)), total: 180.0)
+                                .tint(.accentColor)
+                            HStack(spacing: 10) {
+                                Button("关闭配对模式", role: .destructive, action: exitPairingMode)
+                                    .buttonStyle(.bordered)
+                                Button("重新计时 3 分钟", action: enterPairingMode)
+                                    .buttonStyle(.bordered)
+                            }
+                        } else {
+                            Button(action: enterPairingMode) {
+                                Label("开启配对模式（3 分钟）", systemImage: "play.circle")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                        }
+                    }
+                    .padding(16)
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    // AWDL 点对点状态提示（区分已关闭 / Wi-Fi 未开启 / 系统不支持 / 已就绪，绝不阻塞基础 Bonjour 与手动连接）
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: awdlStatusIcon)
+                            .foregroundColor(awdlStatusColor)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("AWDL 点对点直连")
+                                    .font(.callout.weight(.semibold))
+                                Text(awdlEffectiveState.shortLabel)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(awdlStatusColor.opacity(0.14))
+                                    .foregroundColor(awdlStatusColor)
+                                    .clipShape(Capsule())
+                            }
+                            Text(awdlEffectiveState.bannerMessage)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        if !awdlP2PEnabled {
+                            Button("前往设置", action: openSettings)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    // Bonjour 与 AWDL 候选设备列表（始终标记未授信）
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("局域网候选设备（未认证）")
+                                .font(.headline)
+                            Spacer()
+                            Text("点击发起短码核对")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+
+                        if !pairingModeActive {
+                            Text("配对模式关闭时不会广播或发现未知设备。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        } else {
+                            if !lanCandidates.isEmpty {
+                                ForEach(lanCandidates) { candidate in
+                                    Button {
+                                        connectingCandidateId = candidate.id
+                                        onSelectCandidate(candidate)
+                                    } label: {
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(candidate.displayName)
+                                                        .font(.headline)
+                                                    if candidate.source == .awdl {
+                                                        Text("AWDL")
+                                                            .font(.caption2.weight(.semibold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(Color.accentColor.opacity(0.15))
+                                                            .foregroundColor(.accentColor)
+                                                            .clipShape(Capsule())
+                                                    }
+                                                }
+                                                Text(candidate.subtitleDescription)
+                                                    .font(.caption)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            Spacer()
+                                            if connectingCandidateId == candidate.id && pairingConnectionInProgress {
+                                                Text("连接中")
+                                                    .font(.caption)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.accentColor.opacity(0.15))
+                                                    .foregroundColor(.accentColor)
+                                                    .clipShape(Capsule())
+                                            } else {
+                                                Text("发起配对")
+                                                    .font(.caption)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.orange.opacity(0.15))
+                                                    .foregroundColor(.orange)
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
+                                        .padding(12)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color(nsColor: .textBackgroundColor))
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12)
+                                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            } else {
+                                switch discoveryStatus {
+                                case .idle, .browsing:
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text(awdlP2PEnabled
+                                             ? "正在通过 AWDL 点对点与 Bonjour（_dropcat._tcp）搜索处于配对模式的抛猫设备…"
+                                             : "正在通过 Bonjour（_dropcat._tcp）搜索同一局域网内处于配对模式的抛猫设备…")
+                                            .font(.callout)
+                                            .foregroundColor(.secondary)
+                                    }
+                                case .waitingPermission(let message):
+                                    Text(message)
+                                        .font(.callout)
+                                        .foregroundColor(.orange)
+                                case .failed(let message):
+                                    Text(message)
+                                        .font(.callout)
+                                        .foregroundColor(.red)
+                                }
+                            }
+                        }
+
+                        if let runtimeNotice {
+                            Text(runtimeNotice)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.accentColor.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+
+                    // 同一 Relay 上的配对模式设备：仅展示 16 位前缀，来源标注「中继」。
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("同一中继上的配对模式设备（未认证）")
+                                .font(.headline)
+                            Spacer()
+                            if let localPrefix {
+                                Text("本机前缀 \(String(localPrefix.prefix(8)))…")
+                                    .font(.caption.monospaced())
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+
+                        if !pairingModeActive {
+                            Text("开启配对模式后，可在同一 Relay 上发现其他同样处于配对模式的设备。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        } else if !relayEnabled {
+                            Text("中继未启用：请在「设置 → 中继」中开启并填写 wss:// 地址，即可跨网络发现并配对。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        } else if !relayStatus.online {
+                            Text("中继未连接（\(relayStatus.state.displayText)）。请检查地址、网络与证书，或先测试连接。")
+                                .font(.callout)
+                                .foregroundColor(.orange)
+                        } else if !relayPairingAvailable {
+                            Text("当前 Relay 服务端协议版本过旧，中继配对不可用；请升级 Relay 服务端。")
+                                .font(.callout)
+                                .foregroundColor(.orange)
+                        } else if relayPairingPeers.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在等待同一 Relay 上的其他配对模式设备…")
+                                    .font(.callout)
+                                    .foregroundColor(.secondary)
+                            }
+                        } else {
+                            ForEach(relayPairingPeers, id: \.didPrefix) { peer in
+                                let name = (peer.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                Button {
+                                    onSelectRelayPeer(peer.didPrefix)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(name.isEmpty ? String(peer.didPrefix.prefix(8)) + "…" : name)
+                                                    .font(name.isEmpty ? .headline.monospaced() : .headline)
+                                                Text("中继")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.blue.opacity(0.15))
+                                                    .foregroundColor(.blue)
+                                                    .clipShape(Capsule())
+                                            }
+                                            Text(name.isEmpty ? "设备 ID 前缀 \(peer.didPrefix)（请与对端核对）" : "广播名称 · 设备 ID 前缀 \(peer.didPrefix)（请与对端核对）")
+                                                .font(.caption.monospaced())
+                                                .foregroundColor(.secondary)
+                                                .textSelection(.enabled)
+                                        }
+                                        Spacer()
+                                        Text("经中继发起配对")
+                                            .font(.caption)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.orange.opacity(0.15))
+                                            .foregroundColor(.orange)
+                                            .clipShape(Capsule())
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(nsColor: .textBackgroundColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12)
+                                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(pairingConnectionInProgress)
+                            }
+                        }
+                    }
+
+                    // 多网卡受限 IPv4 扫描范围摘要
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("多网卡受限 IPv4 扫描范围")
+                                .font(.headline)
+                            Spacer()
+                            Button("刷新范围", action: refreshScanPlan)
+                                .controlSize(.small)
+                                .disabled(scanPlan == .loading)
+                        }
+
+                        switch scanPlan {
+                        case .idle, .loading:
+                            Text("正在计算受限局域网扫描范围…")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        case .failed:
+                            Text("无法读取本机网络接口，请检查系统网络状态或使用手动连接。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        case .loaded(let plan):
+                            Text("总目标上限：\(plan.totalTargets)（并发 ≤ \(plan.maxConcurrency)，速率 ≤ \(plan.maxProbesPerSecond)/秒）；已跳过 \(plan.skippedInterfaces) 个回环/公网/IPv6 接口。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            if plan.interfaces.isEmpty {
+                                Text("未检测到可扫描的 RFC 1918 私网或链路本地 IPv4 接口。")
+                                    .font(.callout)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(plan.interfaces) { item in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("\(item.interfaceName) · \(item.localIP)/\(item.originalPrefix)")
+                                            .font(.callout.weight(.medium))
+                                        let restrictionText = item.subnetRestricted
+                                            ? "大网段已收窄至 /\(item.effectivePrefix)"
+                                            : "网段 /\(item.effectivePrefix)"
+                                        let budgetText = item.droppedByBudget > 0
+                                            ? "，按全局上限截断 \(item.droppedByBudget) 个地址"
+                                            : ""
+                                        Text("\(restrictionText)，计划探测 \(item.plannedCount) 个候选\(budgetText)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                            }
+                        }
+                    }
+
+                    Button(action: openManualConnect) {
+                        Label("搜不到设备？改用手动 IP / 端口连接", systemImage: "network")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(24)
+            }
+        }
+        .onAppear {
+            refreshScanPlan()
+        }
+        .onChange(of: pairingConnectionInProgress) { inProgress in
+            // 握手结束（成功、失败或取消）后立即清除“连接中”徽标，避免卡片一直显示历史状态。
+            if !inProgress {
+                connectingCandidateId = nil
+            }
+        }
+        .onChange(of: pairingModeActive) { active in
+            if !active {
+                connectingCandidateId = nil
+            }
+        }
+    }
+
+    private var awdlEffectiveState: AwdlTransportState {
+        awdlP2PEnabled ? awdlState : .disabled
+    }
+
+    private var awdlStatusIcon: String {
+        switch awdlEffectiveState {
+        case .disabled:
+            return "wifi.slash"
+        case .idle:
+            return "dot.radiowaves.left.and.right"
+        case .listening, .connecting, .active:
+            return "antenna.radiowaves.left.and.right"
+        case .unavailable:
+            return "exclamationmark.triangle"
+        }
+    }
+
+    private var awdlStatusColor: Color {
+        switch awdlEffectiveState {
+        case .disabled, .idle:
+            return .secondary
+        case .listening, .connecting, .active:
+            return .accentColor
+        case .unavailable:
+            return .orange
+        }
+    }
+}
+
+private struct ManualConnectView: View {
+    let goBack: () -> Void
+    let openDiscovery: () -> Void
+    let pairingModeActive: Bool
+    let pairingRemainingSeconds: Int
+    let runtimeNotice: String?
+    let enterPairingMode: () -> Void
+    let connectPairing: (ManualEndpoint) async -> Bool
+
+    @State private var hostText = ""
+    @State private var portText = "47890"
+    @State private var feedbackMessage: String?
+    @State private var feedbackIsError = false
+    @State private var isConnecting = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: goBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("返回设备列表")
+                .accessibilityLabel("返回设备列表")
+
+                Text("手动连接")
+                    .font(.system(size: 20, weight: .bold))
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 18)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("当跨子网、路由器隔离或 Bonjour 受限时，可手动输入对端 IP 地址与端口。手动地址仅作为未授信候选，不替代双方短码核对与公钥认证。")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !pairingModeActive {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("当前未开启配对模式")
+                                .font(.callout.weight(.semibold))
+                                .foregroundColor(.orange)
+                            Text("首次配对要求双方均处于有效配对模式。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Button("先开启配对模式（3 分钟）", action: enterPairingMode)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    } else {
+                        Text("配对模式有效中（剩余 \(formatCountdown(pairingRemainingSeconds))）")
+                            .font(.caption)
+                            .foregroundColor(.accentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("对端 IP 地址（IPv4 或 IPv6）")
+                            .font(.callout.weight(.medium))
+                        TextField("例如 192.168.1.23", text: $hostText)
+                            .textFieldStyle(.roundedBorder)
+
+                        Text("端口")
+                            .font(.callout.weight(.medium))
+                        TextField("1 - 65535", text: $portText)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    Button {
+                        initiateManualPairing()
+                    } label: {
+                        Label(isConnecting ? "正在发起安全握手…" : "发起安全配对连接", systemImage: "lock.shield")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(isConnecting)
+
+                    if let feedbackMessage {
+                        Text(feedbackMessage)
+                            .font(.callout)
+                            .foregroundColor(feedbackIsError ? .red : .secondary)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background((feedbackIsError ? Color.red : Color.accentColor).opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    } else if let runtimeNotice {
+                        Text(runtimeNotice)
+                            .font(.callout)
+                            .foregroundColor(feedbackIsError ? .red : .secondary)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background((feedbackIsError ? Color.red : Color.accentColor).opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    Button("查看自动发现与扫描范围", action: openDiscovery)
+                        .buttonStyle(.bordered)
+                }
+                .padding(24)
+            }
+        }
+    }
+
+    private func initiateManualPairing() {
+        switch ManualEndpointParser.parse(host: hostText, port: portText) {
+        case .failure(let error):
+            feedbackIsError = true
+            feedbackMessage = error.localizedDescription
+        case .success(let endpoint):
+            if !pairingModeActive {
+                feedbackIsError = true
+                feedbackMessage = "地址 \(endpoint.formatted) 格式有效，但本机未开启配对模式，已阻止发起未授权首次配对。"
+            } else {
+                isConnecting = true
+                feedbackIsError = false
+                feedbackMessage = "正在向 \(endpoint.formatted) 发起双向 TLS 1.3 + Matrix SAS 安全配对握手…"
+                Task {
+                    let ok = await connectPairing(endpoint)
+                    isConnecting = false
+                    if ok {
+                        feedbackIsError = false
+                        feedbackMessage = "已向 \(endpoint.formatted) 发起配对连接，请在页面上方核对双方短码。"
+                    } else {
+                        feedbackIsError = true
+                        feedbackMessage = nil
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct PairingConfirmationSheet: View {
+    let state: ActivePairingState
+    let confirm: () -> Void
+    let reject: () -> Void
+    let close: () -> Void
+
+    private var titleText: String {
+        switch state.phase {
+        case .handshaking:
+            return "正在建立安全配对握手"
+        case .awaitingConfirmation:
+            return "核对双方配对短码"
+        case .commitUncertain:
+            return "配对提交状态不确定"
+        case .completed:
+            return "设备配对成功"
+        case .failed:
+            return "设备配对失败"
+        case .idle:
+            return "设备配对"
+        }
+    }
+
+    private var headerIcon: String {
+        switch state.phase {
+        case .handshaking:
+            return "lock.rotation"
+        case .awaitingConfirmation:
+            return "checkmark.shield"
+        case .commitUncertain:
+            return "exclamationmark.triangle"
+        case .completed:
+            return "checkmark.circle.fill"
+        case .failed:
+            return "xmark.octagon.fill"
+        case .idle:
+            return "lock.shield"
+        }
+    }
+
+    /// Relay/AWDL 配对走临时回环桥接，界面不要把 127.0.0.1 当成真实地址展示。
+    private var displayPeerAddress: String {
+        let trimmed = state.peerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("127.0.0.1:")
+            || trimmed.hasPrefix("[::1]:")
+            || trimmed.hasPrefix("::1:") {
+            return "中继配对"
+        }
+        return trimmed
+    }
+
+    private var headerTint: Color {
+        switch state.phase {
+        case .completed:
+            return .green
+        case .failed:
+            return .red
+        case .commitUncertain:
+            return .orange
+        default:
+            return .accentColor
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                Image(systemName: headerIcon)
+                    .font(.system(size: 26))
+                    .foregroundColor(headerTint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(titleText)
+                        .font(.title3.weight(.bold))
+                    if !state.detail.isEmpty {
+                        Text(state.detail)
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("对端设备")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text(state.peerName.isEmpty ? "正在识别…" : state.peerName)
+                        .fontWeight(.medium)
+                }
+                if !state.peerAddress.isEmpty {
+                    HStack {
+                        Text("连接地址")
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text(displayPeerAddress)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+                if !state.peerId.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("对端公钥 SHA-256 指纹")
+                            .foregroundColor(.secondary)
+                        Text(state.peerId)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .font(.callout)
+            .padding(14)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            if state.phase == .handshaking {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在完成双向 TLS 1.3 证书验证与 Matrix SAS 短码派生…")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if !state.sasCode.isEmpty && (state.phase == .awaitingConfirmation || state.phase == .commitUncertain || state.phase == .completed) {
+                VStack(spacing: 8) {
+                    Text("安全核对短码（Matrix SAS）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text(state.sasCode)
+                        .font(.system(size: 28, weight: .bold, design: .monospaced))
+                        .tracking(1.5)
+                        .foregroundColor(.primary)
+                        .textSelection(.enabled)
+                    Text("请与对端设备屏幕核对以上 4 位短码，确认完全一致后再点击确认。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 12)
+                .background(Color.accentColor.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+
+            if state.phase == .awaitingConfirmation || state.phase == .commitUncertain || state.phase == .completed {
+                HStack(spacing: 10) {
+                    confirmationPill(
+                        title: state.localConfirmed ? "本机已确认" : "等待本机确认",
+                        confirmed: state.localConfirmed
+                    )
+                    confirmationPill(
+                        title: state.peerConfirmed ? "对方已确认" : "等待对方确认",
+                        confirmed: state.peerConfirmed
+                    )
+                    Spacer()
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                switch state.phase {
+                case .handshaking:
+                    Spacer()
+                    Button("拒绝并断开", role: .destructive, action: reject)
+                        .buttonStyle(.bordered)
+                case .awaitingConfirmation:
+                    Button("拒绝并断开", role: .destructive, action: reject)
+                        .buttonStyle(.bordered)
+                    Spacer()
+                    Button("确认短码一致", action: confirm)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(state.localConfirmed)
+                case .completed, .failed, .commitUncertain, .idle:
+                    Spacer()
+                    Button("关闭", action: close)
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(headerTint.opacity(0.45), lineWidth: 1.5)
+        )
+    }
+
+    private func confirmationPill(title: String, confirmed: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: confirmed ? "checkmark.circle.fill" : "clock")
+                .font(.caption)
+            Text(title)
+                .font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background((confirmed ? Color.green : Color.orange).opacity(0.14))
+        .foregroundColor(confirmed ? .green : .orange)
+        .clipShape(Capsule())
+    }
+}
+
+private struct SettingsView: View {
+    let goBack: () -> Void
+    let networkInfo: NetworkInfoState
+    let hostname: String?
+    let deviceName: String?
+    let localIdentity: LocalIdentityState
+    let appSettings: AppSettingsModel
+    let effectiveDownloadDir: String
+    let downloadDirectoryNotice: String?
+    let logFileURL: URL
+    let loginItemStatus: SystemCapabilityStatus
+    let notificationStatus: SystemCapabilityStatus
+    let refreshNetwork: () -> Void
+    let refreshIdentity: () -> Void
+    let refreshSettings: () -> Void
+    let saveSettings: (AppSettingsModel) -> Void
+    let awdlP2PEnabled: Bool
+    let awdlState: AwdlTransportState
+    let setAwdlP2PEnabled: (Bool) -> Void
+    let relayStatus: RelayStatusModel
+    let relayTestOutcome: RelayTestOutcome?
+    let isTestingRelay: Bool
+    let saveRelaySettings: (Bool, String) -> Void
+    let testRelayConnection: (String) -> Void
+    let setLaunchAtLogin: (Bool) -> Void
+    let setCustomDownloadDirectory: (URL?) -> Void
+    let appVersion: String
+    let updateState: UpdateCheckState
+    let updateInstallState: UpdateInstallState
+    let checkForUpdates: () -> Void
+    let startUpdateInstall: (AppReleaseInfo) -> Void
+    let cancelUpdateInstall: () -> Void
+    let dismissUpdateInstallError: () -> Void
+    let openReleasePage: (URL?) -> Void
+    let openUpdateDownload: (AppReleaseInfo) -> Void
+
+    @State private var draftDeviceName = ""
+    @State private var draftRelayURL = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: goBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("返回设备列表")
+                .accessibilityLabel("返回设备列表")
+
+                Text("设置")
+                    .font(.system(size: 21, weight: .bold))
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 20)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    SettingsSection(title: "设备") {
+                        IdentitySettingRow(state: localIdentity, refresh: refreshIdentity)
+                        HStack(spacing: 12) {
+                            Image(systemName: "pencil")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("广播展示名称（留空使用系统名）")
+                                TextField(deviceName ?? "抛猫设备", text: $draftDeviceName)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            Button("保存") {
+                                var updated = appSettings
+                                let clean = draftDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                updated.deviceName = clean.isEmpty ? nil : clean
+                                saveSettings(updated)
+                            }
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        HStack(spacing: 12) {
+                            Image(systemName: "desktopcomputer")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("系统设备名称")
+                                Text(deviceName ?? (networkInfo == .loading ? "正在读取…" : "不可用"))
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer(minLength: 8)
+                            Text("仅供展示")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        HStack(spacing: 12) {
+                            Image(systemName: "desktopcomputer")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("系统主机名")
+                                Text(hostname ?? (networkInfo == .loading ? "正在读取…" : "不可用"))
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer(minLength: 8)
+                            Text("仅供展示")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        NetworkSettingRow(state: networkInfo, refresh: refreshNetwork)
+                    }
+
+                    SettingsSection(title: "点对点直连") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .frame(width: 20)
+                                .foregroundColor(awdlP2PEnabled ? .accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("AWDL 点对点直连")
+                                Text("仅 Apple 设备可用，通过点对点 Wi-Fi 绕过接入点隔离直连，不经过任何中继服务器；部分企业网络或 MDM 策略可能限制 AWDL。关闭后立即停止广播与新建连接，进行中的传输保持至自然断开。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("当前状态：\((awdlP2PEnabled ? awdlState : .disabled).shortLabel)")
+                                    .font(.caption)
+                                    .foregroundColor(awdlP2PEnabled ? .secondary : .orange)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { awdlP2PEnabled },
+                                set: { setAwdlP2PEnabled($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+
+                    SettingsSection(title: "中继发现") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "network")
+                                .frame(width: 20)
+                                .foregroundColor(appSettings.relayEnabled ? .accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("启用公网中继发现（仅已配对设备）")
+                                Text("默认关闭。开启后通过 WSS 仅交换已配对设备的候选地址；优先走 AWDL 与局域网直连，绝不上报聊天内容、文件名或备注。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 8) {
+                                    Text("连接状态：\(relayStatus.state.displayText)")
+                                        .font(.caption)
+                                        .foregroundColor(relayStatus.online ? .green : .secondary)
+                                    if relayStatus.online {
+                                        Text("已匹配 \(relayStatus.matchedPeers) 台设备")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                if relayStatus.dailyBudgetBytes > 0 {
+                                    Text("今日流量：\(formatByteSize(Int64(min(relayStatus.usedBytesToday, UInt64(Int64.max))))) / \(formatByteSize(Int64(min(relayStatus.dailyBudgetBytes, UInt64(Int64.max)))))")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                if let err = relayStatus.lastError, !err.isEmpty, !relayStatus.online, appSettings.relayEnabled {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { appSettings.relayEnabled },
+                                set: { enabled in
+                                    let urlToUse = draftRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        ? appSettings.relayURL
+                                        : draftRelayURL
+                                    saveRelaySettings(enabled, urlToUse)
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        Divider()
+                            .padding(.leading, 46)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "link")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("中继服务地址（WSS）")
+                                TextField("wss://relay.example.com/ws", text: $draftRelayURL)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            Button("保存") {
+                                saveRelaySettings(appSettings.relayEnabled, draftRelayURL)
+                            }
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        Divider()
+                            .padding(.leading, 46)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "bolt.horizontal")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("连接诊断")
+                                if let outcome = relayTestOutcome {
+                                    Text(outcome.message)
+                                        .font(.caption)
+                                        .foregroundColor(outcome.ok ? .green : .orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    Text("检测域名可达性、TLS 证书与协议版本，不影响当前连接")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Button(isTestingRelay ? "测试中…" : "测试连接") {
+                                let urlToTest = draftRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? appSettings.relayURL
+                                    : draftRelayURL
+                                testRelayConnection(urlToTest)
+                            }
+                            .controlSize(.small)
+                            .disabled(isTestingRelay)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+
+                    SettingsSection(title: "文件") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "folder")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("默认保存位置")
+                                Text(effectiveDownloadDir)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                                if let downloadDirectoryNotice {
+                                    Text(downloadDirectoryNotice)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            HStack(spacing: 6) {
+                                Button("选择…") {
+                                    let panel = NSOpenPanel()
+                                    panel.canChooseFiles = false
+                                    panel.canChooseDirectories = true
+                                    panel.canCreateDirectories = true
+                                    panel.allowsMultipleSelection = false
+                                    if panel.runModal() == .OK, let url = panel.url {
+                                        setCustomDownloadDirectory(url)
+                                    }
+                                }
+                                .controlSize(.small)
+                                if appSettings.downloadDirectory != nil {
+                                    Button("恢复默认") {
+                                        setCustomDownloadDirectory(nil)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.down.doc")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("接收文件前确认")
+                                Text(appSettings.fileTransferPrompt
+                                     ? "每次接收前确认；同名自动重命名不覆盖"
+                                     : "自动接收并保存到默认保存位置；同名自动重命名不覆盖")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { appSettings.fileTransferPrompt },
+                                set: { newValue in
+                                    var updated = appSettings
+                                    updated.fileTransferPrompt = newValue
+                                    saveSettings(updated)
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+
+                    SettingsSection(title: "系统") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "bell")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("系统通知")
+                                Text("系统授权状态：\(notificationStatus.label)")
+                                    .font(.caption)
+                                    .foregroundColor(notificationStatus == .denied ? .orange : .secondary)
+                            }
+                            Spacer(minLength: 8)
+                            if notificationStatus == .denied {
+                                Button("打开系统设置") {
+                                    MacSystemIntegration.openNotificationSettings()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "power")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Toggle("登录时启动", isOn: Binding(
+                                    get: { appSettings.launchAtLogin && loginItemStatus == .enabled },
+                                    set: { setLaunchAtLogin($0) }
+                                ))
+                                Text("实际系统状态：\(loginItemStatus.label)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "menubar.rectangle")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            Toggle("关闭窗口后后台驻留菜单栏", isOn: Binding(
+                                get: { appSettings.backgroundOnClose },
+                                set: { enabled in
+                                    var updated = appSettings
+                                    updated.backgroundOnClose = enabled
+                                    saveSettings(updated)
+                                }
+                            ))
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+
+                    SettingsSection(title: "日志与诊断") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("运行日志文件")
+                                Text(logFileURL.path)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                                Text("仅记录脱敏连接/配对/传输事件，不记录私钥、会话密钥或消息明文。")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Button("在访达中显示") {
+                                    if FileManager.default.fileExists(atPath: logFileURL.path) {
+                                        NSWorkspace.shared.activateFileViewerSelecting([logFileURL])
+                                    } else {
+                                        NSWorkspace.shared.open(logFileURL.deletingLastPathComponent())
+                                    }
+                                }
+                                .controlSize(.small)
+                                Button("打开日志") {
+                                    if FileManager.default.fileExists(atPath: logFileURL.path) {
+                                        NSWorkspace.shared.open(logFileURL)
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+
+                    SettingsSection(title: "关于") {
+                        HStack(spacing: 12) {
+                            Image(systemName: "pawprint")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("抛猫（DropCat）")
+                                Text("版本 \(appVersion) · 局域网安全文件与消息工具")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+
+                        Divider()
+                            .padding(.leading, 46)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("软件更新（GitHub Release）")
+                                switch updateState {
+                                case .idle:
+                                    Text("点击右侧按钮从 GitHub 检查最新正式版本。")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                case .checking:
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("正在连接 GitHub 检查最新版本…")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                case .upToDate(let current):
+                                    Text("当前版本 v\(current) 已是最新版本。")
+                                        .font(.caption)
+                                        .foregroundColor(.green)
+                                case .noPublishedRelease(let current):
+                                    Text("当前版本 v\(current)，GitHub 尚未发布正式 Release。")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                case .failed(let message):
+                                    Text(message)
+                                        .font(.caption)
+                                        .foregroundColor(.orange)
+                                case .updateAvailable(let current, let release):
+                                    Text("发现新版本 v\(release.version)（当前 v\(current)）")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.accentColor)
+                                    if !release.notes.isEmpty {
+                                        Text(release.notes)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(4)
+                                    }
+                                    if let statusText = updateInstallStatusText(updateInstallState) {
+                                        Text(statusText)
+                                            .font(.caption2)
+                                            .foregroundColor(updateInstallState.isFailed ? .red : .secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    if case .downloading = updateInstallState {
+                                        ProgressView(value: updateInstallState.progressFraction)
+                                            .progressViewStyle(.linear)
+                                            .tint(.accentColor)
+                                    }
+                                    HStack(spacing: 8) {
+                                        switch updateInstallState {
+                                        case .idle:
+                                            if release.canAutoInstall {
+                                                Button("下载并安装") {
+                                                    startUpdateInstall(release)
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.small)
+                                            }
+                                            Button("手动下载", action: { openUpdateDownload(release) })
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                        case .downloading:
+                                            Button("取消下载", action: cancelUpdateInstall)
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                        case .verifying, .installing, .relaunching:
+                                            EmptyView()
+                                        case .failed:
+                                            Button("重试") {
+                                                startUpdateInstall(release)
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                            Button("手动下载", action: { openUpdateDownload(release) })
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            Button("忽略", action: dismissUpdateInstallError)
+                                                .buttonStyle(.plain)
+                                                .controlSize(.small)
+                                        }
+                                        Button("查看发布页") {
+                                            openReleasePage(release.releasePageURL)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    .padding(.top, 2)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Button(updateState == .checking ? "检查中…" : "检查更新", action: checkForUpdates)
+                                    .controlSize(.small)
+                                    .disabled(updateState == .checking)
+                                if case .failed = updateState {
+                                    Button("打开发布页") {
+                                        openReleasePage(nil)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+                }
+                .padding(24)
+            }
+        }
+        .onAppear {
+            draftDeviceName = appSettings.deviceName ?? ""
+            draftRelayURL = appSettings.relayURL
+            refreshNetwork()
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                refreshIdentity()
+                refreshSettings()
+            }
+        }
+        .onChange(of: appSettings.relayURL) { newURL in
+            if draftRelayURL.isEmpty && !newURL.isEmpty {
+                draftRelayURL = newURL
+            }
+        }
+    }
+}
+
+private struct IdentitySettingRow: View {
+    let state: LocalIdentityState
+    let refresh: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "key")
+                .frame(width: 20)
+                .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("本机设备身份（SHA-256 指纹）")
+                switch state {
+                case .loading:
+                    Text("正在检查本机钥匙串身份…")
+                        .foregroundColor(.secondary)
+                case .ready(let identity):
+                    Text(identity.deviceId)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                    Text(identity.protectionLevel == .secureEnclave ? "保护级别：安全隔区（不导出私钥）" : "保护级别：软件钥匙串（不导出私钥，非硬件隔离）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                case .keyUnavailable(let expected, let detail):
+                    Text(detail)
+                        .foregroundColor(.orange)
+                    if let expected {
+                        Text("原身份指纹：\(expected)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                    }
+                case .failed(let message):
+                    Text(message)
+                        .foregroundColor(.red)
+                }
+            }
+            .font(.callout)
+            Spacer(minLength: 8)
+            Button("重试", action: refresh)
+                .disabled(state == .loading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+    }
+}
+
+private struct NetworkSettingRow: View {
+    let state: NetworkInfoState
+    let refresh: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "network")
+                .frame(width: 20)
+                .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("网络接口与 IP")
+                switch state {
+                case .loading:
+                    Text("正在读取…")
+                case .failed:
+                    Text("无法读取网络接口，请重试")
+                case .loaded(let addresses):
+                    if addresses.isEmpty {
+                        Text("未发现网络地址")
+                    } else {
+                        ForEach(Array(addresses.enumerated()), id: \.offset) { _, item in
+                            Text("\(item.name): \(item.address)/\(item.prefix)\(item.isLoopback ? "（回环）" : "")")
+                        }
+                    }
+                }
+            }
+            .font(.callout)
+            .textSelection(.enabled)
+            Spacer(minLength: 8)
+            Button("刷新", action: refresh)
+                .disabled(state == .loading)
+                .accessibilityLabel("刷新网络接口和地址")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+    }
+}
+
+private struct SettingsSection<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(title)
+                .font(.headline)
+            VStack(spacing: 0) {
+                content
+            }
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+
+private struct UnavailableSettingRow: View {
+    let icon: String
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .frame(width: 20)
+                .foregroundColor(.secondary)
+            Text(title)
+            Spacer(minLength: 8)
+            Text("未实现")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .font(.callout)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .accessibilityElement(children: .combine)
+    }
+}

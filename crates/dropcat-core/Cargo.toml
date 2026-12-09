@@ -1,0 +1,39 @@
+[package]
+name = "dropcat-core"
+version = "0.1.12"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "dropcat_core"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+chacha20poly1305 = "=0.10.1"
+dropcat-relay-proto = { path = "../dropcat-relay-proto" }
+dropcat-storage = { path = "../dropcat-storage" }
+hkdf = "=0.12.4"
+if-addrs = "=0.13.4"
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "=1.16.0"
+sha2 = "=0.10.9"
+tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
+url = "=2.5.9"
+vodozemac = { version = "=0.9.0", default-features = false }
+webpki-roots = "=1.0.12"
+x509-parser = "=0.16.0"
+zeroize = { version = "=1.8.2", features = ["derive"] }
+
+[dev-dependencies]
+dropcat-relay = { path = "../dropcat-relay" }
+tempfile = "=3.27.0"
+tokio = { version = "=1.54.1", features = ["net", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[workspace]
