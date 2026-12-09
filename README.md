@@ -45,7 +45,7 @@ DropCat 让 macOS 与 Windows 设备在同一个局域网内直接互传消息�
 - **文件传输**：一次最多选择 64 个普通文件；接收前可确认，也可关闭确认自动保存到默认目录。
 - **拖拽与粘贴**：文件拖入聊天区、输入区或直接粘贴（macOS 文件 URL / Windows 资源管理器复制的文件）即可发送。
 - **进度与状态**：发送、接收、失败、拒绝、完成状态可见，支持重新发送与打开文件所在目录。
-- **聊天记录**：本地 SQLite 持久化，离线时可只读浏览；支持未读计数、最新消息预览与设备备注。
+- **聊天记录**：本地 SQLite 持久化，聊天历史整库加密、配对数据独立明文存储；离线时可只读浏览；支持未读计数、最新消息预览与设备备注。
 - **清空记录 / 清除会话**：
   - 清空记录只删除本机聊天与文件记录，不删除磁盘文件；
   - 解除配对后可清除会话，同时删除设备与全部本地历史，设备从列表移除。
@@ -95,6 +95,14 @@ DropCat 的信任建立在“设备身份”而不是“账号”上。
 - Relay 地址本身就是访问凭证，请勿公开；可在反向代理层限制路径或来源 IP。
 - 通过 Relay 传输时单文件必须小于 **200 MiB（209,715,200 字节）**，超限会在 FileOffer 阶段整批拒绝；局域网直连与 AWDL 不受此限制。
 - 配对模式开启期间会广播中性服务名与设备 ID 前缀，不包含展示名、备注、消息或文件名。
+
+### 本地数据与加密存储
+
+- **聊天历史整库加密**：`history.sqlite` 使用 SQLCipher 加密，包含消息正文、文件名与路径、传输错误以及 Relay 访问地址。数据库密钥为独立的 32 字节随机值，macOS 存入 Keychain（`ThisDeviceOnly`），Windows 使用 DPAPI 用户范围保护；密钥不会写入数据库、日志或网络请求。
+- **配对数据单独存储**：设备、备注、配对状态、会话元数据与端点保存在明文 `devices.sqlite`。这样历史数据库密钥丢失或被显式重置时，设备身份与配对记录仍然保留，不需要重新配对；设备名称与备注按本设计不加密。
+- **绑定当前设备**：历史密钥不与备份或换机迁移兼容。密钥丢失、库损坏或换机后，聊天历史无法恢复；应用会明确提示并提供「重置本地历史」，重置只删除无法解密的 `history.sqlite` 与密钥，不改变设备身份、配对记录或已接收文件。
+- **不在加密范围**：已接收的实际文件内容、诊断日志与网络传输（已有 TLS）不由本功能加密。
+- **降级不兼容**：旧版本应用无法打开加密后的 `history.sqlite`；降级后需要重置聊天历史，配对与设备身份不受影响。
 
 ---
 
@@ -215,18 +223,31 @@ npx tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
 
 #### 在 macOS 上交叉编译便携版
 
+默认 vendored OpenSSL 在 Windows 目标下需要 `nmake`。macOS 本地推荐先用 zig 构建静态 OpenSSL，再启用 `prebuilt-sqlcipher-openssl` 绕过 nmake：
+
 ```bash
-export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:$PATH"
+cargo fetch --manifest-path crates/dropcat-storage/Cargo.toml
 rustup target add x86_64-pc-windows-msvc
+sh scripts/build-windows-openssl-zig.sh /tmp/dropcat-openssl-win64
+
+export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:$PATH"
+export OPENSSL_DIR=/tmp/dropcat-openssl-win64
+export OPENSSL_LIB_DIR=/tmp/dropcat-openssl-win64/lib64
+export OPENSSL_INCLUDE_DIR=/tmp/dropcat-openssl-win64/include
+export CFLAGS="-DSQLCIPHER_OMIT_LOG"
 
 cd apps/windows
 npm ci
 npx tauri build --runner cargo-xwin \
   --target x86_64-pc-windows-msvc \
-  --no-bundle -- --locked
+  --no-bundle -- --locked \
+  --no-default-features \
+  --features prebuilt-sqlcipher-openssl,custom-protocol
 ```
 
-产物为 `src-tauri/target/x86_64-pc-windows-msvc/release/DropCat.exe`，需要与 `WebView2Loader.dll` 一起分发。**不要**直接使用 `cargo xwin build`，缺少 Tauri `custom-protocol` 特性会导致页面无法加载；必须走 `npx tauri build`。
+产物为 `src-tauri/target/x86_64-pc-windows-msvc/release/DropCat.exe`，需要与 `WebView2Loader.dll` 一起分发。SQLCipher 与 OpenSSL 均静态链接，不需要额外的 libcrypto DLL。**不要**直接使用 `cargo xwin build`，缺少 Tauri `custom-protocol` 特性会导致页面无法加载；必须走 `npx tauri build`。`CFLAGS="-DSQLCIPHER_OMIT_LOG"` 用于移除 SQLCipher 默认 stderr 日志，避免 Windows GUI 进程在无控制台环境下递归导致栈溢出。
+
+> 如果本机已有 Windows `nmake`，也可以省略 `prebuilt-sqlcipher-openssl`，走与 CI 一致的 vendored OpenSSL 路径。完整命令见仓库根目录 `AGENTS.md`。
 
 ### 核心与存储测试
 

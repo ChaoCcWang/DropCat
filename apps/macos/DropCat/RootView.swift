@@ -91,6 +91,8 @@ struct RootView: View {
                     localIdentity: core.localIdentity,
                     listenPort: core.listenPort,
                     history: core.deviceHistory,
+                    databaseIssue: core.databaseIssue,
+                    resetLocalHistory: { await core.resetLocalHistory() },
                     onlineDevices: core.onlineDevices,
                     onlineDeviceIDs: core.onlineDeviceIDs,
                     relayCandidates: core.relayCandidates,
@@ -314,6 +316,7 @@ private func updateInstallStatusText(_ state: UpdateInstallState) -> String? {
 }
 
 private struct DevicesView: View {
+    @State private var confirmingResetHistory = false
     let openSettings: () -> Void
     let openDiscovery: () -> Void
     let openManualConnect: () -> Void
@@ -322,6 +325,8 @@ private struct DevicesView: View {
     let localIdentity: LocalIdentityState
     let listenPort: UInt16
     let history: DeviceHistoryState
+    let databaseIssue: DatabaseAccessIssue?
+    let resetLocalHistory: () async -> Bool
     let onlineDevices: [OnlinePeerInfo]
     let onlineDeviceIDs: Set<String>
     let relayCandidates: [RelayCandidateInfo]
@@ -535,6 +540,48 @@ private struct DevicesView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color.accentColor.opacity(0.08))
                             .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    if let databaseIssue {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "lock.trianglebadge.exclamationmark")
+                                    .foregroundColor(.orange)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("本地历史无法读取")
+                                        .font(.callout.weight(.semibold))
+                                    Text(databaseIssue.userMessage)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text("重置只会删除无法解密的本地历史记录，不会更改设备身份或配对状态。")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 8)
+                                if confirmingResetHistory {
+                                    Button("取消") { confirmingResetHistory = false }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    Button("确认重置") {
+                                        confirmingResetHistory = false
+                                        Task { _ = await resetLocalHistory() }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                                    .controlSize(.small)
+                                } else {
+                                    Button("重置本地历史…") { confirmingResetHistory = true }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
                     HStack(spacing: 8) {

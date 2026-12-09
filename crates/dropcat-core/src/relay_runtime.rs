@@ -2454,7 +2454,7 @@ mod tests {
 
     #[test]
     fn candidate_priority_source_only_returns_paired_valid_candidates() {
-        let service = Arc::new(CoreService::open_in_memory().unwrap());
+        let service = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         let shared = RelayShared::new(
             Arc::clone(&service),
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
@@ -2488,7 +2488,7 @@ mod tests {
 
     #[test]
     fn unpaired_prefix_candidates_are_dropped() {
-        let service = Arc::new(CoreService::open_in_memory().unwrap());
+        let service = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         let shared = RelayShared::new(
             service,
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
@@ -2596,8 +2596,8 @@ mod tests {
         let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
-        let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_a = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         seed_paired_device(&svc_a, id_b);
         seed_paired_device(&svc_b, id_a);
 
@@ -2653,7 +2653,7 @@ mod tests {
         let id_a = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let id_b = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
-        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_a = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         seed_paired_device(&svc_a, id_b);
 
         // 先占一个端口然后立刻启动第一个实例
@@ -2731,8 +2731,8 @@ mod tests {
 
         let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
-        let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_a = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         seed_paired_device(&svc_a, id_b);
         seed_paired_device(&svc_b, id_a);
 
@@ -2871,8 +2871,8 @@ mod tests {
         let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let prefix_b = derive_did_prefix(id_b).unwrap();
-        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
-        let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_a = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         // 双端均无已配对设备，仅 A 先开启配对模式。
         svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
 
@@ -3024,7 +3024,7 @@ mod tests {
         });
 
         let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_a = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
         let rt_a = RelayRuntime::start(
             Arc::clone(&svc_a),

@@ -1,6 +1,14 @@
 use super::*;
 use std::fs;
 
+fn test_key() -> DatabaseKey {
+    DatabaseKey::from_bytes(&[0x5a; DATABASE_KEY_LEN]).unwrap()
+}
+
+fn open_encrypted_file(path: &Path) -> Connection {
+    open_encrypted_connection(path, &test_key()).unwrap()
+}
+
 fn device() -> Device {
     Device {
         id: "peer".into(),
@@ -27,6 +35,12 @@ fn message() -> Message {
         text: "hello".into(),
         status: MessageStatus::Received,
         created_at: 2,
+    }
+}
+fn message_with_text(text: &str) -> Message {
+    Message {
+        text: text.into(),
+        ..message()
     }
 }
 fn file(path: Option<String>) -> FileRecord {
@@ -61,7 +75,7 @@ fn setup(storage: &Storage) {
 fn persistence_and_unpair_keep_history() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dropcat.db");
-    let mut store = Storage::open(&db).unwrap();
+    let mut store = Storage::open(&db, &test_key()).unwrap();
     setup(&store);
     store.insert_message(&message()).unwrap();
     store
@@ -82,7 +96,7 @@ fn persistence_and_unpair_keep_history() {
     store.save_settings(&settings).unwrap();
     store.unpair_device("peer").unwrap();
     drop(store);
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     let mut expected = device();
     expected.pairing_state = PairingState::None;
     assert_eq!(store.device("peer").unwrap(), Some(expected));
@@ -104,10 +118,10 @@ fn persistence_and_unpair_keep_history() {
 fn migration_reopens_current_version_and_rejects_future_without_changes() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dropcat.db");
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     setup(&store);
     drop(store);
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_encrypted_file(&db);
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -117,29 +131,34 @@ fn migration_reopens_current_version_and_rejects_future_without_changes() {
         .unwrap();
     drop(conn);
     assert!(matches!(
-        Storage::open(&db),
+        Storage::open(&db, &test_key()),
         Err(Error::UnsupportedVersion {
             found,
             supported
         }) if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION
     ));
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_encrypted_file(&db);
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
         SCHEMA_VERSION + 1
     );
+    // Pairing records live in the plaintext device store and are independent of
+    // the history schema version.
+    let devices = Connection::open(devices_path_for(&db)).unwrap();
     assert_eq!(
-        conn.query_row("SELECT name FROM devices WHERE id='peer'", [], |r| r
-            .get::<_, String>(0))
+        devices
+            .query_row("SELECT name FROM devices WHERE id='peer'", [], |r| r
+                .get::<_, String>(0))
             .unwrap(),
         "Laptop"
     );
+    drop(devices);
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .unwrap();
     drop(conn);
     assert_eq!(
-        Storage::open(&db).unwrap().device("peer").unwrap(),
+        Storage::open(&db, &test_key()).unwrap().device("peer").unwrap(),
         Some(device())
     );
 }
@@ -160,8 +179,9 @@ fn migrate_v1_preserves_data_and_notification_preference() {
         [],
     ).unwrap();
     drop(conn);
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
 
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     assert_eq!(
         store.settings().unwrap(),
         Settings {
@@ -180,7 +200,7 @@ fn migrate_v1_preserves_data_and_notification_preference() {
     assert_eq!(store.device("peer").unwrap().unwrap().name, "Laptop");
     assert_eq!(
         store
-            .conn
+            .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
         SCHEMA_VERSION
@@ -197,7 +217,7 @@ fn failed_migration_rolls_back_schema_and_version() {
     conn.execute("INSERT INTO messages VALUES ('keep')", [])
         .unwrap();
     drop(conn);
-    assert!(matches!(Storage::open(&db), Err(Error::Sqlite(_))));
+    assert!(matches!(Storage::open(&db, &test_key()), Err(Error::Sqlite(_))));
     let conn = Connection::open(&db).unwrap();
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
@@ -234,7 +254,7 @@ fn failed_v2_migration_preserves_v1_data_and_version() {
     conn.execute("INSERT INTO devices (id, public_key, name, paired) VALUES ('peer', X'010203', 'Laptop', 1)", []).unwrap();
     drop(conn);
 
-    assert!(matches!(Storage::open(&db), Err(Error::Sqlite(_))));
+    assert!(matches!(Storage::open(&db, &test_key()), Err(Error::Sqlite(_))));
     let conn = Connection::open(&db).unwrap();
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
@@ -258,7 +278,7 @@ fn failed_v2_migration_preserves_v1_data_and_version() {
 
 #[test]
 fn deduplication_is_per_sender_and_never_overwrites_status() {
-    let mut store = Storage::open_in_memory().unwrap();
+    let mut store = Storage::open_in_memory(&test_key()).unwrap();
     setup(&store);
     let mut outgoing = message();
     outgoing.sender_id = "self".into();
@@ -319,7 +339,7 @@ fn deduplication_is_per_sender_and_never_overwrites_status() {
 
 #[test]
 fn foreign_keys_constraints_and_atomic_file_transfer() {
-    let mut store = Storage::open_in_memory().unwrap();
+    let mut store = Storage::open_in_memory(&test_key()).unwrap();
     assert!(store.create_conversation(&conversation()).is_err());
     setup(&store);
     let mut duplicate_conversation = conversation();
@@ -369,7 +389,7 @@ fn clearing_history_keeps_files_and_other_devices() {
     let dir = tempfile::tempdir().unwrap();
     let physical_file = dir.path().join("file.txt");
     fs::write(&physical_file, b"hello").unwrap();
-    let mut store = Storage::open_in_memory().unwrap();
+    let mut store = Storage::open_in_memory(&test_key()).unwrap();
     setup(&store);
     store.insert_message(&message()).unwrap();
     store
@@ -407,7 +427,7 @@ fn delete_device_session_removes_history_and_device_but_keeps_files() {
     let dir = tempfile::tempdir().unwrap();
     let physical_file = dir.path().join("session-file.txt");
     fs::write(&physical_file, b"keep me").unwrap();
-    let mut store = Storage::open_in_memory().unwrap();
+    let mut store = Storage::open_in_memory(&test_key()).unwrap();
     setup(&store);
     store.insert_message(&message()).unwrap();
     store
@@ -445,7 +465,7 @@ fn delete_device_session_removes_history_and_device_but_keeps_files() {
 
 #[test]
 fn device_updates_preserve_identity_and_defaults_are_explicit() {
-    let store = Storage::open_in_memory().unwrap();
+    let store = Storage::open_in_memory(&test_key()).unwrap();
     assert_eq!(store.settings().unwrap(), Settings::default());
     store.save_device(&device()).unwrap();
     let mut changed = device();
@@ -470,7 +490,7 @@ fn device_updates_preserve_identity_and_defaults_are_explicit() {
 
 #[test]
 fn pairing_state_transitions_require_reviewed_progression() {
-    let store = Storage::open_in_memory().unwrap();
+    let store = Storage::open_in_memory(&test_key()).unwrap();
     store.save_device(&device()).unwrap();
     // 新记录不允许直接声明已完成配对。
     assert!(matches!(
@@ -513,7 +533,7 @@ fn pairing_state_transitions_require_reviewed_progression() {
     // 提交不确定的状态跨重启保留，等待显式恢复。
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("pairing.db");
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     store.save_device(&device()).unwrap();
     store
         .update_pairing_state("peer", PairingState::PendingConfirmation)
@@ -522,7 +542,7 @@ fn pairing_state_transitions_require_reviewed_progression() {
         .update_pairing_state("peer", PairingState::CommitUncertain)
         .unwrap();
     drop(store);
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     assert_eq!(
         store.device("peer").unwrap().unwrap().pairing_state,
         PairingState::CommitUncertain
@@ -548,7 +568,7 @@ fn pairing_state_transitions_require_reviewed_progression() {
     store
         .update_pairing_state("peer", PairingState::Available)
         .unwrap();
-    let conn = Connection::open(&db).unwrap();
+    let conn = Connection::open(devices_path_for(&db)).unwrap();
     assert!(conn
         .query_row("SELECT paired FROM devices WHERE id='peer'", [], |r| r
             .get::<_, bool>(0))
@@ -564,7 +584,7 @@ fn pairing_state_transitions_require_reviewed_progression() {
     );
     drop(conn);
     store.unpair_device("peer").unwrap();
-    let conn = Connection::open(&db).unwrap();
+    let conn = Connection::open(devices_path_for(&db)).unwrap();
     assert!(!conn
         .query_row("SELECT paired FROM devices WHERE id='peer'", [], |r| r
             .get::<_, bool>(0))
@@ -599,8 +619,9 @@ fn v3_migration_maps_legacy_paired_and_keeps_pending_recovery() {
     )
     .unwrap();
     drop(conn);
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
 
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     let mut legacy = store.device("legacy").unwrap().unwrap();
     assert_eq!(legacy.pairing_state, PairingState::Available);
     assert_eq!(
@@ -609,7 +630,7 @@ fn v3_migration_maps_legacy_paired_and_keeps_pending_recovery() {
     );
     assert_eq!(
         store
-            .conn
+            .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
         SCHEMA_VERSION
@@ -657,11 +678,12 @@ fn v4_migration_seeds_non_loopback_endpoints_and_skips_loopback() {
     )
     .unwrap();
     drop(conn);
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
 
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     assert_eq!(
         store
-            .conn
+            .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
         SCHEMA_VERSION
@@ -676,7 +698,7 @@ fn v4_migration_seeds_non_loopback_endpoints_and_skips_loopback() {
 
 #[test]
 fn device_endpoints_crud_rejects_loopback_and_enforces_lru_cap() {
-    let store = Storage::open_in_memory().unwrap();
+    let store = Storage::open_in_memory(&test_key()).unwrap();
     let dev = device();
     store.save_device(&dev).unwrap();
 
@@ -805,8 +827,9 @@ fn v5_migration_adds_relay_settings_with_safe_defaults() {
     )
     .unwrap();
     drop(conn);
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
 
-    let store = Storage::open(&db).unwrap();
+    let store = Storage::open(&db, &test_key()).unwrap();
     let settings = store.settings().unwrap();
     assert!(!settings.relay_enabled);
     assert_eq!(settings.relay_url, None);
@@ -818,11 +841,554 @@ fn v5_migration_adds_relay_settings_with_safe_defaults() {
     store.save_settings(&updated).unwrap();
     drop(store);
 
-    let reopened = Storage::open(&db).unwrap();
+    let reopened = Storage::open(&db, &test_key()).unwrap();
     let loaded = reopened.settings().unwrap();
     assert!(loaded.relay_enabled);
     assert_eq!(
         loaded.relay_url.as_deref(),
         Some("wss://relay.example.com/ws")
     );
+}
+
+#[test]
+fn database_key_validates_length_and_zeroizes() {
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    fn assert_zeroize<T: Zeroize>() {}
+    assert_zeroize_on_drop::<DatabaseKey>();
+    assert_zeroize::<DatabaseKey>();
+
+    assert!(matches!(
+        DatabaseKey::from_bytes(&[0u8; 31]),
+        Err(Error::InvalidKeyLength {
+            expected: DATABASE_KEY_LEN,
+            found: 31
+        })
+    ));
+    assert!(matches!(
+        DatabaseKey::from_bytes(&[0u8; 33]),
+        Err(Error::InvalidKeyLength {
+            expected: DATABASE_KEY_LEN,
+            found: 33
+        })
+    ));
+    let key = DatabaseKey::from_bytes(&[0xab; DATABASE_KEY_LEN]).unwrap();
+    assert_eq!(key.as_bytes().len(), DATABASE_KEY_LEN);
+    assert_eq!(key.as_bytes()[0], 0xab);
+    let debug = format!("{key:?}");
+    assert!(debug.contains("REDACTED"));
+    assert!(!debug.contains("abab"));
+
+    let generated = DatabaseKey::generate().unwrap();
+    assert_eq!(generated.as_bytes().len(), DATABASE_KEY_LEN);
+    assert_ne!(generated.as_bytes(), &[0u8; DATABASE_KEY_LEN]);
+}
+
+#[test]
+fn database_status_distinguishes_missing_plaintext_and_encrypted() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.db");
+    assert_eq!(database_status(&missing).unwrap(), DatabaseStatus::Missing);
+
+    let empty = dir.path().join("empty.db");
+    fs::write(&empty, b"").unwrap();
+    assert_eq!(database_status(&empty).unwrap(), DatabaseStatus::Missing);
+
+    let plaintext = dir.path().join("plain.db");
+    let conn = Connection::open(&plaintext).unwrap();
+    conn.execute_batch(SCHEMA_V1).unwrap();
+    drop(conn);
+    assert_eq!(
+        database_status(&plaintext).unwrap(),
+        DatabaseStatus::Plaintext
+    );
+
+    let encrypted = dir.path().join("encrypted.db");
+    Storage::open(&encrypted, &test_key()).unwrap();
+    assert_eq!(
+        database_status(&encrypted).unwrap(),
+        DatabaseStatus::Encrypted
+    );
+}
+
+#[test]
+fn plaintext_database_is_split_by_keyed_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("plain.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA_V1).unwrap();
+    conn.execute(
+        "INSERT INTO devices (id, public_key, name, paired) VALUES ('peer', X'01', 'Laptop', 1)",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 1)
+        .unwrap();
+    drop(conn);
+
+    let store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(database_status(&db).unwrap(), DatabaseStatus::Encrypted);
+    assert_eq!(
+        database_status(devices_path_for(&db)).unwrap(),
+        DatabaseStatus::Plaintext
+    );
+    assert_eq!(store.device("peer").unwrap().unwrap().name, "Laptop");
+}
+
+#[test]
+fn wrong_key_is_rejected_without_returning_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let key = DatabaseKey::from_bytes(&[0x11; DATABASE_KEY_LEN]).unwrap();
+    let wrong = DatabaseKey::from_bytes(&[0x22; DATABASE_KEY_LEN]).unwrap();
+    {
+        let mut store = Storage::open(&db, &key).unwrap();
+        setup(&store);
+        store.insert_message(&message()).unwrap();
+    }
+    let opened = Storage::open(&db, &wrong);
+    assert!(
+        matches!(opened, Err(Error::DecryptionFailed)),
+        "expected decryption failure"
+    );
+}
+
+#[test]
+fn plaintext_database_migrates_records_version_and_hides_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(MIGRATION_V2).unwrap();
+        conn.execute_batch(MIGRATION_V3).unwrap();
+        conn.execute_batch(MIGRATION_V4).unwrap();
+        conn.execute_batch(MIGRATION_V5).unwrap();
+        conn.execute_batch(MIGRATION_V6).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state)
+             VALUES ('peer', X'010203', 'SecretLaptopMarker', 'SecretNoteMarker', '192.0.2.1:1234', 1, 'available')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, device_id, created_at) VALUES ('chat', 'peer', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at)
+             VALUES ('peer', 'm1', 'chat', 'incoming', 'SecretMessageMarker', 'received', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (id, conversation_id, request_id, direction, name, size, digest, local_path, created_at)
+             VALUES ('f1', 'chat', 'request', 'incoming', 'SecretFileNameMarker.txt', 5, NULL, '/downloads/SecretPathMarker/file.txt', 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transfers (id, file_id, status, bytes_transferred, updated_at, error)
+             VALUES ('t1', 'f1', 'pending', 0, 4, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings (id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url)
+             VALUES (1, 'SecretDeviceNameMarker', '/downloads', 1, 1, 1, 1, 0, 1, 1, 1, 'wss://SecretRelayMarker.example/ws')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO device_endpoints (device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms)
+             VALUES ('peer', 'lan', '192.0.2.1:1234', 5, 6, 7)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+    }
+    // Empty sidecar files must not survive a successful migration.
+    for suffix in ["-journal", "-wal", "-shm"] {
+        fs::write(sidecar_path(&db, suffix), b"").unwrap();
+    }
+
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
+
+    assert_eq!(database_status(&db).unwrap(), DatabaseStatus::Encrypted);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        assert!(!sidecar_path(&db, suffix).exists(), "{suffix} not removed");
+    }
+    assert!(!encrypted_temp_path(&db).exists());
+    let devices_db = devices_path_for(&db);
+    assert_eq!(
+        database_status(&devices_db).unwrap(),
+        DatabaseStatus::Plaintext
+    );
+    assert!(!devices_temp_path(&devices_db).exists());
+    let devices_bytes = fs::read(&devices_db).unwrap();
+    for marker in [b"SecretLaptopMarker".as_slice(), b"SecretNoteMarker"] {
+        assert!(
+            devices_bytes
+                .windows(marker.len())
+                .any(|window| window == marker),
+            "pairing data missing from plaintext device store"
+        );
+    }
+
+    let store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(store.device("peer").unwrap().unwrap().name, "SecretLaptopMarker");
+    assert_eq!(store.messages("chat").unwrap(), vec![message_with_text("SecretMessageMarker")]);
+    let files = store.files("chat").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "SecretFileNameMarker.txt");
+    assert_eq!(
+        files[0].local_path.as_deref(),
+        Some("/downloads/SecretPathMarker/file.txt")
+    );
+    assert_eq!(store.transfers("f1").unwrap().len(), 1);
+    let settings = store.settings().unwrap();
+    assert_eq!(settings.device_name.as_deref(), Some("SecretDeviceNameMarker"));
+    assert_eq!(
+        settings.relay_url.as_deref(),
+        Some("wss://SecretRelayMarker.example/ws")
+    );
+    assert_eq!(
+        store
+            .history
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+    drop(store);
+
+    let ciphertext = fs::read(&db).unwrap();
+    assert!(!ciphertext.starts_with(SQLITE_HEADER));
+    for marker in [
+        b"SecretLaptopMarker".as_slice(),
+        b"SecretNoteMarker",
+        b"SecretMessageMarker",
+        b"SecretFileNameMarker",
+        b"SecretPathMarker",
+        b"SecretDeviceNameMarker",
+        b"SecretRelayMarker",
+        b"Laptop",
+        b"hello",
+    ] {
+        assert!(
+            !ciphertext.windows(marker.len()).any(|window| window == marker),
+            "plaintext marker leaked into encrypted database: {}",
+            String::from_utf8_lossy(marker)
+        );
+    }
+}
+
+#[test]
+fn migration_overwrites_stale_temp_file_and_can_retry_after_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO devices (id, public_key, name, paired) VALUES ('peer', X'010203', 'Laptop', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let temp = encrypted_temp_path(&db);
+    fs::write(&temp, b"stale partial ciphertext").unwrap();
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
+    assert_eq!(database_status(&db).unwrap(), DatabaseStatus::Encrypted);
+    assert!(!temp.exists());
+    drop(Storage::open(&db, &test_key()).unwrap());
+
+    // Recreate a stale temp artifact, this time as a directory so the migration
+    // fails before exporting. The plaintext source must remain intact.
+    let plaintext = dir.path().join("retry.sqlite");
+    {
+        let conn = Connection::open(&plaintext).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO devices (id, public_key, name, paired) VALUES ('peer', X'010203', 'Laptop', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let retry_temp = encrypted_temp_path(&plaintext);
+    fs::create_dir(&retry_temp).unwrap();
+    assert!(migrate_plaintext_to_encrypted(&plaintext, &test_key()).is_err());
+    assert_eq!(
+        database_status(&plaintext).unwrap(),
+        DatabaseStatus::Plaintext
+    );
+    let conn = Connection::open(&plaintext).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT name FROM devices WHERE id='peer'", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "Laptop"
+    );
+    drop(conn);
+
+    fs::remove_dir(&retry_temp).unwrap();
+    migrate_plaintext_to_encrypted(&plaintext, &test_key()).unwrap();
+    assert_eq!(
+        database_status(&plaintext).unwrap(),
+        DatabaseStatus::Encrypted
+    );
+    assert_eq!(
+        Storage::open(&plaintext, &test_key())
+            .unwrap()
+            .device("peer")
+            .unwrap()
+            .unwrap()
+            .name,
+        "Laptop"
+    );
+}
+
+#[test]
+fn split_migration_rerun_overwrites_existing_device_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let legacy = {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(MIGRATION_V2).unwrap();
+        conn.execute_batch(MIGRATION_V3).unwrap();
+        conn.execute_batch(MIGRATION_V4).unwrap();
+        conn.execute_batch(MIGRATION_V5).unwrap();
+        conn.execute_batch(MIGRATION_V6).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO devices (id, public_key, name, paired, pairing_state)
+             VALUES ('peer', X'01', 'Laptop', 1, 'available')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, device_id, created_at) VALUES ('chat', 'peer', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        fs::read(&db).unwrap()
+    };
+
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
+    let devices_path = devices_path_for(&db);
+    assert!(devices_path.exists());
+
+    // Simulate a crash after the device store was published but before the
+    // encrypted history replaced the legacy plaintext file.
+    fs::write(&db, &legacy).unwrap();
+    assert_eq!(database_status(&db).unwrap(), DatabaseStatus::Plaintext);
+
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
+    assert_eq!(database_status(&db).unwrap(), DatabaseStatus::Encrypted);
+    let store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(
+        store.device("peer").unwrap().unwrap().pairing_state,
+        PairingState::Available
+    );
+    assert_eq!(
+        store.conversation_for_device("peer").unwrap(),
+        Some(conversation())
+    );
+}
+
+#[test]
+fn swift_fixture_schema_migrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let conn = Connection::open(&db).unwrap();
+    let schema = r#"
+    CREATE TABLE devices (
+        id TEXT PRIMARY KEY NOT NULL,
+        public_key BLOB NOT NULL,
+        name TEXT NOT NULL,
+        note TEXT,
+        last_known_address TEXT,
+        paired INTEGER NOT NULL,
+        pairing_state TEXT NOT NULL DEFAULT 'none'
+    );
+    CREATE TABLE conversations (
+        id TEXT PRIMARY KEY NOT NULL,
+        device_id TEXT NOT NULL UNIQUE REFERENCES devices(id) ON DELETE RESTRICT,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE device_endpoints (
+        device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        transport_kind TEXT NOT NULL,
+        address TEXT NOT NULL,
+        last_verified_ms INTEGER,
+        last_rtt_ms INTEGER,
+        updated_ms INTEGER NOT NULL,
+        PRIMARY KEY(device_id, transport_kind, address)
+    );
+    CREATE TABLE messages (
+        sender_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        direction TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(sender_id, id)
+    );
+    CREATE INDEX messages_conversation ON messages(conversation_id, created_at);
+    CREATE TABLE files (
+        id TEXT PRIMARY KEY NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        digest TEXT,
+        local_path TEXT,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX files_conversation ON files(conversation_id, created_at);
+    CREATE TABLE transfers (
+        id TEXT PRIMARY KEY NOT NULL,
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        status TEXT NOT NULL,
+        bytes_transferred INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        error TEXT
+    );
+    CREATE INDEX transfers_file ON transfers(file_id, updated_at);
+    CREATE TABLE settings (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        device_name TEXT,
+        download_directory TEXT,
+        notifications_enabled INTEGER NOT NULL,
+        pairing_notifications INTEGER NOT NULL DEFAULT 1,
+        file_notifications INTEGER NOT NULL DEFAULT 1,
+        message_notifications INTEGER NOT NULL DEFAULT 1,
+        launch_at_login INTEGER NOT NULL,
+        background_on_close INTEGER NOT NULL,
+        file_transfer_prompt INTEGER NOT NULL DEFAULT 1,
+        relay_enabled INTEGER NOT NULL DEFAULT 0,
+        relay_url TEXT
+    );
+    INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state)
+    VALUES ('peer', X'01', '设备', '备注', '192.0.2.5:1234', 1, 'available');
+    INSERT INTO conversations (id, device_id, created_at) VALUES ('chat', 'peer', 1);
+    PRAGMA user_version = 6;
+    "#;
+    conn.execute_batch(schema).unwrap();
+    drop(conn);
+    match migrate_plaintext_to_encrypted(&db, &test_key()) {
+        Ok(()) => {}
+        Err(err) => panic!("migration failed: {err} / {err:?}"),
+    }
+    let store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(store.device("peer").unwrap().unwrap().name, "设备");
+    assert_eq!(store.conversation_for_device("peer").unwrap(), Some(conversation()));
+}
+
+#[test]
+#[ignore = "requires DROPCAT_LEGACY_FIXTURE pointing to a real pre-change v6 plaintext database"]
+fn real_legacy_fixture_rehearsal() {
+    let fixture = std::env::var("DROPCAT_LEGACY_FIXTURE")
+        .expect("set DROPCAT_LEGACY_FIXTURE to a pre-change v6 plaintext database");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    fs::copy(&fixture, &db).unwrap();
+    assert_eq!(database_status(&db).unwrap(), DatabaseStatus::Plaintext);
+
+    let started = std::time::Instant::now();
+    migrate_plaintext_to_encrypted(&db, &test_key()).unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(database_status(&db).unwrap(), DatabaseStatus::Encrypted);
+    let devices_path = devices_path_for(&db);
+    assert_eq!(
+        database_status(&devices_path).unwrap(),
+        DatabaseStatus::Plaintext
+    );
+
+    let store = Storage::open(&db, &test_key()).unwrap();
+    let device = store.device("legacy-peer").unwrap().unwrap();
+    assert_eq!(device.name, "旧版 MacBook");
+    assert_eq!(device.note.as_deref(), Some("真实旧库备注"));
+    assert_eq!(device.pairing_state, PairingState::Available);
+    assert_eq!(
+        store.conversation_for_device("legacy-peer").unwrap(),
+        Some(Conversation {
+            id: "legacy-chat".into(),
+            device_id: "legacy-peer".into(),
+            created_at: 1_700_000_000_000,
+        })
+    );
+    let messages = store.messages("legacy-chat").unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "这是旧版明文库里的消息");
+    let files = store.files("legacy-chat").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "旧版报告.pdf");
+    assert_eq!(
+        files[0].local_path.as_deref(),
+        Some("/Users/legacy/Downloads/旧版报告.pdf")
+    );
+    let transfers = store.transfers("legacy-file-1").unwrap();
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].status, TransferStatus::Completed);
+    let settings = store.settings().unwrap();
+    assert_eq!(settings.device_name.as_deref(), Some("旧版本机名"));
+    assert_eq!(
+        settings.relay_url.as_deref(),
+        Some("wss://relay.legacy.example/ws")
+    );
+    let endpoints = store.list_device_endpoints("legacy-peer").unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].address, "192.0.2.9:47890");
+    assert_eq!(
+        store
+            .devices
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+    assert_eq!(
+        store
+            .history
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+    drop(store);
+
+    let ciphertext = fs::read(&db).unwrap();
+    assert!(!ciphertext.starts_with(SQLITE_HEADER));
+    for marker in [
+        "这是旧版明文库里的消息".as_bytes(),
+        b"old-relay-marker",
+        "旧版报告.pdf".as_bytes(),
+    ] {
+        assert!(!ciphertext.windows(marker.len()).any(|w| w == marker));
+    }
+    println!(
+        "real legacy fixture migrated in {:?}; history={} bytes devices={} bytes",
+        elapsed,
+        fs::metadata(&db).unwrap().len(),
+        fs::metadata(&devices_path).unwrap().len()
+    );
+}
+
+#[test]
+fn sync_file_flushes_a_closed_database_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite.splitting-1");
+    fs::write(&path, b"sqlite temp").unwrap();
+    sync_file(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"sqlite temp");
 }

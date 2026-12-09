@@ -97,6 +97,33 @@ enum DeviceHistoryState: Equatable {
     case failed
 }
 
+/// 打开加密历史库失败的具体原因，用于向用户展示可操作的状态。
+enum DatabaseAccessIssue: Equatable {
+    case keyUnavailable(String)
+    case keyMismatch
+    case migrationFailed(Int32)
+    case unsupportedVersion
+    case ioFailure
+    case storageFailure
+
+    var userMessage: String {
+        switch self {
+        case .keyUnavailable(let detail):
+            return "本地历史记录无法解密：\(detail)"
+        case .keyMismatch:
+            return "本地历史记录无法解密：数据库密钥不匹配或数据已损坏。"
+        case .migrationFailed(let code):
+            return "本地历史记录升级失败（错误码 \(code)）。原明文数据库已保留，可重试。"
+        case .unsupportedVersion:
+            return "本地历史记录由更新版本的应用创建，当前版本无法读取。"
+        case .ioFailure:
+            return "无法读取本地历史数据库，请检查磁盘权限或文件是否损坏。"
+        case .storageFailure:
+            return "本地历史数据库打开失败。"
+        }
+    }
+}
+
 enum CorePollOutcome: Equatable {
     case upToDate(UInt64)
     case changed(UInt64)
@@ -906,12 +933,20 @@ private let receiveCoreStatus: @convention(c) (UnsafeMutableRawPointer?, DropCat
 /// 串行管理唯一的 Rust 核心句柄与 SQLite 连接，确保线程安全和精确释放。
 private final class SerialCoreHandle: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.dropcat.core.handle")
+    private let databaseKeyStore: DatabaseKeyStore
     private var handle: OpaquePointer?
     private var openedPath: String?
+    private var databaseIssue: DatabaseAccessIssue?
     private var runtimeEpoch: UInt64 = 0
     /// 在 Rust 局域网运行时存活期间强引用外部签名器宿主，仅在 stop_network / destroy 同步 join 后释放。
     private var retainedSignerOwner: AnyObject?
 
+    init(databaseKeyStore: DatabaseKeyStore) {
+        self.databaseKeyStore = databaseKeyStore
+    }
+
+    /// 启动决策：缺失/明文库先取得（必要时生成并保存）密钥，必要时迁移；
+    /// 加密库没有密钥时绝不自动生成新密钥覆盖原库。
     private func ensureOpenLocked(path: String) -> OpaquePointer? {
         if let existing = handle, openedPath == path {
             return existing
@@ -922,12 +957,102 @@ private final class SerialCoreHandle: @unchecked Sendable {
             openedPath = nil
             retainedSignerOwner = nil
         }
-        guard let created = path.withCString({ dropcat_core_create($0) }) else {
+        databaseIssue = nil
+
+        let key: Data
+        do {
+            let storedKey = try databaseKeyStore.loadKey()
+            let status = path.withCString { dropcat_database_status($0) }
+            switch status {
+            case 0, 1: // 0 = 缺失，1 = 明文：首次使用或升级旧库
+                if let storedKey {
+                    key = storedKey
+                } else {
+                    let generated = DatabaseKeyMaterial.generate()
+                    // 先持久化密钥，再改动数据；失败时宁可不迁移。
+                    try databaseKeyStore.saveKey(generated)
+                    key = generated
+                }
+                if status == 1 {
+                    let result = path.withCString { pathPointer in
+                        key.withUnsafeBytes { bytes in
+                            dropcat_database_migrate(
+                                pathPointer,
+                                bytes.bindMemory(to: UInt8.self).baseAddress,
+                                key.count
+                            )
+                        }
+                    }
+                    guard result == 0 else {
+                        databaseIssue = result == -5 ? .unsupportedVersion : .migrationFailed(result)
+                        return nil
+                    }
+                }
+            case 2: // 加密库
+                guard let storedKey else {
+                    databaseIssue = .keyUnavailable("钥匙串中缺少数据库密钥，已阻止自动重建。")
+                    return nil
+                }
+                key = storedKey
+            default:
+                databaseIssue = .ioFailure
+                return nil
+            }
+        } catch {
+            databaseIssue = .keyUnavailable(error.localizedDescription)
+            return nil
+        }
+
+        var createStatus: Int32 = -1
+        let created = path.withCString { pathPointer in
+            key.withUnsafeBytes { bytes in
+                dropcat_core_create_ex(
+                    pathPointer,
+                    bytes.bindMemory(to: UInt8.self).baseAddress,
+                    key.count,
+                    &createStatus
+                )
+            }
+        }
+        guard let created else {
+            databaseIssue = Self.issue(forCreateStatus: createStatus)
             return nil
         }
         handle = created
         openedPath = path
         return created
+    }
+
+    private static func issue(forCreateStatus status: Int32) -> DatabaseAccessIssue {
+        switch status {
+        case Int32(DROPCAT_CREATE_KEY_INVALID):
+            return .keyUnavailable("数据库密钥无效。")
+        case Int32(DROPCAT_CREATE_KEY_MISMATCH):
+            return .keyMismatch
+        case Int32(DROPCAT_CREATE_VERSION_UNSUPPORTED):
+            return .unsupportedVersion
+        case Int32(DROPCAT_CREATE_IO_ERROR):
+            return .ioFailure
+        default:
+            return .storageFailure
+        }
+    }
+
+    func lastDatabaseIssue() -> DatabaseAccessIssue? {
+        queue.sync { databaseIssue }
+    }
+
+    /// 用户显式重置本地历史后，丢弃当前句柄并在下次访问时重新建库。
+    func resetDatabase() {
+        queue.sync {
+            if let existing = handle {
+                dropcat_core_destroy(existing)
+            }
+            handle = nil
+            openedPath = nil
+            retainedSignerOwner = nil
+            databaseIssue = nil
+        }
     }
 
     func nextRuntimeEpoch() -> UInt64 {
@@ -1639,6 +1764,8 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var hostname: String?
     @Published private(set) var deviceName: String?
     @Published private(set) var deviceHistory: DeviceHistoryState = .loading
+    /// 打开加密历史库失败的具体原因；nil 表示正常。
+    @Published private(set) var databaseIssue: DatabaseAccessIssue?
     @Published private(set) var lastEventSequence: UInt64 = 0
     @Published private(set) var localIdentity: LocalIdentityState = .loading
     @Published private(set) var pairingModeActive = false
@@ -1686,7 +1813,19 @@ final class CoreBridge: ObservableObject {
     /// 本机设备 ID 前缀，供配对模式页面与对端核对。
     var localDeviceIDPrefix: String? { localDeviceIdPrefix }
 
-    private let coreHandle = SerialCoreHandle()
+    /// 测试进程内共享固定密钥，避免真实 Keychain 交互，同时允许跨 CoreBridge
+    /// 实例重新打开同一个临时数据库。生产环境始终使用 Keychain。
+    private static let defaultDatabaseKeyStore: DatabaseKeyStore = {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return InMemoryDatabaseKeyStore(
+                initialKey: Data(repeating: 0x37, count: DatabaseKeyMaterial.length)
+            )
+        }
+        return KeychainDatabaseKeyStore()
+    }()
+
+    private let coreHandle: SerialCoreHandle
+    private let databaseKeyStore: DatabaseKeyStore
     private let discoveryBrowser = LanDiscoveryBrowser()
     private let pairingAdvertiser = LanPairingAdvertiser()
     private let awdlPreferences: AwdlPreferenceStore
@@ -1739,7 +1878,8 @@ final class CoreBridge: ObservableObject {
         awdlPreferences: AwdlPreferenceStore = AwdlPreferenceStore(),
         awdlController: AwdlTransportControlling? = nil,
         pairingConnectOverride: ((ManualEndpoint) async -> Bool)? = nil,
-        bonjourResolveOverride: ((DiscoveredCandidate) async -> Result<ResolvedBonjourService, BonjourResolveError>)? = nil
+        bonjourResolveOverride: ((DiscoveredCandidate) async -> Result<ResolvedBonjourService, BonjourResolveError>)? = nil,
+        databaseKeyStore: DatabaseKeyStore? = nil
     ) {
         self.awdlPreferences = awdlPreferences
         let initialEnabled = awdlPreferences.isEnabled
@@ -1748,6 +1888,10 @@ final class CoreBridge: ObservableObject {
         self.pairingConnectOverride = pairingConnectOverride
         self.bonjourResolveOverride = bonjourResolveOverride
         self.awdlState = initialEnabled ? .idle : .disabled
+        self.coreHandle = SerialCoreHandle(
+            databaseKeyStore: databaseKeyStore ?? CoreBridge.defaultDatabaseKeyStore
+        )
+        self.databaseKeyStore = databaseKeyStore ?? CoreBridge.defaultDatabaseKeyStore
 
         self.awdlReconnectCoordinator = AwdlReconnectCoordinator { [weak self] deviceId, peer in
             guard let self else { return false }
@@ -2196,7 +2340,9 @@ final class CoreBridge: ObservableObject {
         guard let port = boundPort, port > 0 else {
             retainedIdentityStore = nil
             listenPort = 0
-            runtimeNotice = "无法启动局域网安全监听端口，请检查系统防火墙或端口占用后重试。"
+            databaseIssue = handle.lastDatabaseIssue()
+            runtimeNotice = databaseIssue?.userMessage
+                ?? "无法启动局域网安全监听端口，请检查系统防火墙或端口占用后重试。"
             return false
         }
 
@@ -2385,6 +2531,20 @@ final class CoreBridge: ObservableObject {
     }
 
     private nonisolated static func defaultAppSupportDirectory() throws -> URL {
+        // 测试进程绝不能读写真实的 ~/Library/Application Support/DropCat，
+        // 否则测试用的固定密钥会污染生产历史库。
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent(
+                    "DropCatTests-\(ProcessInfo.processInfo.processIdentifier)",
+                    isDirectory: true
+                )
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+            return directory
+        }
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -2438,12 +2598,65 @@ final class CoreBridge: ObservableObject {
             if self.deviceHistory != result {
                 self.deviceHistory = result
             }
+            if result == .failed {
+                self.databaseIssue = handle.lastDatabaseIssue() ?? .storageFailure
+            } else {
+                self.databaseIssue = nil
+            }
             if let sequence {
                 self.lastEventSequence = sequence
             }
             self.historyWorker = nil
             self.syncAwdlTransportContext()
         }
+    }
+
+    /// 用户在确认对话框中显式重置无法解密/损坏的本地历史。
+    /// 仅删除历史数据库与其密钥，不触碰设备身份、配对状态或磁盘文件。
+    @discardableResult
+    func resetLocalHistory(databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let keyStore = databaseKeyStore
+        let removed = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                handle.resetDatabase()
+                let fileManager = FileManager.default
+                for suffix in ["", "-journal", "-wal", "-shm"] {
+                    let url = URL(fileURLWithPath: path.path + suffix)
+                    if fileManager.fileExists(atPath: url.path) {
+                        try fileManager.removeItem(at: url)
+                    }
+                }
+                // 清理上次中断迁移遗留的临时库（<path>.encrypting-<pid>）。
+                let directory = path.deletingLastPathComponent()
+                let prefix = path.lastPathComponent + ".encrypting-"
+                if let entries = try? fileManager.contentsOfDirectory(atPath: directory.path) {
+                    for entry in entries where entry.hasPrefix(prefix) {
+                        try? fileManager.removeItem(at: directory.appendingPathComponent(entry))
+                    }
+                }
+                try keyStore.deleteKey()
+                return true
+            } catch {
+                return false
+            }
+        }.value
+        guard removed else {
+            databaseIssue = .storageFailure
+            return false
+        }
+        databaseIssue = nil
+        let shouldRestartNetwork = listenPort > 0
+        refreshHistory(databaseURL: targetURL)
+        if shouldRestartNetwork {
+            _ = await startNetworkRuntime(databaseURL: targetURL)
+        }
+        return true
     }
 
     func updateDeviceNote(deviceId: String, note: String?, databaseURL: URL? = nil) async -> Bool {
@@ -2501,6 +2714,7 @@ final class CoreBridge: ObservableObject {
             }
         case .failed:
             deviceHistory = .failed
+            databaseIssue = handle.lastDatabaseIssue() ?? .storageFailure
         }
         return outcome
     }

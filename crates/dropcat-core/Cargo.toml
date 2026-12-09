@@ -8,10 +8,15 @@ rust-version = "1.77.2"
 name = "dropcat_core"
 crate-type = ["rlib", "staticlib"]
 
+[features]
+default = ["vendored-sqlcipher"]
+vendored-sqlcipher = ["dropcat-storage/vendored-sqlcipher"]
+prebuilt-sqlcipher-openssl = ["dropcat-storage/prebuilt-sqlcipher-openssl"]
+
 [dependencies]
 chacha20poly1305 = "=0.10.1"
 dropcat-relay-proto = { path = "../dropcat-relay-proto" }
-dropcat-storage = { path = "../dropcat-storage" }
+dropcat-storage = { path = "../dropcat-storage", default-features = false }
 hkdf = "=0.12.4"
 if-addrs = "=0.13.4"
 rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }

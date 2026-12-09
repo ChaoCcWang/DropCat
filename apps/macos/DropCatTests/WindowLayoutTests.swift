@@ -7,6 +7,90 @@ import XCTest
 
 @MainActor
 final class CoreBridgeTests: XCTestCase {
+    /// 用系统 SQLite 创建旧版明文单库；应用启动时应拆分为明文配对库 + 加密历史库。
+    private func createPlaintextDatabase(at url: URL, userVersion: Int, extraSQL: [String]) {
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &database), SQLITE_OK)
+        guard let database else { return XCTFail("无法创建测试明文数据库") }
+        let schema = """
+        CREATE TABLE devices (
+            id TEXT PRIMARY KEY NOT NULL,
+            public_key BLOB NOT NULL,
+            name TEXT NOT NULL,
+            note TEXT,
+            last_known_address TEXT,
+            paired INTEGER NOT NULL,
+            pairing_state TEXT NOT NULL DEFAULT 'none'
+        );
+        CREATE TABLE conversations (
+            id TEXT PRIMARY KEY NOT NULL,
+            device_id TEXT NOT NULL UNIQUE REFERENCES devices(id) ON DELETE RESTRICT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE device_endpoints (
+            device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            transport_kind TEXT NOT NULL,
+            address TEXT NOT NULL,
+            last_verified_ms INTEGER,
+            last_rtt_ms INTEGER,
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY(device_id, transport_kind, address)
+        );
+        CREATE TABLE messages (
+            sender_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            direction TEXT NOT NULL,
+            text TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(sender_id, id)
+        );
+        CREATE INDEX messages_conversation ON messages(conversation_id, created_at);
+        CREATE TABLE files (
+            id TEXT PRIMARY KEY NOT NULL,
+            conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            request_id TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            name TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            digest TEXT,
+            local_path TEXT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX files_conversation ON files(conversation_id, created_at);
+        CREATE TABLE transfers (
+            id TEXT PRIMARY KEY NOT NULL,
+            file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+            status TEXT NOT NULL,
+            bytes_transferred INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            error TEXT
+        );
+        CREATE INDEX transfers_file ON transfers(file_id, updated_at);
+        CREATE TABLE settings (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            device_name TEXT,
+            download_directory TEXT,
+            notifications_enabled INTEGER NOT NULL,
+            pairing_notifications INTEGER NOT NULL DEFAULT 1,
+            file_notifications INTEGER NOT NULL DEFAULT 1,
+            message_notifications INTEGER NOT NULL DEFAULT 1,
+            launch_at_login INTEGER NOT NULL,
+            background_on_close INTEGER NOT NULL,
+            file_transfer_prompt INTEGER NOT NULL DEFAULT 1,
+            relay_enabled INTEGER NOT NULL DEFAULT 0,
+            relay_url TEXT
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(database, schema, nil, nil, nil), SQLITE_OK)
+        for sql in extraSQL {
+            XCTAssertEqual(sqlite3_exec(database, sql, nil, nil, nil), SQLITE_OK)
+        }
+        XCTAssertEqual(sqlite3_exec(database, "PRAGMA user_version = \(userVersion)", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_close(database), SQLITE_OK)
+    }
+
     func testStatusEventAndStop() async {
         let bridge = CoreBridge()
         let delivered = expectation(description: "收到核心状态事件")
@@ -93,22 +177,10 @@ final class CoreBridgeTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let databaseURL = directory.appendingPathComponent("history.sqlite")
 
-        let initial = CoreBridge()
-        let created = expectation(description: "创建测试数据库")
-        let initialSubscription = initial.$deviceHistory.dropFirst().sink { state in
-            if case .loaded = state { created.fulfill() }
-        }
-        initial.refreshHistory(databaseURL: databaseURL)
-        await fulfillment(of: [created], timeout: 5)
-        initialSubscription.cancel()
-        initial.stop()
-
-        var database: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
-        guard let database else { return XCTFail("无法打开测试数据库") }
-        let insert = "INSERT INTO devices (id, public_key, name, note, last_known_address, paired) VALUES ('peer', X'01', '设备', '备注', '192.0.2.5:1234', 1)"
-        XCTAssertEqual(sqlite3_exec(database, insert, nil, nil, nil), SQLITE_OK)
-        XCTAssertEqual(sqlite3_close(database), SQLITE_OK)
+        // 旧版明文库：启动后应自动迁移为加密库并完整读出设备。
+        createPlaintextDatabase(at: databaseURL, userVersion: 6, extraSQL: [
+            "INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state) VALUES ('peer', X'01', '设备', '备注', '192.0.2.5:1234', 1, 'available')"
+        ])
 
         let restarted = CoreBridge()
         let restored = expectation(description: "重新读取历史设备")
@@ -118,24 +190,29 @@ final class CoreBridgeTests: XCTestCase {
         restarted.refreshHistory(databaseURL: databaseURL)
         await fulfillment(of: [restored], timeout: 5)
         XCTAssertEqual(restarted.deviceHistory, .loaded([
-            HistoricalDevice(id: "peer", name: "设备", note: "备注", address: "192.0.2.5:1234")
+            HistoricalDevice(
+                id: "peer",
+                name: "设备",
+                note: "备注",
+                address: "192.0.2.5:1234",
+                pairingState: .available
+            )
         ]))
+        XCTAssertNil(restarted.databaseIssue)
         restoredSubscription.cancel()
         restarted.stop()
 
-        var newerDatabase: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(databaseURL.path, &newerDatabase), SQLITE_OK)
-        guard let newerDatabase else { return XCTFail("无法打开测试数据库") }
-        XCTAssertEqual(sqlite3_exec(newerDatabase, "PRAGMA user_version = 9999", nil, nil, nil), SQLITE_OK)
-        XCTAssertEqual(sqlite3_close(newerDatabase), SQLITE_OK)
-
+        // 较新版本创建的数据库：迁移后仍应拒绝打开，且不返回任何设备记录。
+        let newerDatabaseURL = directory.appendingPathComponent("newer.sqlite")
+        createPlaintextDatabase(at: newerDatabaseURL, userVersion: 9999, extraSQL: [])
         let rejected = expectation(description: "拒绝较新数据库版本")
         let rejectedSubscription = restarted.$deviceHistory.dropFirst().sink { state in
             if case .failed = state { rejected.fulfill() }
         }
-        restarted.refreshHistory(databaseURL: databaseURL)
+        restarted.refreshHistory(databaseURL: newerDatabaseURL)
         await fulfillment(of: [rejected], timeout: 5)
         XCTAssertEqual(restarted.deviceHistory, .failed)
+        XCTAssertEqual(restarted.databaseIssue, .unsupportedVersion)
         rejectedSubscription.cancel()
         restarted.stop()
     }
@@ -145,27 +222,11 @@ final class CoreBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let databaseURL = directory.appendingPathComponent("core.sqlite")
+        createPlaintextDatabase(at: databaseURL, userVersion: 6, extraSQL: [
+            "INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state) VALUES ('peer-uncertain', X'0102', 'Mac Studio', NULL, '192.168.1.10:7777', 0, 'commit_uncertain')"
+        ])
 
         let bridge = CoreBridge()
-        let initialized = expectation(description: "初始化数据库")
-        let initSub = bridge.$deviceHistory.dropFirst().sink { state in
-            if case .loaded = state { initialized.fulfill() }
-        }
-        bridge.refreshHistory(databaseURL: databaseURL)
-        await fulfillment(of: [initialized], timeout: 5)
-        initSub.cancel()
-        bridge.stop()
-
-        var database: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
-        guard let database else { return XCTFail("无法打开测试数据库") }
-        let insert = """
-        INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state)
-        VALUES ('peer-uncertain', X'0102', 'Mac Studio', NULL, '192.168.1.10:7777', 0, 'commit_uncertain')
-        """
-        XCTAssertEqual(sqlite3_exec(database, insert, nil, nil, nil), SQLITE_OK)
-        XCTAssertEqual(sqlite3_close(database), SQLITE_OK)
-
         let loaded = expectation(description: "读取提交不确定状态")
         let loadSub = bridge.$deviceHistory.dropFirst().sink { state in
             if case .loaded = state { loaded.fulfill() }
