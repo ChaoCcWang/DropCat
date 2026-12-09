@@ -1176,10 +1176,8 @@ impl LanRuntime {
                 };
                 // 历史 AWDL / Relay 端点若当前既不活跃、也不在线，不应出现在可切换列表中；
                 // 历史 LAN 网口若未在本会话探活成功，保留为“缓存网口”（verified = false）。
-                if !verified
-                    && !is_active
-                    && matches!(kind, TransportKind::Awdl | TransportKind::Relay)
-                {
+                // 历史缓存端点（含局域网缓存 IP）若当前既未探活成功也不活跃，不再展示。
+                if !verified && !is_active {
                     continue;
                 }
                 let rtt_ms = if matches!(kind, TransportKind::Lan) {
@@ -3411,11 +3409,14 @@ fn run_authenticated_session_loop(
     let local_key = rt.local_id.to_string();
     let session_addr_str = session_addr.to_string();
     let now_ms = current_unix_millis();
-    let _ = rt.service.update_authenticated_peer_endpoint(
-        &peer_key,
-        &peer_name,
-        Some(session_addr_str.clone()),
-    );
+    // Relay 会话没有可直连地址（其地址是临时回环桥接端口），不得写入最后已知地址。
+    let last_known_address = match transport_kind {
+        TransportKind::Relay => None,
+        _ => Some(session_addr_str.clone()),
+    };
+    let _ =
+        rt.service
+            .update_authenticated_peer_endpoint(&peer_key, &peer_name, last_known_address);
     // 按真实链路类型持久化端点缓存，严禁将本地回环桥接端口写入 device_endpoints。
     match transport_kind {
         TransportKind::Awdl => {
@@ -3449,6 +3450,8 @@ fn run_authenticated_session_loop(
                 None,
                 now_ms,
             );
+            // 清理旧版本把 Relay 回环桥接端口写入 last_known_address 的记录。
+            let _ = rt.service.clear_loopback_last_known_address(&peer_key);
         }
     }
     let (tx, rx) = mpsc::channel::<WireFrame>();
@@ -6555,19 +6558,18 @@ mod tests {
         relay_b.configure(true, Some(ws_url.clone()));
 
         // 两台未配对设备进入配对模式：即使没有任何已配对设备也会连接 Relay。
-        svc_a
-            .enter_pairing_mode(Duration::from_secs(60))
-            .unwrap();
-        svc_b
-            .enter_pairing_mode(Duration::from_secs(60))
-            .unwrap();
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
         relay_a.notify_refresh();
         relay_b.notify_refresh();
 
         assert!(wait_until(Duration::from_secs(6), || {
             relay_a.status_snapshot().pairing_available
                 && relay_b.status_snapshot().pairing_available
-                && relay_a.pairing_peers_snapshot().contains(&prefix_b)
+                && relay_a
+                    .pairing_peers_snapshot()
+                    .iter()
+                    .any(|(prefix, _)| prefix == &prefix_b)
         }));
 
         // 经 Relay 发起配对，复用既有 TLS 1.3 + SAS 状态机。
@@ -7071,9 +7073,8 @@ mod tests {
             .unwrap();
 
         let paths_before_relay = rt_a.peer_paths(&id_b_str);
-        assert!(paths_before_relay.iter().any(|p| {
-            p.transport_kind == TransportKind::Lan && p.address == stale_lan && !p.verified
-        }));
+        // 历史缓存 LAN 端点当前不可达：不再作为备选路径展示。
+        assert!(!paths_before_relay.iter().any(|p| p.address == stale_lan));
         assert!(!paths_before_relay
             .iter()
             .any(|p| p.transport_kind == TransportKind::Awdl));
@@ -7166,19 +7167,13 @@ mod tests {
         let id_a_str = id_a.to_string();
         let id_b_str = id_b.to_string();
         assert!(wait_until(Duration::from_secs(5), || {
-            rt_a.online_peers()
-                .iter()
-                .any(|p| p.device_id == id_b_str)
-                && rt_b
-                    .online_peers()
-                    .iter()
-                    .any(|p| p.device_id == id_a_str)
+            rt_a.online_peers().iter().any(|p| p.device_id == id_b_str)
+                && rt_b.online_peers().iter().any(|p| p.device_id == id_a_str)
         }));
 
         rt_a.set_display_name("新的展示名称".into());
         assert!(wait_until(Duration::from_secs(5), || {
-            rt_b
-                .online_peers()
+            rt_b.online_peers()
                 .iter()
                 .any(|p| p.device_id == id_a_str && p.display_name == "新的展示名称")
         }));

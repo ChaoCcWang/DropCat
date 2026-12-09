@@ -197,14 +197,16 @@ final class CoreBridgeTests: XCTestCase {
         XCTAssertEqual(bridge.lastEventSequence, 1)
 
         // 模拟事件断档/重启序号超前，触发全量快照重同步。
-        let resynced = expectation(description: "断档触发快照重同步")
-        let resyncSub = bridge.$deviceHistory.dropFirst().sink { state in
-            if case .loaded = state { resynced.fulfill() }
-        }
+        // 重同步后的快照与当前内容一致时不会重复发布（避免整页重绘），
+        // 因此这里以返回结果并等待一次刷新周期来确认重同步完成。
         let outcome = await bridge.pollAndResyncIfNeeded(simulatedLastSeen: 99, databaseURL: databaseURL)
         XCTAssertEqual(outcome, .resyncRequired(1))
-        await fulfillment(of: [resynced], timeout: 5)
-        resyncSub.cancel()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        if case .loaded(let devices) = bridge.deviceHistory {
+            XCTAssertEqual(devices.first?.note, "办公室主力机")
+        } else {
+            XCTFail("重同步后应保持已加载的设备列表")
+        }
         bridge.stop()
     }
 

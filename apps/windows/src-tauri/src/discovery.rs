@@ -18,6 +18,8 @@ pub struct DiscoveredCandidateDto {
     pub address: String,
     pub port: u16,
     pub source: String,
+    /// mDNS TXT 中的 16 位设备 ID 前缀，用于与 Relay 配对候选去重。
+    pub device_id_prefix: Option<String>,
 }
 
 /// 枚举本机全部网口 IP（含回环与非回环 IPv4/IPv6），用于彻底过滤本机在多网口上的 mDNS 自发现与手动自连。
@@ -37,11 +39,7 @@ pub fn collect_local_ips() -> HashSet<String> {
 
 pub fn normalize_ip(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    trimmed
-        .split('%')
-        .next()
-        .unwrap_or(&trimmed)
-        .to_owned()
+    trimmed.split('%').next().unwrap_or(&trimmed).to_owned()
 }
 
 pub fn is_loopback_or_unspecified(ip: &IpAddr) -> bool {
@@ -152,7 +150,10 @@ impl LanDiscoveryManager {
         self.stop();
         log_local_addresses_for_diagnosis();
         let Ok(daemon) = ServiceDaemon::new() else {
-            log_warn("mdns", "无法创建 mDNS/DNS-SD 守护实例，可改用手动 IP/端口连接");
+            log_warn(
+                "mdns",
+                "无法创建 mDNS/DNS-SD 守护实例，可改用手动 IP/端口连接",
+            );
             return;
         };
 
@@ -262,6 +263,9 @@ impl LanDiscoveryManager {
                                                 address: best_ip.to_string(),
                                                 port,
                                                 source: "mDNS/DNS-SD".into(),
+                                                device_id_prefix: txt_did
+                                                    .map(|did| did.trim().to_ascii_lowercase())
+                                                    .filter(|did| !did.is_empty()),
                                             },
                                         );
                                     }

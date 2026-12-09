@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-relay"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "clap",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-relay-proto"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",

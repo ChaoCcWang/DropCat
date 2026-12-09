@@ -59,11 +59,16 @@ struct RootView: View {
                 .onTapGesture {}
             GeometryReader { geo in
                 ScrollView {
-                    panel
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 24)
-                        .frame(maxWidth: 620)
-                        .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .center)
+                    VStack {
+                        Spacer(minLength: 0)
+                        panel
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 24)
+                            .frame(maxWidth: 620)
+                        Spacer(minLength: 0)
+                    }
+                    // 最小高度放在居中容器上，避免把面板卡片本身拉满窗口造成大片空白。
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 }
                 .scrollIndicators(.never)
             }
@@ -101,6 +106,9 @@ struct RootView: View {
                     },
                     unpairDevice: { deviceId in
                         Task { await core.unpairDevice(deviceId: deviceId) }
+                    },
+                    clearSession: { deviceId in
+                        Task { _ = await core.clearSession(deviceId: deviceId) }
                     },
                     updateDeviceNote: { deviceId, note in
                         await core.updateDeviceNote(deviceId: deviceId, note: note)
@@ -150,6 +158,13 @@ struct RootView: View {
                     },
                     clearHistory: {
                         Task { await core.clearHistory(peerId: device.id) }
+                    },
+                    clearSession: {
+                        Task {
+                            if await core.clearSession(deviceId: device.id) {
+                                page = .devices
+                            }
+                        }
                     },
                     connectPaired: {
                         Task { await core.connectPaired(deviceId: device.id) }
@@ -319,6 +334,7 @@ private struct DevicesView: View {
     let refreshHistory: () -> Void
     let connectPaired: (String) -> Void
     let unpairDevice: (String) -> Void
+    let clearSession: (String) -> Void
     let updateDeviceNote: (String, String?) async -> Bool
     let updateBannerRelease: AppReleaseInfo?
     let updateInstallState: UpdateInstallState
@@ -332,6 +348,7 @@ private struct DevicesView: View {
     @State private var editingNoteDeviceId: String?
     @State private var draftNoteText = ""
     @State private var confirmUnpairDevice: HistoricalDevice?
+    @State private var confirmClearSessionDevice: HistoricalDevice?
 
     private func formattedDeviceTitle(_ device: HistoricalDevice) -> String {
         if let note = device.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
@@ -718,6 +735,19 @@ private struct DevicesView: View {
                                                 .buttonStyle(.borderless)
                                                 .help("解除配对")
                                                 .accessibilityLabel("解除配对")
+                                            } else {
+                                                Button {
+                                                    confirmClearSessionDevice = device
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                        .font(.system(size: 13, weight: .medium))
+                                                        .foregroundColor(.red.opacity(0.85))
+                                                        .frame(width: 26, height: 26)
+                                                        .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .help("清除会话")
+                                                .accessibilityLabel("清除会话")
                                             }
 
                                             Image(systemName: "chevron.right")
@@ -769,6 +799,23 @@ private struct DevicesView: View {
         } message: { target in
             Text("解除与“\(formattedDeviceTitle(target))”的配对授权后将立即断开连接，但会保留本地历史消息与已接收文件。")
         }
+        .alert(
+            "清除会话",
+            isPresented: Binding(
+                get: { confirmClearSessionDevice != nil },
+                set: { if !$0 { confirmClearSessionDevice = nil } }
+            ),
+            presenting: confirmClearSessionDevice
+        ) { target in
+            Button("取消", role: .cancel) { confirmClearSessionDevice = nil }
+            Button("清除会话", role: .destructive) {
+                let id = target.id
+                confirmClearSessionDevice = nil
+                clearSession(id)
+            }
+        } message: { target in
+            Text("将删除与“\(formattedDeviceTitle(target))”的全部聊天与文件记录（磁盘文件保留），并从设备列表移除。此操作不可撤销。")
+        }
     }
 }
 
@@ -791,6 +838,260 @@ private enum ChatTimelineItem: Identifiable, Equatable {
     }
 }
 
+/// 消息气泡文本：支持选中，并用中文“全选 / 复制”替换系统默认右键菜单。
+private struct SelectableMessageText: NSViewRepresentable {
+    let text: String
+    let isOutgoing: Bool
+
+    func makeNSView(context: Context) -> CopyableNSTextView {
+        let view = CopyableNSTextView(frame: .zero)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isRichText = false
+        view.drawsBackground = false
+        view.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = false
+        view.textContainer?.lineBreakMode = .byWordWrapping
+        view.isHorizontallyResizable = false
+        view.isVerticallyResizable = true
+        view.setContentHuggingPriority(.required, for: .vertical)
+        return view
+    }
+
+    func updateNSView(_ nsView: CopyableNSTextView, context: Context) {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let color: NSColor = isOutgoing ? .white : .labelColor
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: color]
+        )
+        if nsView.string != text || nsView.textStorage?.length != attributed.length {
+            nsView.textStorage?.setAttributedString(attributed)
+        } else if let storage = nsView.textStorage {
+            storage.addAttributes(
+                [.font: font, .foregroundColor: color],
+                range: NSRange(location: 0, length: storage.length)
+            )
+        }
+        nsView.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: CopyableNSTextView, context: Context) -> CGSize? {
+        let maxWidth: CGFloat
+        if let width = proposal.width, width.isFinite, width > 0 {
+            maxWidth = width
+        } else {
+            maxWidth = 600
+        }
+        return nsView.measure(maxWidth: maxWidth)
+    }
+}
+
+private final class CopyableNSTextView: NSTextView {
+    func measure(maxWidth: CGFloat) -> CGSize {
+        guard let container = textContainer, let layout = layoutManager else {
+            return .zero
+        }
+        container.containerSize = NSSize(width: maxWidth, height: .greatestFiniteMagnitude)
+        layout.ensureLayout(for: container)
+        let glyphCount = layout.numberOfGlyphs
+        guard glyphCount > 0 else { return .zero }
+        let rect = layout.boundingRect(
+            forGlyphRange: NSRange(location: 0, length: glyphCount),
+            in: container
+        )
+        let width = min(maxWidth, ceil(rect.width))
+        let height = ceil(rect.height)
+        let lineHeight = ceil((font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)).boundingRectForFont.height)
+        return CGSize(width: max(1, width), height: max(1, max(height, lineHeight)))
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let selectAllItem = NSMenuItem(title: "全选", action: #selector(selectAllText), keyEquivalent: "")
+        selectAllItem.target = self
+        menu.addItem(selectAllItem)
+        let copyItem = NSMenuItem(title: "复制", action: #selector(copySelectedOrAll), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+        return menu
+    }
+
+    @objc private func selectAllText() {
+        window?.makeFirstResponder(self)
+        selectAll(nil)
+    }
+
+    @objc private func copySelectedOrAll() {
+        if selectedRange().length == 0 {
+            selectAllText()
+        }
+        copy(nil)
+    }
+}
+
+/// 聊天输入框：固定两行高度的多行文本编辑区，Enter 发送、Shift+Enter 换行，
+/// 不自带系统边框与蓝色焦点环。
+private struct ChatInputField: NSViewRepresentable {
+    @Binding var text: String
+    let onSubmit: () -> Void
+    let onFilesReceived: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = ChatInputScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.focusRingType = .none
+
+        let textView = ChatInputTextView(frame: .zero)
+        textView.delegate = context.coordinator
+        textView.onSubmit = { [weak coordinator = context.coordinator] value in
+            coordinator?.submit(value)
+        }
+        textView.onFilesReceived = { [weak coordinator = context.coordinator] urls in
+            coordinator?.receiveFiles(urls)
+        }
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.drawsBackground = false
+        textView.focusRingType = .none
+        textView.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .labelColor
+        textView.textContainerInset = NSSize(width: 6, height: 4)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.autoresizingMask = [.width]
+        textView.registerForDraggedTypes([.fileURL])
+        textView.string = text
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? ChatInputTextView else { return }
+        textView.onSubmit = { [weak coordinator = context.coordinator] value in
+            coordinator?.submit(value)
+        }
+        textView.onFilesReceived = { [weak coordinator = context.coordinator] urls in
+            coordinator?.receiveFiles(urls)
+        }
+        if textView.string != text {
+            textView.string = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ChatInputField
+
+        init(parent: ChatInputField) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            if parent.text != textView.string {
+                parent.text = textView.string
+            }
+        }
+
+        func submit(_ value: String) {
+            if parent.text != value {
+                parent.text = value
+            }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            parent.onSubmit()
+        }
+
+        func receiveFiles(_ urls: [URL]) {
+            guard !urls.isEmpty else { return }
+            parent.onFilesReceived(urls)
+        }
+    }
+}
+
+private final class ChatInputScrollView: NSScrollView {
+    override func layout() {
+        super.layout()
+        guard let textView = documentView else { return }
+        let visible = contentView.bounds
+        var frame = textView.frame
+        if frame.width != visible.width {
+            frame.size.width = visible.width
+        }
+        if frame.height < visible.height {
+            frame.size.height = visible.height
+        }
+        if frame != textView.frame {
+            textView.frame = frame
+        }
+    }
+}
+
+private final class ChatInputTextView: NSTextView {
+    var onSubmit: ((String) -> Void)?
+    var onFilesReceived: (([URL]) -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        if isReturn && !event.modifierFlags.contains(.shift) && !hasMarkedText() {
+            onSubmit?(string)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        let urls = draggedFileURLs(from: NSPasteboard.general)
+        if !urls.isEmpty, let onFilesReceived {
+            onFilesReceived(urls)
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !draggedFileURLs(from: sender.draggingPasteboard).isEmpty { return .copy }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !draggedFileURLs(from: sender.draggingPasteboard).isEmpty { return .copy }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = draggedFileURLs(from: sender.draggingPasteboard)
+        if !urls.isEmpty, let onFilesReceived {
+            onFilesReceived(urls)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+
+    private func draggedFileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] ?? []
+    }
+}
+
 private struct ChatView: View {
     let device: HistoricalDevice
     let isOnline: Bool
@@ -808,11 +1109,13 @@ private struct ChatView: View {
     let sendFiles: ([URL]) async -> Void
     let retryMessage: (String) -> Void
     let clearHistory: () -> Void
+    let clearSession: () -> Void
     let connectPaired: () -> Void
     let switchTransport: (PeerTransportPath) async -> Bool
 
     @State private var draftText = ""
     @State private var showClearAlert = false
+    @State private var showClearSessionAlert = false
     @State private var showTransportPopover = false
     @State private var pendingSwitchPath: PeerTransportPath?
     @State private var showSwitchTransferWarning = false
@@ -823,6 +1126,10 @@ private struct ChatView: View {
             return "\(note) (\(device.name))"
         }
         return device.name
+    }
+
+    private var canSend: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var timelineItems: [ChatTimelineItem] {
@@ -914,11 +1221,19 @@ private struct ChatView: View {
                     .accessibilityLabel("重新连接")
                 }
 
-                Button("清空记录", role: .destructive) {
-                    showClearAlert = true
+                if device.pairingState == .available {
+                    Button("清空记录", role: .destructive) {
+                        showClearAlert = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button("清除会话", role: .destructive) {
+                        showClearSessionAlert = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -971,12 +1286,12 @@ private struct ChatView: View {
                                             Spacer(minLength: 48)
                                         }
                                         VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 4) {
-                                            Text(msg.text)
-                                                .font(.body)
-                                                .foregroundColor(msg.direction == .outgoing ? .white : .primary)
-                                                .textSelection(.enabled)
-                                                .padding(.horizontal, 12)
-                                                .padding(.vertical, 8)
+                                            SelectableMessageText(
+                                                text: msg.text,
+                                                isOutgoing: msg.direction == .outgoing
+                                            )
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
                                                 .background(msg.direction == .outgoing ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.30))
                                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                                                 .overlay(
@@ -1080,27 +1395,66 @@ private struct ChatView: View {
             }
 
             if isOnline {
-                HStack(spacing: 8) {
-                    Button {
-                        pickAndSendFiles()
-                    } label: {
-                        Image(systemName: "paperclip")
-                    }
-                    .help("选择普通文件发送（不支持目录）")
-                    .accessibilityLabel("选择文件")
-
-                    TextField("输入要加密发送的消息…", text: $draftText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            submitMessage()
+                VStack(spacing: 6) {
+                    ChatInputField(
+                        text: $draftText,
+                        onSubmit: submitMessage,
+                        onFilesReceived: { urls in
+                            Task { await sendFiles(urls) }
                         }
-                    Button("发送") {
-                        submitMessage()
+                    )
+                    .frame(height: 56)
+                    .overlay(alignment: .topLeading) {
+                        if draftText.isEmpty {
+                            Text("输入要加密发送的消息…")
+                                .font(.body)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .allowsHitTesting(false)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    HStack(spacing: 8) {
+                        Text("Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            submitMessage()
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 26, height: 26)
+                                .background(
+                                    Circle().fill(
+                                        canSend ? Color.accentColor : Color.secondary.opacity(0.35)
+                                    )
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canSend)
+                        .help("发送")
+                        .accessibilityLabel("发送")
+                    }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
                 .padding(12)
+                .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                    handleFileDrop(providers: providers)
+                }
             } else {
                 Text("设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。")
                     .font(.caption)
@@ -1117,6 +1471,12 @@ private struct ChatView: View {
             Button("清空记录", role: .destructive, action: clearHistory)
         } message: {
             Text("仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。")
+        }
+        .alert("清除会话", isPresented: $showClearSessionAlert) {
+            Button("取消", role: .cancel) {}
+            Button("清除会话", role: .destructive, action: clearSession)
+        } message: {
+            Text("将删除与“\(deviceTitle)”的全部聊天与文件记录（磁盘文件保留），并从设备列表移除。此操作不可撤销。")
         }
         .alert("正在传输文件", isPresented: $showSwitchTransferWarning) {
             Button("取消", role: .cancel) {
@@ -1211,18 +1571,6 @@ private struct ChatView: View {
             if sentId == nil && draftText.isEmpty {
                 draftText = text
             }
-        }
-    }
-
-    private func pickAndSendFiles() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.prompt = "发送文件"
-        if panel.runModal() == .OK, !panel.urls.isEmpty {
-            let urls = panel.urls
-            Task { await sendFiles(urls) }
         }
     }
 
@@ -1532,7 +1880,8 @@ private struct IncomingFileOfferSheet: View {
                     }
                 }
             }
-            .frame(maxHeight: 160)
+            // 按文件数量自适应高度（单文件时不再占满 160pt），超过 160pt 后滚动。
+            .frame(height: min(CGFloat(offer.files.count) * 34 + 20, 160))
             .padding(10)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -1602,7 +1951,7 @@ private struct DiscoveryView: View {
     let relayStatus: RelayStatusModel
     let relayEnabled: Bool
     let relayPairingAvailable: Bool
-    let relayPairingPeers: [String]
+    let relayPairingPeers: [RelayPairingPeerInfo]
     let localPrefix: String?
     let enterPairingMode: () -> Void
     let exitPairingMode: () -> Void
@@ -1611,6 +1960,27 @@ private struct DiscoveryView: View {
     let onSelectRelayPeer: (String) -> Void
 
     @State private var connectingCandidateId: String?
+
+    /// 已在 Relay 配对候选中展示的同一设备不再重复出现在局域网候选列表。
+    private var lanCandidates: [DiscoveredCandidate] {
+        let relayPrefixes = Set(relayPairingPeers.map { $0.didPrefix.lowercased() })
+        let relayNames = Set(
+            relayPairingPeers.compactMap { peer -> String? in
+                let name = (peer.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return name.isEmpty ? nil : name
+            }
+        )
+        return candidates.filter { candidate in
+            if let did = candidate.deviceIdPrefix?.lowercased(), !did.isEmpty,
+               relayPrefixes.contains(did) {
+                return false
+            }
+            if (candidate.deviceIdPrefix?.isEmpty ?? true), relayNames.contains(candidate.displayName) {
+                return false
+            }
+            return true
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1725,8 +2095,8 @@ private struct DiscoveryView: View {
                                 .font(.callout)
                                 .foregroundColor(.secondary)
                         } else {
-                            if !candidates.isEmpty {
-                                ForEach(candidates) { candidate in
+                            if !lanCandidates.isEmpty {
+                                ForEach(lanCandidates) { candidate in
                                     Button {
                                         connectingCandidateId = candidate.id
                                         onSelectCandidate(candidate)
@@ -1854,15 +2224,16 @@ private struct DiscoveryView: View {
                                     .foregroundColor(.secondary)
                             }
                         } else {
-                            ForEach(relayPairingPeers, id: \.self) { prefix in
+                            ForEach(relayPairingPeers, id: \.didPrefix) { peer in
+                                let name = (peer.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                                 Button {
-                                    onSelectRelayPeer(prefix)
+                                    onSelectRelayPeer(peer.didPrefix)
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 3) {
                                             HStack(spacing: 6) {
-                                                Text(String(prefix.prefix(8)) + "…")
-                                                    .font(.headline.monospaced())
+                                                Text(name.isEmpty ? String(peer.didPrefix.prefix(8)) + "…" : name)
+                                                    .font(name.isEmpty ? .headline.monospaced() : .headline)
                                                 Text("中继")
                                                     .font(.caption2.weight(.semibold))
                                                     .padding(.horizontal, 6)
@@ -1871,7 +2242,7 @@ private struct DiscoveryView: View {
                                                     .foregroundColor(.blue)
                                                     .clipShape(Capsule())
                                             }
-                                            Text("设备 ID 前缀 \(prefix)（请与对端核对）")
+                                            Text(name.isEmpty ? "设备 ID 前缀 \(peer.didPrefix)（请与对端核对）" : "广播名称 · 设备 ID 前缀 \(peer.didPrefix)（请与对端核对）")
                                                 .font(.caption.monospaced())
                                                 .foregroundColor(.secondary)
                                                 .textSelection(.enabled)
@@ -2190,6 +2561,17 @@ private struct PairingConfirmationSheet: View {
         }
     }
 
+    /// Relay/AWDL 配对走临时回环桥接，界面不要把 127.0.0.1 当成真实地址展示。
+    private var displayPeerAddress: String {
+        let trimmed = state.peerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("127.0.0.1:")
+            || trimmed.hasPrefix("[::1]:")
+            || trimmed.hasPrefix("::1:") {
+            return "中继配对"
+        }
+        return trimmed
+    }
+
     private var headerTint: Color {
         switch state.phase {
         case .completed:
@@ -2236,7 +2618,7 @@ private struct PairingConfirmationSheet: View {
                         Text("连接地址")
                             .foregroundColor(.secondary)
                         Spacer()
-                        Text(state.peerAddress)
+                        Text(displayPeerAddress)
                             .font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled)
                     }

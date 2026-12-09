@@ -234,12 +234,21 @@ impl PairingSession {
         };
 
         let peer_id_str = candidate.peer_id.to_string();
+        // Relay/AWDL 首次配对经临时回环桥接完成：桥接端口不可复用，不能作为最后已知地址落盘，
+        // 否则界面会展示 127.0.0.1 且后续重连必然失败。
+        let last_known_address = match candidate.address.as_deref() {
+            Some(raw) => match raw.parse::<std::net::SocketAddr>() {
+                Ok(addr) if addr.ip().is_loopback() || addr.ip().is_unspecified() => None,
+                _ => Some(raw.to_owned()),
+            },
+            None => None,
+        };
         let stored = StoredDevice {
             id: peer_id_str.clone(),
             public_key: candidate.peer_public_key.clone(),
             name: candidate.display_name.clone(),
             note: None,
-            last_known_address: candidate.address,
+            last_known_address,
             pairing_state: PairingState::None,
         };
         if let Err(err) = storage.save_device(&stored) {
@@ -442,7 +451,10 @@ impl PairingSession {
     }
 
     /// 显式放弃某条未完成或提交不确定的配对记录，使其回到 `None`。
-    pub fn discard_incomplete(storage: &Storage, peer_id: &DeviceId) -> dropcat_storage::Result<()> {
+    pub fn discard_incomplete(
+        storage: &Storage,
+        peer_id: &DeviceId,
+    ) -> dropcat_storage::Result<()> {
         storage.update_pairing_state(&peer_id.to_string(), PairingState::None)
     }
 
@@ -572,6 +584,22 @@ mod tests {
             address: Some("192.168.1.20:7777".into()),
             sas_display: "123 456".into(),
         }
+    }
+
+    #[test]
+    fn loopback_pairing_address_is_not_persisted() {
+        let store = Storage::open_in_memory().unwrap();
+        let now = Instant::now();
+        let mut session = PairingSession::new(RateLimitConfig::default(), Duration::from_secs(30));
+        session
+            .enter_pairing_mode(now, Duration::from_secs(10))
+            .unwrap();
+        let mut candidate = sample_candidate(2);
+        candidate.address = Some("127.0.0.1:59713".into());
+        session.begin_attempt(now, candidate, &store).unwrap();
+        let devices = store.devices().unwrap();
+        let device = devices.iter().find(|d| d.name == "Mac-2").unwrap();
+        assert!(device.last_known_address.is_none());
     }
 
     #[test]

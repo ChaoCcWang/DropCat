@@ -21,7 +21,9 @@ use dropcat_storage::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::{collect_local_ips, normalize_ip, DiscoveredCandidateDto, LanDiscoveryManager};
+use crate::discovery::{
+    collect_local_ips, normalize_ip, DiscoveredCandidateDto, LanDiscoveryManager,
+};
 use crate::identity::{
     default_protection_backend, IdentitySnapshot, KeyProtectionBackend, WindowsIdentityStore,
 };
@@ -165,6 +167,12 @@ impl From<RelayStatus> for RelayStatusDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct RelayPairingPeerDto {
+    pub did_prefix: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct RelayCandidateDto {
     pub device_id: String,
     pub did_prefix: String,
@@ -192,7 +200,7 @@ pub struct AppSnapshotDto {
     pub pending_file_offers: Vec<PendingFileOfferDto>,
     pub relay_status: RelayStatusDto,
     pub relay_candidates: Vec<RelayCandidateDto>,
-    pub relay_pairing_peers: Vec<String>,
+    pub relay_pairing_peers: Vec<RelayPairingPeerDto>,
     pub relay_pairing_available: bool,
     pub log_file_path: String,
     pub default_download_dir: String,
@@ -277,11 +285,19 @@ impl From<SettingsDto> for StoredSettings {
         Self {
             device_name: s.device_name.and_then(|v| {
                 let t = v.trim();
-                if t.is_empty() { None } else { Some(t.to_owned()) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
             }),
             download_directory: s.download_directory.and_then(|v| {
                 let t = v.trim();
-                if t.is_empty() { None } else { Some(t.to_owned()) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
             }),
             pairing_notifications: s.pairing_notifications,
             file_notifications: s.file_notifications,
@@ -292,7 +308,11 @@ impl From<SettingsDto> for StoredSettings {
             relay_enabled: s.relay_enabled,
             relay_url: s.relay_url.and_then(|v| {
                 let t = v.trim();
-                if t.is_empty() { None } else { Some(t.to_owned()) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
             }),
         }
     }
@@ -365,10 +385,10 @@ impl AppState {
         let log_file_path = default_log_file_path(&data_dir);
         let db_path = data_dir.join("history.sqlite");
         let service = Arc::new(
-            CoreService::open(&db_path).map_err(|_| "无法打开本地数据库（可能版本不兼容或路径不可写）".to_owned())?,
+            CoreService::open(&db_path)
+                .map_err(|_| "无法打开本地数据库（可能版本不兼容或路径不可写）".to_owned())?,
         );
-        let identity_store =
-            WindowsIdentityStore::new(&data_dir, protection_backend);
+        let identity_store = WindowsIdentityStore::new(&data_dir, protection_backend);
         let loaded = identity_store.load_or_initialize();
         let display_name = resolve_display_name(&service);
 
@@ -486,8 +506,10 @@ impl AppState {
                 r.pending_file_offers()
                     .into_iter()
                     .map(|offer| {
-                        let total_bytes =
-                            offer.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+                        let total_bytes = offer
+                            .files
+                            .iter()
+                            .fold(0u64, |acc, f| acc.saturating_add(f.size));
                         PendingFileOfferDto {
                             request_id: offer.request_id,
                             peer_id: offer.peer_id,
@@ -508,16 +530,16 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        let identity = self
-            .identity_snapshot
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(IdentitySnapshot {
-                status: "failed".into(),
-                device_id: None,
-                protection_level: "unknown".into(),
-                detail: "身份状态锁不可用".into(),
-            });
+        let identity =
+            self.identity_snapshot
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(IdentitySnapshot {
+                    status: "failed".into(),
+                    device_id: None,
+                    protection_level: "unknown".into(),
+                    detail: "身份状态锁不可用".into(),
+                });
         let default_dl = default_download_dir();
         let effective_dl = self.effective_download_dir();
 
@@ -541,9 +563,17 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        let relay_pairing_peers: Vec<String> = current_relay
+        let relay_pairing_peers: Vec<RelayPairingPeerDto> = current_relay
             .as_ref()
-            .map(|r| r.pairing_peers_snapshot())
+            .map(|r| {
+                r.pairing_peers_snapshot()
+                    .into_iter()
+                    .map(|(did_prefix, display_name)| RelayPairingPeerDto {
+                        did_prefix,
+                        display_name,
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let relay_pairing_available = relay_status.pairing_available;
 
@@ -623,10 +653,7 @@ impl AppState {
     }
 
     pub fn devices_snapshot(&self) -> Result<Vec<DeviceDto>, String> {
-        let snap = self
-            .service
-            .device_snapshot()
-            .map_err(|e| e.to_string())?;
+        let snap = self.service.device_snapshot().map_err(|e| e.to_string())?;
         let summary_map: std::collections::HashMap<_, _> = self
             .service
             .conversation_summaries()
@@ -643,7 +670,12 @@ impl AppState {
                     id: d.id,
                     name: d.name,
                     note: d.note,
-                    last_known_address: d.last_known_address,
+                    last_known_address: d.last_known_address.filter(|address| {
+                        address
+                            .parse::<SocketAddr>()
+                            .map(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
+                            .unwrap_or(true)
+                    }),
                     pairing_state: pairing_state_str(d.pairing_state).to_owned(),
                     latest_preview: summary
                         .map(|s| s.latest_preview.clone())
@@ -656,7 +688,11 @@ impl AppState {
             .collect())
     }
 
-    pub fn update_device_note(&self, device_id: &str, note: Option<String>) -> Result<bool, String> {
+    pub fn update_device_note(
+        &self,
+        device_id: &str,
+        note: Option<String>,
+    ) -> Result<bool, String> {
         self.service
             .update_device_note(device_id, note)
             .map_err(|e| e.to_string())?;
@@ -676,7 +712,8 @@ impl AppState {
     }
 
     pub fn connect_paired(&self, device_id: &str, ip_port: Option<&str>) -> Result<bool, String> {
-        let peer_id = parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
+        let peer_id =
+            parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
         let rt = self
             .current_runtime()
             .ok_or_else(|| "局域网安全运行时尚未启动".to_owned())?;
@@ -685,7 +722,8 @@ impl AppState {
                 let addr: SocketAddr = explicit
                     .parse()
                     .map_err(|_| "目标地址格式无效".to_owned())?;
-                rt.connect_paired(peer_id, addr).map_err(|e| e.to_string())?;
+                rt.connect_paired(peer_id, addr)
+                    .map_err(|e| e.to_string())?;
             }
             None => {
                 rt.connect_paired_auto(peer_id)
@@ -732,7 +770,8 @@ impl AppState {
         transport_kind: &str,
         ip_port: &str,
     ) -> Result<bool, String> {
-        let peer_id = parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
+        let peer_id =
+            parse_device_id_hex(device_id).ok_or_else(|| "设备 ID 格式无效".to_owned())?;
         let kind = TransportKind::from_str_name(transport_kind)
             .ok_or_else(|| "不支持的联通方式类型".to_owned())?;
         let rt = self
@@ -800,8 +839,7 @@ impl AppState {
     }
 
     pub fn discovery_scan_plan(&self) -> Result<DiscoveryScanPlanDto, String> {
-        let addrs =
-            dropcat_core::network_info::network_addresses().map_err(|e| e.to_string())?;
+        let addrs = dropcat_core::network_info::network_addresses().map_err(|e| e.to_string())?;
         let schedule = build_discovery_scan_schedule(&addrs, &DiscoveryScanBudget::default())
             .map_err(|e| e.to_string())?;
         Ok(DiscoveryScanPlanDto {
@@ -826,10 +864,7 @@ impl AppState {
     }
 
     pub fn connect_pairing(&self, host: &str, port: u16) -> Result<bool, String> {
-        let clean_host = host
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
+        let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
         if clean_host.is_empty() || port == 0 {
             return Err("请输入有效的 IP 地址和端口（1–65535）。".into());
         }
@@ -872,7 +907,11 @@ impl AppState {
         if !relay.status_snapshot().pairing_available {
             return Err("当前 Relay 服务端不支持配对或尚未连接。".into());
         }
-        if !relay.pairing_peers_snapshot().iter().any(|p| p == did_prefix) {
+        if !relay
+            .pairing_peers_snapshot()
+            .iter()
+            .any(|(prefix, _)| prefix == did_prefix)
+        {
             return Err("该设备已不在中继配对候选列表中，请刷新后重试。".into());
         }
         let rt = self
@@ -942,14 +981,23 @@ impl AppState {
         let rt = self
             .current_runtime()
             .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
-        rt.retry_text_message(peer_id, message_id)
-            .map_err(|_| "消息重试失败，请确认对方在线且该消息处于失败或结果未知状态。".to_owned())?;
+        rt.retry_text_message(peer_id, message_id).map_err(|_| {
+            "消息重试失败，请确认对方在线且该消息处于失败或结果未知状态。".to_owned()
+        })?;
         Ok(true)
     }
 
     pub fn clear_history(&self, peer_id: &str) -> Result<bool, String> {
         self.service
             .clear_peer_history(peer_id)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// 清除未配对设备的会话（全部历史）并从设备列表移除该设备。
+    pub fn clear_session(&self, peer_id: &str) -> Result<bool, String> {
+        self.service
+            .clear_peer_session(peer_id)
             .map_err(|e| e.to_string())?;
         Ok(true)
     }
@@ -985,10 +1033,7 @@ impl AppState {
         for raw in paths {
             let pb = PathBuf::from(&raw);
             if pb.is_dir() {
-                let name = pb
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&raw);
+                let name = pb.file_name().and_then(|n| n.to_str()).unwrap_or(&raw);
                 return Err(format!("不支持传输文件夹（“{name}”），请选择普通文件。"));
             }
             path_bufs.push(pb);
@@ -1017,8 +1062,9 @@ impl AppState {
         let rt = self
             .current_runtime()
             .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
-        rt.accept_file_offer(request_id, &dir)
-            .map_err(|_| "接受文件请求失败（可能磁盘空间不足、目录不可写或发送端已离线）。".to_owned())?;
+        rt.accept_file_offer(request_id, &dir).map_err(|_| {
+            "接受文件请求失败（可能磁盘空间不足、目录不可写或发送端已离线）。".to_owned()
+        })?;
         Ok(true)
     }
 
@@ -1133,7 +1179,10 @@ fn generate_session_token() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{:016x}", (nanos as u64) ^ (std::process::id() as u64).rotate_left(17))
+    format!(
+        "{:016x}",
+        (nanos as u64) ^ (std::process::id() as u64).rotate_left(17)
+    )
 }
 
 fn pairing_state_str(state: PairingState) -> &'static str {
@@ -1223,10 +1272,14 @@ mod tests {
         // 1. 开启配对模式并拦截自连（127.0.0.1 及本机非回环网口）
         state_a.enter_pairing_mode(60).unwrap();
         state_b.enter_pairing_mode(60).unwrap();
-        assert!(state_a.connect_pairing("127.0.0.1", state_a.listen_port()).is_err());
+        assert!(state_a
+            .connect_pairing("127.0.0.1", state_a.listen_port())
+            .is_err());
 
         // 2. 真实双向 TLS 1.3 + SAS 配对
-        state_a.connect_pairing("127.0.0.1", state_b.listen_port()).unwrap();
+        state_a
+            .connect_pairing("127.0.0.1", state_b.listen_port())
+            .unwrap();
         assert!(wait_until(Duration::from_secs(5), || {
             state_a.app_snapshot().active_pairing.phase == 2
                 && state_b.app_snapshot().active_pairing.phase == 2
@@ -1319,10 +1372,16 @@ mod tests {
         assert!(!peer_dto.manual_override);
         assert!(!peer_dto.has_active_file_transfer);
         assert!(!peer_dto.paths.is_empty());
-        assert!(state_a.switch_peer_transport(&id_b, "invalid", "127.0.0.1:1").is_err());
-        assert!(state_a.switch_peer_transport(&id_b, "lan", "not-an-addr").is_err());
+        assert!(state_a
+            .switch_peer_transport(&id_b, "invalid", "127.0.0.1:1")
+            .is_err());
+        assert!(state_a
+            .switch_peer_transport(&id_b, "lan", "not-an-addr")
+            .is_err());
         let addr_b2 = format!("127.0.0.1:{}", state_b2.listen_port());
-        assert!(state_a.switch_peer_transport(&id_b, "lan", &addr_b2).unwrap());
+        assert!(state_a
+            .switch_peer_transport(&id_b, "lan", &addr_b2)
+            .unwrap());
         assert!(wait_until(Duration::from_secs(5), || {
             state_a
                 .app_snapshot()

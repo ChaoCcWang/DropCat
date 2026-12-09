@@ -340,6 +340,14 @@ int32_t dropcat_core_clear_history(
     uint64_t *out_sequence
 );
 
+// 清除未配对设备的会话：删除设备记录与全部聊天/文件历史（不删除磁盘文件），
+// 清除后该设备不再出现在设备列表中。仍处于已配对状态时返回 -1。
+int32_t dropcat_core_clear_session(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    uint64_t *out_sequence
+);
+
 // 文件发送专用错误码：经中继连接发送的文件达到或超过 200 MiB（209,715,200 字节）上限。
 #define DROPCAT_SEND_FILES_ERR_RELAY_TOO_LARGE (-3)
 
@@ -520,6 +528,13 @@ int32_t dropcat_core_relay_candidates(
 int32_t dropcat_core_relay_pairing_peers(
     const DropCatCoreHandle *handle,
     void (*callback)(void *context, const char *did_prefix),
+    void *context
+);
+
+// 与 dropcat_core_relay_pairing_peers 相同，但额外下发配对设备的广播展示名称（可为 NULL）。
+int32_t dropcat_core_relay_pairing_peers_named(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *did_prefix, const char *display_name),
     void *context
 );
 

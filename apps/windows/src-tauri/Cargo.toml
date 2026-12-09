@@ -1,12 +1,16 @@
 [package]
 name = "dropcat-windows"
-version = "0.1.7"
+version = "0.1.8"
 description = "DropCat Windows desktop shell"
 edition = "2021"
 rust-version = "1.92"
 
 [build-dependencies]
 tauri-build = { version = "=2.8.0", features = [] }
+
+[features]
+# 发布/自测构建必须启用：否则 tauri 按 devUrl 加载页面，独立 exe 白屏。
+custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 dropcat-core = { path = "../../../crates/dropcat-core" }
@@ -24,4 +28,4 @@ tempfile = "=3.27.0"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
-windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

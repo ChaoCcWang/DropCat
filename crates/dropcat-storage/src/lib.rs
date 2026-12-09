@@ -282,6 +282,28 @@ impl Storage {
             .collect::<rusqlite::Result<_>>()?;
         Ok(devices)
     }
+    /// 删除设备及其全部本地会话数据（会话、消息、文件、传输记录与端点），
+    /// 只会删除 SQLite 记录，绝不删除磁盘上已保存的文件。
+    pub fn delete_device_session(&mut self, id: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(Error::NotFound);
+        }
+        // conversations 对 devices 是 ON DELETE RESTRICT，必须先删会话；
+        // messages/files/transfers 随会话级联删除，device_endpoints 随设备级联删除。
+        tx.execute("DELETE FROM conversations WHERE device_id=?1", [id])?;
+        tx.execute("DELETE FROM devices WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // Retain the device and all history; caller handles best-effort remote notification.
     pub fn unpair_device(&self, id: &str) -> Result<()> {
         let changed = self.conn.execute(

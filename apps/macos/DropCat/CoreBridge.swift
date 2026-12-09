@@ -755,17 +755,24 @@ private final class RelayTestReceiver {
     var detail: String = ""
 }
 
+struct RelayPairingPeerInfo: Equatable, Hashable, Sendable {
+    let didPrefix: String
+    let displayName: String?
+}
+
 private final class RelayPairingPeersReceiver {
-    var peers: [String] = []
+    var peers: [RelayPairingPeerInfo] = []
 }
 
 private let receiveRelayPairingPeer: @convention(c) (
     UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
     UnsafePointer<CChar>?
-) -> Void = { context, prefixPtr in
+) -> Void = { context, prefixPtr, namePtr in
     guard let context, let prefixPtr else { return }
     let rec = Unmanaged<RelayPairingPeersReceiver>.fromOpaque(context).takeUnretainedValue()
-    rec.peers.append(String(cString: prefixPtr))
+    let name = namePtr.map { String(cString: $0) }.flatMap { $0.isEmpty ? nil : $0 }
+    rec.peers.append(RelayPairingPeerInfo(didPrefix: String(cString: prefixPtr), displayName: name))
 }
 
 private let receiveRelayTestResult: @convention(c) (
@@ -1210,6 +1217,19 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
+    func clearSession(path: String, peerId: String) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let code = peerId.withCString { peerPtr in
+                dropcat_core_clear_session(active, peerPtr, &sequence)
+            }
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
     enum SendFilesOutcome {
         case ok(String)
         case relayFileTooLarge
@@ -1388,7 +1408,7 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
-    func relayPairingPeers() -> [String] {
+    func relayPairingPeers() -> [RelayPairingPeerInfo] {
         queue.sync {
             guard let existing = handle else {
                 return []
@@ -1396,7 +1416,7 @@ private final class SerialCoreHandle: @unchecked Sendable {
             let receiver = RelayPairingPeersReceiver()
             let context = Unmanaged.passUnretained(receiver).toOpaque()
             let code = withExtendedLifetime(receiver) {
-                dropcat_core_relay_pairing_peers(existing, receiveRelayPairingPeer, context)
+                dropcat_core_relay_pairing_peers_named(existing, receiveRelayPairingPeer, context)
             }
             return code == 0 ? receiver.peers : []
         }
@@ -1645,7 +1665,7 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var appSettings: AppSettingsModel = .defaults
     @Published private(set) var relayStatus: RelayStatusModel = .disabled
     @Published private(set) var relayCandidates: [RelayCandidateInfo] = []
-    @Published private(set) var relayPairingPeers: [String] = []
+    @Published private(set) var relayPairingPeers: [RelayPairingPeerInfo] = []
     @Published private(set) var relayPairingAvailable: Bool = false
     @Published private(set) var relayTestOutcome: RelayTestOutcome?
     @Published private(set) var isTestingRelay: Bool = false
@@ -2213,7 +2233,7 @@ final class CoreBridge: ObservableObject {
         let currentGeneration = runtimeGeneration
         let handle = coreHandle
         let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates, currentRelayPairingPeers, currentRelayPairingAvailable) = await Task.detached(priority: .userInitiated) {
-            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [String], Bool) in
+            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [RelayPairingPeerInfo], Bool) in
             let summaryList: [DeviceConversationSummary]?
             if let path = try? Self.resolveDatabaseURL(databaseURL) {
                 summaryList = handle.conversationSummaries(path: path.path)
@@ -2384,7 +2404,9 @@ final class CoreBridge: ObservableObject {
         return directory.appendingPathComponent("history.sqlite")
     }
 
-    func refreshHistory(databaseURL: URL? = nil) {
+    /// - Parameter showLoading: 仅用户主动刷新或首次加载时显示 `.loading`。
+    ///   后台轮询触发的刷新不得清空当前列表，否则设备列表会随事件频繁闪烁。
+    func refreshHistory(databaseURL: URL? = nil, showLoading: Bool = true) {
         if let databaseURL {
             activeDatabaseURL = databaseURL
         }
@@ -2392,7 +2414,9 @@ final class CoreBridge: ObservableObject {
         historyGeneration &+= 1
         let currentGeneration = historyGeneration
         historyWorker?.cancel()
-        deviceHistory = .loading
+        if showLoading {
+            deviceHistory = .loading
+        }
         let handle = coreHandle
         historyWorker = Task { [weak self] in
             let (result, sequence) = await Task.detached(priority: .userInitiated) { () -> (DeviceHistoryState, UInt64?) in
@@ -2410,7 +2434,10 @@ final class CoreBridge: ObservableObject {
                 }
             }.value
             guard let self, self.historyGeneration == currentGeneration, !Task.isCancelled else { return }
-            self.deviceHistory = result
+            // 相同内容不重复发布，避免驱动整页重绘。
+            if self.deviceHistory != result {
+                self.deviceHistory = result
+            }
             if let sequence {
                 self.lastEventSequence = sequence
             }
@@ -2440,7 +2467,7 @@ final class CoreBridge: ObservableObject {
             if let seq {
                 lastEventSequence = seq
             }
-            refreshHistory(databaseURL: targetURL)
+            refreshHistory(databaseURL: targetURL, showLoading: false)
         }
         return ok
     }
@@ -2466,7 +2493,7 @@ final class CoreBridge: ObservableObject {
         }.value
         switch outcome {
         case .changed, .resyncRequired:
-            refreshHistory(databaseURL: targetURL)
+            refreshHistory(databaseURL: targetURL, showLoading: false)
         case .upToDate(let current):
             // 每 200ms 轮询都会走到这里；序号未变化时不发布，避免驱动整个界面无谓重绘。
             if lastEventSequence != current {
@@ -3032,7 +3059,7 @@ final class CoreBridge: ObservableObject {
             runtimeNotice = "中继未连接或服务端协议版本过旧，无法使用中继配对；请检查设置或升级 Relay 服务端。"
             return false
         }
-        guard relayPairingPeers.contains(prefix) else {
+        guard relayPairingPeers.contains(where: { $0.didPrefix == prefix }) else {
             runtimeNotice = "该设备已不在中继配对候选列表中，请刷新后重试。"
             return false
         }
@@ -3501,6 +3528,54 @@ final class CoreBridge: ObservableObject {
             }
         } else {
             chatErrorNotice = "清空本地聊天记录失败，请稍后重试。"
+        }
+        return ok
+    }
+
+    @discardableResult
+    func clearSession(deviceId: String, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (ok, seq, refreshedHistory, refreshedSeq) = await Task.detached(priority: .userInitiated) {
+            () -> (Bool, UInt64?, DeviceHistoryState?, UInt64?) in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                let (ok, seq) = handle.clearSession(path: path.path, peerId: deviceId)
+                guard ok else { return (false, nil, nil, nil) }
+                let (hist, snapSeq) = handle.snapshot(path: path.path)
+                return (true, seq, hist, snapSeq)
+            } catch {
+                return (false, nil, nil, nil)
+            }
+        }.value
+
+        if ok {
+            if let refreshedHistory {
+                historyGeneration &+= 1
+                historyWorker?.cancel()
+                historyWorker = nil
+                deviceHistory = refreshedHistory
+            }
+            if let finalSeq = refreshedSeq ?? seq {
+                lastEventSequence = finalSeq
+            }
+            if selectedChatPeerId == deviceId {
+                selectedChatPeerId = nil
+                activeChatMessages = []
+                activeChatFiles = []
+            }
+            unreadCounts.removeValue(forKey: deviceId)
+            lastReadIncomingCounts.removeValue(forKey: deviceId)
+            lastNotifiedIncomingCounts.removeValue(forKey: deviceId)
+            updateDockBadge()
+            chatErrorNotice = nil
+            runtimeNotice = "已清除该设备的会话与全部本地历史记录。"
+            await syncRuntimeSnapshot(databaseURL: targetURL)
+        } else {
+            chatErrorNotice = "清除会话失败，请稍后重试。"
         }
         return ok
     }

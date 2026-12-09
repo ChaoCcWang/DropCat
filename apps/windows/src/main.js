@@ -186,6 +186,8 @@ const iconPaths = {
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   clip: '<path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8m-5 9 6-6"/>',
   radio: '<circle cx="12" cy="12" r="2"/><path d="M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/>',
+  trash: '<path d="M4 7h16M10 7V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2M6 7l1 13h10l1-13M10 11v5m4-5v5"/>',
+  sendUp: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
 };
 
 const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
@@ -305,7 +307,7 @@ function renderPairing(pairing, busy, message) {
     ${panelHeader(pairingTitles[step], pairing.detail, 'lock')}
     <div class="inline-panel-meta">
       <div class="meta-row"><span class="meta-label">对端设备</span><span class="meta-value">${e(pairing.peer_name || '正在识别…')}</span></div>
-      ${pairing.peer_address ? `<div class="meta-row"><span class="meta-label">连接地址</span><span class="meta-value mono">${e(pairing.peer_address)}</span></div>` : ''}
+      ${pairing.peer_address ? `<div class="meta-row"><span class="meta-label">连接地址</span><span class="meta-value mono">${e(pairingAddressText(pairing.peer_address))}</span></div>` : ''}
       ${pairing.peer_id ? `<div class="fingerprint-block"><span class="meta-label">对端公钥 SHA-256 指纹</span><code class="fingerprint-value mono">${e(pairing.peer_id)}</code></div>` : ''}
     </div>
     ${handshaking ? '<p class="offer-summary">正在完成双向 TLS 1.3 证书验证与 Matrix SAS 短码派生…</p>' : ''}
@@ -348,6 +350,16 @@ const onlineInfo = (state, device) => device?.pairing_state === 'available'
 const reconnectButton = (device, online, busy) => device?.pairing_state === 'available' && !online && device.last_known_address
   ? iconButton('重新连接', 'refresh', 'reconnect', { id: device.id, css: 'accent', blocked: busy }) : '';
 
+function pairingAddressText(address) {
+  const text = String(address || '').trim();
+  if (!text) return '';
+  const lower = text.toLowerCase();
+  if (lower.startsWith('127.0.0.1:') || lower.startsWith('[::1]:') || lower.startsWith('::1:')) {
+    return '中继配对';
+  }
+  return text;
+}
+
 function formatTransportBadge(online) {
   if (!online) return '';
   const kind = String(online.transport_kind || 'lan').toLowerCase();
@@ -376,6 +388,7 @@ function renderDevice(device, state) {
   const relayCands = relayCandidatesForDevice(state, id);
   const editable = state.note?.id === id;
   const removing = state.unpairId === id;
+  const clearing = state.clearSessionId === id;
   const address = online
     ? `联通方式：${formatTransportBadge(online)}`
     : relayCands.length > 0
@@ -403,11 +416,14 @@ function renderDevice(device, state) {
       ${pairingState !== 'available' ? `<div class="device-warning">${e(pairingLabels.get(pairingState) ?? '未建立信任')}</div>` : ''}
     </div><div class="device-actions">
       ${pairingState === 'available' && !online && (device.last_known_address || relayCands.length > 0) ? iconButton('重新连接', 'refresh', 'reconnect', { id, blocked: state.busy.has('reconnect') }) : ''}
-      ${pairingState === 'available' ? iconButton('解除配对', 'close', 'ask-unpair', { id, css: 'danger', blocked: state.busy.has('unpair') }) : ''}
+      ${pairingState === 'available' ? iconButton('解除配对', 'close', 'ask-unpair', { id, css: 'danger', blocked: state.busy.has('unpair') }) : iconButton('清除会话', 'trash', 'ask-clear-session', { id, css: 'danger', blocked: state.busy.has('clear-session') })}
       <span class="chevron-icon">${icon('forward')}</span>
     </div></div>
     ${removing ? `<div class="inline-confirm" role="group" aria-label="确认解除配对"><p>解除与“${e(label)}”的配对授权后将立即断开连接，但会保留本地历史消息与已接收文件。</p><div class="inline-confirm-actions">
       ${cancellation('cancel-unpair')}${button('确认解除', 'unpair', { id, css: danger, blocked: state.busy.has('unpair') })}
+    </div></div>` : ''}
+    ${clearing ? `<div class="inline-confirm" role="group" aria-label="确认清除会话"><p>将删除与“${e(label)}”的全部聊天与文件记录（不会删除磁盘文件），并从设备列表移除。此操作不可撤销。</p><div class="inline-confirm-actions">
+      ${cancellation('cancel-clear-session')}${button('确认清除', 'confirm-clear-session', { id, css: danger, blocked: state.busy.has('clear-session') })}
     </div></div>` : ''}
   </article>`;
 }
@@ -439,7 +455,7 @@ function renderDevices(state) {
     </div>
   </div>` : '';
   return `${updateBanner}<div class="section-header"><h2>设备列表</h2><div class="section-actions">
-    ${button('+ 配对', 'discovery', { css: small })}${button('刷新', 'refresh-devices', { css: small, blocked: state.refreshing })}
+    ${button('+ 配对', 'discovery', { css: small })}${button('刷新', 'refresh-devices', { css: small })}
   </div></div>
   ${devices?.length ? `<div class="card-stack">${devices.map((item) => renderDevice(item, state)).join('')}</div>` : `<div class="empty-card"><strong>${e(unavailable)}</strong>${devices ? '<p>点击右上角“配对”按钮进入发现或手动连接页面。</p>' : ''}</div>`}
   ${state.deviceError && devices?.length ? notice({ text: unavailable, error: true }) : ''}
@@ -463,6 +479,10 @@ function endpointText({ address, port }) {
   return `${address.includes(':') && !address.startsWith('[') ? `[${address}]` : address}:${port}`;
 }
 
+function relayPeerEntry(peer) {
+  return typeof peer === 'string' ? { did_prefix: peer, display_name: null } : (peer || {});
+}
+
 function renderRelayPairing(state, active) {
   if (!active) return '';
   const snapshot = state.snapshot;
@@ -481,10 +501,15 @@ function renderRelayPairing(state, active) {
   } else if (!peers.length) {
     body = '<p class="muted-text">正在等待同一 Relay 上的其他配对模式设备…</p>';
   } else {
-    body = `<div class="card-stack">${peers.map((prefix) => `<button type="button" class="candidate-card" ${dataAction('relay-peer', prefix)}>
-      <span class="candidate-info"><span class="candidate-name mono">${e(`${prefix.slice(0, 8)}…`)}</span><span class="candidate-meta">${e(`设备 ID 前缀 ${prefix}（请与对端核对）`)}</span></span>
-      ${pill('经中继发起配对', 'warning')}
-    </button>`).join('')}</div>`;
+    body = `<div class="card-stack">${peers.map((peer) => {
+      const entry = relayPeerEntry(peer);
+      const prefix = String(entry.did_prefix || '');
+      const name = String(entry.display_name || '').trim();
+      return `<button type="button" class="candidate-card" ${dataAction('relay-peer', prefix)}>
+        <span class="candidate-info"><span class="candidate-name">${e(name || `${prefix.slice(0, 8)}…`)}</span><span class="candidate-meta">${e(name ? `广播名称 · 设备 ID 前缀 ${prefix}（请与对端核对）` : `设备 ID 前缀 ${prefix}（请与对端核对）`)}</span></span>
+        ${pill('经中继发起配对', 'warning')}
+      </button>`;
+    }).join('')}</div>`;
   }
   return `<div class="section-header"><h2>同一中继上的配对模式设备（未认证）</h2>${localPrefix ? `<span class="muted-text mono">本机前缀 ${e(`${localPrefix.slice(0, 8)}…`)}</span>` : ''}</div>${body}`;
 }
@@ -493,6 +518,22 @@ function renderDiscovery(state, seconds) {
   const active = state.pairingActive;
   const busy = state.busy.has('pairing-mode');
   const connecting = state.busy.has('connect-pairing');
+  // 已在 Relay 配对候选中展示的同一设备不再重复出现在局域网候选列表。
+  const relayPrefixes = new Set();
+  const relayNames = new Set();
+  for (const peer of state.snapshot?.relay_pairing_peers ?? []) {
+    const entry = relayPeerEntry(peer);
+    const prefix = String(entry.did_prefix || '').toLowerCase();
+    if (prefix) relayPrefixes.add(prefix);
+    const name = String(entry.display_name || '').trim();
+    if (name) relayNames.add(name);
+  }
+  const lanCandidates = state.candidates.filter((candidate) => {
+    const did = String(candidate.device_id_prefix || '').toLowerCase();
+    if (did && relayPrefixes.has(did)) return false;
+    if (!did && relayNames.has(candidate.display_name)) return false;
+    return true;
+  });
   return `<section class="card pairing-mode-card" aria-label="配对模式">
     <div class="pairing-mode-head"><span class="inline-panel-icon">${icon('radio')}</span><div>
       <strong>${active ? '配对模式已开启' : '配对模式未开启'}</strong>
@@ -503,10 +544,10 @@ function renderDiscovery(state, seconds) {
       : button('开启配对模式（3 分钟）', 'enter-mode', { css: 'btn-primary btn-block', blocked: busy })}
   </section>
   <div class="section-header"><h2>局域网候选设备（未认证）</h2></div>
-  ${active && state.candidates.length ? `<div class="card-stack">${state.candidates.map((candidate) => `<button type="button" class="candidate-card" ${dataAction('candidate', candidate.id)}${disabled(connecting)}>
+  ${active && lanCandidates.length ? `<div class="card-stack">${lanCandidates.map((candidate) => `<button type="button" class="candidate-card" ${dataAction('candidate', candidate.id)}${disabled(connecting)}>
     <span class="candidate-info"><span class="candidate-name">${e(candidate.display_name)}</span><span class="candidate-meta">${e([endpointText(candidate), candidate.interface_description, candidate.source, '未经身份认证'].filter(Boolean).join(' · '))}</span></span>
     ${pill('发起配对', 'warning')}
-  </button>`).join('')}</div>` : `<p class="muted-text">${active ? state.candidateError ? '无法读取候选设备，请重试或使用手动连接。' : '正在搜索同一局域网内处于配对模式的抛猫设备…' : '配对模式关闭时不会广播或发现未知设备。'}</p>`}
+  </button>`).join('')}</div>` : `<p class="muted-text">${active ? state.candidateError ? '无法读取候选设备，请重试或使用手动连接。' : (lanCandidates.length === 0 && (state.snapshot?.relay_pairing_peers?.length ?? 0) > 0 ? '局域网未发现其他设备；已通过中继发现的设备见下方。' : '正在搜索同一局域网内处于配对模式的抛猫设备…') : '配对模式关闭时不会广播或发现未知设备。'}</p>`}
   ${renderRelayPairing(state, active)}
   ${renderScanPlan(state)}
   <div class="card manual-form-card">
@@ -540,7 +581,9 @@ function renderChatHeader(state) {
       ? `<button class="transport-badge-btn" type="button" ${dataAction('toggle-transport-panel')} title="查看或切换联通方式（仅本次会话生效）">${pill(formatTransportBadge(online), 'success')} <span aria-hidden="true">▾</span></button>`
       : pill('离线 · 只读', 'neutral')}</div>
   </div></div><div class="top-bar-actions">${reconnectButton(device, Boolean(online), state.busy.has('reconnect'))}
-    ${button('清空记录', 'ask-clear', { css: 'btn-sm btn-danger', blocked: state.chat.busy })}
+    ${device && device.pairing_state !== 'available'
+      ? button('清除会话', 'ask-clear-session', { id: device.id, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })
+      : button('清空记录', 'ask-clear', { css: 'btn-sm btn-danger', blocked: state.chat.busy })}
   </div>`;
 }
 
@@ -595,10 +638,15 @@ function renderChatComposer(state) {
   const relayBanner = online && String(online.transport_kind || '').toLowerCase() === 'relay'
     ? '<div class="chat-relay-banner" role="status">当前通过公网中继（仅支持单文件小于 200 MB；大文件请改用直连或有线）</div>'
     : '';
+  const blocked = chat.busy || !chat.draft.trim();
   return online ? `${relayBanner}<form class="chat-composer" data-form="message">
-    ${iconButton('选择文件', 'clip', 'pick-files', { css: 'bordered', blocked: chat.busy })}
-    <input class="text-input" id="chat-text" aria-label="消息" placeholder="输入要加密发送的消息…" value="${e(chat.draft)}" autocomplete="off">
-    ${submit('发送', chat.busy || !chat.draft.trim(), 'send-message-button')}
+    <div class="chat-composer-box">
+      <textarea id="chat-text" rows="2" aria-label="消息" placeholder="输入要加密发送的消息…" autocomplete="off">${e(chat.draft)}</textarea>
+      <div class="chat-composer-actions">
+        <span class="chat-composer-hint">Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件</span>
+        <button type="submit" class="chat-send-btn" id="send-message-button" aria-label="发送" title="发送"${disabled(blocked)}>${icon('sendUp')}</button>
+      </div>
+    </div>
   </form>` : '<div class="chat-offline-banner" role="status">设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。</div>';
 }
 
@@ -669,7 +717,7 @@ function renderSettings(state) {
 
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.7';
+  const appVersion = state.core?.app_version || '0.1.8';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -721,6 +769,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const state = {
     page: 'devices', view: {}, core: null, snapshot: null, devices: null, candidates: [], scan: null, chat: null,
     pairingActive: false, deadline: 0, manual: { open: false, host: '', port: '47890' },
+    clearSessionId: null,
     settings: null, network: {}, offerChoice: null, busy: new Set(),
     unreadCounts: new Map(),
     update: { status: 'idle' },
@@ -743,6 +792,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const rendered = new Map();
   let displayedView;
   let lastTimelineKey;
+  let contextMenuEl = null;
 
   function patch(region, markup, preserveFocus = true) {
     if (rendered.get(region) === markup) return;
@@ -756,7 +806,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     region.innerHTML = markup;
     rendered.set(region, markup);
     if (!focused) return;
-    const replacement = Array.from(region.querySelectorAll('input, button')).find((node) => id ? node.id === id
+    const replacement = Array.from(region.querySelectorAll('input, textarea, button')).find((node) => id ? node.id === id
       : action ? node.dataset.action === action && node.dataset.id === actionId : setting && node.dataset.setting === setting);
     if (replacement && !replacement.disabled) {
       replacement.focus({ preventScroll: true });
@@ -770,6 +820,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function render() {
     if (closing) return;
+    closeContextMenu();
     const changed = displayedView !== state.view;
     const provideFocus = changed && displayedView !== undefined;
     displayedView = state.view;
@@ -787,7 +838,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     body.setAttribute('aria-label', chatPage ? '聊天与文件记录' : '页面内容');
     patch(header, chatPage ? renderChatHeader(state) : state.page === 'devices' ? renderHomeHeader(state)
       : subpageHeader(state.page === 'settings' ? '设置' : '发现并配对设备'), !changed);
-    patch(strip, chatPage && chat.confirmClear ? `<div class="chat-clear-bar"><span>仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。</span><div class="section-actions">
+    patch(strip, chatPage && chat && state.clearSessionId === chat.peerId
+      ? `<div class="chat-clear-bar"><span>将删除该设备的全部聊天与文件记录，并从设备列表移除（不会删除磁盘文件）。</span><div class="section-actions">
+        ${cancellation('cancel-clear-session')}${button('确认清除', 'confirm-clear-session', { id: chat.peerId, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })}</div></div>`
+      : chatPage && chat.confirmClear ? `<div class="chat-clear-bar"><span>仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。</span><div class="section-actions">
       ${cancellation('cancel-clear')}${button('确认清空', 'clear-history', { css: 'btn-sm btn-danger', blocked: chat.busy })}</div></div>`
       : chatPage && chat.showTransportPanel ? renderTransportStrip(state)
       : state.page === 'devices' && state.pairingActive ? `<div class="pairing-strip"><div class="pairing-strip-info"><strong>配对模式已开启</strong>
@@ -1127,6 +1181,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (page === 'chat' && device) markDeviceRead(device.id);
     state.note = null;
     state.unpairId = null;
+    state.clearSessionId = null;
     state.resetIdentity = false;
     state.discoveryNotice = null;
     state.nameDraft = null;
@@ -1356,7 +1411,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       return;
     }
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.7';
+    const currentVersion = state.core?.app_version || '0.1.8';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -1422,6 +1477,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function click(event) {
     if (closing) return;
+    closeContextMenu();
     const control = event.target.closest('button[data-action]');
     const action = control?.dataset.action;
     const id = control?.dataset.id;
@@ -1430,7 +1486,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       if (event.target.closest('button, form, .inline-confirm')) return;
       const card = event.target.closest('[data-device]');
       const device = state.devices?.find((item) => item.id === card?.dataset.device);
-      if (device && state.note?.id !== device.id && state.unpairId !== device.id) navigate('chat', device);
+      if (device && state.note?.id !== device.id && state.unpairId !== device.id && state.clearSessionId !== device.id) navigate('chat', device);
       return;
     }
     if (event.target.closest('[data-device]') && action !== 'chat') event.stopPropagation();
@@ -1459,8 +1515,28 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
           });
         }
         break;
-      case 'ask-unpair': if (device?.pairing_state === 'available') { state.unpairId = id; render(); } break;
+      case 'ask-unpair': if (device?.pairing_state === 'available') { state.unpairId = id; state.clearSessionId = null; render(); } break;
       case 'cancel-unpair': state.unpairId = null; render(); break;
+      case 'ask-clear-session':
+        if (device && device.pairing_state !== 'available') { state.clearSessionId = id; state.unpairId = null; render(); }
+        break;
+      case 'cancel-clear-session': state.clearSessionId = null; render(); break;
+      case 'confirm-clear-session':
+        if (device && device.pairing_state !== 'available' && state.clearSessionId === id) {
+          const failure = '清除会话失败，请重试。';
+          void perform('clear-session', failure, async () => {
+            await requireSuccess('clear_session', { peerId: id }, failure);
+            if (closing) return;
+            state.clearSessionId = null;
+            if (state.chat?.peerId === id) {
+              navigate('devices');
+            } else {
+              render();
+              await refreshState();
+            }
+          });
+        }
+        break;
       case 'unpair':
         if (device?.pairing_state === 'available' && state.unpairId === id) {
           const failure = '解除配对失败，请重试。';
@@ -1484,17 +1560,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       }
       case 'relay-peer': {
         const available = state.snapshot?.relay_pairing_peers ?? [];
-        if (available.includes(id)) connectRelayPairing(id);
+        if (available.some((peer) => relayPeerEntry(peer).did_prefix === id)) connectRelayPairing(id);
         break;
       }
       case 'confirm-pairing': case 'reject-pairing': case 'clear-pairing': pairingAction(action, id); break;
       case 'pick-offer-dir': case 'accept-offer': case 'reject-offer': offerAction(action, id); break;
-      case 'pick-files':
-        void runChat('无法选择或发送文件。', async (chat) => {
-          const paths = await call('pick_files');
-          await sendPaths(chat, paths);
-        });
-        break;
       case 'retry-message': {
         const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && retryMessageStatus(item.status));
         if (message) void runChat('重试发送失败。', (chat) => requireSuccess('retry_message', { peerId: chat.peerId, messageId: message.message_id }, '重试发送失败。'));
@@ -1675,6 +1745,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   function close() {
     if (closing) return;
     closing = true;
+    closeContextMenu();
     clearCountdown();
     if (stateRefreshTimer !== undefined && stateRefreshTimer >= 0) {
       hostWindow.clearTimeout?.(stateRefreshTimer);
@@ -1686,7 +1757,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     root.removeEventListener('input', input);
     root.removeEventListener('change', change);
     root.removeEventListener('submit', submitForm);
-    root.removeEventListener('contextmenu', blockContextMenu);
+    root.removeEventListener('paste', paste);
+    root.removeEventListener('keydown', keydown);
+    root.removeEventListener('contextmenu', contextMenu);
     hostWindow.removeEventListener('beforeunload', close);
   }
 
@@ -1703,16 +1776,140 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  function blockContextMenu(event) {
-    event.preventDefault();
+  function closeContextMenu() {
+    if (!contextMenuEl) return;
+    contextMenuEl.remove();
+    contextMenuEl = null;
+  }
+
+  function copyText(value) {
+    const text = String(value ?? '');
+    if (!text) return;
+    const clipboard = hostWindow?.navigator?.clipboard;
+    if (clipboard?.writeText) {
+      Promise.resolve(clipboard.writeText(text)).catch(() => {});
+      return;
+    }
+    const doc = root.ownerDocument;
+    const area = doc?.createElement?.('textarea');
+    if (!area) return;
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    doc.body?.appendChild(area);
+    area.select?.();
+    try { doc.execCommand?.('copy'); } catch { /* clipboard fallback is best-effort */ }
+    area.remove();
+  }
+
+  function selectBubbleText(bubble) {
+    const doc = root.ownerDocument;
+    const selection = hostWindow?.getSelection?.() ?? doc?.getSelection?.();
+    if (!selection || typeof doc?.createRange !== 'function') return;
+    const range = doc.createRange();
+    range.selectNodeContents(bubble);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  function openContextMenu(event, bubble) {
+    closeContextMenu();
+    const doc = root.ownerDocument;
+    const body = doc?.body;
+    if (!doc || !body) return;
+    const menu = doc.createElement('div');
+    menu.className = 'context-menu';
+    menu.setAttribute('role', 'menu');
+    const addItem = (label, action) => {
+      const item = doc.createElement('button');
+      item.setAttribute('type', 'button');
+      item.className = 'context-menu-item';
+      item.dataset.menuAction = action;
+      item.textContent = label;
+      item.addEventListener('click', (menuEvent) => {
+        menuEvent.preventDefault?.();
+        menuEvent.stopPropagation?.();
+        if (action === 'select-all') selectBubbleText(bubble);
+        else copyText(bubble.textContent ?? '');
+        closeContextMenu();
+      });
+      menu.appendChild(item);
+    };
+    addItem('全选', 'select-all');
+    addItem('复制', 'copy');
+    menu.style.position = 'fixed';
+    menu.style.left = `${Number(event.clientX) || 0}px`;
+    menu.style.top = `${Number(event.clientY) || 0}px`;
+    menu.style.zIndex = '1000';
+    body.appendChild(menu);
+    contextMenuEl = menu;
+  }
+
+  function contextMenu(event) {
+    if (closing) return;
+    const bubble = event.target?.closest?.('.msg-bubble');
+    if (!bubble) {
+      closeContextMenu();
+      event.preventDefault?.();
+      return;
+    }
+    event.preventDefault?.();
+    openContextMenu(event, bubble);
+  }
+
+  function insertChatText(target, text) {
+    if (closing || !state.chat || !text) return;
+    const value = target.value ?? '';
+    const start = typeof target.selectionStart === 'number' ? target.selectionStart : value.length;
+    const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
+    const next = `${value.slice(0, start)}${text}${value.slice(end)}`;
+    target.value = next;
+    state.chat.draft = next;
+    try { target.setSelectionRange?.(start + text.length, start + text.length); } catch { /* ignore */ }
+    const send = root.querySelector('#send-message-button');
+    if (send) send.disabled = state.chat.busy || !next.trim();
+  }
+
+  function paste(event) {
+    if (closing || event.target?.id !== 'chat-text' || !state.chat) return;
+    // 资源管理器复制的文件在剪贴板中以路径形式存在；有文件就发送文件，否则按普通文本粘贴。
+    event.preventDefault?.();
+    const text = event.clipboardData?.getData?.('text') ?? '';
+    void (async () => {
+      let paths = [];
+      try { paths = await call('clipboard_file_paths'); } catch { paths = []; }
+      if (closing) return;
+      if (Array.isArray(paths) && paths.length && state.chat) {
+        void runChat('无法发送粘贴的文件。', (chat) => sendPaths(chat, paths));
+        return;
+      }
+      insertChatText(event.target, text);
+    })();
+  }
+
+  function keydown(event) {
+    if (closing) return;
+    if (event.key === 'Escape') {
+      closeContextMenu();
+      return;
+    }
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    if (event.target?.id !== 'chat-text') return;
+    const form = event.target.closest?.('form[data-form="message"]');
+    if (!form) return;
+    event.preventDefault?.();
+    submitForm({ target: form, preventDefault() {} });
   }
 
   root.addEventListener('click', click);
   root.addEventListener('input', input);
   root.addEventListener('change', change);
   root.addEventListener('submit', submitForm);
-  // 右键菜单已彻底移除：屏蔽上下文菜单，仅保留键盘快捷键（Ctrl+C/V 等）。
-  root.addEventListener('contextmenu', blockContextMenu);
+  root.addEventListener('paste', paste);
+  root.addEventListener('keydown', keydown);
+  // 默认右键菜单已移除；文本消息气泡使用自定义“全选 / 复制”菜单。
+  root.addEventListener('contextmenu', contextMenu);
   hostWindow.addEventListener('beforeunload', close, { once: true });
   render();
 

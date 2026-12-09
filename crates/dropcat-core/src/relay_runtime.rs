@@ -215,7 +215,7 @@ struct RelayShared {
     /// `did_prefix -> 完整设备 ID`，仅为本地已配对设备建立映射。
     paired: Mutex<HashMap<String, String>>,
     /// 同一 Relay 上同样处于配对模式的设备前缀（服务端全量推送，退出配对模式即清空）。
-    pairing_peers: Mutex<HashSet<String>>,
+    pairing_peers: Mutex<HashMap<String, Option<String>>>,
     service: Arc<CoreService>,
     local_did_hex: String,
     local_listen_port: u16,
@@ -227,6 +227,23 @@ struct RelayShared {
     local_candidates_override: Mutex<Option<Vec<dropcat_relay_proto::CandidateEndpoint>>>,
     #[cfg(test)]
     test_extra_subscriptions: Mutex<Vec<String>>,
+}
+
+/// 取本机广播展示名称（自定义设备名或系统主机名），用于随配对候选下发给对端。
+fn local_relay_display_name(service: &CoreService) -> Option<String> {
+    let custom = service
+        .with_storage(|s| s.settings(), false)
+        .ok()
+        .and_then(|(settings, _)| settings.device_name);
+    custom
+        .or_else(|| crate::network_info::system_hostname().ok())
+        .map(|name| {
+            name.trim()
+                .chars()
+                .take(dropcat_relay_proto::MAX_PAIRING_PEER_NAME_LEN)
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
 }
 
 impl RelayShared {
@@ -241,7 +258,7 @@ impl RelayShared {
             status: Mutex::new(RelayStatus::default()),
             candidates: Mutex::new(HashMap::new()),
             paired: Mutex::new(HashMap::new()),
-            pairing_peers: Mutex::new(HashSet::new()),
+            pairing_peers: Mutex::new(HashMap::new()),
             service,
             local_did_hex,
             local_listen_port,
@@ -387,21 +404,40 @@ impl RelayShared {
         self.service.is_pairing_mode_active_now()
     }
 
-    fn store_pairing_peers(&self, peers: Vec<String>) {
+    fn store_pairing_peers(&self, peers: Vec<String>, names: Vec<Option<String>>) {
         if !self.pairing_mode_active() {
             return;
         }
         let local_prefix = derive_did_prefix(&self.local_did_hex).ok();
-        let mut sanitized: Vec<String> = peers
+        let mut sanitized: Vec<(String, Option<String>)> = peers
             .into_iter()
-            .filter(|peer| {
-                validate_did_prefix(peer).is_ok()
-                    && local_prefix.as_deref() != Some(peer.as_str())
+            .enumerate()
+            .filter(|(_, peer)| {
+                validate_did_prefix(peer).is_ok() && local_prefix.as_deref() != Some(peer.as_str())
+            })
+            .map(|(index, peer)| {
+                let name = names
+                    .get(index)
+                    .and_then(|name| name.clone())
+                    .map(|name| {
+                        name.trim()
+                            .chars()
+                            .take(dropcat_relay_proto::MAX_PAIRING_PEER_NAME_LEN)
+                            .collect::<String>()
+                    })
+                    .filter(|name| !name.is_empty());
+                (peer, name)
             })
             .collect();
-        sanitized.sort();
-        sanitized.dedup();
+        sanitized.sort_by(|a, b| a.0.cmp(&b.0));
+        sanitized.dedup_by(|a, b| a.0 == b.0);
         sanitized.truncate(MAX_PAIRING_PEERS);
+        let total = sanitized.len();
+        let named = sanitized.iter().filter(|(_, name)| name.is_some()).count();
+        log_info(
+            "relay",
+            format!("配对候选更新：{total} 个，带名称 {named} 个"),
+        );
         if let Ok(mut guard) = self.pairing_peers.lock() {
             *guard = sanitized.into_iter().collect();
         }
@@ -417,20 +453,24 @@ impl RelayShared {
         }
     }
 
-    fn pairing_peers_snapshot(&self) -> Vec<String> {
-        let mut peers: Vec<String> = self
+    fn pairing_peers_snapshot(&self) -> Vec<(String, Option<String>)> {
+        let mut peers: Vec<(String, Option<String>)> = self
             .pairing_peers
             .lock()
-            .map(|g| g.iter().cloned().collect())
+            .map(|g| {
+                g.iter()
+                    .map(|(prefix, name)| (prefix.clone(), name.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
-        peers.sort();
+        peers.sort_by(|a, b| a.0.cmp(&b.0));
         peers
     }
 
     fn has_pairing_peer(&self, prefix: &str) -> bool {
         self.pairing_peers
             .lock()
-            .map(|g| g.contains(prefix))
+            .map(|g| g.contains_key(prefix))
             .unwrap_or(false)
     }
 
@@ -661,11 +701,7 @@ impl RelayRuntime {
         if !self.shared.is_paired_or_allowed_for_test(&target_prefix) {
             return Err(CoreError::IdentityVerificationFailed);
         }
-        self.open_bridge(
-            target_prefix,
-            Some(target_device_id.to_string()),
-            false,
-        )
+        self.open_bridge(target_prefix, Some(target_device_id.to_string()), false)
     }
 
     /// 为配对模式候选（16 位前缀）打开首次配对握手桥接。
@@ -796,7 +832,11 @@ impl RelayRuntime {
                     "relay",
                     format!(
                         "中继{}已建立：peer={target_prefix}, bridge_port={bridge_port}",
-                        if pairing { "配对会话" } else { "数据会话" }
+                        if pairing {
+                            "配对会话"
+                        } else {
+                            "数据会话"
+                        }
                     ),
                 );
                 let shared_for_bridge = Arc::clone(&self.shared);
@@ -846,7 +886,7 @@ impl RelayRuntime {
     }
 
     /// 当前 Relay 配对候选（16 位前缀）快照。
-    pub fn pairing_peers_snapshot(&self) -> Vec<String> {
+    pub fn pairing_peers_snapshot(&self) -> Vec<(String, Option<String>)> {
         self.shared.pairing_peers_snapshot()
     }
 
@@ -1626,6 +1666,11 @@ fn run_session(
                     subscribed_peers: prefixes.clone(),
                     candidates: candidates.clone(),
                     pairing_mode: register_pairing_mode,
+                    display_name: if register_pairing_mode {
+                        local_relay_display_name(&shared.service)
+                    } else {
+                        None
+                    },
                 },
             )
             .is_err()
@@ -1710,8 +1755,8 @@ fn run_session(
                         log_info("relay", format!("对端已从中继下线：peer={did_prefix}"));
                         shared.drop_candidates(&did_prefix);
                     }
-                    ServerMessage::PairingPeers { peers } => {
-                        shared.store_pairing_peers(peers);
+                    ServerMessage::PairingPeers { peers, names } => {
+                        shared.store_pairing_peers(peers, names);
                     }
                     ServerMessage::SessionIncoming {
                         session_id: sid_hex,
@@ -1759,7 +1804,11 @@ fn run_session(
                             "relay",
                             format!(
                                 "接受入站中继{}：session={sid_hex}, peer={peer_did_prefix}",
-                                if pairing { "配对会话" } else { "数据会话" }
+                                if pairing {
+                                    "配对会话"
+                                } else {
+                                    "数据会话"
+                                }
                             ),
                         );
                         let (to_bridge_tx, to_bridge_rx) = mpsc::channel::<BridgeDataMsg>();
@@ -2714,6 +2763,7 @@ mod tests {
                 "192.168.1.50:47890".parse().unwrap(),
             )],
             pairing_mode: false,
+            display_name: None,
         }
         .encode_json()
         .unwrap();
@@ -2818,9 +2868,7 @@ mod tests {
         let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
         let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
         // 双端均无已配对设备，仅 A 先开启配对模式。
-        svc_a
-            .enter_pairing_mode(Duration::from_secs(60))
-            .unwrap();
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
 
         let rt_a = RelayRuntime::start(
             Arc::clone(&svc_a),
@@ -2854,18 +2902,37 @@ mod tests {
         assert!(!rt_b.status_snapshot().online);
 
         // B 随后开启配对模式：双方重新注册并互相收到 16 位配对候选。
-        svc_b
-            .enter_pairing_mode(Duration::from_secs(60))
-            .unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
         rt_b.notify_refresh();
         assert!(wait_until(Duration::from_secs(5), || {
             rt_a.status_snapshot().online
                 && rt_b.status_snapshot().online
                 && rt_a.status_snapshot().pairing_available
                 && rt_b.status_snapshot().pairing_available
-                && rt_a.pairing_peers_snapshot() == vec![prefix_b.clone()]
-                && rt_b.pairing_peers_snapshot() == vec![derive_did_prefix(id_a).unwrap()]
+                && rt_a
+                    .pairing_peers_snapshot()
+                    .into_iter()
+                    .map(|(prefix, _)| prefix)
+                    .collect::<Vec<_>>()
+                    == vec![prefix_b.clone()]
+                && rt_b
+                    .pairing_peers_snapshot()
+                    .into_iter()
+                    .map(|(prefix, _)| prefix)
+                    .collect::<Vec<_>>()
+                    == vec![derive_did_prefix(id_a).unwrap()]
         }));
+        // 对端的广播展示名称应随匹配候选中继下发（自定义设备名或系统主机名）。
+        assert!(rt_a
+            .pairing_peers_snapshot()
+            .first()
+            .and_then(|(_, name)| name.clone())
+            .is_some());
+        assert!(rt_b
+            .pairing_peers_snapshot()
+            .first()
+            .and_then(|(_, name)| name.clone())
+            .is_some());
 
         // 3.3：目标不在配对列表时不可打开桥接；在列表时可打开。
         assert!(matches!(
@@ -2952,9 +3019,7 @@ mod tests {
 
         let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
-        svc_a
-            .enter_pairing_mode(Duration::from_secs(60))
-            .unwrap();
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
         let rt_a = RelayRuntime::start(
             Arc::clone(&svc_a),
             id_a.to_string(),
@@ -2984,7 +3049,8 @@ mod tests {
     }
 
     #[test]
-    fn tls_config_declares_http1_alpn_and_only_tls13() {        let cfg = tls_config().unwrap();
+    fn tls_config_declares_http1_alpn_and_only_tls13() {
+        let cfg = tls_config().unwrap();
         // 我们将 rustls 限定为 TLS 1.3（未启用 tls12 feature），并显式声明 http/1.1 ALPN，
         // 避免部分公网链路上的中间设备重置无 ALPN 的 ClientHello。
         assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);

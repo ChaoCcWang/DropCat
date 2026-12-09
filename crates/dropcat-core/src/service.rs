@@ -512,6 +512,34 @@ impl CoreService {
         }
     }
 
+    /// 清除历史遗留的回环最后已知地址（Relay/AWDL 临时桥接端口不可复用）。
+    pub fn clear_loopback_last_known_address(&self, device_id: &str) -> Result<(), CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(mut device) = guard
+            .storage
+            .device(device_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(());
+        };
+        let Some(address) = device.last_known_address.as_deref() else {
+            return Ok(());
+        };
+        let is_loopback = address
+            .parse::<std::net::SocketAddr>()
+            .map(|addr| addr.ip().is_loopback() || addr.ip().is_unspecified())
+            .unwrap_or(false);
+        if !is_loopback {
+            return Ok(());
+        }
+        device.last_known_address = None;
+        guard
+            .storage
+            .save_device(&device)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(())
+    }
+
     /// 读取指定设备缓存的全部多路径端点（按通道优先级、验证时间与 RTT 排序）。
     pub fn list_device_endpoints(&self, device_id: &str) -> Result<Vec<DeviceEndpoint>, CoreError> {
         let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
@@ -749,6 +777,31 @@ impl CoreService {
         guard
             .storage
             .clear_history(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 清除未配对设备的会话：删除设备记录及全部聊天、文件与传输历史，
+    /// 设备将从设备列表消失；磁盘上已接收的文件不会被删除。
+    /// 仍处于已配对状态时拒绝（需先解除配对）。
+    pub fn clear_peer_session(&self, peer_id: &str) -> Result<EventSequence, CoreError> {
+        if peer_id.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(device) = guard
+            .storage
+            .device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        if device.pairing_state == PairingState::Available {
+            return Err(CoreError::InvalidInput);
+        }
+        guard
+            .storage
+            .delete_device_session(peer_id)
             .map_err(|_| CoreError::Unavailable)?;
         Ok(guard.record_change())
     }
@@ -2191,6 +2244,38 @@ pub unsafe extern "C" fn dropcat_core_clear_history(
     }
 }
 
+/// 清除未配对设备的会话：删除设备记录与全部聊天/文件历史（不删除磁盘文件），
+/// 清除后该设备不再出现在设备列表中。仍处于已配对状态时返回 -1。
+///
+/// # Safety
+/// `handle`、`peer_id` 必须有效；`out_sequence` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_clear_session(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    match handle.service.clear_peer_session(peer_str) {
+        Ok(seq) => {
+            if !out_sequence.is_null() {
+                *out_sequence = seq.0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
 /// FFI 文件发送错误码：经 Relay 发送的文件达到或超过 200 MiB 上限。
 pub const SEND_FILES_ERR_RELAY_FILE_TOO_LARGE: i32 = -3;
 
@@ -2837,6 +2922,7 @@ pub unsafe extern "C" fn dropcat_core_relay_pairing_peers(
         .unwrap_or_default();
     let encoded: Result<Vec<_>, _> = peers
         .into_iter()
+        .map(|(prefix, _)| prefix)
         .map(CString::new)
         .collect::<Result<_, std::ffi::NulError>>();
     let Ok(encoded) = encoded else {
@@ -2844,6 +2930,41 @@ pub unsafe extern "C" fn dropcat_core_relay_pairing_peers(
     };
     for prefix in encoded {
         callback(context, prefix.as_ptr());
+    }
+    0
+}
+
+/// 与 `dropcat_core_relay_pairing_peers` 相同，但额外下发配对设备的广播展示名称（可为 NULL）。
+///
+/// # Safety
+/// `handle` 与 `callback` 在本次调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_relay_pairing_peers_named(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let peers = handle
+        .relay
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| r.pairing_peers_snapshot()))
+        .unwrap_or_default();
+    for (prefix, display_name) in peers {
+        let Ok(prefix) = CString::new(prefix) else {
+            return -3;
+        };
+        let display_name = display_name.and_then(|name| CString::new(name).ok());
+        let name_ptr = display_name
+            .as_ref()
+            .map_or(std::ptr::null(), |name| name.as_ptr());
+        callback(context, prefix.as_ptr(), name_ptr);
     }
     0
 }
@@ -3096,6 +3217,76 @@ mod tests {
             restored.devices[0].note.as_deref(),
             Some(format!("备注-{}", EVENT_BUFFER_LIMIT + 4).as_str())
         );
+    }
+
+    #[test]
+    fn clear_peer_session_removes_device_and_history_only_when_unpaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.sqlite");
+        let service = CoreService::open(&db).unwrap();
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-1".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Mac Studio".into(),
+                        note: None,
+                        last_known_address: Some("192.168.1.9:7777".into()),
+                        pairing_state: PairingState::None,
+                    })?;
+                    store.create_conversation(&StoredConversation {
+                        id: "chat-1".into(),
+                        device_id: "peer-1".into(),
+                        created_at: 1,
+                    })?;
+                    store.insert_message(&StoredMessage {
+                        sender_id: "peer-1".into(),
+                        id: "m1".into(),
+                        conversation_id: "chat-1".into(),
+                        direction: StoredDirection::Incoming,
+                        text: "hello".into(),
+                        status: StoredMessageStatus::Received,
+                        created_at: 2,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+
+        let seq = service.clear_peer_session("peer-1").unwrap();
+        assert!(seq.0 >= 1);
+        assert!(service.device_snapshot().unwrap().devices.is_empty());
+        assert!(service.messages_for_peer("peer-1").unwrap().0.is_empty());
+        assert!(matches!(
+            service.clear_peer_session("peer-1"),
+            Err(CoreError::InvalidInput)
+        ));
+
+        // 已配对设备必须先解除配对，不能直接清除会话。
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-2".into(),
+                        public_key: vec![4, 5, 6],
+                        name: "Windows PC".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })?;
+                    store.update_pairing_state("peer-2", PairingState::PendingConfirmation)?;
+                    store.update_pairing_state("peer-2", PairingState::CommitUncertain)?;
+                    store.update_pairing_state("peer-2", PairingState::Available)
+                },
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            service.clear_peer_session("peer-2"),
+            Err(CoreError::InvalidInput)
+        ));
+        assert_eq!(service.device_snapshot().unwrap().devices.len(), 1);
     }
 
     #[test]
@@ -4035,8 +4226,7 @@ mod tests {
                     (&mut online as *mut u8).cast(),
                 )
             };
-            let code =
-                unsafe { dropcat_core_relay_pairing_support(handle, &mut support) };
+            let code = unsafe { dropcat_core_relay_pairing_support(handle, &mut support) };
             if code != 0 || online == 0 || support == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 false
@@ -4075,10 +4265,7 @@ mod tests {
             unsafe { dropcat_core_exit_pairing_mode(handle, &mut seq) },
             0
         );
-        assert_eq!(
-            unsafe { dropcat_core_stop_network(handle) },
-            0
-        );
+        assert_eq!(unsafe { dropcat_core_stop_network(handle) }, 0);
         unsafe { dropcat_core_destroy(handle) };
         let _ = shutdown_tx.send(());
     }

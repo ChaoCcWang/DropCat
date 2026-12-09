@@ -955,6 +955,61 @@ test('relay pairing candidates render with local prefix and invoke connect_pairi
   h.win.triggerBeforeUnload();
 });
 
+test('relay pairing shows broadcast display name instead of did prefix', async () => {
+  const h = createHarness();
+  h.state.settings.relay_enabled = true;
+  h.state.snapshot.relay_status = {
+    state: 'connected', state_label: '已连接', enabled: true, online: true,
+    used_bytes_today: 0, daily_budget_bytes: 0, matched_peers: 0,
+    last_error: null, server_version: 2, pairing_available: true,
+  };
+  h.state.snapshot.relay_pairing_available = true;
+  h.state.snapshot.relay_pairing_peers = [
+    { did_prefix: '2222222222222222', display_name: '客厅 Windows' },
+  ];
+  await h.app.ready;
+  await flush();
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
+  await flush();
+  const html = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(html, /客厅 Windows/);
+  assert.ok(html.indexOf('客厅 Windows') < html.indexOf('22222222…') || !html.includes('22222222…'));
+  h.root.querySelector('button[data-action="relay-peer"][data-id="2222222222222222"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'connect_pairing_via_relay' && c.args.didPrefix === '2222222222222222'));
+  h.win.triggerBeforeUnload();
+});
+
+test('lan candidates already shown via relay pairing are hidden', async () => {
+  const h = createHarness();
+  h.state.settings.relay_enabled = true;
+  h.state.snapshot.relay_status = {
+    state: 'connected', state_label: '已连接', enabled: true, online: true,
+    used_bytes_today: 0, daily_budget_bytes: 0, matched_peers: 0,
+    last_error: null, server_version: 2, pairing_available: true,
+  };
+  h.state.snapshot.relay_pairing_available = true;
+  h.state.snapshot.relay_pairing_peers = [
+    { did_prefix: 'a1b2c3d4e5f60718', display_name: 'DESKTOP-K02CA1T' },
+  ];
+  h.state.candidates = [
+    { id: 'cand-dup', display_name: 'DESKTOP-K02CA1T', interface_description: '局域网 mDNS', address: '172.18.1.5', port: 47890, source: 'mDNS/DNS-SD', device_id_prefix: 'a1b2c3d4e5f60718' },
+    { id: 'cand-other', display_name: 'OtherPC', interface_description: '局域网 mDNS', address: '172.18.1.6', port: 47890, source: 'mDNS/DNS-SD', device_id_prefix: 'ffffffffffffffff' },
+  ];
+  await h.app.ready;
+  await flush();
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
+  await flush();
+  const html = h.root.querySelector('.page-scroll').innerHTML;
+  assert.doesNotMatch(html, /data-id="cand-dup"/);
+  assert.match(html, /data-id="cand-other"/);
+  h.win.triggerBeforeUnload();
+});
+
 test('relay pairing hint explains when relay is disabled', async () => {
   const h = createHarness();
   await h.app.ready;
@@ -1010,7 +1065,7 @@ test('relay settings, connection test, relay badge and 200MB error message work'
   h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
   await flush();
   assert.match(h.root.querySelector('.page-footer').innerHTML, /当前通过公网中继（仅支持单文件小于 200 MB/);
-  h.root.querySelector('button[data-action="pick-files"]').dispatch('click');
+  h.emit('dropcat-file-drop', { paths: ['C:\\temp\\big.bin'] });
   await flush();
   assert.match(h.root.querySelector('.page-notice').innerHTML, /超过中继小文件上限（200 MB），请改用直连、AWDL 或有线/);
 
@@ -1102,7 +1157,7 @@ test('transport switch shows in-progress, success and failure notices with refre
   h.win.triggerBeforeUnload();
 });
 
-test('right-click is fully disabled and shows no menu', async () => {
+test('right-click on a text bubble opens a custom select-all/copy menu', async () => {
   const h = createHarness();
   await h.app.ready;
   await flush();
@@ -1111,6 +1166,67 @@ test('right-click is fully disabled and shows no menu', async () => {
   const bubble = h.root.querySelector('.msg-bubble');
   const evt = bubble.dispatch('contextmenu', { clientX: 80, clientY: 120 });
   assert.equal(evt.defaultPrevented, true);
+  const menu = h.root.ownerDocument.body.querySelector('.context-menu');
+  assert.ok(menu, 'custom context menu should be rendered');
+  const items = menu.querySelectorAll('.context-menu-item');
+  assert.deepEqual(items.map((item) => item.textContent), ['全选', '复制']);
+
+  items[1].dispatch('click');
+  await flush();
+  assert.equal(h.win.clipboardWrites.at(-1), 'Hello <b>XSS</b>');
   assert.equal(h.root.ownerDocument.body.querySelector('.context-menu'), null);
+
+  // 非消息气泡区域仍然不显示任何菜单。
+  const blankEvt = h.root.dispatch('contextmenu', { clientX: 10, clientY: 10 });
+  assert.equal(blankEvt.defaultPrevented, true);
+  assert.equal(h.root.ownerDocument.body.querySelector('.context-menu'), null);
+  h.win.triggerBeforeUnload();
+});
+
+test('composer uses one input box, keeps send at bottom-right, and pastes files or text', async () => {
+  let paths = ['C:\\Users\\Alice\\Paste\\note.txt'];
+  const h = createHarness({
+    handlers: {
+      clipboard_file_paths: () => paths,
+      send_files: () => 'req-paste',
+    },
+  });
+  await h.app.ready;
+  await flush();
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+
+  assert.ok(h.root.querySelector('.chat-composer-box'));
+  assert.equal(h.root.querySelector('button[data-action="pick-files"]'), null);
+  assert.ok(h.root.querySelector('#send-message-button'));
+
+  const textarea = h.root.querySelector('#chat-text');
+  textarea.dispatch('paste', { clipboardData: { getData: () => '' } });
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'clipboard_file_paths'));
+  assert.ok(h.calls.some((c) => c.cmd === 'send_files' && c.args.paths[0] === 'C:\\Users\\Alice\\Paste\\note.txt'));
+
+  paths = [];
+  const textareaAfter = h.root.querySelector('#chat-text');
+  textareaAfter.dispatch('paste', {
+    clipboardData: { getData: (type) => (type === 'text' ? '粘贴文本' : '') },
+  });
+  await flush();
+  assert.equal(textareaAfter.value, '粘贴文本');
+  h.win.triggerBeforeUnload();
+});
+
+test('unpaired device session can be cleared and removed from the device list', async () => {
+  const h = createHarness({ handlers: { clear_session: () => true } });
+  h.state.devices[1].pairing_state = 'none';
+  await h.app.ready;
+  await flush();
+  h.root.querySelector('button[data-action="ask-clear-session"][data-id="dev-offline"]').dispatch('click');
+  await flush();
+  const confirm = h.root.querySelector('button[data-action="confirm-clear-session"][data-id="dev-offline"]');
+  assert.ok(confirm, 'clear session confirmation should be rendered');
+  confirm.dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'clear_session' && c.args.peerId === 'dev-offline'));
   h.win.triggerBeforeUnload();
 });

@@ -103,10 +103,7 @@ async fn update_device_note(
 }
 
 #[tauri::command]
-async fn unpair_device(
-    state: State<'_, Arc<AppState>>,
-    device_id: String,
-) -> Result<bool, String> {
+async fn unpair_device(state: State<'_, Arc<AppState>>, device_id: String) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.unpair_device(&device_id))
         .await
@@ -214,10 +211,7 @@ async fn connect_pairing_via_relay(
 }
 
 #[tauri::command]
-async fn confirm_pairing(
-    state: State<'_, Arc<AppState>>,
-    attempt_id: u64,
-) -> Result<bool, String> {
+async fn confirm_pairing(state: State<'_, Arc<AppState>>, attempt_id: u64) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.confirm_pairing(attempt_id))
         .await
@@ -225,10 +219,7 @@ async fn confirm_pairing(
 }
 
 #[tauri::command]
-async fn reject_pairing(
-    state: State<'_, Arc<AppState>>,
-    attempt_id: u64,
-) -> Result<bool, String> {
+async fn reject_pairing(state: State<'_, Arc<AppState>>, attempt_id: u64) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.reject_pairing(attempt_id))
         .await
@@ -287,14 +278,26 @@ async fn retry_message(
 }
 
 #[tauri::command]
-async fn clear_history(
-    state: State<'_, Arc<AppState>>,
-    peer_id: String,
-) -> Result<bool, String> {
+async fn clear_history(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.clear_history(&peer_id))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_session(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.clear_session(&peer_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clipboard_file_paths() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(crate::platform::clipboard_file_paths)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -343,9 +346,11 @@ async fn accept_file_offer(
     save_dir: Option<String>,
 ) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || st.accept_file_offer(&request_id, save_dir.as_deref()))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        st.accept_file_offer(&request_id, save_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -547,6 +552,8 @@ fn main() {
             send_message,
             retry_message,
             clear_history,
+            clear_session,
+            clipboard_file_paths,
             files_list,
             send_files,
             pick_files,
@@ -567,8 +574,10 @@ fn main() {
             // 1. 适配桌面可用工作区并居中展示 440×680 单栏窗口
             if let Some(window) = app.get_webview_window("main") {
                 // 窗口宽度上下限与禁用最大化：既限制布局不被拉得过宽，也移除全屏/最大化入口。
-                let _ = window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(340.0, 420.0))));
-                let _ = window.set_max_size(Some(tauri::Size::Logical(LogicalSize::new(720.0, 10000.0))));
+                let _ =
+                    window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(340.0, 420.0))));
+                let _ = window
+                    .set_max_size(Some(tauri::Size::Logical(LogicalSize::new(720.0, 10000.0))));
                 let _ = window.set_maximizable(false);
                 let monitor = match window.current_monitor()? {
                     Some(monitor) => Some(monitor),
@@ -600,8 +609,7 @@ fn main() {
             let show_item = MenuItem::with_id(app, "show", "显示抛猫主窗口", true, None::<&str>)?;
             let pair_on =
                 MenuItem::with_id(app, "pair_on", "开启配对模式（3 分钟）", true, None::<&str>)?;
-            let pair_off =
-                MenuItem::with_id(app, "pair_off", "退出配对模式", true, None::<&str>)?;
+            let pair_off = MenuItem::with_id(app, "pair_off", "退出配对模式", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出抛猫", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &pair_on, &pair_off, &quit_item])?;
 
@@ -848,4 +856,3 @@ fn build_desktop_error_html(retry_url: &str, status_code: i32) -> String {
 </html>"#
     )
 }
-

@@ -403,6 +403,47 @@ fn clearing_history_keeps_files_and_other_devices() {
 }
 
 #[test]
+fn delete_device_session_removes_history_and_device_but_keeps_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let physical_file = dir.path().join("session-file.txt");
+    fs::write(&physical_file, b"keep me").unwrap();
+    let mut store = Storage::open_in_memory().unwrap();
+    setup(&store);
+    store.insert_message(&message()).unwrap();
+    store
+        .create_file_transfer(
+            &file(Some(physical_file.to_string_lossy().into_owned())),
+            &transfer(),
+        )
+        .unwrap();
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: "peer".into(),
+            transport_kind: EndpointTransport::Lan,
+            address: "192.0.2.1:1234".into(),
+            last_verified_ms: Some(1),
+            last_rtt_ms: Some(3),
+            updated_ms: 4,
+        })
+        .unwrap();
+
+    store.delete_device_session("peer").unwrap();
+
+    assert_eq!(store.device("peer").unwrap(), None);
+    assert!(store.devices().unwrap().is_empty());
+    assert_eq!(store.conversation_for_device("peer").unwrap(), None);
+    assert!(store.messages("chat").unwrap().is_empty());
+    assert!(store.files("chat").unwrap().is_empty());
+    assert!(store.transfers("f1").unwrap().is_empty());
+    assert!(store.list_device_endpoints("peer").unwrap().is_empty());
+    assert_eq!(fs::read(physical_file).unwrap(), b"keep me");
+    assert!(matches!(
+        store.delete_device_session("missing"),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
 fn device_updates_preserve_identity_and_defaults_are_explicit() {
     let store = Storage::open_in_memory().unwrap();
     assert_eq!(store.settings().unwrap(), Settings::default());
@@ -657,7 +698,10 @@ fn device_endpoints_crud_rejects_loopback_and_enforces_lru_cap() {
                 updated_ms: 100,
             })
             .unwrap_err();
-        assert!(matches!(err, Error::InvalidEndpoint), "expected InvalidEndpoint for {bad}");
+        assert!(
+            matches!(err, Error::InvalidEndpoint),
+            "expected InvalidEndpoint for {bad}"
+        );
     }
 
     // Insert AWDL hint + two LAN endpoints with different RTTs.
@@ -782,4 +826,3 @@ fn v5_migration_adds_relay_settings_with_safe_defaults() {
         Some("wss://relay.example.com/ws")
     );
 }
-

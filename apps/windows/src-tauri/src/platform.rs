@@ -72,6 +72,58 @@ pub fn firewall_hint_text() -> String {
         .to_owned()
 }
 
+/// 读取系统剪贴板中复制的文件路径（资源管理器 Ctrl+C / 复制后为 CF_HDROP）。
+/// 非 Windows 平台返回空列表；目录会被忽略，仅返回普通文件。
+#[cfg(target_os = "windows")]
+pub fn clipboard_file_paths() -> Vec<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Ole::CF_HDROP;
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP)) } == 0 {
+        return Vec::new();
+    }
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return Vec::new();
+    }
+
+    let mut paths = Vec::new();
+    let handle = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
+    if !handle.is_null() {
+        let drop = handle as HDROP;
+        let count = unsafe { DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0) };
+        for index in 0..count {
+            let len = unsafe { DragQueryFileW(drop, index, std::ptr::null_mut(), 0) };
+            if len == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u16; len as usize + 1];
+            let written = unsafe {
+                DragQueryFileW(drop, index, buffer.as_mut_ptr(), buffer.len() as u32)
+            };
+            if written == 0 {
+                continue;
+            }
+            let path = PathBuf::from(OsString::from_wide(&buffer[..written as usize]));
+            if path.is_file() {
+                paths.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    unsafe { CloseClipboard() };
+    paths
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn clipboard_file_paths() -> Vec<String> {
+    Vec::new()
+}
+
 /// 打开指定文件或目录所在位置（Windows 使用 `explorer.exe /select,<path>`）。
 pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
     if !path.exists() {
