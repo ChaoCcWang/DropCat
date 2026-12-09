@@ -23,6 +23,16 @@ DROPCAT_RELAY_LISTEN="0.0.0.0:8443" \
 ./crates/dropcat-relay/target/release/dropcat-relay
 ```
 
+> **升级已有二进制部署（容易漏掉）**：在仓库里 `cargo build` 只会更新 `target/release/dropcat-relay`，
+> **不会**替换服务实际启动的那份文件。必须把新二进制安装/覆盖到服务路径后再重启，例如：
+>
+> ```bash
+> install -m 0755 crates/dropcat-relay/target/release/dropcat-relay /usr/local/bin/dropcat-relay
+> systemctl restart dropcat-relay
+> ```
+>
+> 只执行 `systemctl restart` 而没替换二进制，服务运行的仍是旧版本。
+
 ## 2. Docker 构建与运行
 
 ```bash
@@ -36,13 +46,35 @@ docker run -d --name dropcat-relay --restart unless-stopped \
   dropcat-relay:latest
 ```
 
+> **升级已有 Docker 部署（容易漏掉）**：`docker build` 后必须**重建容器**，`docker restart` 会继续使用旧镜像：
+>
+> ```bash
+> docker build -f deploy/relay/Dockerfile -t dropcat-relay:latest .
+> docker rm -f dropcat-relay
+> docker run -d --name dropcat-relay --restart unless-stopped \
+>   -p 127.0.0.1:8443:8443 -e RUST_LOG="info" dropcat-relay:latest
+> # 或使用 compose：
+> # docker compose up -d --build --force-recreate
+> ```
+
 ## 3. 健康检查与冒烟验证
+
+> **升级后客户端会自行重连**（服务端重启会短暂断开 WSS，客户端自动恢复）。无需重装客户端；
+> 但 Relay 配对展示名称需要**服务端与对端客户端都已升级**，验证方式见本节末尾。
 
 ```bash
 # 健康检查（不暴露设备信息）
 curl -s http://127.0.0.1:8443/healthz
 # 返回示例：{"status":"ok","protocol_version":1,"online_devices":0}
 ```
+
+配对展示名称升级验证：两端进入配对模式后，客户端日志应出现
+
+```
+[relay] 配对候选更新：N 个，带名称 M 个
+```
+
+`M > 0` 表示服务端已下发名称；`M = 0` 说明服务端或对端客户端仍是旧版本（或对端未设置展示名称且无系统主机名）。
 
 客户端（或反代就绪后）使用地址：`wss://relay.example.com/ws`（本地开发允许 `ws://127.0.0.1:8443/ws`）。建议在客户端设置页点击「测试连接」确认 TLS 证书、可达性与协议版本。
 
