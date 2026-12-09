@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn loopback_pairing_address_is_not_persisted() {
-        let store = Storage::open_in_memory().unwrap();
+        let store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
         let now = Instant::now();
         let mut session = PairingSession::new(RateLimitConfig::default(), Duration::from_secs(30));
         session
@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn refuses_attempt_outside_pairing_mode_and_after_expiry() {
-        let store = Storage::open_in_memory().unwrap();
+        let store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
         let now = Instant::now();
         let mut session = PairingSession::new(RateLimitConfig::default(), Duration::from_secs(30));
 
@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn single_side_confirmation_never_grants_trust() {
-        let store = Storage::open_in_memory().unwrap();
+        let store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
         let now = Instant::now();
         let mut session = PairingSession::new(RateLimitConfig::default(), Duration::from_secs(30));
         session
@@ -685,7 +685,7 @@ mod tests {
     fn mutual_confirmation_requires_verified_commit_ack_and_preserves_uncertain_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("pairing.sqlite");
-        let store = Storage::open(&db).unwrap();
+        let store = Storage::open(&db, &crate::test_database_key()).unwrap();
         let now = Instant::now();
         let mut session = PairingSession::new(RateLimitConfig::default(), Duration::from_secs(30));
         session
@@ -707,7 +707,7 @@ mod tests {
         bad_session
             .enter_pairing_mode(now, Duration::from_secs(60))
             .unwrap();
-        let bad_store = Storage::open_in_memory().unwrap();
+        let bad_store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
         let bad_attempt = bad_session
             .begin_attempt(now, candidate.clone(), &bad_store)
             .unwrap();
@@ -765,7 +765,7 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let reopened = Storage::open(&db).unwrap();
+        let reopened = Storage::open(&db, &crate::test_database_key()).unwrap();
         let incomplete = PairingSession::incomplete_devices(&reopened).unwrap();
         assert_eq!(incomplete.len(), 1);
         assert_eq!(incomplete[0].pairing_state, PairingState::CommitUncertain);
@@ -875,7 +875,7 @@ mod tests {
 
     #[test]
     fn rate_limit_blocks_excessive_attempts_until_window_passes() {
-        let store = Storage::open_in_memory().unwrap();
+        let store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
         let now = Instant::now();
         let mut session = PairingSession::new(
             RateLimitConfig {
@@ -916,7 +916,7 @@ mod tests {
 
     #[test]
     fn identity_conflict_does_not_overwrite_existing_public_key() {
-        let store = Storage::open_in_memory().unwrap();
+        let store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
         let now = Instant::now();
         let mut session = PairingSession::new(RateLimitConfig::default(), Duration::from_secs(30));
         session

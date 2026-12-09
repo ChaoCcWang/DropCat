@@ -12,9 +12,16 @@ pub mod tls_identity;
 pub mod transport;
 pub mod wire;
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::c_char;
 use std::fmt;
 use std::net::SocketAddr;
+
+/// Fixed key for unit tests. Production keys come from the platform secure store.
+#[cfg(test)]
+pub(crate) fn test_database_key() -> dropcat_storage::DatabaseKey {
+    dropcat_storage::DatabaseKey::from_bytes(&[0x37; dropcat_storage::DATABASE_KEY_LEN])
+        .expect("test database key length")
+}
 
 /// 公钥规范编码的完整 SHA-256 指纹；不能用短指纹进行身份判断。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -143,59 +150,63 @@ pub unsafe extern "C" fn dropcat_core_status_event(
     }
 }
 
-/// 读取本地记录供离线展示；调用不会建立连接或授予信任。
-/// 全部字段成功转换后才调用回调；空字符串表示备注或地址未保存。
-/// 返回 0 成功，-1 参数无效，-2 数据库读取失败，-3 字段包含 NUL。
+/// 读取数据库文件头状态：0 缺失，1 明文，2 加密；-1 参数无效，-2 I/O 失败。
 ///
 /// # Safety
-/// `path` 必须指向调用期间有效的 NUL 结尾 UTF-8 字符串；回调和上下文
-/// 必须在同步调用期间有效。回调不得保留字段指针或跨 FFI 边界展开异常。
+/// `path` 必须指向调用期间有效的 NUL 结尾 UTF-8 字符串。
 #[no_mangle]
-pub unsafe extern "C" fn dropcat_history_devices(
-    path: *const c_char,
-    callback: Option<
-        extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, *const c_char),
-    >,
-    context: *mut c_void,
-) -> i32 {
-    let Some(callback) = callback else { return -1 };
+pub unsafe extern "C" fn dropcat_database_status(path: *const c_char) -> i32 {
     if path.is_null() {
         return -1;
     }
-    let Ok(path) = CStr::from_ptr(path).to_str() else {
+    let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else {
         return -1;
     };
     if path.is_empty() {
         return -1;
     }
-    let Ok(store) = dropcat_storage::Storage::open(path) else {
-        return -2;
-    };
-    let Ok(devices) = store.devices() else {
-        return -2;
-    };
-    let rows: Result<Vec<_>, _> = devices
-        .into_iter()
-        .map(|device| {
-            Ok((
-                CString::new(device.id)?,
-                CString::new(device.name)?,
-                CString::new(device.note.unwrap_or_default())?,
-                CString::new(device.last_known_address.unwrap_or_default())?,
-            ))
-        })
-        .collect::<Result<_, std::ffi::NulError>>();
-    let Ok(rows) = rows else { return -3 };
-    for (id, name, note, address) in rows {
-        callback(
-            context,
-            id.as_ptr(),
-            name.as_ptr(),
-            note.as_ptr(),
-            address.as_ptr(),
-        );
+    match dropcat_storage::database_status(path) {
+        Ok(dropcat_storage::DatabaseStatus::Missing) => 0,
+        Ok(dropcat_storage::DatabaseStatus::Plaintext) => 1,
+        Ok(dropcat_storage::DatabaseStatus::Encrypted) => 2,
+        Err(_) => -2,
     }
-    0
+}
+
+/// 将明文历史库迁移为加密库：0 成功，-1 参数无效，-2 密钥无效，
+/// -3 不是明文库，-4 I/O 或存储错误。
+///
+/// # Safety
+/// `path` 必须指向有效的 NUL 结尾 UTF-8 字符串；`key` 必须指向 `key_len` 个有效字节。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_database_migrate(
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+) -> i32 {
+    if path.is_null() {
+        return -1;
+    }
+    let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else {
+        return -1;
+    };
+    if path.is_empty() {
+        return -1;
+    }
+    if key.is_null() || key_len != dropcat_storage::DATABASE_KEY_LEN {
+        return -2;
+    }
+    let key_bytes = std::slice::from_raw_parts(key, key_len);
+    let Ok(key) = dropcat_storage::DatabaseKey::from_bytes(key_bytes) else {
+        return -2;
+    };
+    match dropcat_storage::migrate_plaintext_to_encrypted(path, &key) {
+        Ok(()) => 0,
+        Err(dropcat_storage::Error::UnexpectedFileFormat) => -3,
+        Err(dropcat_storage::Error::InvalidKeyLength { .. }) => -2,
+        Err(dropcat_storage::Error::UnsupportedVersion { .. }) => -5,
+        Err(_) => -4,
+    }
 }
 
 /// 序号只在同一核心实例存续期间有效；重启或发现缺口后必须读取完整快照。
@@ -294,104 +305,6 @@ mod tests {
             unsafe { dropcat_core_status_event(None, std::ptr::null_mut()) },
             -1
         );
-    }
-
-    #[test]
-    fn history_callback_reads_persisted_records_without_granting_trust() {
-        extern "C" fn collect(
-            context: *mut c_void,
-            id: *const c_char,
-            name: *const c_char,
-            note: *const c_char,
-            address: *const c_char,
-        ) {
-            let rows = unsafe { &mut *(context as *mut Vec<(String, String, String, String)>) };
-            let copy = |ptr| unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
-            rows.push((copy(id), copy(name), copy(note), copy(address)));
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.sqlite");
-        let store = dropcat_storage::Storage::open(&path).unwrap();
-        for id in ["paired", "unpaired"] {
-            store
-                .save_device(&dropcat_storage::Device {
-                    id: id.into(),
-                    public_key: vec![1],
-                    name: "设备".into(),
-                    note: None,
-                    last_known_address: Some("192.0.2.5:1234".into()),
-                    pairing_state: dropcat_storage::PairingState::None,
-                })
-                .unwrap();
-        }
-        drop(store);
-        let path = CString::new(path.to_str().unwrap()).unwrap();
-        let mut rows: Vec<(String, String, String, String)> = Vec::new();
-        assert_eq!(
-            unsafe {
-                dropcat_history_devices(
-                    path.as_ptr(),
-                    Some(collect),
-                    (&mut rows as *mut Vec<(String, String, String, String)>).cast(),
-                )
-            },
-            0
-        );
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].1, "设备");
-        assert_eq!(rows[0].2, "");
-        assert_eq!(rows[0].3, "192.0.2.5:1234");
-        assert_eq!(
-            unsafe {
-                dropcat_history_devices(std::ptr::null(), Some(collect), std::ptr::null_mut())
-            },
-            -1
-        );
-        assert_eq!(
-            unsafe { dropcat_history_devices(path.as_ptr(), None, std::ptr::null_mut()) },
-            -1
-        );
-    }
-
-    #[test]
-    fn history_callback_rejects_invalid_fields_without_partial_delivery() {
-        extern "C" fn count(
-            context: *mut c_void,
-            _: *const c_char,
-            _: *const c_char,
-            _: *const c_char,
-            _: *const c_char,
-        ) {
-            // 同步调用期间，上下文指向测试计数器。
-            unsafe { *(context as *mut usize) += 1 };
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.sqlite");
-        let store = dropcat_storage::Storage::open(&path).unwrap();
-        for (id, name) in [("first", "valid"), ("second", "invalid\0name")] {
-            store
-                .save_device(&dropcat_storage::Device {
-                    id: id.into(),
-                    public_key: vec![1],
-                    name: name.into(),
-                    note: None,
-                    last_known_address: None,
-                    pairing_state: dropcat_storage::PairingState::None,
-                })
-                .unwrap();
-        }
-        drop(store);
-        let path = CString::new(path.to_str().unwrap()).unwrap();
-        let mut delivered = 0usize;
-        let result = unsafe {
-            dropcat_history_devices(
-                path.as_ptr(),
-                Some(count),
-                (&mut delivered as *mut usize).cast(),
-            )
-        };
-        assert_eq!(result, -3);
-        assert_eq!(delivered, 0);
     }
 
     #[test]

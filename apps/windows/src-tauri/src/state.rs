@@ -1,3 +1,4 @@
+use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,11 +17,12 @@ use dropcat_core::service::CoreService;
 use dropcat_core::transport::TransportKind;
 use dropcat_core::{DeviceId, PROTOCOL_VERSION};
 use dropcat_storage::{
-    Direction as StoredDirection, MessageStatus as StoredMessageStatus, PairingState,
-    Settings as StoredSettings, TransferStatus as StoredTransferStatus,
+    DatabaseKey, DatabaseStatus, Direction as StoredDirection, MessageStatus as StoredMessageStatus,
+    PairingState, Settings as StoredSettings, TransferStatus as StoredTransferStatus,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::database_key::{DatabaseKeyLoad, WindowsDatabaseKeyStore};
 use crate::discovery::{
     collect_local_ips, normalize_ip, DiscoveredCandidateDto, LanDiscoveryManager,
 };
@@ -207,6 +209,8 @@ pub struct AppSnapshotDto {
     pub effective_download_dir: String,
     pub login_item_status: LoginItemStatusDto,
     pub firewall_hint: String,
+    /// 非空表示加密历史库无法打开；此时服务运行在仅配对数据的降级模式。
+    pub history_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -349,6 +353,7 @@ pub struct AppState {
     data_dir: PathBuf,
     log_file_path: PathBuf,
     service: Arc<CoreService>,
+    history_error: Option<String>,
     identity_store: WindowsIdentityStore,
     identity_snapshot: Mutex<IdentitySnapshot>,
     runtime: Mutex<Option<Arc<LanRuntime>>>,
@@ -383,11 +388,26 @@ impl AppState {
     ) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建应用数据目录：{e}"))?;
         let log_file_path = default_log_file_path(&data_dir);
+        let database_key_store =
+            WindowsDatabaseKeyStore::new(&data_dir, Arc::clone(&protection_backend));
+        // A reset requested by the UI is applied before any database is opened,
+        // so the old encrypted history file has no live handles.
+        apply_pending_history_reset(&data_dir, &database_key_store)?;
         let db_path = data_dir.join("history.sqlite");
-        let service = Arc::new(
-            CoreService::open(&db_path)
-                .map_err(|_| "无法打开本地数据库（可能版本不兼容或路径不可写）".to_owned())?,
-        );
+        let (service, history_error) = match open_history_service(&db_path, &database_key_store) {
+            Ok(service) => (Arc::new(service), None),
+            Err(message) => {
+                log_warn(
+                    "win",
+                    format!("加密历史库不可用，进入仅配对数据模式：{message}"),
+                );
+                // Pairing data lives in devices.sqlite; never generate a new key
+                // or overwrite the undecryptable history database.
+                let placeholder = CoreService::open_placeholder(&db_path)
+                    .map_err(|err| format!("无法打开本机设备记录：{err}"))?;
+                (Arc::new(placeholder), Some(message))
+            }
+        };
         let identity_store = WindowsIdentityStore::new(&data_dir, protection_backend);
         let loaded = identity_store.load_or_initialize();
         let display_name = resolve_display_name(&service);
@@ -422,6 +442,7 @@ impl AppState {
             data_dir,
             log_file_path,
             service,
+            history_error,
             identity_store,
             identity_snapshot: Mutex::new(loaded.snapshot),
             runtime: Mutex::new(runtime),
@@ -430,6 +451,17 @@ impl AppState {
             preferred_port,
             enable_mdns,
         }))
+    }
+
+    /// 请求在下次启动、任何数据库连接打开前重置加密历史。
+    /// `devices.sqlite`、设备身份与配对记录不受影响。
+    pub fn request_local_history_reset(&self) -> Result<(), String> {
+        let marker = self.data_dir.join("reset-history.requested");
+        fs::write(&marker, b"1").map_err(|e| format!("无法写入重置标记：{e}"))
+    }
+
+    pub fn history_error(&self) -> Option<&str> {
+        self.history_error.as_deref()
     }
 
     pub fn current_sequence(&self) -> u64 {
@@ -596,6 +628,7 @@ impl AppState {
             effective_download_dir: effective_dl.display().to_string(),
             login_item_status: query_login_item_status(),
             firewall_hint: firewall_hint_text(),
+            history_error: self.history_error.clone(),
         }
     }
 
@@ -1162,6 +1195,85 @@ fn resolve_display_name(service: &CoreService) -> String {
         .unwrap_or_else(|| "抛猫 Windows".into())
 }
 
+/// 历史库启动决策：缺失/明文库在无密钥时先生成并保存密钥；加密库缺少密钥
+/// 时返回错误而不是生成新密钥覆盖。明文库的拆分迁移由 `CoreService::open` 完成。
+fn open_history_service(
+    db_path: &Path,
+    key_store: &WindowsDatabaseKeyStore,
+) -> Result<CoreService, String> {
+    let status = dropcat_storage::database_status(db_path)
+        .map_err(|err| format!("无法检查本地历史数据库：{err}"))?;
+    let key = match status {
+        DatabaseStatus::Missing | DatabaseStatus::Plaintext => match key_store.load() {
+            DatabaseKeyLoad::Loaded(key) => key,
+            DatabaseKeyLoad::Missing => {
+                let key =
+                    DatabaseKey::generate().map_err(|err| format!("无法生成历史数据库密钥：{err}"))?;
+                key_store.save(&key)?;
+                key
+            }
+            DatabaseKeyLoad::Unavailable(message) => return Err(message),
+        },
+        DatabaseStatus::Encrypted => match key_store.load() {
+            DatabaseKeyLoad::Loaded(key) => key,
+            DatabaseKeyLoad::Missing => {
+                return Err(
+                    "本地历史记录已加密，但数据库密钥不可用。已阻止自动重建，请重置本地历史或恢复密钥。"
+                        .into(),
+                )
+            }
+            DatabaseKeyLoad::Unavailable(message) => return Err(message),
+        },
+    };
+    CoreService::open(db_path, &key).map_err(history_open_error)
+}
+
+fn history_open_error(error: dropcat_storage::Error) -> String {
+    use dropcat_storage::Error as StorageError;
+    match error {
+        StorageError::DecryptionFailed => {
+            "本地历史记录无法解密：数据库密钥不匹配或数据已损坏。".into()
+        }
+        StorageError::UnsupportedVersion { .. } => {
+            "本地历史记录由更新版本的应用创建，当前版本无法读取。".into()
+        }
+        StorageError::Io(err) => format!("无法读取本地历史数据库：{err}"),
+        StorageError::IoContext {
+            operation,
+            path,
+            source,
+        } => format!(
+            "本地历史数据库{operation}失败（{}）：{source}",
+            path.display()
+        ),
+        StorageError::Sqlite(err) => format!("无法打开本地历史数据库：{err}"),
+        other => format!("无法打开本地历史数据库：{other}"),
+    }
+}
+
+fn apply_pending_history_reset(
+    data_dir: &Path,
+    key_store: &WindowsDatabaseKeyStore,
+) -> Result<(), String> {
+    let marker = data_dir.join("reset-history.requested");
+    if !marker.exists() {
+        return Ok(());
+    }
+    let db_path = data_dir.join("history.sqlite");
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("无法删除本地历史数据库：{err}")),
+        }
+    }
+    key_store.delete()?;
+    fs::remove_file(&marker).map_err(|err| format!("无法清理重置标记：{err}"))?;
+    log_info("win", "已按用户请求重置加密历史库（设备与配对记录保留）");
+    Ok(())
+}
+
 fn parse_device_id_hex(hex: &str) -> Option<DeviceId> {
     if hex.len() != 64 || !hex.is_ascii() {
         return None;
@@ -1393,5 +1505,256 @@ mod tests {
 
         state_a.shutdown();
         state_b2.shutdown();
+    }
+
+    const LEGACY_SCHEMA: &str = r#"
+    CREATE TABLE devices (
+        id TEXT PRIMARY KEY NOT NULL,
+        public_key BLOB NOT NULL,
+        name TEXT NOT NULL,
+        note TEXT,
+        last_known_address TEXT,
+        paired INTEGER NOT NULL,
+        pairing_state TEXT NOT NULL DEFAULT 'none'
+    );
+    CREATE TABLE conversations (
+        id TEXT PRIMARY KEY NOT NULL,
+        device_id TEXT NOT NULL UNIQUE REFERENCES devices(id) ON DELETE RESTRICT,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE device_endpoints (
+        device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        transport_kind TEXT NOT NULL,
+        address TEXT NOT NULL,
+        last_verified_ms INTEGER,
+        last_rtt_ms INTEGER,
+        updated_ms INTEGER NOT NULL,
+        PRIMARY KEY(device_id, transport_kind, address)
+    );
+    CREATE TABLE messages (
+        sender_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        direction TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(sender_id, id)
+    );
+    CREATE TABLE files (
+        id TEXT PRIMARY KEY NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        digest TEXT,
+        local_path TEXT,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE transfers (
+        id TEXT PRIMARY KEY NOT NULL,
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        status TEXT NOT NULL,
+        bytes_transferred INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        error TEXT
+    );
+    CREATE TABLE settings (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        device_name TEXT,
+        download_directory TEXT,
+        notifications_enabled INTEGER NOT NULL,
+        pairing_notifications INTEGER NOT NULL DEFAULT 1,
+        file_notifications INTEGER NOT NULL DEFAULT 1,
+        message_notifications INTEGER NOT NULL DEFAULT 1,
+        launch_at_login INTEGER NOT NULL,
+        background_on_close INTEGER NOT NULL,
+        file_transfer_prompt INTEGER NOT NULL DEFAULT 1,
+        relay_enabled INTEGER NOT NULL DEFAULT 0,
+        relay_url TEXT
+    );
+    "#;
+
+    #[test]
+    fn plaintext_legacy_single_database_is_split_on_initialize() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("history.sqlite")).unwrap();
+            conn.execute_batch(LEGACY_SCHEMA).unwrap();
+            conn.pragma_update(None, "user_version", 6).unwrap();
+            conn.execute(
+                "INSERT INTO devices (id, public_key, name, paired, pairing_state)
+                 VALUES ('peer', X'01', 'Peer', 1, 'available')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (id, device_id, created_at) VALUES ('chat', 'peer', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at)
+                 VALUES ('peer', 'm1', 'chat', 'incoming', 'hello', 'received', 2)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let state = AppState::initialize_with(
+            dir.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(state.history_error().is_none());
+        assert_eq!(
+            dropcat_storage::database_status(dir.path().join("history.sqlite")).unwrap(),
+            DatabaseStatus::Encrypted
+        );
+        assert_eq!(
+            dropcat_storage::database_status(dir.path().join("devices.sqlite")).unwrap(),
+            DatabaseStatus::Plaintext
+        );
+        let devices = state.devices_snapshot().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "Peer");
+        assert_eq!(devices[0].pairing_state, "available");
+        let (messages, _) = state
+            .service
+            .with_storage(|storage| storage.messages("chat"), false)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "hello");
+        state.shutdown();
+    }
+
+    #[test]
+    fn real_legacy_fixture_rehearsal() {
+        let fixture = std::env::var("DROPCAT_LEGACY_FIXTURE").unwrap_or_else(|_| {
+            "/tmp/dropcat-legacy-fixture/history.sqlite".to_owned()
+        });
+        if !Path::new(&fixture).exists() {
+            eprintln!("跳过真实旧库演练：未找到 {fixture}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("history.sqlite");
+        std::fs::copy(&fixture, &db_path).unwrap();
+
+        let state = AppState::initialize_with(
+            dir.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(state.history_error().is_none());
+        assert_eq!(
+            dropcat_storage::database_status(&db_path).unwrap(),
+            DatabaseStatus::Encrypted
+        );
+        assert_eq!(
+            dropcat_storage::database_status(dir.path().join("devices.sqlite")).unwrap(),
+            DatabaseStatus::Plaintext
+        );
+        let devices = state.devices_snapshot().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "旧版 MacBook");
+        assert_eq!(devices[0].note.as_deref(), Some("真实旧库备注"));
+        assert_eq!(devices[0].pairing_state, "available");
+        state
+            .service
+            .with_storage(
+                |storage| {
+                    let messages = storage.messages("legacy-chat")?;
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(messages[0].text, "这是旧版明文库里的消息");
+                    let files = storage.files("legacy-chat")?;
+                    assert_eq!(files.len(), 1);
+                    assert_eq!(files[0].name, "旧版报告.pdf");
+                    let settings = storage.settings()?;
+                    assert_eq!(settings.device_name.as_deref(), Some("旧版本机名"));
+                    assert_eq!(
+                        settings.relay_url.as_deref(),
+                        Some("wss://relay.legacy.example/ws")
+                    );
+                    let endpoints = storage.list_device_endpoints("legacy-peer")?;
+                    assert_eq!(endpoints.len(), 1);
+                    assert_eq!(endpoints[0].address, "192.0.2.9:47890");
+                    Ok(())
+                },
+                false,
+            )
+            .unwrap();
+        state.shutdown();
+    }
+
+    #[test]
+    fn missing_history_key_degrades_and_reset_preserves_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with(
+            dir.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(state.history_error().is_none());
+        state
+            .service
+            .with_storage(
+                |storage| {
+                    storage.save_device(&dropcat_storage::Device {
+                        id: "peer".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Peer".into(),
+                        note: Some("note".into()),
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        state.shutdown();
+        drop(state);
+
+        fs::remove_file(dir.path().join("history.key.dpapi")).unwrap();
+        let degraded = AppState::initialize_with(
+            dir.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(degraded.history_error().is_some());
+        assert_eq!(degraded.devices_snapshot().unwrap().len(), 1);
+        // 不自动生成新密钥覆盖无法解密的加密历史库。
+        assert_eq!(
+            dropcat_storage::database_status(dir.path().join("history.sqlite")).unwrap(),
+            DatabaseStatus::Encrypted
+        );
+
+        degraded.request_local_history_reset().unwrap();
+        degraded.shutdown();
+        drop(degraded);
+
+        let reset = AppState::initialize_with(
+            dir.path().to_path_buf(),
+            Arc::new(HostDevProtectionBackend),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(reset.history_error().is_none());
+        assert_eq!(reset.devices_snapshot().unwrap().len(), 1);
+        assert_eq!(
+            dropcat_storage::database_status(dir.path().join("history.sqlite")).unwrap(),
+            DatabaseStatus::Encrypted
+        );
+        reset.shutdown();
     }
 }

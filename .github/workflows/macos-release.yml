@@ -134,6 +134,13 @@ jobs:
           workspaces: |
             crates/dropcat-core -> target
 
+      # rusqlite 使用 bundled-sqlcipher-vendored-openssl；确认依赖树走 openssl-src，
+      # 双架构构建不依赖 runner 上的系统 OpenSSL。
+      - name: Verify vendored OpenSSL
+        run: |
+          set -euo pipefail
+          cargo tree --locked --manifest-path crates/dropcat-core/Cargo.toml | grep -q "openssl-src"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

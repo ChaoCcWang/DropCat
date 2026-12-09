@@ -11,6 +11,13 @@ typedef struct {
     uint8_t available;
 } DropCatCoreStatus;
 
+// 读取数据库文件头状态：0 缺失，1 明文，2 加密；-1 参数无效，-2 I/O 失败。
+int32_t dropcat_database_status(const char *path);
+
+// 将明文历史库迁移为加密库：0 成功，-1 参数无效，-2 密钥无效，
+// -3 不是明文库，-4 I/O 或存储错误，-5 数据库版本不支持。
+int32_t dropcat_database_migrate(const char *path, const uint8_t *key, size_t key_len);
+
 // 不透明的应用级核心句柄，由 dropcat_core_create 创建并由 dropcat_core_destroy 释放。
 typedef struct DropCatCoreHandle DropCatCoreHandle;
 
@@ -38,16 +45,32 @@ int32_t dropcat_network_addresses(
     void *context
 );
 
-// 同步读取本地历史记录；各字符串只在本次回调期间有效，不代表已验证的身份。
-// 返回 0 表示成功，-1 参数无效，-2 数据库错误，-3 字段包含 NUL。
-int32_t dropcat_history_devices(
-    const char *path,
-    void (*callback)(void *context, const char *id, const char *name, const char *note, const char *address),
-    void *context
-);
+// 同步读取本地历史记录的入口已移除：所有历史访问必须通过带密钥的核心句柄，
+// 杜绝绕过整库加密直接打开 SQLite 的路径。
 
-// 打开数据库并创建串行管理存储的应用级核心句柄；失败或版本不支持时返回 NULL。
-DropCatCoreHandle *dropcat_core_create(const char *path);
+// 打开数据库并创建串行管理存储的应用级核心句柄；key 必须指向恰好 32 字节的
+// 数据库密钥（由平台安全存储提供）。失败或版本不支持时返回 NULL。
+DropCatCoreHandle *dropcat_core_create(const char *path, const uint8_t *key, size_t key_len);
+
+// 创建结果码，供 dropcat_core_create_ex 输出。
+enum {
+    DROPCAT_CREATE_OK = 0,
+    DROPCAT_CREATE_INVALID_ARGUMENT = 1,
+    DROPCAT_CREATE_KEY_INVALID = 2,
+    DROPCAT_CREATE_KEY_MISMATCH = 3,
+    DROPCAT_CREATE_VERSION_UNSUPPORTED = 4,
+    DROPCAT_CREATE_IO_ERROR = 5,
+    DROPCAT_CREATE_STORAGE_ERROR = 6,
+};
+
+// 与 dropcat_core_create 相同，但通过 out_status 回传可区分的创建结果；
+// out_status 可为 NULL。
+DropCatCoreHandle *dropcat_core_create_ex(
+    const char *path,
+    const uint8_t *key,
+    size_t key_len,
+    int32_t *out_status
+);
 // 释放核心句柄；传入 NULL 安全无操作。释放期间不得有其他线程并发使用该句柄。
 void dropcat_core_destroy(DropCatCoreHandle *handle);
 

@@ -1,19 +1,91 @@
 // SQLite stores application history, not private identity keys or session keys.
+// Chat history lives in an SQLCipher database (`history.sqlite`). Pairing and
+// device metadata live in a separate plaintext database (`devices.sqlite`) so a
+// lost or reset history key never discards pairing state. The history key MUST
+// come from the platform secure store (macOS Keychain / Windows DPAPI-protected
+// file) and MUST NOT be written to SQLite, logs, or network requests.
 // Timestamps are Unix milliseconds supplied by the caller. Online status is ephemeral.
 use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const SCHEMA_VERSION: i64 = 6;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
+/// SQLCipher raw-key length. Keys are stored as `PRAGMA key = "x'<hex>'"`.
+pub const DATABASE_KEY_LEN: usize = 32;
+
+/// Fixed compatibility level so a SQLCipher upgrade cannot change the KDF or
+/// page parameters underneath an existing database.
+const CIPHER_COMPATIBILITY: i64 = 4;
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// A 32-byte database key. Zeroized on drop; `Debug` never exposes the bytes.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct DatabaseKey([u8; DATABASE_KEY_LEN]);
+
+impl DatabaseKey {
+    /// Generates a key from the operating system CSPRNG.
+    pub fn generate() -> Result<Self> {
+        let mut bytes = [0u8; DATABASE_KEY_LEN];
+        getrandom::getrandom(&mut bytes).map_err(|_| Error::RandomSourceUnavailable)?;
+        Ok(Self(bytes))
+    }
+
+    /// Builds a key from exactly [`DATABASE_KEY_LEN`] bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != DATABASE_KEY_LEN {
+            return Err(Error::InvalidKeyLength {
+                expected: DATABASE_KEY_LEN,
+                found: bytes.len(),
+            });
+        }
+        let mut value = [0u8; DATABASE_KEY_LEN];
+        value.copy_from_slice(bytes);
+        Ok(Self(value))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; DATABASE_KEY_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DatabaseKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DatabaseKey([REDACTED])")
+    }
+}
+
+/// On-disk state of the history database, independent of `user_version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseStatus {
+    /// File does not exist or is empty.
+    Missing,
+    /// Standard SQLite header: the database is not encrypted.
+    Plaintext,
+    /// Anything else is treated as an SQLCipher database.
+    Encrypted,
+}
 
 #[derive(Debug)]
 pub enum Error {
     Sqlite(rusqlite::Error),
+    Io(std::io::Error),
+    IoContext {
+        operation: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
     UnsupportedVersion { found: i64, supported: i64 },
+    InvalidKeyLength { expected: usize, found: usize },
+    RandomSourceUnavailable,
+    DecryptionFailed,
+    UnexpectedFileFormat,
     IdentityMismatch,
     InvalidPairingTransition,
     MessageConflict,
@@ -26,10 +98,30 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::IoContext {
+                operation,
+                path,
+                source,
+            } => write!(f, "{operation} failed for {}: {source}", path.display()),
             Self::UnsupportedVersion { found, supported } => write!(
                 f,
                 "unsupported database version {found}; this release supports versions 0 through {supported}"
             ),
+            Self::InvalidKeyLength { expected, found } => write!(
+                f,
+                "database key must be {expected} bytes, received {found}"
+            ),
+            Self::RandomSourceUnavailable => {
+                write!(f, "operating system random source is unavailable")
+            }
+            Self::DecryptionFailed => write!(
+                f,
+                "database cannot be decrypted: the key does not match or the data is damaged"
+            ),
+            Self::UnexpectedFileFormat => {
+                write!(f, "database file format is not supported")
+            }
             Self::IdentityMismatch => {
                 write!(f, "device ID is already bound to a different public key")
             }
@@ -47,6 +139,8 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::IoContext { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -54,6 +148,11 @@ impl std::error::Error for Error {
 impl From<rusqlite::Error> for Error {
     fn from(value: rusqlite::Error) -> Self {
         Self::Sqlite(value)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -185,73 +284,46 @@ impl Default for Settings {
     }
 }
 
+/// Facade over two SQLite connections: plaintext pairing data (`devices`) and
+/// encrypted chat history (`history`).
 pub struct Storage {
-    conn: Connection,
+    devices: Connection,
+    history: Connection,
 }
 
 impl Storage {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::initialize(Connection::open(path)?)
-    }
-    pub fn open_in_memory() -> Result<Self> {
-        Self::initialize(Connection::open_in_memory()?)
+    /// Opens both stores. A plaintext legacy single database at `path` is split
+    /// into `devices.sqlite` and an encrypted `history.sqlite` before opening.
+    pub fn open(path: impl AsRef<Path>, key: &DatabaseKey) -> Result<Self> {
+        let history_path = path.as_ref();
+        let devices_path = devices_path_for(history_path);
+        if database_status(history_path)? == DatabaseStatus::Plaintext {
+            migrate_plaintext_to_encrypted(history_path, key)?;
+        }
+        let devices = open_devices_store(&devices_path)?;
+        let history = open_history_store(history_path, key)?;
+        Ok(Self { devices, history })
     }
 
-    fn initialize(mut conn: Connection) -> Result<Self> {
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        // Check inside the write transaction: concurrent openers must not migrate twice.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(0..=SCHEMA_VERSION).contains(&version) {
-            return Err(Error::UnsupportedVersion {
-                found: version,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        if version == 0 {
-            tx.execute_batch(SCHEMA_V1)?;
-        }
-        if version < 2 {
-            tx.execute_batch(MIGRATION_V2)?;
-        }
-        if version < 3 {
-            tx.execute_batch(MIGRATION_V3)?;
-        }
-        if version < 4 {
-            tx.execute_batch(MIGRATION_V4)?;
-        }
-        if version < 5 {
-            tx.execute_batch(MIGRATION_V5)?;
-            let mut seed_stmt = tx.prepare(
-                "SELECT id, last_known_address FROM devices
-                 WHERE last_known_address IS NOT NULL AND length(trim(last_known_address)) > 0",
-            )?;
-            let seeds: Vec<(String, String)> = seed_stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(seed_stmt);
-            for (device_id, raw_addr) in seeds {
-                if let Ok(sock) = raw_addr.trim().parse::<SocketAddr>() {
-                    if !sock.ip().is_loopback() && !sock.ip().is_unspecified() {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO device_endpoints
-                             (device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms)
-                             VALUES (?1, 'lan', ?2, NULL, NULL, 0)",
-                            params![device_id, sock.to_string()],
-                        )?;
-                    }
-                }
-            }
-        }
-        if version < 6 {
-            tx.execute_batch(MIGRATION_V6)?;
-        }
-        if version < SCHEMA_VERSION {
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        tx.commit()?;
-        Ok(Self { conn })
+    pub fn open_in_memory(key: &DatabaseKey) -> Result<Self> {
+        let mut devices = Connection::open_in_memory()?;
+        initialize_devices(&mut devices)?;
+        let mut history = Connection::open_in_memory()?;
+        initialize_history(&mut history, key)?;
+        Ok(Self { devices, history })
+    }
+
+    /// Opens the real plaintext device store with a throwaway in-memory history
+    /// store. Used when the encrypted history cannot be opened so the UI can
+    /// still show pairing data and offer an explicit reset without overwriting
+    /// the undecryptable history file.
+    pub fn open_placeholder(history_path: impl AsRef<Path>) -> Result<Self> {
+        let history_path = history_path.as_ref();
+        let devices = open_devices_store(&devices_path_for(history_path))?;
+        let mut history = Connection::open_in_memory()?;
+        let ephemeral_key = DatabaseKey::generate()?;
+        initialize_history(&mut history, &ephemeral_key)?;
+        Ok(Self { devices, history })
     }
 
     // Inserts must not claim a completed pairing; only update_pairing_state moves
@@ -260,7 +332,7 @@ impl Storage {
         if device.pairing_state == PairingState::Available && self.device(&device.id)?.is_none() {
             return Err(Error::InvalidPairingTransition);
         }
-        let changed = self.conn.execute(
+        let changed = self.devices.execute(
             "INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, note=excluded.note, last_known_address=excluded.last_known_address
              WHERE devices.public_key = excluded.public_key",
@@ -273,10 +345,10 @@ impl Storage {
     }
 
     pub fn device(&self, id: &str) -> Result<Option<Device>> {
-        Ok(self.conn.query_row("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices WHERE id=?1", [id], device_row).optional()?)
+        Ok(self.devices.query_row("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices WHERE id=?1", [id], device_row).optional()?)
     }
     pub fn devices(&self) -> Result<Vec<Device>> {
-        let mut stmt = self.conn.prepare("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices ORDER BY name, id")?;
+        let mut stmt = self.devices.prepare("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices ORDER BY name, id")?;
         let devices = stmt
             .query_map([], device_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -286,7 +358,7 @@ impl Storage {
     /// 只会删除 SQLite 记录，绝不删除磁盘上已保存的文件。
     pub fn delete_device_session(&mut self, id: &str) -> Result<()> {
         let tx = self
-            .conn
+            .devices
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",
@@ -296,8 +368,31 @@ impl Storage {
         if !exists {
             return Err(Error::NotFound);
         }
+        let conversation_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM conversations WHERE device_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // The chat history was already written when the device existed. Delete
+        // it first so a failure leaves the device record available for retry.
+        if let Some(conversation_id) = conversation_id.as_deref() {
+            let history_tx = self
+                .history
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            history_tx.execute(
+                "DELETE FROM messages WHERE conversation_id=?1",
+                [conversation_id],
+            )?;
+            history_tx.execute(
+                "DELETE FROM files WHERE conversation_id=?1",
+                [conversation_id],
+            )?;
+            history_tx.commit()?;
+        }
         // conversations 对 devices 是 ON DELETE RESTRICT，必须先删会话；
-        // messages/files/transfers 随会话级联删除，device_endpoints 随设备级联删除。
+        // device_endpoints 随设备级联删除。
         tx.execute("DELETE FROM conversations WHERE device_id=?1", [id])?;
         tx.execute("DELETE FROM devices WHERE id=?1", [id])?;
         tx.commit()?;
@@ -306,7 +401,7 @@ impl Storage {
 
     // Retain the device and all history; caller handles best-effort remote notification.
     pub fn unpair_device(&self, id: &str) -> Result<()> {
-        let changed = self.conn.execute(
+        let changed = self.devices.execute(
             "UPDATE devices SET pairing_state='none', paired=0 WHERE id=?1",
             [id],
         )?;
@@ -340,7 +435,7 @@ impl Storage {
         while allowed.len() < 4 {
             allowed.push(allowed[0]);
         }
-        let changed = self.conn.execute(
+        let changed = self.devices.execute(
             "UPDATE devices SET pairing_state=?2, paired=(?2='available') WHERE id=?1 AND pairing_state IN (?3, ?4, ?5, ?6)",
             params![
                 id,
@@ -352,7 +447,7 @@ impl Storage {
             ],
         )?;
         if changed == 0 {
-            let exists: bool = self.conn.query_row(
+            let exists: bool = self.devices.query_row(
                 "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",
                 [id],
                 |r| r.get(0),
@@ -367,7 +462,7 @@ impl Storage {
     }
 
     pub fn create_conversation(&self, conversation: &Conversation) -> Result<()> {
-        self.conn.execute(
+        self.devices.execute(
             "INSERT INTO conversations (id, device_id, created_at) VALUES (?1, ?2, ?3)",
             params![
                 conversation.id,
@@ -379,7 +474,7 @@ impl Storage {
     }
     pub fn conversation_for_device(&self, device_id: &str) -> Result<Option<Conversation>> {
         Ok(self
-            .conn
+            .devices
             .query_row(
                 "SELECT id, device_id, created_at FROM conversations WHERE device_id=?1",
                 [device_id],
@@ -397,8 +492,18 @@ impl Storage {
     // A replay is idempotent only when its immutable content matches. A duplicate
     // never overwrites status, including an already acknowledged outgoing message.
     pub fn insert_message(&mut self, message: &Message) -> Result<InsertMessage> {
+        // Conversation metadata lives in the plaintext device store; keep chat
+        // history free of orphaned conversation ids.
+        let conversation_exists: bool = self.devices.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+            [&message.conversation_id],
+            |r| r.get(0),
+        )?;
+        if !conversation_exists {
+            return Err(Error::NotFound);
+        }
         let tx = self
-            .conn
+            .history
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx.query_row("SELECT sender_id, id, conversation_id, direction, text, status, created_at FROM messages WHERE sender_id=?1 AND id=?2", params![message.sender_id, message.id], message_row).optional()?;
         if let Some(old) = existing {
@@ -417,7 +522,7 @@ impl Storage {
         Ok(InsertMessage::Inserted)
     }
     pub fn messages(&self, conversation_id: &str) -> Result<Vec<Message>> {
-        let mut stmt = self.conn.prepare("SELECT sender_id, id, conversation_id, direction, text, status, created_at FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
+        let mut stmt = self.history.prepare("SELECT sender_id, id, conversation_id, direction, text, status, created_at FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
         let messages = stmt
             .query_map([conversation_id], message_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -431,12 +536,12 @@ impl Storage {
         id: &str,
         status: MessageStatus,
     ) -> Result<()> {
-        let changed = self.conn.execute(
+        let changed = self.history.execute(
             "UPDATE messages SET status=?3 WHERE sender_id=?1 AND id=?2 AND direction='outgoing' AND (status<>'acknowledged' OR ?3='acknowledged')",
             params![sender_id, id, status.as_str()],
         )?;
         if changed == 0 {
-            let acknowledged: bool = self.conn.query_row(
+            let acknowledged: bool = self.history.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE sender_id=?1 AND id=?2 AND direction='outgoing' AND status='acknowledged')",
                 params![sender_id, id], |r| r.get(0),
             )?;
@@ -451,8 +556,16 @@ impl Storage {
 
     // The file record and its initial transfer are persisted atomically.
     pub fn create_file_transfer(&mut self, file: &FileRecord, transfer: &Transfer) -> Result<()> {
+        let conversation_exists: bool = self.devices.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+            [&file.conversation_id],
+            |r| r.get(0),
+        )?;
+        if !conversation_exists {
+            return Err(Error::NotFound);
+        }
         let tx = self
-            .conn
+            .history
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO files (id, conversation_id, request_id, direction, name, size, digest, local_path, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![file.id, file.conversation_id, file.request_id, file.direction.as_str(), file.name, file.size, file.digest, file.local_path, file.created_at])?;
         tx.execute("INSERT INTO transfers (id, file_id, status, bytes_transferred, updated_at, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![transfer.id, transfer.file_id, transfer.status.as_str(), transfer.bytes_transferred, transfer.updated_at, transfer.error])?;
@@ -465,11 +578,11 @@ impl Storage {
     }
     // Further attempts are separate transfers; no resume semantics are implied.
     pub fn create_transfer(&self, transfer: &Transfer) -> Result<()> {
-        self.conn.execute("INSERT INTO transfers (id, file_id, status, bytes_transferred, updated_at, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![transfer.id, transfer.file_id, transfer.status.as_str(), transfer.bytes_transferred, transfer.updated_at, transfer.error])?;
+        self.history.execute("INSERT INTO transfers (id, file_id, status, bytes_transferred, updated_at, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![transfer.id, transfer.file_id, transfer.status.as_str(), transfer.bytes_transferred, transfer.updated_at, transfer.error])?;
         Ok(())
     }
     pub fn update_transfer(&self, transfer: &Transfer) -> Result<()> {
-        let changed = self.conn.execute("UPDATE transfers SET status=?3, bytes_transferred=?4, updated_at=?5, error=?6 WHERE id=?1 AND file_id=?2", params![transfer.id, transfer.file_id, transfer.status.as_str(), transfer.bytes_transferred, transfer.updated_at, transfer.error])?;
+        let changed = self.history.execute("UPDATE transfers SET status=?3, bytes_transferred=?4, updated_at=?5, error=?6 WHERE id=?1 AND file_id=?2", params![transfer.id, transfer.file_id, transfer.status.as_str(), transfer.bytes_transferred, transfer.updated_at, transfer.error])?;
         if changed == 0 {
             return Err(Error::NotFound);
         }
@@ -481,7 +594,7 @@ impl Storage {
         local_path: Option<&str>,
         digest: Option<&str>,
     ) -> Result<()> {
-        let changed = self.conn.execute(
+        let changed = self.history.execute(
             "UPDATE files SET local_path=?2, digest=?3 WHERE id=?1",
             params![id, local_path, digest],
         )?;
@@ -491,7 +604,7 @@ impl Storage {
         Ok(())
     }
     pub fn files(&self, conversation_id: &str) -> Result<Vec<FileRecord>> {
-        let mut stmt = self.conn.prepare("SELECT id, conversation_id, request_id, direction, name, size, digest, local_path, created_at FROM files WHERE conversation_id=?1 ORDER BY created_at, id")?;
+        let mut stmt = self.history.prepare("SELECT id, conversation_id, request_id, direction, name, size, digest, local_path, created_at FROM files WHERE conversation_id=?1 ORDER BY created_at, id")?;
         let files = stmt
             .query_map([conversation_id], |r| {
                 Ok(FileRecord {
@@ -510,7 +623,7 @@ impl Storage {
         Ok(files)
     }
     pub fn transfers(&self, file_id: &str) -> Result<Vec<Transfer>> {
-        let mut stmt = self.conn.prepare("SELECT id, file_id, status, bytes_transferred, updated_at, error FROM transfers WHERE file_id=?1 ORDER BY updated_at, id")?;
+        let mut stmt = self.history.prepare("SELECT id, file_id, status, bytes_transferred, updated_at, error FROM transfers WHERE file_id=?1 ORDER BY updated_at, id")?;
         let transfers = stmt
             .query_map([file_id], |r| {
                 Ok(Transfer {
@@ -528,7 +641,7 @@ impl Storage {
 
     pub fn settings(&self) -> Result<Settings> {
         Ok(self
-            .conn
+            .history
             .query_row(
                 "SELECT device_name, download_directory, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url FROM settings WHERE id=1",
                 [],
@@ -551,7 +664,7 @@ impl Storage {
             .unwrap_or_default())
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
-        self.conn.execute(
+        self.history.execute(
             "INSERT INTO settings (id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO UPDATE SET device_name=excluded.device_name, download_directory=excluded.download_directory, notifications_enabled=excluded.notifications_enabled, pairing_notifications=excluded.pairing_notifications, file_notifications=excluded.file_notifications, message_notifications=excluded.message_notifications, launch_at_login=excluded.launch_at_login, background_on_close=excluded.background_on_close, file_transfer_prompt=excluded.file_transfer_prompt, relay_enabled=excluded.relay_enabled, relay_url=excluded.relay_url",
             params![settings.device_name, settings.download_directory, settings.pairing_notifications || settings.file_notifications || settings.message_notifications, settings.pairing_notifications, settings.file_notifications, settings.message_notifications, settings.launch_at_login, settings.background_on_close, settings.file_transfer_prompt, settings.relay_enabled, settings.relay_url],
         )?;
@@ -559,16 +672,19 @@ impl Storage {
     }
     // Only SQLite rows are deleted, never files referenced by local_path.
     pub fn clear_history(&mut self, conversation_id: &str) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !tx.query_row(
+        // Conversation metadata lives in the pairing store; chat rows live in
+        // the encrypted history store.
+        let exists: bool = self.devices.query_row(
             "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
             [conversation_id],
             |r| r.get::<_, bool>(0),
-        )? {
+        )?;
+        if !exists {
             return Err(Error::NotFound);
         }
+        let tx = self
+            .history
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM messages WHERE conversation_id=?1",
             [conversation_id],
@@ -589,7 +705,7 @@ impl Storage {
         if endpoint.last_rtt_ms.is_some_and(|rtt| rtt < 0) {
             return Err(Error::InvalidEndpoint);
         }
-        self.conn.execute(
+        self.devices.execute(
             "INSERT INTO device_endpoints (device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(device_id, transport_kind, address) DO UPDATE SET
@@ -609,7 +725,7 @@ impl Storage {
             ],
         )?;
         // 每个设备最多保留最近 MAX_ENDPOINTS_PER_DEVICE 条端点记录（按验证时间与更新时间 LRU 淘汰）。
-        self.conn.execute(
+        self.devices.execute(
             "DELETE FROM device_endpoints
              WHERE device_id = ?1
                AND (transport_kind, address) NOT IN (
@@ -625,7 +741,7 @@ impl Storage {
     }
 
     pub fn list_device_endpoints(&self, device_id: &str) -> Result<Vec<DeviceEndpoint>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.devices.prepare(
             "SELECT device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms
              FROM device_endpoints
              WHERE device_id = ?1
@@ -648,7 +764,7 @@ impl Storage {
         transport_kind: EndpointTransport,
         address: &str,
     ) -> Result<bool> {
-        let deleted = self.conn.execute(
+        let deleted = self.devices.execute(
             "DELETE FROM device_endpoints WHERE device_id = ?1 AND transport_kind = ?2 AND address = ?3",
             params![device_id, transport_kind.as_str(), address.trim()],
         )?;
@@ -656,12 +772,530 @@ impl Storage {
     }
 
     pub fn clear_device_endpoints(&self, device_id: &str) -> Result<usize> {
-        let deleted = self.conn.execute(
+        let deleted = self.devices.execute(
             "DELETE FROM device_endpoints WHERE device_id = ?1",
             [device_id],
         )?;
         Ok(deleted)
     }
+}
+
+fn open_devices_store(path: &Path) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    initialize_devices(&mut conn)?;
+    Ok(conn)
+}
+
+fn initialize_devices(conn: &mut Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(Error::UnsupportedVersion {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if version == 0 {
+        tx.execute_batch(DEVICES_SCHEMA)?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn open_history_store(path: &Path, key: &DatabaseKey) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    initialize_history(&mut conn, key)?;
+    Ok(conn)
+}
+
+fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // The cipher settings must be applied before the first keyed read.
+    apply_cipher_key(conn, key)?;
+    // Verify the key before touching schema state so a mismatched key is
+    // reported as a decryption failure rather than a migration error.
+    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .map_err(map_open_error)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    // Check inside the write transaction: concurrent openers must not migrate twice.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(Error::UnsupportedVersion {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if version == 0 {
+        tx.execute_batch(HISTORY_SCHEMA)?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Brings an old single plaintext database up to the legacy v6 schema before
+/// splitting it. Runs in one transaction.
+fn migrate_legacy_schema(conn: &mut Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(Error::UnsupportedVersion {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if version == 0 {
+        tx.execute_batch(SCHEMA_V1)?;
+    }
+    if version < 2 {
+        tx.execute_batch(MIGRATION_V2)?;
+    }
+    if version < 3 {
+        tx.execute_batch(MIGRATION_V3)?;
+    }
+    if version < 4 {
+        tx.execute_batch(MIGRATION_V4)?;
+    }
+    if version < 5 {
+        tx.execute_batch(MIGRATION_V5)?;
+        let mut seed_stmt = tx.prepare(
+            "SELECT id, last_known_address FROM devices
+             WHERE last_known_address IS NOT NULL AND length(trim(last_known_address)) > 0",
+        )?;
+        let seeds: Vec<(String, String)> = seed_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(seed_stmt);
+        for (device_id, raw_addr) in seeds {
+            if let Ok(sock) = raw_addr.trim().parse::<SocketAddr>() {
+                if !sock.ip().is_loopback() && !sock.ip().is_unspecified() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO device_endpoints
+                         (device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms)
+                         VALUES (?1, 'lan', ?2, NULL, NULL, 0)",
+                        params![device_id, sock.to_string()],
+                    )?;
+                }
+            }
+        }
+    }
+    if version < 6 {
+        tx.execute_batch(MIGRATION_V6)?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Reads only the SQLite header; this never decrypts the database and is safe
+/// to call before a key is available.
+pub fn database_status(path: impl AsRef<Path>) -> Result<DatabaseStatus> {
+    let path = path.as_ref();
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DatabaseStatus::Missing)
+        }
+        Err(err) => {
+            return Err(Error::IoContext {
+                operation: "stat",
+                path: path.to_path_buf(),
+                source: err,
+            })
+        }
+    };
+    if metadata.len() == 0 {
+        return Ok(DatabaseStatus::Missing);
+    }
+    let mut header = [0u8; 16];
+    let mut file = open_file(path)?;
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let read = with_io_context("read header", path, file.read(&mut header[filled..]))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    if filled == header.len() && &header == SQLITE_HEADER {
+        Ok(DatabaseStatus::Plaintext)
+    } else {
+        Ok(DatabaseStatus::Encrypted)
+    }
+}
+
+/// Splits an existing plaintext single database into a plaintext
+/// `devices.sqlite` and an encrypted `history.sqlite`.
+///
+/// Both targets are written to temporary files, fsynced, then atomically
+/// replaced. The source file is only replaced by the final rename; any earlier
+/// failure leaves it intact so the migration can be retried on the next launch.
+pub fn migrate_plaintext_to_encrypted(
+    path: impl AsRef<Path>,
+    key: &DatabaseKey,
+) -> Result<()> {
+    let path = path.as_ref();
+    let devices_path = devices_path_for(path);
+    if database_status(path)? != DatabaseStatus::Plaintext {
+        return Err(Error::UnexpectedFileFormat);
+    }
+    let devices_temp = devices_temp_path(&devices_path);
+    let history_temp = encrypted_temp_path(path);
+    // Stale artifacts from an interrupted run are safe to overwrite.
+    for temp in [&devices_temp, &history_temp] {
+        remove_file_if_exists(temp)?;
+        remove_sidecars(temp)?;
+    }
+
+    let result = (|| -> Result<()> {
+        // Bring the legacy single database to v6 (transactional) before copying.
+        {
+            let mut legacy = Connection::open(path)?;
+            migrate_legacy_schema(&mut legacy)?;
+        }
+        create_devices_from_legacy(&devices_temp, path)?;
+        create_history_from_legacy(&history_temp, path, key)?;
+
+        // Publish devices first so a crash before the second rename leaves the
+        // legacy history intact and the split can be retried idempotently.
+        replace_file(&devices_temp, &devices_path)?;
+        sync_parent(&devices_path)?;
+        replace_file(&history_temp, path)?;
+        sync_parent(path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        for temp in [&devices_temp, &history_temp] {
+            let _ = remove_file_if_exists(temp);
+            let _ = remove_sidecars(temp);
+        }
+    }
+    result?;
+    // Remove plaintext journal/WAL remnants after both targets are in place.
+    remove_sidecars(&devices_path)?;
+    remove_sidecars(path)?;
+    Ok(())
+}
+
+fn create_devices_from_legacy(devices_temp: &Path, legacy_path: &Path) -> Result<()> {
+    let conn = Connection::open(devices_temp)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.execute_batch(DEVICES_SCHEMA)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    conn.execute_batch(&format!(
+        "ATTACH DATABASE '{}' AS legacy;",
+        escape_sql_literal(&legacy_path.to_string_lossy())
+    ))?;
+    for (table, columns) in [
+        (
+            "devices",
+            "id, public_key, name, note, last_known_address, paired, pairing_state",
+        ),
+        ("conversations", "id, device_id, created_at"),
+        (
+            "device_endpoints",
+            "device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms",
+        ),
+    ] {
+        conn.execute(
+            &format!("INSERT INTO {table} ({columns}) SELECT {columns} FROM legacy.{table}"),
+            [],
+        )?;
+    }
+    conn.execute_batch("DETACH DATABASE legacy;")?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    sync_file(devices_temp)?;
+    Ok(())
+}
+
+fn create_history_from_legacy(
+    history_temp: &Path,
+    legacy_path: &Path,
+    key: &DatabaseKey,
+) -> Result<()> {
+    let conn = open_encrypted_connection(history_temp, key)?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.execute_batch(HISTORY_SCHEMA)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    // `KEY ''` tells SQLCipher the attached legacy database is plaintext.
+    conn.execute_batch(&format!(
+        "ATTACH DATABASE '{}' AS legacy KEY '';",
+        escape_sql_literal(&legacy_path.to_string_lossy())
+    ))?;
+    for (table, columns) in [
+        (
+            "messages",
+            "sender_id, id, conversation_id, direction, text, status, created_at",
+        ),
+        (
+            "files",
+            "id, conversation_id, request_id, direction, name, size, digest, local_path, created_at",
+        ),
+        (
+            "transfers",
+            "id, file_id, status, bytes_transferred, updated_at, error",
+        ),
+        (
+            "settings",
+            "id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url",
+        ),
+    ] {
+        conn.execute(
+            &format!("INSERT INTO {table} ({columns}) SELECT {columns} FROM legacy.{table}"),
+            [],
+        )?;
+    }
+    conn.execute_batch("DETACH DATABASE legacy;")?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    sync_file(history_temp)?;
+    Ok(())
+}
+
+fn apply_cipher_key(conn: &Connection, key: &DatabaseKey) -> Result<()> {
+    // GUI processes have no usable stderr on Windows; SQLCipher's default
+    // stderr logging can recurse during its own error path. Turn logging off
+    // before the first cipher pragma (the production build also compiles
+    // SQLCipher with SQLCIPHER_OMIT_LOG).
+    conn.execute_batch("PRAGMA cipher_log = off; PRAGMA cipher_log_level = NONE;")?;
+    conn.pragma_update(None, "cipher_compatibility", CIPHER_COMPATIBILITY)?;
+    conn.pragma_update(None, "cipher_memory_security", true)?;
+    conn.execute_batch(&format!("PRAGMA key = \"{}\";", raw_key_pragma(key)))?;
+    Ok(())
+}
+
+fn open_encrypted_connection(path: &Path, key: &DatabaseKey) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    apply_cipher_key(&conn, key)?;
+    conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .map_err(map_open_error)?;
+    Ok(conn)
+}
+
+fn raw_key_pragma(key: &DatabaseKey) -> String {
+    format!("x'{}'", hex_encode(key.as_bytes()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn escape_sql_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn encrypted_temp_path(path: &Path) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(format!(".encrypting-{}", std::process::id()));
+    PathBuf::from(value)
+}
+
+/// Maps `history.sqlite` to `devices.sqlite` in the same directory. Other
+/// history file names (mostly tests) get a unique sibling.
+fn devices_path_for(history_path: &Path) -> PathBuf {
+    if history_path.file_name().and_then(|name| name.to_str()) == Some("history.sqlite") {
+        return history_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join("devices.sqlite");
+    }
+    let mut value = history_path.as_os_str().to_os_string();
+    value.push(".devices.sqlite");
+    PathBuf::from(value)
+}
+
+fn devices_temp_path(devices_path: &Path) -> PathBuf {
+    let mut value = devices_path.as_os_str().to_os_string();
+    value.push(format!(".splitting-{}", std::process::id()));
+    PathBuf::from(value)
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+fn with_io_context<T>(
+    operation: &'static str,
+    path: &Path,
+    result: std::io::Result<T>,
+) -> Result<T> {
+    result.map_err(|source| Error::IoContext {
+        operation,
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn open_file(path: &Path) -> Result<File> {
+    #[cfg(windows)]
+    {
+        with_io_context("open", path, retry_transient_windows_io(|| File::open(path)))
+    }
+    #[cfg(not(windows))]
+    {
+        with_io_context("open", path, File::open(path))
+    }
+}
+
+fn sync_file(path: &Path) -> Result<()> {
+    // Windows `FlushFileBuffers` requires a handle with write access; a
+    // read-only `File::open` handle makes `sync_all` fail with ERROR_ACCESS_DENIED.
+    let file = with_io_context(
+        "open for fsync",
+        path,
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path),
+    )?;
+    with_io_context("fsync", path, file.sync_all())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match remove_file_retrying(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(Error::IoContext {
+            operation: "remove",
+            path: path.to_path_buf(),
+            source: err,
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn remove_file_retrying(path: &Path) -> std::io::Result<()> {
+    retry_transient_windows_io(|| fs::remove_file(path))
+}
+
+#[cfg(not(windows))]
+fn remove_file_retrying(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
+#[cfg(windows)]
+fn retry_transient_windows_io<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut delay = Duration::from_millis(100);
+    for attempt in 0..5 {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(err) if attempt < 4 && is_transient_windows_io(&err) => {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(windows)]
+fn is_transient_windows_io(err: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+    matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+fn remove_sidecars(path: &Path) -> Result<()> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        remove_file_if_exists(&sidecar_path(path, suffix))?;
+    }
+    Ok(())
+}
+
+fn map_open_error(err: rusqlite::Error) -> Error {
+    if matches!(
+        &err,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::NotADatabase
+    ) {
+        Error::DecryptionFailed
+    } else {
+        Error::Sqlite(err)
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> Result<()> {
+    with_io_context("replace", destination, fs::rename(source, destination))
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let destination_path = destination.to_path_buf();
+    let source_wide: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination_wide: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = retry_transient_windows_io(|| {
+        let ok = unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    });
+    ok.map_err(|source| Error::IoContext {
+        operation: "replace",
+        path: destination_path,
+        source,
+    })
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let directory = with_io_context("open directory", parent, File::open(parent))?;
+            with_io_context("fsync directory", parent, directory.sync_all())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn is_forbidden_endpoint_address(address: &str) -> bool {
@@ -706,6 +1340,88 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         created_at: r.get(6)?,
     })
 }
+
+// Plaintext pairing/device store. It deliberately does not depend on the
+// history database key so a lost or reset key cannot discard pairing state.
+const DEVICES_SCHEMA: &str = r#"
+CREATE TABLE devices (
+    id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
+    public_key BLOB NOT NULL CHECK(length(public_key)>0),
+    name TEXT NOT NULL,
+    note TEXT,
+    last_known_address TEXT,
+    paired INTEGER NOT NULL CHECK(paired IN (0, 1)),
+    pairing_state TEXT NOT NULL DEFAULT 'none' CHECK(pairing_state IN ('none', 'pending_confirmation', 'commit_uncertain', 'available'))
+);
+CREATE TABLE conversations (
+    id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
+    device_id TEXT NOT NULL UNIQUE REFERENCES devices(id) ON DELETE RESTRICT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE device_endpoints (
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    transport_kind TEXT NOT NULL CHECK(transport_kind IN ('awdl', 'lan', 'relay')),
+    address TEXT NOT NULL CHECK(length(address)>0),
+    last_verified_ms INTEGER,
+    last_rtt_ms INTEGER CHECK(last_rtt_ms IS NULL OR last_rtt_ms >= 0),
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY(device_id, transport_kind, address)
+);
+CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_verified_ms DESC, updated_ms DESC);
+"#;
+
+// Encrypted chat history. Conversation metadata lives in the plaintext device
+// store, so messages/files intentionally carry only a conversation id.
+const HISTORY_SCHEMA: &str = r#"
+CREATE TABLE messages (
+    sender_id TEXT NOT NULL CHECK(length(sender_id)>0),
+    id TEXT NOT NULL CHECK(length(id)>0),
+    conversation_id TEXT NOT NULL CHECK(length(conversation_id)>0),
+    direction TEXT NOT NULL CHECK(direction IN ('incoming', 'outgoing')),
+    text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(sender_id, id),
+    CHECK((direction='incoming' AND status='received') OR
+          (direction='outgoing' AND status IN ('pending', 'acknowledged', 'failed', 'unknown')))
+);
+CREATE INDEX messages_conversation ON messages(conversation_id, created_at);
+CREATE TABLE files (
+    id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
+    conversation_id TEXT NOT NULL CHECK(length(conversation_id)>0),
+    request_id TEXT NOT NULL CHECK(length(request_id)>0),
+    direction TEXT NOT NULL CHECK(direction IN ('incoming', 'outgoing')),
+    name TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK(size>=0),
+    digest TEXT,
+    local_path TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX files_conversation ON files(conversation_id, created_at);
+CREATE TABLE transfers (
+    id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'transferring', 'completed', 'failed', 'rejected')),
+    bytes_transferred INTEGER NOT NULL CHECK(bytes_transferred>=0),
+    updated_at INTEGER NOT NULL,
+    error TEXT
+);
+CREATE INDEX transfers_file ON transfers(file_id, updated_at);
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    device_name TEXT,
+    download_directory TEXT,
+    notifications_enabled INTEGER NOT NULL CHECK(notifications_enabled IN (0, 1)),
+    pairing_notifications INTEGER NOT NULL DEFAULT 1 CHECK(pairing_notifications IN (0, 1)),
+    file_notifications INTEGER NOT NULL DEFAULT 1 CHECK(file_notifications IN (0, 1)),
+    message_notifications INTEGER NOT NULL DEFAULT 1 CHECK(message_notifications IN (0, 1)),
+    launch_at_login INTEGER NOT NULL CHECK(launch_at_login IN (0, 1)),
+    background_on_close INTEGER NOT NULL CHECK(background_on_close IN (0, 1)),
+    file_transfer_prompt INTEGER NOT NULL DEFAULT 1 CHECK(file_transfer_prompt IN (0, 1)),
+    relay_enabled INTEGER NOT NULL DEFAULT 0 CHECK(relay_enabled IN (0, 1)),
+    relay_url TEXT
+);
+"#;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE devices (
