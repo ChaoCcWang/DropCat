@@ -26,7 +26,7 @@ targets:
         CFBundleDisplayName: DropCat
         CFBundleName: DropCat
         CFBundleIconFile: AppIcon.icns
-        CFBundleShortVersionString: "0.1.9"
+        CFBundleShortVersionString: "0.1.10"
         CFBundleSignature: "????"
         CFBundleSupportedPlatforms:
           - MacOSX

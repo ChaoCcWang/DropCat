@@ -5149,6 +5149,14 @@ mod tests {
     use crate::tls_identity::tests::TestExternalP256Signer;
 
     fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        // CI 运行器（尤其 Windows）通常比本地慢数倍。网络/TLS 用例的固定等待窗口
+        // 需要留出余量，否则会在 CI 负载抖动时偶发超时并阻塞发布流水线；
+        // 条件一旦满足仍会立即返回，不影响正常用例耗时。
+        let timeout = if std::env::var_os("CI").is_some() {
+            timeout.saturating_mul(4)
+        } else {
+            timeout
+        };
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if cond() {

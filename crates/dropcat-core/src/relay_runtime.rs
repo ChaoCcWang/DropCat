@@ -2534,6 +2534,12 @@ mod tests {
     }
 
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        // 与 lan_runtime 测试保持一致：CI 上为网络收敛条件保留更长的等待窗口。
+        let timeout = if std::env::var_os("CI").is_some() {
+            timeout.saturating_mul(4)
+        } else {
+            timeout
+        };
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if pred() {
