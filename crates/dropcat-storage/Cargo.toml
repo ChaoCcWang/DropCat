@@ -2,9 +2,23 @@
 name = "dropcat-storage"
 version = "0.1.12"
 edition = "2021"
+build = "build.rs"
+
+[features]
+default = ["vendored-sqlcipher"]
+# 发布/CI 使用：从源码构建 SQLCipher + vendored OpenSSL（Windows 原生 nmake）。
+vendored-sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+# 本地交叉编译使用：静态 SQLCipher + 外部预编译 OpenSSL（通过 OPENSSL_DIR 提供），
+# 避免在 macOS 上构建 Windows OpenSSL 时依赖 nmake。
+prebuilt-sqlcipher-openssl = ["rusqlite/bundled-sqlcipher"]
 
 [dependencies]
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+getrandom = "=0.2.16"
+rusqlite = { version = "0.40.2" }
+zeroize = { version = "=1.8.2", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

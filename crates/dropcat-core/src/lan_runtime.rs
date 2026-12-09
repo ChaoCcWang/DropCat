@@ -5171,8 +5171,8 @@ mod tests {
     fn real_tcp_two_mac_pairing_then_pinned_reconnect_and_unpair() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
         let signer_mallory = TestExternalP256Signer::generate();
@@ -5250,8 +5250,8 @@ mod tests {
         rt_b.stop();
 
         // 3. 重启后不开启配对模式：仅凭持久化数据库和原身份私钥完成固定 SPKI mTLS 重连。
-        let svc_a2 = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b2 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a2 = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b2 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let rt_a2 = LanRuntime::start(Arc::clone(&svc_a2), signer_a, "Mac A".into(), 0).unwrap();
         let rt_b2 = LanRuntime::start(Arc::clone(&svc_b2), signer_b, "Mac B".into(), 0).unwrap();
         let addr_b2: SocketAddr = format!("127.0.0.1:{}", rt_b2.listen_port())
@@ -5265,7 +5265,7 @@ mod tests {
 
         // 4. 攻击者 Mallory（不在双方已配对列表中，且 B 未处于配对模式）无法连接 B。
         let dir_m = tempfile::tempdir().unwrap();
-        let svc_m = Arc::new(CoreService::open(dir_m.path().join("m.sqlite")).unwrap());
+        let svc_m = Arc::new(CoreService::open(dir_m.path().join("m.sqlite"), &crate::test_database_key()).unwrap());
         let rt_m = LanRuntime::start(svc_m, signer_mallory, "Mallory".into(), 0).unwrap();
         assert!(rt_m.connect_paired(id_b, addr_b2).is_err());
         rt_m.service
@@ -5316,8 +5316,8 @@ mod tests {
     fn real_tcp_reject_pairing_leaves_both_devices_unpaired() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -5361,8 +5361,8 @@ mod tests {
     fn real_tcp_encrypted_messages_ack_offline_reject_unknown_and_idempotent_retry() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -5508,8 +5508,8 @@ mod tests {
         let save_dir_b = dir_b.path().join("downloads");
         std::fs::create_dir(&save_dir_b).unwrap();
 
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -5647,8 +5647,8 @@ mod tests {
     fn real_tcp_restart_auto_notifies_and_reconnects_paired_peer() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -5692,7 +5692,7 @@ mod tests {
 
         // B 重新启动（使用全新动态端口、无配对模式、不调用任何人工重连）：
         // B 启动后自动周知原已配对的 A，双方自动刷新为已认证在线！
-        let svc_b2 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_b2 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let rt_b2 = LanRuntime::start(
             svc_b2,
             Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
@@ -5715,7 +5715,7 @@ mod tests {
         }));
         rt_a.disconnect_and_unpair(&id_b.to_string()).unwrap();
 
-        let svc_b3 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_b3 = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let rt_b3 = LanRuntime::start(
             svc_b3,
             Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
@@ -5771,7 +5771,7 @@ mod tests {
     #[test]
     fn relay_lan_probe_tick_without_changes_does_not_bump_event_sequence() {
         let dir = tempfile::tempdir().unwrap();
-        let svc = Arc::new(CoreService::open(dir.path().join("a.sqlite")).unwrap());
+        let svc = Arc::new(CoreService::open(dir.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
         let signer = TestExternalP256Signer::generate();
         let rt = LanRuntime::start(Arc::clone(&svc), signer, "Mac A".into(), 0).unwrap();
         let peer_id = rt.local_id;
@@ -5818,8 +5818,8 @@ mod tests {
     fn concurrent_reconnect_races_multiple_endpoints_and_awdl_does_not_pollute_cache() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -5952,9 +5952,9 @@ mod tests {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         let dir_m = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
-        let svc_m = Arc::new(CoreService::open(dir_m.path().join("m.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_m = Arc::new(CoreService::open(dir_m.path().join("m.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
         let signer_m = TestExternalP256Signer::generate();
@@ -6240,8 +6240,8 @@ mod tests {
     fn multipath_priority_upgrade_manual_override_cooldown_and_file_transfer_guard() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -6436,8 +6436,8 @@ mod tests {
         );
 
         // 2. 分层候选规划 + 局域网直连失败后回退到 Relay 发现的候选地址完成固定 SPKI 重连。
-        let svc_a = Arc::new(CoreService::open_in_memory().unwrap());
-        let svc_b = Arc::new(CoreService::open_in_memory().unwrap());
+        let svc_a = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -6518,8 +6518,8 @@ mod tests {
         let (relay_addr, relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
         let ws_url = format!("ws://{relay_addr}/ws");
 
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -6664,8 +6664,8 @@ mod tests {
         let (relay_addr, relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
         let ws_url = format!("ws://{relay_addr}/ws");
 
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -6881,8 +6881,8 @@ mod tests {
         let (relay_addr, _relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
         let ws_url = format!("ws://{relay_addr}/ws");
 
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -7028,8 +7028,8 @@ mod tests {
         let (relay_addr, _relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
         let ws_url = format!("ws://{relay_addr}/ws");
 
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 
@@ -7154,8 +7154,8 @@ mod tests {
     fn display_name_change_propagates_to_online_peers() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
         let rt_a = LanRuntime::start(
@@ -7200,8 +7200,8 @@ mod tests {
         let (relay_addr, relay_state, _tokio_rt, shutdown_tx) = spawn_test_relay_server();
         let ws_url = format!("ws://{relay_addr}/ws");
 
-        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite")).unwrap());
-        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite")).unwrap());
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
 

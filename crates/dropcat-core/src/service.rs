@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dropcat_storage::{
-    Conversation as StoredConversation, Device as StoredDevice, DeviceEndpoint,
+    Conversation as StoredConversation, DatabaseKey, Device as StoredDevice, DeviceEndpoint,
     Direction as StoredDirection, EndpointTransport, Error as StorageError,
     FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
     MessageStatus as StoredMessageStatus, PairingState, Storage, Transfer as StoredTransfer,
@@ -171,13 +171,23 @@ pub struct CoreService {
 }
 
 impl CoreService {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let storage = Storage::open(path)?;
+    pub fn open(
+        path: impl AsRef<Path>,
+        key: &DatabaseKey,
+    ) -> Result<Self, StorageError> {
+        let storage = Storage::open(path, key)?;
         Ok(Self::from_storage(storage))
     }
 
-    pub fn open_in_memory() -> Result<Self, StorageError> {
-        let storage = Storage::open_in_memory()?;
+    pub fn open_in_memory(key: &DatabaseKey) -> Result<Self, StorageError> {
+        let storage = Storage::open_in_memory(key)?;
+        Ok(Self::from_storage(storage))
+    }
+
+    /// Degraded service for the recovery UI: real pairing data with an empty
+    /// in-memory history. Never touches the undecryptable history file.
+    pub fn open_placeholder(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let storage = Storage::open_placeholder(path)?;
         Ok(Self::from_storage(storage))
     }
 
@@ -1070,30 +1080,95 @@ pub struct DropCatCoreHandle {
     relay: Mutex<Option<Arc<RelayRuntime>>>,
 }
 
-/// 打开数据库并创建应用级核心实例；打开失败或遇到较新数据库版本时返回 NULL。
-///
-/// # Safety
-/// `path` 必须指向调用期间有效的 NUL 结尾 UTF-8 字符串。返回非空指针的所有权
-/// 移交给调用方，调用方必须在不再有并发调用后调用 `dropcat_core_destroy` 释放。
-#[no_mangle]
-pub unsafe extern "C" fn dropcat_core_create(path: *const c_char) -> *mut DropCatCoreHandle {
+/// 创建核心句柄的结果码；与 `DropCatCore.h` 中的 `DROPCAT_CREATE_*` 保持一致。
+pub const CORE_CREATE_OK: i32 = 0;
+pub const CORE_CREATE_INVALID_ARGUMENT: i32 = 1;
+pub const CORE_CREATE_KEY_INVALID: i32 = 2;
+pub const CORE_CREATE_KEY_MISMATCH: i32 = 3;
+pub const CORE_CREATE_VERSION_UNSUPPORTED: i32 = 4;
+pub const CORE_CREATE_IO_ERROR: i32 = 5;
+pub const CORE_CREATE_STORAGE_ERROR: i32 = 6;
+
+fn create_status_for(error: &StorageError) -> i32 {
+    match error {
+        StorageError::DecryptionFailed => CORE_CREATE_KEY_MISMATCH,
+        StorageError::UnsupportedVersion { .. } => CORE_CREATE_VERSION_UNSUPPORTED,
+        StorageError::InvalidKeyLength { .. } => CORE_CREATE_KEY_INVALID,
+        StorageError::Io(_) => CORE_CREATE_IO_ERROR,
+        // `Sqlite` covers cannot-open/read-only/corrupt cases at the file layer.
+        StorageError::Sqlite(_) => CORE_CREATE_IO_ERROR,
+        _ => CORE_CREATE_STORAGE_ERROR,
+    }
+}
+
+unsafe fn create_core(
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+) -> (i32, *mut DropCatCoreHandle) {
     if path.is_null() {
-        return std::ptr::null_mut();
+        return (CORE_CREATE_INVALID_ARGUMENT, std::ptr::null_mut());
     }
     let Ok(path) = CStr::from_ptr(path).to_str() else {
-        return std::ptr::null_mut();
+        return (CORE_CREATE_INVALID_ARGUMENT, std::ptr::null_mut());
     };
     if path.is_empty() {
-        return std::ptr::null_mut();
+        return (CORE_CREATE_INVALID_ARGUMENT, std::ptr::null_mut());
     }
-    let Ok(service) = CoreService::open(path) else {
-        return std::ptr::null_mut();
+    if key.is_null() || key_len != dropcat_storage::DATABASE_KEY_LEN {
+        return (CORE_CREATE_KEY_INVALID, std::ptr::null_mut());
+    }
+    let key_bytes = std::slice::from_raw_parts(key, key_len);
+    let Ok(key) = DatabaseKey::from_bytes(key_bytes) else {
+        return (CORE_CREATE_KEY_INVALID, std::ptr::null_mut());
     };
-    Box::into_raw(Box::new(DropCatCoreHandle {
-        service: Arc::new(service),
-        runtime: Mutex::new(None),
-        relay: Mutex::new(None),
-    }))
+    let service = match CoreService::open(path, &key) {
+        Ok(service) => service,
+        Err(error) => return (create_status_for(&error), std::ptr::null_mut()),
+    };
+    (
+        CORE_CREATE_OK,
+        Box::into_raw(Box::new(DropCatCoreHandle {
+            service: Arc::new(service),
+            runtime: Mutex::new(None),
+            relay: Mutex::new(None),
+        })),
+    )
+}
+
+/// 打开数据库并创建应用级核心实例；打开失败或遇到较新数据库版本时返回 NULL。
+/// `key` 必须指向恰好 32 字节的数据库密钥；密钥由平台安全存储提供。
+///
+/// # Safety
+/// `path` 必须指向调用期间有效的 NUL 结尾 UTF-8 字符串；`key` 必须在调用期间
+/// 指向 `key_len` 个有效字节。返回非空指针的所有权移交给调用方，调用方必须在
+/// 不再有并发调用后调用 `dropcat_core_destroy` 释放。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_create(
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+) -> *mut DropCatCoreHandle {
+    create_core(path, key, key_len).1
+}
+
+/// 与 `dropcat_core_create` 相同，但额外写入可区分的创建状态码。
+/// `out_status` 可为 NULL；非 NULL 时总是写入结果码。
+///
+/// # Safety
+/// 同 `dropcat_core_create`；`out_status` 必须为 NULL 或指向可写 `i32`。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_create_ex(
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+    out_status: *mut i32,
+) -> *mut DropCatCoreHandle {
+    let (status, handle) = create_core(path, key, key_len);
+    if !out_status.is_null() {
+        *out_status = status;
+    }
+    handle
 }
 
 /// 释放由 `dropcat_core_create` 创建的核心句柄；传入 NULL 时安全无操作。
@@ -3134,6 +3209,65 @@ pub unsafe extern "C" fn dropcat_core_pairing_mode_status(
 mod tests {
     use super::*;
 
+    fn create_handle(path: *const c_char) -> *mut DropCatCoreHandle {
+        let key = crate::test_database_key();
+        unsafe { dropcat_core_create(path, key.as_bytes().as_ptr(), key.as_bytes().len()) }
+    }
+
+    #[test]
+    fn ffi_create_accepts_only_32_byte_keys_and_reports_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ffi.sqlite");
+        let path = CString::new(db.to_str().unwrap()).unwrap();
+        let key = crate::test_database_key();
+        let mut status = -1;
+
+        let handle = unsafe {
+            dropcat_core_create_ex(
+                path.as_ptr(),
+                key.as_bytes().as_ptr(),
+                key.as_bytes().len(),
+                &mut status,
+            )
+        };
+        assert!(!handle.is_null());
+        assert_eq!(status, CORE_CREATE_OK);
+        unsafe { dropcat_core_destroy(handle) };
+
+        let short = [0u8; 31];
+        let handle = unsafe {
+            dropcat_core_create_ex(path.as_ptr(), short.as_ptr(), short.len(), &mut status)
+        };
+        assert!(handle.is_null());
+        assert_eq!(status, CORE_CREATE_KEY_INVALID);
+
+        let handle = unsafe {
+            dropcat_core_create_ex(
+                path.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut status,
+            )
+        };
+        assert!(handle.is_null());
+        assert_eq!(status, CORE_CREATE_KEY_INVALID);
+
+        // A key that does not match the existing encrypted database is rejected
+        // without opening a handle.
+        let wrong = [0x11u8; dropcat_storage::DATABASE_KEY_LEN];
+        let handle = unsafe {
+            dropcat_core_create_ex(path.as_ptr(), wrong.as_ptr(), wrong.len(), &mut status)
+        };
+        assert!(handle.is_null());
+        assert_eq!(status, CORE_CREATE_KEY_MISMATCH);
+
+        let handle = unsafe {
+            dropcat_core_create_ex(std::ptr::null(), key.as_bytes().as_ptr(), 32, &mut status)
+        };
+        assert!(handle.is_null());
+        assert_eq!(status, CORE_CREATE_INVALID_ARGUMENT);
+    }
+
     #[test]
     fn parses_pairing_candidate_address_lists_and_skips_invalid_entries() {
         let addrs = parse_socket_addr_list(" 192.168.1.9:47890, [fe80::1]:54080 ,bad,127.0.0.1:1,");
@@ -3153,7 +3287,7 @@ mod tests {
     fn service_tracks_sequence_and_signals_resync_on_gap_or_restart() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("service.sqlite");
-        let service = CoreService::open(&db).unwrap();
+        let service = CoreService::open(&db, &crate::test_database_key()).unwrap();
         service
             .with_storage(
                 |store| {
@@ -3204,7 +3338,7 @@ mod tests {
 
         // 模拟重启：新实例序号归零，调用方持旧序号会收到 ResyncRequired。
         drop(service);
-        let restarted = CoreService::open(&db).unwrap();
+        let restarted = CoreService::open(&db, &crate::test_database_key()).unwrap();
         assert_eq!(
             restarted.poll_changes(EventSequence(10)).unwrap(),
             PollResult::ResyncRequired {
@@ -3223,7 +3357,7 @@ mod tests {
     fn clear_peer_session_removes_device_and_history_only_when_unpaired() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("session.sqlite");
-        let service = CoreService::open(&db).unwrap();
+        let service = CoreService::open(&db, &crate::test_database_key()).unwrap();
         service
             .with_storage(
                 |store| {
@@ -3306,7 +3440,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("ffi.sqlite");
-        let store = Storage::open(&db).unwrap();
+        let store = Storage::open(&db, &crate::test_database_key()).unwrap();
         store
             .save_device(&StoredDevice {
                 id: "peer-a".into(),
@@ -3326,7 +3460,7 @@ mod tests {
         drop(store);
 
         let db_c = CString::new(db.to_str().unwrap()).unwrap();
-        let handle = unsafe { dropcat_core_create(db_c.as_ptr()) };
+        let handle = create_handle(db_c.as_ptr());
         assert!(!handle.is_null());
 
         let mut seq = 99u64;
@@ -3531,8 +3665,8 @@ mod tests {
         let db_a = CString::new(dir.path().join("a.sqlite").to_str().unwrap()).unwrap();
         let db_b = CString::new(dir.path().join("b.sqlite").to_str().unwrap()).unwrap();
 
-        let h_a = unsafe { dropcat_core_create(db_a.as_ptr()) };
-        let h_b = unsafe { dropcat_core_create(db_b.as_ptr()) };
+        let h_a = create_handle(db_a.as_ptr());
+        let h_b = create_handle(db_b.as_ptr());
         let signer_a = TestExternalP256Signer::generate();
         let signer_b = TestExternalP256Signer::generate();
         let name_a = CString::new("Mac A").unwrap();
@@ -3645,7 +3779,7 @@ mod tests {
     fn conversation_summaries_track_latest_message_and_incoming_count() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("summary.sqlite");
-        let service = CoreService::open(&db).unwrap();
+        let service = CoreService::open(&db, &crate::test_database_key()).unwrap();
         service
             .with_storage(
                 |store| {
@@ -3779,8 +3913,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path_a = CString::new(dir.path().join("a.sqlite").to_string_lossy().as_ref()).unwrap();
         let path_b = CString::new(dir.path().join("b.sqlite").to_string_lossy().as_ref()).unwrap();
-        let ha = unsafe { dropcat_core_create(path_a.as_ptr()) };
-        let hb = unsafe { dropcat_core_create(path_b.as_ptr()) };
+        let ha = create_handle(path_a.as_ptr());
+        let hb = create_handle(path_b.as_ptr());
         assert!(!ha.is_null() && !hb.is_null());
 
         // 运行时未启动前，登记回环与手动切换必须返回错误。
@@ -3980,7 +4114,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("relay-ffi.db");
         let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
-        let handle = unsafe { dropcat_core_create(db_c.as_ptr()) };
+        let handle = create_handle(db_c.as_ptr());
         assert!(!handle.is_null());
 
         // 1. 默认设置：relay_enabled=0, relay_url=""
@@ -4181,7 +4315,7 @@ mod tests {
         });
 
         // 重新创建句柄并启动网络（无已配对设备）。
-        let handle = unsafe { dropcat_core_create(db_c.as_ptr()) };
+        let handle = create_handle(db_c.as_ptr());
         assert!(!handle.is_null());
         let signer = TestExternalP256Signer::generate();
         let spki = signer.spki_der().to_vec();

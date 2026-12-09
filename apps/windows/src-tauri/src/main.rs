@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod database_key;
 mod discovery;
 mod identity;
 mod platform;
@@ -240,6 +241,22 @@ async fn reset_identity(state: State<'_, Arc<AppState>>) -> Result<IdentitySnaps
     tauri::async_runtime::spawn_blocking(move || st.reset_identity())
         .await
         .map_err(|e| e.to_string())
+}
+
+/// 显式重置无法解密的加密历史库：写入标记并重启应用，下次启动在任何数据库
+/// 连接打开前删除 history.sqlite 与密钥；devices.sqlite 与设备身份保留。
+#[tauri::command]
+async fn reset_local_history(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.request_local_history_reset())
+        .await
+        .map_err(|e| e.to_string())??;
+    app.restart();
+    #[allow(unreachable_code)]
+    Ok(())
 }
 
 #[tauri::command]
@@ -524,11 +541,52 @@ fn ensure_single_instance() -> bool {
     true
 }
 
+fn crash_log_path() -> std::path::PathBuf {
+    crate::platform::default_log_file_path(&crate::platform::default_data_dir())
+        .with_file_name("dropcat-crash.log")
+}
+
+/// 在 GUI 子系统下 panic/启动失败不会显示任何控制台输出；这里写崩溃日志并弹窗。
+fn report_startup_failure(message: &str) {
+    let path = crash_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, message);
+    let _ = rfd::MessageDialog::new()
+        .set_title("抛猫启动失败")
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Error)
+        .show();
+}
+
+fn install_startup_diagnostics() {
+    std::panic::set_hook(Box::new(|info| {
+        report_startup_failure(&format!(
+            "抛猫遇到未处理的错误：\n{info}\n\n崩溃日志：{}",
+            crash_log_path().display()
+        ));
+    }));
+}
+
 fn main() {
+    install_startup_diagnostics();
     if !ensure_single_instance() {
+        report_startup_failure(
+            "抛猫已在运行（可能在托盘或已隐藏）。\n请从任务栏/托盘打开，或在任务管理器中结束 DropCat.exe 后重试。",
+        );
         return;
     }
-    let app_state = AppState::initialize_default().expect("初始化抛猫核心服务失败");
+    let app_state = match AppState::initialize_default() {
+        Ok(state) => state,
+        Err(err) => {
+            report_startup_failure(&format!(
+                "初始化抛猫核心服务失败：{err}\n\n数据目录：{}",
+                crate::platform::default_data_dir().display()
+            ));
+            return;
+        }
+    };
     let stop_poller = Arc::new(AtomicBool::new(false));
     let stop_poller_setup = Arc::clone(&stop_poller);
     let state_for_setup = Arc::clone(&app_state);
@@ -557,6 +615,7 @@ fn main() {
             reject_pairing,
             clear_pairing,
             reset_identity,
+            reset_local_history,
             messages_list,
             send_message,
             retry_message,
@@ -724,7 +783,7 @@ fn main() {
             _ => {}
         })
         .run(tauri::generate_context!())
-        .expect("failed to run DropCat");
+        .unwrap_or_else(|err| report_startup_failure(&format!("启动窗口失败：{err}")));
 }
 
 #[cfg(windows)]

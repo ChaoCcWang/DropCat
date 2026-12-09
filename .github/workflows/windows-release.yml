@@ -29,6 +29,10 @@ jobs:
     name: Build & Package Windows x64 (NSIS)
     runs-on: windows-latest
     timeout-minutes: 45
+    # GUI 进程没有可用的 stderr；SQLCipher 默认 stderr 日志会在其错误路径中重入，
+    # 导致栈溢出。构建时彻底移除 SQLCipher 日志（运行时还会 PRAGMA cipher_log=off）。
+    env:
+      CFLAGS: "-DSQLCIPHER_OMIT_LOG"
 
     steps:
       - name: Checkout repository
@@ -108,6 +112,15 @@ jobs:
             crates/dropcat-storage -> target
             crates/dropcat-core -> target
             apps/windows/src-tauri -> target
+
+      # 不安装 NASM：openssl-src 在缺少 NASM 时会自动回退到 no-asm。
+      # 这里确认依赖树走 vendored openssl-src，而不是系统 OpenSSL。
+      - name: Verify vendored OpenSSL fallback (no NASM)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --locked --manifest-path crates/dropcat-core/Cargo.toml | grep -q "openssl-src"
+          echo "NASM is intentionally absent; openssl-src will use its no-asm fallback."
 
       - name: Run Rust storage and core unit tests
         shell: bash

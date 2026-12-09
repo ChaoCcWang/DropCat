@@ -462,6 +462,22 @@ function renderDevices(state) {
   <p class="core-footer" role="status">${e(statusText)}</p>`;
 }
 
+function renderHistoryRecovery(state) {
+  const message = state.snapshot?.history_error || '本地历史记录无法读取。';
+  const confirm = state.confirmHistoryReset
+    ? `<div class="inline-confirm" role="group" aria-label="确认重置本地历史">
+        <p>将删除无法解密的加密历史库与数据库密钥，并重新创建空的历史库。设备身份、配对记录与已接收文件不会改变。</p>
+        <div class="inline-confirm-actions">${cancellation('cancel-reset-history')}${button('确认重置本地历史', 'reset-local-history', { css: 'btn-sm btn-danger', blocked: state.busy.has('reset-history') })}</div>
+      </div>`
+    : button('重置本地历史…', 'ask-reset-history', { css: 'btn-sm btn-danger' });
+  return `<div class="empty-card" role="alert">
+    <strong>本地历史无法读取</strong>
+    <p>${e(message)}</p>
+    <p>配对与设备记录保存在独立的明文库中，重置历史不会影响它们。</p>
+    ${confirm}
+  </div>`;
+}
+
 const firewallHint = '若无法发现或连接设备，请在 Windows Defender 防火墙中允许抛猫通过专用网络，勿关闭防火墙或对公网开放端口。';
 const currentFirewallHint = (state) => state.snapshot?.firewall_hint || firewallHint;
 function renderScanPlan(state) {
@@ -825,10 +841,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const provideFocus = changed && displayedView !== undefined;
     displayedView = state.view;
     const seconds = remainingSeconds();
+    const historyError = state.snapshot?.history_error;
     const pairing = state.snapshot?.active_pairing;
     const offer = firstOffer(state);
     const chosenDir = offer && state.offerChoice?.id === offer.request_id ? state.offerChoice.path : downloadDir(state.snapshot);
-    patch(panel, pairing && pairing.phase !== phase.idle
+    patch(panel, historyError ? '' : pairing && pairing.phase !== phase.idle
       ? renderPairing(pairing, state.busy.has('pairing'), state.panelNotice)
       : offer ? renderOffer(offer, chosenDir, state.busy.has('offer'), state.panelNotice) : '');
     const chat = state.chat;
@@ -836,9 +853,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     regions['page-host'].dataset.page = state.page;
     body.className = chatPage ? 'page-scroll chat-timeline' : 'page-scroll';
     body.setAttribute('aria-label', chatPage ? '聊天与文件记录' : '页面内容');
-    patch(header, chatPage ? renderChatHeader(state) : state.page === 'devices' ? renderHomeHeader(state)
+    patch(header, historyError ? '<div class="top-bar-left"><h1 tabindex="-1">抛猫</h1></div>' : chatPage ? renderChatHeader(state) : state.page === 'devices' ? renderHomeHeader(state)
       : subpageHeader(state.page === 'settings' ? '设置' : '发现并配对设备'), !changed);
-    patch(strip, chatPage && chat && state.clearSessionId === chat.peerId
+    patch(strip, historyError ? '' : chatPage && chat && state.clearSessionId === chat.peerId
       ? `<div class="chat-clear-bar"><span>将删除该设备的全部聊天与文件记录，并从设备列表移除（不会删除磁盘文件）。</span><div class="section-actions">
         ${cancellation('cancel-clear-session')}${button('确认清除', 'confirm-clear-session', { id: chat.peerId, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })}</div></div>`
       : chatPage && chat.confirmClear ? `<div class="chat-clear-bar"><span>仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。</span><div class="section-actions">
@@ -850,9 +867,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     patch(feedback, notice(state.view.notice), !changed);
     const scrollTop = body.scrollTop;
     const atEnd = body.scrollHeight - body.clientHeight - scrollTop < 36;
-    patch(body, chatPage ? renderChatTimeline(state) : state.page === 'devices' ? renderDevices(state)
+    patch(body, historyError ? renderHistoryRecovery(state) : chatPage ? renderChatTimeline(state) : state.page === 'devices' ? renderDevices(state)
       : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
-    patch(footer, chatPage ? renderChatComposer(state) : '', !changed);
+    patch(footer, historyError ? '' : chatPage ? renderChatComposer(state) : '', !changed);
     if (chatPage) {
       const items = mergeChatTimeline(chat.messages, chat.files);
       const lastKey = items.at(-1)?.key;
@@ -1637,6 +1654,17 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
             state.resetIdentity = false;
             if (identity.status !== 'ready') throw new Error(identity.detail || '无法重置本机身份。');
             await refreshState();
+          });
+        }
+        break;
+      case 'ask-reset-history': case 'cancel-reset-history':
+        state.confirmHistoryReset = action === 'ask-reset-history';
+        render();
+        break;
+      case 'reset-local-history':
+        if (state.confirmHistoryReset && state.snapshot?.history_error) {
+          void perform('reset-history', '无法重置本地历史。', async () => {
+            await call('reset_local_history');
           });
         }
         break;

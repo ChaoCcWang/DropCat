@@ -407,8 +407,8 @@ mod tests {
         assert_eq!(alice_est.formatted_code(), bob_est.formatted_code());
 
         // 3. 接入两台独立设备的存储与 PairingSession 状态机，走完双方确认与两阶段持久化。
-        let alice_store = Storage::open_in_memory().unwrap();
-        let bob_store = Storage::open_in_memory().unwrap();
+        let alice_store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
+        let bob_store = Storage::open_in_memory(&crate::test_database_key()).unwrap();
         let now = Instant::now();
         let mut alice_session =
             PairingSession::new(RateLimitConfig::default(), Duration::from_secs(30));
