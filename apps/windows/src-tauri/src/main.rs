@@ -294,6 +294,15 @@ async fn clear_session(state: State<'_, Arc<AppState>>, peer_id: String) -> Resu
 }
 
 #[tauri::command]
+async fn download_and_open_update(url: String, version: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::download_and_open_installer(&url, &version)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn clipboard_file_paths() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(crate::platform::clipboard_file_paths)
         .await
@@ -554,6 +563,7 @@ fn main() {
             clear_history,
             clear_session,
             clipboard_file_paths,
+            download_and_open_update,
             files_list,
             send_files,
             pick_files,

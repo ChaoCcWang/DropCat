@@ -346,6 +346,86 @@ pub fn is_allowed_release_url(url: &str) -> bool {
         || lower.starts_with("https://release-assets.githubusercontent.com/")
 }
 
+/// 下载 GitHub Release 中的 Windows 安装包并交给系统启动（会触发 UAC），
+/// 返回下载后的本地路径。仅 Windows 支持。
+#[cfg(target_os = "windows")]
+pub fn download_and_open_installer(url: &str, version: &str) -> Result<String, String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::System::Com::Urlmon::URLDownloadToFileW;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let trimmed = url.trim();
+    if !is_allowed_release_url(trimmed) {
+        return Err("拒绝下载未受信任的更新链接".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let extension = if lower.contains(".msi") { "msi" } else { "exe" };
+    let safe_version: String = version
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        .collect();
+    let version_suffix = if safe_version.is_empty() {
+        "latest".to_owned()
+    } else {
+        safe_version
+    };
+    let path = std::env::temp_dir().join(format!("DropCat-update-{version_suffix}.{extension}"));
+    // 复用同名临时文件时先清理，避免下载器因文件已存在而失败。
+    let _ = std::fs::remove_file(&path);
+
+    let url_wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let path_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let hr = unsafe {
+        URLDownloadToFileW(
+            std::ptr::null_mut(),
+            url_wide.as_ptr(),
+            path_wide.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if hr < 0 {
+        return Err(format!("下载更新安装包失败（HRESULT 0x{hr:08X}）。"));
+    }
+
+    let operation: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            path_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(format!(
+            "安装包已下载但无法启动（错误码 {}）。",
+            result as isize
+        ));
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn download_and_open_installer(_url: &str, _version: &str) -> Result<String, String> {
+    Err("仅 Windows 支持自动安装更新。".into())
+}
+
 /// 使用系统默认浏览器打开经过白名单校验的 GitHub Release 链接。
 pub fn open_release_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();

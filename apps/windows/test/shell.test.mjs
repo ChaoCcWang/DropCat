@@ -444,6 +444,8 @@ function createHarness(overrides = {}) {
       case 'open_in_explorer':
       case 'open_release_url':
         return true;
+      case 'download_and_open_update':
+        return 'C:\\Temp\\DropCat-update-0.2.0.exe';
       case 'send_message':
         return 'msg-new-1';
       case 'send_files':
@@ -893,7 +895,10 @@ test('GitHub release updater parses semver, validates URLs, shows banner and ope
   assert.match(h.root.querySelector('.page-scroll').innerHTML, /发现新版本 v0\.2\.0/);
   h.root.querySelector('button[data-action="open-update-download"]').dispatch('click');
   await flush();
-  assert.ok(h.calls.some((c) => c.cmd === 'open_release_url' && c.args.url.endsWith('DropCat-0.2.0-windows-x64-setup.exe')));
+  assert.ok(h.calls.some((c) => c.cmd === 'download_and_open_update'
+    && c.args.url.endsWith('DropCat-0.2.0-windows-x64-setup.exe')
+    && c.args.version === '0.2.0'));
+  assert.match(h.root.querySelector('.page-notice').innerHTML, /安装包已打开/);
 
   // Settings view shows release details and allows manual re-check
   h.root.querySelector('button[data-action="settings"]').dispatch('click');

@@ -447,9 +447,9 @@ function renderDevices(state) {
   const bannerRelease = state.update?.status === 'available' && state.dismissedUpdateVersion !== state.update.release.version
     ? state.update.release : null;
   const updateBanner = bannerRelease ? `<div class="update-banner" role="status">
-    <div class="update-banner-text"><strong>发现新版本 v${e(bannerRelease.version)}</strong><span>来自 GitHub Release，可下载最新安装包。</span></div>
+    <div class="update-banner-text"><strong>发现新版本 v${e(bannerRelease.version)}</strong><span>来自 GitHub Release，可自动下载并打开安装包。</span></div>
     <div class="update-banner-actions">
-      ${button('下载', 'open-update-download', { css: 'btn-primary btn-sm' })}
+      ${button('安装更新', 'open-update-download', { css: 'btn-primary btn-sm', blocked: state.busy.has('update-install') })}
       ${button('详情', 'settings', { css: small })}
       ${iconButton('暂不提醒此版本', 'close', 'dismiss-update', { id: bannerRelease.version, css: 'sm' })}
     </div>
@@ -717,7 +717,7 @@ function renderSettings(state) {
 
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.8';
+  const appVersion = state.core?.app_version || '0.1.11';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -726,9 +726,9 @@ function renderSettings(state) {
   else if (upd.status === 'none') updateDesc = settingText(`当前版本 v${upd.currentVersion || appVersion}，GitHub 尚未发布正式 Release。`);
   else if (upd.status === 'error') updateDesc = settingText(upd.message || '检查更新失败，请稍后重试。', 'warning');
   else if (upd.status === 'available' && upd.release) {
-    updateDesc = settingText(`发现新版本 v${upd.release.version}（当前 v${upd.currentVersion || appVersion}）`)
+    updateDesc = settingText(`发现新版本 v${upd.release.version}（当前 v${upd.currentVersion || appVersion}），可自动下载并打开安装包`)
       + (upd.release.notes ? `<div class="setting-desc update-notes">${e(upd.release.notes)}</div>` : '')
-      + `<div class="update-inline-actions">${button('下载安装包', 'open-update-download', { css: 'btn-primary btn-sm' })}${button('查看发布页', 'open-update-page', { css: small })}</div>`;
+      + `<div class="update-inline-actions">${button('下载并安装', 'open-update-download', { css: 'btn-primary btn-sm', blocked: state.busy.has('update-install') })}${button('查看发布页', 'open-update-page', { css: small })}</div>`;
   }
   const updateControls = button(checkingUpdate ? '检查中…' : '检查更新', 'check-updates', { css: small, blocked: checkingUpdate })
     + (upd.status === 'error' ? button('打开发布页', 'open-update-page', { css: small }) : '');
@@ -1411,7 +1411,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       return;
     }
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.8';
+    const currentVersion = state.core?.app_version || '0.1.11';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -1659,7 +1659,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         break;
       case 'open-update-download': {
         const release = state.update?.status === 'available' ? state.update.release : null;
-        openReleaseLink(release?.downloadUrl || release?.releasePageUrl || GITHUB_RELEASES_PAGE_URL);
+        const url = release?.downloadUrl;
+        if (!url || !/\.(exe|msi)(?:$|[?#])/i.test(url)) {
+          openReleaseLink(url || release?.releasePageUrl || GITHUB_RELEASES_PAGE_URL);
+          break;
+        }
+        if (state.busy.has('update-install')) break;
+        void perform('update-install', '下载更新失败，请重试或在发布页手动下载。', async () => {
+          state.view.notice = { text: '正在下载更新安装包…' };
+          render();
+          await call('download_and_open_update', { url, version: release.version });
+          if (!closing) {
+            state.view.notice = { text: '安装包已打开，请按提示完成安装。', tone: 'success' };
+            render();
+          }
+        });
         break;
       }
       case 'open-update-page': {
