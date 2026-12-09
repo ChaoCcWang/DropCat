@@ -268,8 +268,8 @@ async fn handle_socket(
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
                         match ClientMessage::decode_json(txt.as_str()) {
-                            Ok(ClientMessage::Register { subscribed_peers, candidates, pairing_mode }) => {
-                                match state.register(conn_id, subscribed_peers, candidates, pairing_mode, Instant::now()) {
+                            Ok(ClientMessage::Register { subscribed_peers, candidates, pairing_mode, display_name }) => {
+                                match state.register_with_name(conn_id, subscribed_peers, candidates, pairing_mode, display_name, Instant::now()) {
                                     Ok(outcome) => {
                                         if send_server_msg(&mut ws_tx, &outcome.ack).await.is_err() {
                                             break;
@@ -647,6 +647,7 @@ mod tests {
                 subscribed_peers: vec!["bbbbbbbbbbbbbbbb".to_string()],
                 candidates: vec![CandidateEndpoint::lan("192.168.10.1:47890".parse().unwrap())],
                 pairing_mode: false,
+                    display_name: None,
             }
             .encode_json()
             .unwrap()
@@ -667,6 +668,7 @@ mod tests {
                 subscribed_peers: vec!["aaaaaaaaaaaaaaaa".to_string()],
                 candidates: vec![CandidateEndpoint::lan("192.168.20.2:47890".parse().unwrap())],
                 pairing_mode: false,
+                    display_name: None,
             }
             .encode_json()
             .unwrap()
@@ -804,6 +806,7 @@ mod tests {
                     subscribed_peers: vec![],
                     candidates: vec![],
                     pairing_mode: true,
+                    display_name: None,
                 }
                 .encode_json()
                 .unwrap()
@@ -822,6 +825,7 @@ mod tests {
                 subscribed_peers: vec![],
                 candidates: vec![],
                 pairing_mode: true,
+                    display_name: None,
             }
             .encode_json()
             .unwrap()
@@ -838,6 +842,7 @@ mod tests {
                 subscribed_peers: vec![],
                 candidates: vec![],
                 pairing_mode: true,
+                    display_name: None,
             }
             .encode_json()
             .unwrap()
@@ -852,14 +857,13 @@ mod tests {
         ];
         assert!(b_msgs.contains(&ServerMessage::PairingPeers {
             peers: vec!["aaaaaaaaaaaaaaaa".to_string()],
+            names: vec![],
         }));
         b_msgs.clear();
         // A 收到 PairingPeers(B)。
         assert_eq!(
             read_server_msg(&mut ws_a).await,
-            ServerMessage::PairingPeers {
-                peers: vec!["bbbbbbbbbbbbbbbb".to_string()],
-            }
+            ServerMessage::PairingPeers { peers: vec!["bbbbbbbbbbbbbbbb".to_string()], names: vec![] }
         );
         // v1 在 300ms 内没有任何新帧。
         assert!(

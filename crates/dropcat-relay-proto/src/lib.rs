@@ -47,6 +47,9 @@ pub const MAX_CANDIDATES_PER_DEVICE: usize = 16;
 /// 服务端下发的配对模式在线前缀列表上限。
 pub const MAX_PAIRING_PEERS: usize = 64;
 
+/// 配对候选展示名称的最大字符数（服务端会截断，避免广播超长内容）。
+pub const MAX_PAIRING_PEER_NAME_LEN: usize = 64;
+
 /// 配对数据会话的单会话字节上限默认值（仅用于 TLS/SAS 握手流量）。
 pub const DEFAULT_PAIRING_SESSION_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -283,6 +286,9 @@ pub enum ClientMessage {
         candidates: Vec<CandidateEndpoint>,
         #[serde(default)]
         pairing_mode: bool,
+        /// 本机广播展示名称；仅在配对模式下随配对候选一起下发给对端。旧客户端缺省为 None。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
     },
     /// 心跳保活。
     Ping {
@@ -444,6 +450,9 @@ pub enum ServerMessage {
     /// 仅下发给 `pairing_mode = true` 的 v2 连接；未配对设备不会出现在列表中。
     PairingPeers {
         peers: Vec<String>,
+        /// 与 `peers` 对齐的展示名称；旧服务端缺省为空，界面回退到前缀。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        names: Vec<Option<String>>,
     },
     /// 入站数据会话通知（二期数据中继使用）。
     /// `pairing = true` 表示来自未配对设备的首次配对握手，仅在本机配对模式有效时接受。
@@ -497,15 +506,29 @@ impl ServerMessage {
                 Ok(())
             }
             Self::RegisterAck { .. } | Self::Pong { .. } | Self::Error { .. } => Ok(()),
-            Self::PairingPeers { peers } => {
+            Self::PairingPeers { peers, names } => {
                 if peers.len() > MAX_PAIRING_PEERS {
                     return Err(ProtoError::LimitExceeded(format!(
                         "pairing peers {} exceeds max {MAX_PAIRING_PEERS}",
                         peers.len()
                     )));
                 }
+                if names.len() > peers.len() {
+                    return Err(ProtoError::LimitExceeded(format!(
+                        "pairing peer names {} exceeds peers {}",
+                        names.len(),
+                        peers.len()
+                    )));
+                }
                 for peer in peers {
                     validate_did_prefix(peer)?;
+                }
+                for name in names.iter().flatten() {
+                    if name.chars().count() > MAX_PAIRING_PEER_NAME_LEN {
+                        return Err(ProtoError::LimitExceeded(format!(
+                            "pairing peer name exceeds max {MAX_PAIRING_PEER_NAME_LEN}"
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -684,6 +707,7 @@ mod tests {
                 subscribed_peers: Vec::new(),
                 candidates: Vec::new(),
                 pairing_mode: false,
+                display_name: None,
             }
         );
 
@@ -735,6 +759,7 @@ mod tests {
                 "0123456789abcdef".to_string(),
                 "fedcba9876543210".to_string(),
             ],
+            names: vec![Some("win szh".into()), None],
         };
         assert_eq!(
             ServerMessage::decode_json(&msg.encode_json().unwrap()).unwrap(),
@@ -752,7 +777,7 @@ mod tests {
         let too_many: Vec<String> = (0..=MAX_PAIRING_PEERS)
             .map(|i| format!("{i:016x}"))
             .collect();
-        let err = ServerMessage::PairingPeers { peers: too_many }
+        let err = ServerMessage::PairingPeers { peers: too_many, names: Vec::new() }
             .validate()
             .unwrap_err();
         assert!(matches!(err, ProtoError::LimitExceeded(_)));
@@ -761,7 +786,7 @@ mod tests {
         let at_limit: Vec<String> = (0..MAX_PAIRING_PEERS)
             .map(|i| format!("{i:016x}"))
             .collect();
-        assert!(ServerMessage::PairingPeers { peers: at_limit }
+        assert!(ServerMessage::PairingPeers { peers: at_limit, names: Vec::new() }
             .validate()
             .is_ok());
     }
@@ -798,6 +823,7 @@ mod tests {
                 CandidateEndpoint::lan("[fd00::10]:47890".parse().unwrap()),
             ],
             pairing_mode: false,
+            display_name: Some("win szh".into()),
         };
         let encoded = reg.encode_json().unwrap();
         assert_eq!(ClientMessage::decode_json(&encoded).unwrap(), reg);

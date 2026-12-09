@@ -6,7 +6,7 @@ use std::time::Instant;
 use dropcat_relay_proto::{
     is_supported_protocol_version, validate_did_prefix, validate_session_id_hex, BinaryDataFrame,
     CandidateEndpoint, RelayErrorCode, ServerMessage, MAX_BINARY_PAYLOAD_BYTES,
-    MAX_CANDIDATES_PER_DEVICE, MAX_PAIRING_PEERS, MAX_SUBSCRIBED_PEERS, RELAY_PROTOCOL_VERSION,
+    MAX_CANDIDATES_PER_DEVICE, MAX_PAIRING_PEERS, MAX_PAIRING_PEER_NAME_LEN, MAX_SUBSCRIBED_PEERS, RELAY_PROTOCOL_VERSION,
     RELAY_PROTOCOL_VERSION_MIN_SUPPORTED, SESSION_ID_LEN,
 };
 use tokio::sync::mpsc;
@@ -102,8 +102,11 @@ struct DeviceConnection {
     observed_ip: Option<String>,
     /// 本连接是否声明处于有效配对模式（仅 v2 生效）。
     pairing_mode: bool,
+    /// 配对模式下广播的展示名称（仅随配对候选下发，不落盘）。
+    display_name: Option<String>,
     /// 上一次下发给该连接的配对在线前缀全量列表，用于变化检测。
     last_pairing_peers: Vec<String>,
+    last_pairing_names: Vec<Option<String>>,
     /// 上一次配对会话发起时间，用于按设备限速。
     last_pairing_offer_at: Option<Instant>,
     last_seen: Instant,
@@ -288,7 +291,9 @@ impl RelayState {
                     candidates: Vec::new(),
                     observed_ip: stored_observed_ip,
                     pairing_mode: false,
+                    display_name: None,
                     last_pairing_peers: Vec::new(),
+                    last_pairing_names: Vec::new(),
                     last_pairing_offer_at: None,
                     last_seen: now,
                     outbound,
@@ -332,6 +337,25 @@ impl RelayState {
         pairing_mode: bool,
         now: Instant,
     ) -> Result<RegisterOutcome, StateError> {
+        self.register_with_name(
+            conn_id,
+            subscribed_peers,
+            candidates,
+            pairing_mode,
+            None,
+            now,
+        )
+    }
+
+    pub fn register_with_name(
+        &self,
+        conn_id: u64,
+        subscribed_peers: Vec<String>,
+        candidates: Vec<CandidateEndpoint>,
+        pairing_mode: bool,
+        display_name: Option<String>,
+        now: Instant,
+    ) -> Result<RegisterOutcome, StateError> {
         if subscribed_peers.len() > MAX_SUBSCRIBED_PEERS {
             return Err(StateError::new(
                 RelayErrorCode::InvalidFrame,
@@ -354,6 +378,15 @@ impl RelayState {
                 return Err(StateError::new(RelayErrorCode::InvalidFrame, err.to_string()));
             }
         }
+
+        let display_name = display_name
+            .map(|name| {
+                name.trim()
+                    .chars()
+                    .take(MAX_PAIRING_PEER_NAME_LEN)
+                    .collect::<String>()
+            })
+            .filter(|name| !name.is_empty());
 
         let mut notifications: Vec<(mpsc::Sender<ServerMessage>, ServerMessage)> = Vec::new();
         let active_subscriptions;
@@ -400,9 +433,11 @@ impl RelayState {
                 me.subscribed_peers = new_subscribed.clone();
                 me.candidates = candidates.clone();
                 me.pairing_mode = new_pairing_mode;
+                me.display_name = display_name.clone();
                 // 配对模式切换后强制重发全量列表，避免重新进入时命中旧缓存导致对端漏收。
                 if old_pairing_mode != new_pairing_mode {
                     me.last_pairing_peers.clear();
+                    me.last_pairing_names.clear();
                 }
                 me.last_seen = now;
             }
@@ -1273,15 +1308,18 @@ fn close_sessions_for_conn(
 }
 
 /// 计算除 `exclude` 外所有处于配对模式的前缀（排序去重并截断到上限）。
-fn pairing_peer_prefixes(guard: &InnerState, exclude: &str) -> Vec<String> {
-    let mut peers: Vec<String> = guard
+fn pairing_peer_entries(
+    guard: &InnerState,
+    exclude: &str,
+) -> Vec<(String, Option<String>)> {
+    let mut peers: Vec<(String, Option<String>)> = guard
         .connections
         .values()
         .filter(|conn| conn.pairing_mode && conn.did_prefix != exclude)
-        .map(|conn| conn.did_prefix.clone())
+        .map(|conn| (conn.did_prefix.clone(), conn.display_name.clone()))
         .collect();
-    peers.sort();
-    peers.dedup();
+    peers.sort_by(|a, b| a.0.cmp(&b.0));
+    peers.dedup_by(|a, b| a.0 == b.0);
     peers.truncate(MAX_PAIRING_PEERS);
     peers
 }
@@ -1291,7 +1329,13 @@ fn refresh_pairing_peers_locked(
     guard: &mut InnerState,
     notifications: &mut Vec<(mpsc::Sender<ServerMessage>, ServerMessage)>,
 ) {
-    let targets: Vec<(u64, String, mpsc::Sender<ServerMessage>, Vec<String>)> = guard
+    let targets: Vec<(
+        u64,
+        String,
+        mpsc::Sender<ServerMessage>,
+        Vec<String>,
+        Vec<Option<String>>,
+    )> = guard
         .connections
         .values()
         .filter(|conn| conn.pairing_mode)
@@ -1301,18 +1345,32 @@ fn refresh_pairing_peers_locked(
                 conn.did_prefix.clone(),
                 conn.outbound.clone(),
                 conn.last_pairing_peers.clone(),
+                conn.last_pairing_names.clone(),
             )
         })
         .collect();
-    for (conn_id, did_prefix, outbound, last_sent) in targets {
-        let next = pairing_peer_prefixes(guard, &did_prefix);
-        if next == last_sent {
+    for (conn_id, did_prefix, outbound, last_sent, last_names) in targets {
+        let entries = pairing_peer_entries(guard, &did_prefix);
+        let peers: Vec<String> = entries.iter().map(|(prefix, _)| prefix.clone()).collect();
+        let aligned: Vec<Option<String>> =
+            entries.iter().map(|(_, name)| name.clone()).collect();
+        // 全部无名称时省略 names，保持与旧服务器/旧客户端的紧凑格式一致。
+        let names = if aligned.iter().any(|name| name.is_some()) {
+            aligned
+        } else {
+            Vec::new()
+        };
+        if peers == last_sent && names == last_names {
             continue;
         }
         if let Some(conn) = guard.connections.get_mut(&conn_id) {
-            conn.last_pairing_peers = next.clone();
+            conn.last_pairing_peers = peers.clone();
+            conn.last_pairing_names = names.clone();
         }
-        notifications.push((outbound, ServerMessage::PairingPeers { peers: next }));
+        notifications.push((
+            outbound,
+            ServerMessage::PairingPeers { peers, names },
+        ));
     }
 }
 
@@ -1905,24 +1963,26 @@ mod tests {
 
         // A 单独进入配对模式：列表为空，不推送。
         state
-            .register(id_a, vec![], vec![], true, now)
+            .register_with_name(id_a, vec![], vec![], true, Some("A 的名字".into()), now)
             .unwrap();
         assert!(rx_a.try_recv().is_err());
 
         // B 也进入配对模式：A/B 各自收到对方前缀的全量列表；C 不在配对模式，收不到任何内容。
         state
-            .register(id_b, vec![], vec![], true, now)
+            .register_with_name(id_b, vec![], vec![], true, Some("B 的名字".into()), now)
             .unwrap();
         assert_eq!(
             rx_a.try_recv().unwrap(),
             ServerMessage::PairingPeers {
                 peers: vec!["bbbbbbbbbbbbbbbb".to_string()],
+                names: vec![Some("B 的名字".to_string())],
             }
         );
         assert_eq!(
             rx_b.try_recv().unwrap(),
             ServerMessage::PairingPeers {
                 peers: vec!["aaaaaaaaaaaaaaaa".to_string()],
+                names: vec![Some("A 的名字".to_string())],
             }
         );
         assert!(rx_c.try_recv().is_err());
@@ -1937,24 +1997,25 @@ mod tests {
         while let Ok(msg) = rx_a.try_recv() {
             a_msgs.push(msg);
         }
-        assert!(a_msgs.contains(&ServerMessage::PairingPeers { peers: vec![] }));
+        assert!(a_msgs.contains(&ServerMessage::PairingPeers { peers: vec![], names: vec![] }));
         assert!(rx_b.try_recv().is_err());
 
         // 重新进入配对模式：A 应再次收到 [B]（即使上次退出前缓存过相同列表）。
         state
-            .register(id_b, vec![], vec![], true, now)
+            .register_with_name(id_b, vec![], vec![], true, Some("B 的名字".into()), now)
             .unwrap();
         assert_eq!(
             rx_a.try_recv().unwrap(),
             ServerMessage::PairingPeers {
                 peers: vec!["bbbbbbbbbbbbbbbb".to_string()],
+                names: vec![Some("B 的名字".to_string())],
             }
         );
         drain(&mut rx_a);
         state.disconnect(id_b);
         assert_eq!(
             rx_a.try_recv().unwrap(),
-            ServerMessage::PairingPeers { peers: vec![] }
+            ServerMessage::PairingPeers { peers: vec![], names: vec![] }
         );
         assert!(rx_c.try_recv().is_err());
     }
