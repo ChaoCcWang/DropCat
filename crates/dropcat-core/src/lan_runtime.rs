@@ -6597,9 +6597,10 @@ mod tests {
                 && rt_b.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_COMPLETED
         }));
 
-        // 配对终态主动关闭中继配对会话。
+        // 配对终态主动关闭中继配对会话；此后自动重连可能另外建立普通数据会话，
+        // 因此这里只断言“配对握手会话”已清空。
         assert!(wait_until(Duration::from_secs(5), || {
-            relay_state.active_session_count() == 0
+            relay_state.active_pairing_session_count() == 0
         }));
 
         // 退出配对模式后信任仍保留。

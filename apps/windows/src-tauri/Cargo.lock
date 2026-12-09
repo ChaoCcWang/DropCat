@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "chacha20poly1305",
  "dropcat-relay-proto",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-relay-proto"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -924,14 +924,14 @@ dependencies = [
 
 [[package]]
 name = "dropcat-storage"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "dropcat-windows"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "dropcat-core",
  "dropcat-relay-proto",

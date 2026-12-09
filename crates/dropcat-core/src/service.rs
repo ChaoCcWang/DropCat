@@ -514,7 +514,7 @@ impl CoreService {
 
     /// 清除历史遗留的回环最后已知地址（Relay/AWDL 临时桥接端口不可复用）。
     pub fn clear_loopback_last_known_address(&self, device_id: &str) -> Result<(), CoreError> {
-        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
         let Some(mut device) = guard
             .storage
             .device(device_id)

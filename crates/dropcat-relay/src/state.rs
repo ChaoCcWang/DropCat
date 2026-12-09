@@ -1234,6 +1234,12 @@ impl RelayState {
         guard.sessions.len()
     }
 
+    /// 当前活跃的首次配对握手会话数（不含已经转为数据通道的会话）。
+    pub fn active_pairing_session_count(&self) -> usize {
+        let guard = self.inner.lock().expect("relay state mutex poisoned");
+        guard.sessions.values().filter(|session| session.pairing).count()
+    }
+
     /// 当前在线已鉴权设备数（用于 `/healthz` 和运维指标，不含隐私数据）。
     pub fn online_device_count(&self) -> usize {
         let guard = self.inner.lock().expect("relay state mutex poisoned");
