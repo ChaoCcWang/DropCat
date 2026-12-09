@@ -976,6 +976,7 @@ private struct ChatInputField: NSViewRepresentable {
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
         textView.registerForDraggedTypes([.fileURL])
+        textView.placeholderText = "输入要加密发送的消息…"
         textView.string = text
         scrollView.documentView = textView
         return scrollView
@@ -990,8 +991,13 @@ private struct ChatInputField: NSViewRepresentable {
         textView.onFilesReceived = { [weak coordinator = context.coordinator] urls in
             coordinator?.receiveFiles(urls)
         }
+        // 输入法组合（marked text）期间 textView.string 与绑定值不一致，但这段文本
+        // 归输入法所有：此时覆盖 string 会丢弃未提交的候选，导致整个组合过程被取消。
+        // 后台轮询/消息刷新都会触发 updateNSView，因此这里必须让输入法先完成组合。
+        guard !textView.hasMarkedText() else { return }
         if textView.string != text {
             textView.string = text
+            textView.needsDisplay = true
         }
     }
 
@@ -1004,9 +1010,16 @@ private struct ChatInputField: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
+            // 未提交的输入法组合文本不进入绑定：否则草稿里会出现拼音/候选串，
+            // 发送按钮也会被误启用。等 commit 后 NSTextView 会再次回调这里。
+            guard !textView.hasMarkedText() else {
+                textView.needsDisplay = true
+                return
+            }
             if parent.text != textView.string {
                 parent.text = textView.string
             }
+            textView.needsDisplay = true
         }
 
         func submit(_ value: String) {
@@ -1046,6 +1059,28 @@ private final class ChatInputScrollView: NSScrollView {
 private final class ChatInputTextView: NSTextView {
     var onSubmit: ((String) -> Void)?
     var onFilesReceived: (([URL]) -> Void)?
+    var placeholderText: String?
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        // 占位符跟随编辑器自身的真实内容（含输入法组合文本），而不是 SwiftUI 的绑定值：
+        // 组合期间绑定值保持不变，若由 SwiftUI 覆盖层绘制占位符会遮住候选串。
+        guard string.isEmpty, let placeholderText, !placeholderText.isEmpty else { return }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: NSColor.placeholderTextColor,
+        ]
+        let origin = textContainerOrigin
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        let size = (placeholderText as NSString).size(withAttributes: attributes)
+        let rect = NSRect(
+            x: origin.x + padding,
+            y: origin.y,
+            width: min(size.width, max(0, bounds.width - origin.x - padding * 2)),
+            height: ceil(size.height)
+        )
+        (placeholderText as NSString).draw(in: rect, withAttributes: attributes)
+    }
 
     override func keyDown(with event: NSEvent) {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
@@ -1404,16 +1439,6 @@ private struct ChatView: View {
                         }
                     )
                     .frame(height: 56)
-                    .overlay(alignment: .topLeading) {
-                        if draftText.isEmpty {
-                            Text("输入要加密发送的消息…")
-                                .font(.body)
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                                .allowsHitTesting(false)
-                        }
-                    }
 
                     HStack(spacing: 8) {
                         Text("Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件")
