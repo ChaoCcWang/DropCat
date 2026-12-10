@@ -33,6 +33,8 @@ jobs:
     # 导致栈溢出。构建时彻底移除 SQLCipher 日志（运行时还会 PRAGMA cipher_log=off）。
     env:
       CFLAGS: "-DSQLCIPHER_OMIT_LOG"
+      # Runner 镜像可能预装 NASM；仍明确让 vendored OpenSSL 使用 no-asm。
+      OPENSSL_RUST_USE_NASM: "0"
 
     steps:
       - name: Checkout repository
@@ -113,14 +115,31 @@ jobs:
             crates/dropcat-core -> target
             apps/windows/src-tauri -> target
 
-      # 不安装 NASM：openssl-src 在缺少 NASM 时会自动回退到 no-asm。
-      # 这里确认依赖树走 vendored openssl-src，而不是系统 OpenSSL。
-      - name: Verify vendored OpenSSL fallback (no NASM)
+      - name: Select native Strawberry Perl for OpenSSL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $perl = Join-Path $env:SystemDrive 'Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path -LiteralPath $perl -PathType Leaf)) {
+            choco install strawberryperl --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Strawberry Perl installation failed.' }
+          }
+          if (-not (Test-Path -LiteralPath $perl -PathType Leaf)) {
+            throw "Strawberry Perl executable not found: $perl"
+          }
+          & $perl -MLocale::Maketext::Simple -MIPC::Cmd -e 'exit($^O eq q(MSWin32) ? 0 : 1)'
+          if ($LASTEXITCODE -ne 0) { throw 'OpenSSL requires native Windows Perl with its core modules.' }
+          & $perl -V:version
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
+          "PERL=$perl" >> $env:GITHUB_ENV
+
+      # 确认依赖树仍走 vendored openssl-src，而不是系统 OpenSSL。
+      - name: Verify vendored OpenSSL
         shell: bash
         run: |
           set -euo pipefail
-          cargo tree --locked --manifest-path crates/dropcat-core/Cargo.toml | grep -q "openssl-src"
-          echo "NASM is intentionally absent; openssl-src will use its no-asm fallback."
+          cargo tree --locked --manifest-path crates/dropcat-core/Cargo.toml | grep -F 'openssl-src'
+          echo "Vendored OpenSSL is configured to build without NASM."
 
       - name: Run Rust storage and core unit tests
         shell: bash
