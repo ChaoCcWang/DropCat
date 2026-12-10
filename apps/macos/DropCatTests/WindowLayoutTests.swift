@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import SQLite3
 import SystemConfiguration
+import SwiftUI
 import XCTest
 @testable import DropCat
 
@@ -294,6 +295,48 @@ final class CoreBridgeTests: XCTestCase {
 }
 
 final class WindowLayoutTests: XCTestCase {
+    @MainActor
+    func testChatTextBubblesUseTheSameWrappingWidthOnBothSides() throws {
+        for rowWidth: CGFloat in [220, 310, 480] {
+            for text in ["收到", String(repeating: "1", count: 50), "第一行\n第二行"] {
+                let incoming = try measureChatTextBubble(text, rowWidth: rowWidth, isOutgoing: false)
+                let outgoing = try measureChatTextBubble(text, rowWidth: rowWidth, isOutgoing: true)
+                XCTAssertEqual(incoming.width, outgoing.width, accuracy: 1)
+                XCTAssertEqual(incoming.height, outgoing.height, accuracy: 1)
+                XCTAssertLessThanOrEqual(incoming.width, rowWidth - 48 - 20 - 6 - 24 + 1)
+                if text == "收到" {
+                    XCTAssertLessThan(incoming.width, 60, "短句不应撑满可用宽度")
+                } else if text.contains("\n") {
+                    let singleLine = try measureChatTextBubble("第一行", rowWidth: rowWidth, isOutgoing: false)
+                    XCTAssertGreaterThan(incoming.height, singleLine.height, "应保留手动换行")
+                }
+            }
+        }
+        let text = String(repeating: "1", count: 50)
+        let narrow = try measureChatTextBubble(text, rowWidth: 220, isOutgoing: false)
+        let wide = try measureChatTextBubble(text, rowWidth: 480, isOutgoing: false)
+        XCTAssertGreaterThan(wide.width, narrow.width, "长文本应使用新增的可用宽度")
+        XCTAssertGreaterThan(narrow.height, wide.height, "窄窗口中的长文本应折成更多行")
+    }
+
+    @MainActor
+    private func measureChatTextBubble(_ text: String, rowWidth: CGFloat, isOutgoing: Bool) throws -> CGSize {
+        let row = ChatTextBubbleLine(text: text, isOutgoing: isOutgoing, onHover: { _ in }) {
+            Color.clear.frame(width: 20, height: 20)
+        }
+        let host = NSHostingView(rootView: row.frame(width: rowWidth))
+        host.frame.size = host.fittingSize
+        host.layoutSubtreeIfNeeded()
+        func findTextView(in view: NSView) -> NSTextView? {
+            if let textView = view as? NSTextView { return textView }
+            for child in view.subviews {
+                if let textView = findTextView(in: child) { return textView }
+            }
+            return nil
+        }
+        return try XCTUnwrap(findTextView(in: host)).frame.size
+    }
+
     func testChatScrollFollowsConsecutiveSendsEvenWhenLastBubbleIsNotAtBottom() {
         let first = chatMessage("one", direction: .outgoing)
         let second = chatMessage("two", direction: .outgoing)

@@ -1029,12 +1029,64 @@ private struct SelectableMessageText: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: CopyableNSTextView, context: Context) -> CGSize? {
         let maxWidth: CGFloat
-        if let width = proposal.width, width.isFinite, width > 0 {
-            maxWidth = width
+        if let width = proposal.width, width.isFinite {
+            maxWidth = max(1, width)
         } else {
             maxWidth = 600
         }
         return nsView.measure(maxWidth: maxWidth)
+    }
+}
+
+/// Offer the text all available width after measuring the menu. HStack's
+/// flexible-width negotiation otherwise gives different proposals when the menu moves sides.
+private struct ChatTextBubbleLayout: Layout {
+    let isOutgoing: Bool
+    private let spacing: CGFloat = 6
+
+    private func measure(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (text: CGSize, menu: CGSize) {
+        let menu = subviews[1].sizeThatFits(.unspecified)
+        let width = proposal.width.map { max(0, $0 - menu.width - spacing) }
+        let text = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil))
+        return (text, menu)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let (text, menu) = measure(proposal, subviews)
+        return CGSize(width: text.width + spacing + menu.width, height: max(text.height, menu.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let (text, menu) = measure(proposal, subviews)
+        let textX = isOutgoing ? bounds.minX + menu.width + spacing : bounds.minX
+        let menuX = isOutgoing ? bounds.minX : bounds.minX + text.width + spacing
+        subviews[0].place(at: CGPoint(x: textX, y: bounds.maxY), anchor: .bottomLeading, proposal: ProposedViewSize(text))
+        subviews[1].place(at: CGPoint(x: menuX, y: bounds.maxY), anchor: .bottomLeading, proposal: ProposedViewSize(menu))
+    }
+}
+
+struct ChatTextBubbleLine<MenuContent: View>: View {
+    let text: String
+    let isOutgoing: Bool
+    let onHover: (Bool) -> Void
+    @ViewBuilder let menu: () -> MenuContent
+
+    var body: some View {
+        ChatTextBubbleLayout(isOutgoing: isOutgoing) {
+            SelectableMessageText(text: text, isOutgoing: isOutgoing)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(isOutgoing ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.30))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(isOutgoing ? Color.clear : Color(nsColor: .separatorColor), lineWidth: 1)
+                }
+            menu()
+        }
+        .overlay(HoverTrackingView(onChange: onHover))
+        .frame(maxWidth: .infinity, alignment: isOutgoing ? .trailing : .leading)
+        .padding(isOutgoing ? .leading : .trailing, 48)
     }
 }
 
@@ -1635,63 +1687,35 @@ private struct ChatView: View {
             }
             .padding(.vertical, 4)
         } else {
-            HStack {
-                if msg.direction == .outgoing {
-                    Spacer(minLength: 48)
-                }
-                VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 4) {
-                    Text(formatTimestamp(msg.createdAtMs))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+            let isOutgoing = msg.direction == .outgoing
+            VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+                Text(formatTimestamp(msg.createdAtMs))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
 
-                    HStack(alignment: .bottom, spacing: 6) {
-                        if msg.direction == .outgoing {
-                            messageHoverMenu(msg)
-                        }
-                        SelectableMessageText(
-                            text: msg.text,
-                            isOutgoing: msg.direction == .outgoing
-                        )
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(msg.direction == .outgoing ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.30))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .strokeBorder(
-                                    msg.direction == .outgoing ? Color.clear : Color(nsColor: .separatorColor),
-                                    lineWidth: 1
-                                )
-                        )
-                        if msg.direction == .incoming {
-                            messageHoverMenu(msg)
-                        }
+                ChatTextBubbleLine(text: msg.text, isOutgoing: isOutgoing, onHover: { hovering in
+                    if hovering {
+                        hoveredTimelineId = msg.id
+                    } else if hoveredTimelineId == msg.id {
+                        hoveredTimelineId = nil
                     }
-                    .overlay(HoverTrackingView { hovering in
-                        if hovering {
-                            hoveredTimelineId = msg.id
-                        } else if hoveredTimelineId == msg.id {
-                            hoveredTimelineId = nil
-                        }
-                    })
+                }) {
+                    messageHoverMenu(msg)
+                }
 
-                    if msg.direction == .outgoing {
-                        HStack(spacing: 6) {
-                            Text(messageStatusLabel(msg))
-                                .font(.caption2)
-                                .foregroundColor(messageStatusColor(msg))
-                            if isOnline && (msg.status == .failed || msg.status == .unknown) {
-                                Button("重试") {
-                                    retryMessage(msg.messageId)
-                                }
-                                .buttonStyle(.link)
-                                .font(.caption2)
+                if isOutgoing {
+                    HStack(spacing: 6) {
+                        Text(messageStatusLabel(msg))
+                            .font(.caption2)
+                            .foregroundColor(messageStatusColor(msg))
+                        if isOnline && (msg.status == .failed || msg.status == .unknown) {
+                            Button("重试") {
+                                retryMessage(msg.messageId)
                             }
+                            .buttonStyle(.link)
+                            .font(.caption2)
                         }
                     }
-                }
-                if msg.direction == .incoming {
-                    Spacer(minLength: 48)
                 }
             }
         }
