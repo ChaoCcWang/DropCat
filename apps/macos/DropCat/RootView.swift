@@ -2918,8 +2918,8 @@ private struct SettingsView: View {
                                 .frame(width: 20)
                                 .foregroundColor(appSettings.relayEnabled ? .accentColor : .secondary)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("启用公网中继发现（仅已配对设备）")
-                                Text("默认关闭。开启后通过 WSS 仅交换已配对设备的候选地址；优先走 AWDL 与局域网直连，绝不上报聊天内容、文件名或备注。")
+                                Text("启用公网中继发现与配对")
+                                Text("默认关闭。开启后经 WSS 交换已配对设备的候选地址；本机处于配对模式时，同一 Relay 上其他配对模式设备也可互相发现并发起首次配对。优先走 AWDL 与局域网直连，绝不上报聊天内容、文件名或备注。")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)

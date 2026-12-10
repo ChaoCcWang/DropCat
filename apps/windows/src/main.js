@@ -658,7 +658,7 @@ const settingToggle = (label, key, value, blocked, description = '') => settingR
 const toggleNames = new Map([
   ['background_on_close', '关闭窗口后后台驻留托盘'], ['pairing_notifications', '配对通知'],
   ['file_notifications', '文件通知'], ['message_notifications', '消息通知'],
-  ['file_transfer_prompt', '接收文件前确认'], ['relay_enabled', '启用公网中继发现'],
+  ['file_transfer_prompt', '接收文件前确认'], ['relay_enabled', '启用公网中继发现与配对'],
 ]);
 
 function settingList(entries, format, empty, error) {
@@ -700,7 +700,7 @@ function renderSettings(state) {
   const relayStatus = snapshot?.relay_status;
   const relayTesting = state.busy.has('relay-test');
   const relayUrlValue = state.relayUrlDraft ?? settings?.relay_url ?? '';
-  const relayStatusDesc = settingText('默认关闭。开启后通过 WSS 仅交换已配对设备的候选地址；优先局域网直连，不上报消息、文件名或备注。服务地址本身即为访问凭证，请勿公开。')
+  const relayStatusDesc = settingText('默认关闭。开启后经 WSS 交换已配对设备的候选地址；本机处于配对模式时，同一 Relay 上其他配对模式设备也可互相发现并发起首次配对。优先局域网直连，不上报消息、文件名或备注。服务地址本身即为访问凭证，请勿公开。')
     + settingText(`连接状态：${relayStatus?.state_label ?? (settings?.relay_enabled ? '连接中…' : '已关闭')}${relayStatus?.online ? ` · 已匹配 ${relayStatus.matched_peers ?? 0} 台设备` : ''}`)
     + (relayStatus?.daily_budget_bytes > 0 ? settingText(`今日流量：${formatBytes(relayStatus.used_bytes_today ?? 0)} / ${formatBytes(relayStatus.daily_budget_bytes)}`) : '')
     + (relayStatus?.last_error && !relayStatus.online && settings?.relay_enabled ? settingText(relayStatus.last_error, 'warning') : '');
@@ -711,7 +711,7 @@ function renderSettings(state) {
     ${button(relayTesting ? '测试中…' : '测试连接', 'test-relay', { css: small, blocked: relayTesting })}
   </div>
   ${state.relayTest ? settingText(state.relayTest.message, state.relayTest.ok ? '' : 'warning') : ''}`;
-  const relayGroup = settingToggle('启用公网中继发现（仅已配对设备）', 'relay_enabled', Boolean(settings?.relay_enabled), !settings || settingsBusy, relayStatusDesc)
+  const relayGroup = settingToggle('启用公网中继发现与配对', 'relay_enabled', Boolean(settings?.relay_enabled), !settings || settingsBusy, relayStatusDesc)
     + settingRow('中继服务地址（WSS）', relayUrlControl)
     + settingRow('连接诊断', relayTestControl);
 
