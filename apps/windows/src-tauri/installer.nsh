@@ -6,7 +6,9 @@
 ; （以当前用户身份启动），不再额外启动以免重复拉起。
 
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::Exec 'taskkill /F /IM DropCat.exe /T'
+  ; 只结束主程序本身，不能加 /T：从应用内拉起安装包时，安装包是主程序的子进程，
+  ; taskkill /T 会把安装包自己也一起结束，导致升级中断。
+  nsExec::Exec 'taskkill /F /IM DropCat.exe'
   Pop $0
   Sleep 800
 !macroend
