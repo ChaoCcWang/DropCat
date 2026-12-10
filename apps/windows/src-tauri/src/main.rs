@@ -14,6 +14,7 @@ use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 
 use crate::discovery::DiscoveredCandidateDto;
 use crate::identity::IdentitySnapshot;
@@ -23,7 +24,7 @@ use crate::platform::{
 };
 use crate::state::{
     AppSnapshotDto, AppState, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
-    PairingModeDto, RelayTestResultDto, SettingsDto,
+    PairingModeDto, RelayTestResultDto, SettingsDto, TimelineCursorDto, TimelinePageDto,
 };
 
 #[derive(Clone, serde::Serialize)]
@@ -42,6 +43,11 @@ struct StateChangedPayload {
 #[derive(Clone, serde::Serialize)]
 struct FileDropPayload {
     paths: Vec<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct OpenChatPayload {
+    peer_id: String,
 }
 
 #[derive(serde::Serialize)]
@@ -281,6 +287,32 @@ async fn messages_list(
 }
 
 #[tauri::command]
+async fn timeline_page(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    mode: String,
+    before: Option<TimelineCursorDto>,
+    limit: Option<usize>,
+) -> Result<TimelinePageDto, String> {
+    let st = Arc::clone(state.inner());
+    let limit = limit.unwrap_or(20).clamp(1, 200);
+    tauri::async_runtime::spawn_blocking(move || st.timeline_page(&peer_id, &mode, before, limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mark_conversation_read(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.mark_conversation_read(&peer_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn send_message(
     state: State<'_, Arc<AppState>>,
     peer_id: String,
@@ -300,6 +332,30 @@ async fn retry_message(
 ) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.retry_message(&peer_id, &message_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn recall_message(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    message_id: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.recall_message(&peer_id, &message_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn recall_file(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    file_id: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.recall_file(&peer_id, &file_id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -337,6 +393,15 @@ async fn clipboard_file_paths() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+async fn clipboard_image_path() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::platform::clipboard_image_path().map(|opt| opt.map(|p| p.display().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn files_list(
     state: State<'_, Arc<AppState>>,
     peer_id: String,
@@ -360,6 +425,25 @@ async fn send_files(
 }
 
 #[tauri::command]
+async fn save_pasted_image(data: Vec<u8>, extension: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::save_pasted_image(&data, &extension)
+            .map(|path| path.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn image_thumbnail(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::image_thumbnail_data_url(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn pick_files() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(pick_regular_files)
         .await
@@ -373,6 +457,18 @@ async fn pick_directory(initial_dir: Option<String>) -> Result<Option<String>, S
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_images(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.send_images(&peer_id, paths))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -604,7 +700,10 @@ fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
+        // Windows 后台/托盘窗口从通知或托盘点击唤起时，短暂置顶可稳定切到前景。
+        let _ = window.set_always_on_top(true);
         let _ = window.set_focus();
+        let _ = window.set_always_on_top(false);
     }
 }
 
@@ -690,6 +789,7 @@ fn main() {
             return;
         }
     };
+    crate::platform::ensure_notification_shortcut();
     let stop_poller = Arc::new(AtomicBool::new(false));
     let stop_poller_setup = Arc::clone(&stop_poller);
     let state_for_setup = Arc::clone(&app_state);
@@ -698,6 +798,7 @@ fn main() {
     let state_for_exit = Arc::clone(&app_state);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             core_status,
@@ -720,14 +821,22 @@ fn main() {
             reset_identity,
             reset_local_history,
             messages_list,
+            timeline_page,
+            mark_conversation_read,
             send_message,
             retry_message,
+            recall_message,
+            recall_file,
             clear_history,
             clear_session,
             clipboard_file_paths,
+            clipboard_image_path,
             download_and_open_update,
             files_list,
             send_files,
+            send_images,
+            save_pasted_image,
+            image_thumbnail,
             pick_files,
             pick_directory,
             accept_file_offer,
@@ -833,6 +942,23 @@ fn main() {
                     }
                 })
                 .build(app)?;
+
+            // 2.5 注册系统通知点击回调：点击 Windows Toast 后唤起主窗口并跳转到对应会话
+            let app_for_notif = app.handle().clone();
+            let _ = app.notification().on_action(move |performed| {
+                let peer_id = performed
+                    .notification()
+                    .and_then(|n| n.extra().get("peerId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let handle = app_for_notif.clone();
+                let _ = app_for_notif.run_on_main_thread(move || {
+                    show_main_window(&handle);
+                    if let Some(peer_id) = peer_id {
+                        let _ = handle.emit("dropcat-open-chat", OpenChatPayload { peer_id });
+                    }
+                });
+            });
 
             // 3. 启动后台事件推送线程：核心序号、在线状态、配对或文件请求变化时通知前端刷新
             let handle_for_poll = app.handle().clone();

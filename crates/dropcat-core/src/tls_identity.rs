@@ -764,7 +764,7 @@ pub unsafe extern "C" fn dropcat_tls_prototype_verify_keychain_handshake(
         &client,
         &salt,
         SessionRole::Client,
-        crate::PROTOCOL_VERSION,
+        crate::CRYPTO_PROTOCOL_VERSION,
         &id_a,
         &id_b,
     ) else {
@@ -774,7 +774,7 @@ pub unsafe extern "C" fn dropcat_tls_prototype_verify_keychain_handshake(
         &server,
         &salt,
         SessionRole::Server,
-        crate::PROTOCOL_VERSION,
+        crate::CRYPTO_PROTOCOL_VERSION,
         &id_a,
         &id_b,
     ) else {
@@ -983,7 +983,7 @@ pub(crate) mod tests {
             &client,
             &salt,
             SessionRole::Client,
-            crate::PROTOCOL_VERSION,
+            crate::CRYPTO_PROTOCOL_VERSION,
             &alice_id,
             &bob_id,
         )
@@ -992,7 +992,7 @@ pub(crate) mod tests {
             &server,
             &salt,
             SessionRole::Server,
-            crate::PROTOCOL_VERSION,
+            crate::CRYPTO_PROTOCOL_VERSION,
             &alice_id,
             &bob_id,
         )
@@ -1006,7 +1006,7 @@ pub(crate) mod tests {
         let mut c_auto = derive_message_session_from_tls_auto_salt(
             &client,
             SessionRole::Client,
-            crate::PROTOCOL_VERSION,
+            crate::CRYPTO_PROTOCOL_VERSION,
             &alice_id,
             &bob_id,
         )
@@ -1014,7 +1014,7 @@ pub(crate) mod tests {
         let mut s_auto = derive_message_session_from_tls_auto_salt(
             &server,
             SessionRole::Server,
-            crate::PROTOCOL_VERSION,
+            crate::CRYPTO_PROTOCOL_VERSION,
             &alice_id,
             &bob_id,
         )
@@ -1045,7 +1045,7 @@ pub(crate) mod tests {
         let mut s_auto_b = derive_message_session_from_tls_auto_salt(
             &server_b,
             SessionRole::Server,
-            crate::PROTOCOL_VERSION,
+            crate::CRYPTO_PROTOCOL_VERSION,
             &alice_id,
             &bob_id,
         )

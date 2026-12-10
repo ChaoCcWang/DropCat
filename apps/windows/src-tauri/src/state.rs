@@ -13,12 +13,13 @@ use dropcat_core::relay_runtime::{
     test_connection as test_relay_connection_core, RelayCandidateSource, RelayConnectionState,
     RelayRuntime, RelayStatus, RelayTestResult,
 };
-use dropcat_core::service::CoreService;
+use dropcat_core::service::{CoreService, FileTransferRecord, TimelineItem, TimelineQuery};
 use dropcat_core::transport::TransportKind;
 use dropcat_core::{DeviceId, PROTOCOL_VERSION};
 use dropcat_storage::{
-    DatabaseKey, DatabaseStatus, Direction as StoredDirection, MessageStatus as StoredMessageStatus,
-    PairingState, Settings as StoredSettings, TransferStatus as StoredTransferStatus,
+    DatabaseKey, DatabaseStatus, Direction as StoredDirection, FileKind as StoredFileKind,
+    Message as StoredMessage, MessageStatus as StoredMessageStatus, PairingState,
+    Settings as StoredSettings, TransferStatus as StoredTransferStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -234,6 +235,8 @@ pub struct ChatMessageDto {
     pub text: String,
     pub status: String,
     pub created_at_ms: i64,
+    pub recalled_at_ms: Option<i64>,
+    pub read_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -241,6 +244,7 @@ pub struct FileTransferDto {
     pub file_id: String,
     pub request_id: String,
     pub direction: String,
+    pub kind: String,
     pub name: String,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
@@ -249,6 +253,29 @@ pub struct FileTransferDto {
     pub digest: Option<String>,
     pub error: Option<String>,
     pub created_at_ms: i64,
+    pub recalled_at_ms: Option<i64>,
+    pub read_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum TimelineItemDto {
+    Message(ChatMessageDto),
+    File(FileTransferDto),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TimelinePageDto {
+    pub items: Vec<TimelineItemDto>,
+    pub has_more: bool,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TimelineCursorDto {
+    pub created_at_ms: i64,
+    pub kind: String,
+    pub id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -412,7 +439,17 @@ impl AppState {
         let loaded = identity_store.load_or_initialize();
         let display_name = resolve_display_name(&service);
 
-        let (runtime, relay) = if let Some(signer) = loaded.signer {
+        // A placeholder history is in-memory only. Starting the network would let
+        // peers deliver messages that we ACK but cannot persist, so stay offline
+        // until the user resets local history (which restarts the app).
+        let history_degraded = history_error.is_some();
+        let (runtime, relay) = if history_degraded {
+            log_warn(
+                "win",
+                "加密历史库不可用：暂不启动局域网/中继运行时，避免确认无法持久化的消息",
+            );
+            (None, None)
+        } else if let Some(signer) = loaded.signer {
             match LanRuntime::start(Arc::clone(&service), signer, display_name, preferred_port) {
                 Ok(rt) => {
                     let relay = RelayRuntime::start(
@@ -694,7 +731,7 @@ impl AppState {
             .into_iter()
             .map(|s| (s.device_id.clone(), s))
             .collect();
-        Ok(snap
+        let mut devices: Vec<DeviceDto> = snap
             .devices
             .into_iter()
             .map(|d| {
@@ -718,7 +755,22 @@ impl AppState {
                     incoming_count: summary.map(|s| s.incoming_count).unwrap_or(0),
                 }
             })
-            .collect())
+            .collect();
+        let title = |d: &DeviceDto| {
+            d.note
+                .as_deref()
+                .map(str::trim)
+                .filter(|note| !note.is_empty())
+                .unwrap_or(&d.name)
+                .to_owned()
+        };
+        devices.sort_by(|left, right| {
+            right
+                .latest_timestamp_ms
+                .cmp(&left.latest_timestamp_ms)
+                .then_with(|| title(left).cmp(&title(right)))
+        });
+        Ok(devices)
     }
 
     pub fn update_device_note(
@@ -987,15 +1039,76 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         Ok(msgs
             .into_iter()
-            .map(|m| ChatMessageDto {
-                sender_id: m.sender_id,
-                message_id: m.id,
-                direction: direction_str(m.direction).to_owned(),
-                text: m.text,
-                status: message_status_str(m.status).to_owned(),
-                created_at_ms: m.created_at,
-            })
+            .map(chat_message_dto)
             .collect())
+    }
+
+    pub fn timeline_page(
+        &self,
+        peer_id: &str,
+        mode: &str,
+        before: Option<TimelineCursorDto>,
+        limit: usize,
+    ) -> Result<TimelinePageDto, String> {
+        let query = match mode {
+            "latest" => TimelineQuery::Latest,
+            "before" | "after" | "from" => {
+                let before = before.ok_or_else(|| "缺少时间线游标。".to_owned())?;
+                let kind = match before.kind.as_str() {
+                    "message" => dropcat_storage::TimelineKind::Message,
+                    "file" => dropcat_storage::TimelineKind::File,
+                    _ => return Err("时间线游标类型无效。".into()),
+                };
+                let cursor = dropcat_storage::TimelineCursor {
+                    created_at: before.created_at_ms,
+                    kind,
+                    id: before.id,
+                };
+                if mode == "before" {
+                    TimelineQuery::Before(cursor)
+                } else if mode == "from" {
+                    TimelineQuery::From(cursor)
+                } else {
+                    TimelineQuery::After(cursor)
+                }
+            }
+            _ => return Err("时间线分页模式无效。".into()),
+        };
+        let page = self
+            .service
+            .timeline_page_for_peer(peer_id, &query, limit)
+            .map_err(|e| e.to_string())?;
+        let items = page
+            .items
+            .into_iter()
+            .map(|item| match item {
+                TimelineItem::Message(message) => {
+                    TimelineItemDto::Message(chat_message_dto(message))
+                }
+                TimelineItem::File(file) => TimelineItemDto::File(file_transfer_dto(file)),
+            })
+            .collect();
+        Ok(TimelinePageDto {
+            items,
+            has_more: page.has_more,
+            sequence: page.sequence.0,
+        })
+    }
+
+    pub fn mark_conversation_read(&self, peer_id: &str) -> Result<bool, String> {
+        if let Some(rt) = self.current_runtime() {
+            rt.mark_conversation_read(peer_id)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            self.service
+                .mark_conversation_read(peer_id, now_ms)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(true)
     }
 
     pub fn send_message(&self, peer_id: &str, text: &str) -> Result<String, String> {
@@ -1016,6 +1129,26 @@ impl AppState {
             .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
         rt.retry_text_message(peer_id, message_id).map_err(|_| {
             "消息重试失败，请确认对方在线且该消息处于失败或结果未知状态。".to_owned()
+        })?;
+        Ok(true)
+    }
+
+    pub fn recall_message(&self, peer_id: &str, message_id: &str) -> Result<bool, String> {
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.recall_message(peer_id, message_id).map_err(|_| {
+            "无法撤回该消息；仅已送达的文本消息可撤回，且对端版本需支持撤回。".to_owned()
+        })?;
+        Ok(true)
+    }
+
+    pub fn recall_file(&self, peer_id: &str, file_id: &str) -> Result<bool, String> {
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.recall_file(peer_id, file_id).map_err(|_| {
+            "无法撤回：普通文件已被对方接收并保存，或对端版本不支持撤回。".to_owned()
         })?;
         Ok(true)
     }
@@ -1042,19 +1175,7 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         Ok(files
             .into_iter()
-            .map(|f| FileTransferDto {
-                file_id: f.file_id,
-                request_id: f.request_id,
-                direction: direction_str(f.direction).to_owned(),
-                name: f.name,
-                total_bytes: f.size,
-                transferred_bytes: f.bytes_transferred,
-                status: transfer_status_str(f.status).to_owned(),
-                local_path: f.local_path,
-                digest: f.digest,
-                error: f.error,
-                created_at_ms: f.created_at,
-            })
+            .map(file_transfer_dto)
             .collect())
     }
 
@@ -1079,6 +1200,29 @@ impl AppState {
                 "文件超过中继小文件上限（200 MB），请改用直连、AWDL 或有线后再试。".to_owned()
             }
             _ => "无法发起文件传输请求，请确认所选均为普通文件且对方在线。".to_owned(),
+        })
+    }
+
+    pub fn send_images(&self, peer_id: &str, paths: Vec<String>) -> Result<String, String> {
+        if paths.is_empty() {
+            return Err("请选择至少一张图片。".into());
+        }
+        let mut path_bufs = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let pb = PathBuf::from(&raw);
+            if pb.is_dir() {
+                return Err("图片消息不支持文件夹。".into());
+            }
+            path_bufs.push(pb);
+        }
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.send_images(peer_id, path_bufs).map_err(|err| match err {
+            dropcat_core::CoreError::RelayFileTooLarge => {
+                "图片超过中继小文件上限（200 MB），请改用直连或有线后再试。".to_owned()
+            }
+            _ => "无法发送图片，请确认文件为支持的图片格式且对方在线。".to_owned(),
         })
     }
 
@@ -1313,6 +1457,38 @@ fn direction_str(direction: StoredDirection) -> &'static str {
     }
 }
 
+fn chat_message_dto(m: StoredMessage) -> ChatMessageDto {
+    ChatMessageDto {
+        sender_id: m.sender_id,
+        message_id: m.id,
+        direction: direction_str(m.direction).to_owned(),
+        text: m.text,
+        status: message_status_str(m.status).to_owned(),
+        created_at_ms: m.created_at,
+        recalled_at_ms: m.recalled_at,
+        read_at_ms: m.read_at,
+    }
+}
+
+fn file_transfer_dto(f: FileTransferRecord) -> FileTransferDto {
+    FileTransferDto {
+        file_id: f.file_id,
+        request_id: f.request_id,
+        direction: direction_str(f.direction).to_owned(),
+        kind: file_kind_str(f.kind).to_owned(),
+        name: f.name,
+        total_bytes: f.size,
+        transferred_bytes: f.bytes_transferred,
+        status: transfer_status_str(f.status).to_owned(),
+        local_path: f.local_path,
+        digest: f.digest,
+        error: f.error,
+        created_at_ms: f.created_at,
+        recalled_at_ms: f.recalled_at,
+        read_at_ms: f.read_at,
+    }
+}
+
 fn message_status_str(status: StoredMessageStatus) -> &'static str {
     match status {
         StoredMessageStatus::Pending => "pending",
@@ -1331,6 +1507,13 @@ fn transfer_status_str(status: StoredTransferStatus) -> &'static str {
         StoredTransferStatus::Completed => "completed",
         StoredTransferStatus::Failed => "failed",
         StoredTransferStatus::Rejected => "rejected",
+    }
+}
+
+fn file_kind_str(kind: StoredFileKind) -> &'static str {
+    match kind {
+        StoredFileKind::File => "file",
+        StoredFileKind::Image => "image",
     }
 }
 

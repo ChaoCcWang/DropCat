@@ -322,8 +322,15 @@ struct ChatMessage: Equatable, Identifiable, Sendable {
     let text: String
     let status: ChatMessageStatus
     let createdAtMs: Int64
+    let recalledAtMs: Int64?
+    let readAtMs: Int64?
 
     var id: String { "\(senderId):\(messageId)" }
+}
+
+enum FileMessageKind: UInt8, Equatable, Sendable {
+    case file = 0
+    case image = 1
 }
 
 enum FileTransferStatus: UInt8, Equatable, Sendable {
@@ -356,6 +363,7 @@ struct FileTransferItem: Equatable, Identifiable, Sendable {
     let fileId: String
     let requestId: String
     let direction: ChatMessageDirection
+    let kind: FileMessageKind
     let fileName: String
     let totalBytes: UInt64
     let transferredBytes: UInt64
@@ -364,8 +372,68 @@ struct FileTransferItem: Equatable, Identifiable, Sendable {
     let digest: String?
     let error: String?
     let createdAtMs: Int64
+    let recalledAtMs: Int64?
+    let readAtMs: Int64?
 
     var id: String { fileId }
+}
+
+enum ChatTimelineItem: Identifiable, Equatable, Sendable {
+    case message(ChatMessage)
+    case file(FileTransferItem)
+
+    var id: String {
+        switch self {
+        case .message(let message): return "msg:\(message.id)"
+        case .file(let file): return "file:\(file.id)"
+        }
+    }
+
+    var isReadableIncoming: Bool {
+        switch self {
+        case .message(let message):
+            return message.direction == .incoming && message.recalledAtMs == nil
+        case .file(let file):
+            return file.direction == .incoming && file.recalledAtMs == nil && file.status == .completed
+        }
+    }
+
+    var createdAtMs: Int64 {
+        switch self {
+        case .message(let message): return message.createdAtMs
+        case .file(let file): return file.createdAtMs
+        }
+    }
+
+    var timelineKindCode: UInt8 {
+        switch self {
+        case .message: return 1
+        case .file: return 2
+        }
+    }
+
+    var timelineCursorId: String {
+        switch self {
+        case .message(let message): return message.messageId
+        case .file(let file): return file.fileId
+        }
+    }
+
+    /// Must match the storage cursor order: files sort before messages at the
+    /// same timestamp, then by the raw item id.
+    var timelineSortKindRank: Int {
+        switch self {
+        case .file: return 0
+        case .message: return 1
+        }
+    }
+
+    var timelineSortId: String {
+        switch self {
+        case .message(let message): return message.messageId
+        case .file(let file): return file.fileId
+        }
+    }
 }
 
 struct PendingOfferFile: Equatable, Identifiable, Sendable {
@@ -592,8 +660,10 @@ private let receiveChatMessage: @convention(c) (
     UInt8,
     UnsafePointer<CChar>?,
     UInt8,
+    Int64,
+    Int64,
     Int64
-) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs in
+) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs, recalledAtMs, readAtMs in
     guard let context, let senderId, let messageId, let text else { return }
     Unmanaged<ChatMessagesReceiver>.fromOpaque(context).takeUnretainedValue().messages.append(
         ChatMessage(
@@ -602,7 +672,9 @@ private let receiveChatMessage: @convention(c) (
             direction: ChatMessageDirection(rawValue: direction) ?? .incoming,
             text: String(cString: text),
             status: ChatMessageStatus(rawValue: status) ?? .received,
-            createdAtMs: createdAtMs
+            createdAtMs: createdAtMs,
+            recalledAtMs: recalledAtMs > 0 ? recalledAtMs : nil,
+            readAtMs: readAtMs > 0 ? readAtMs : nil
         )
     )
 }
@@ -657,8 +729,11 @@ private let receiveFileTransferItem: @convention(c) (
     UnsafePointer<CChar>?,
     UnsafePointer<CChar>?,
     UnsafePointer<CChar>?,
+    Int64,
+    UInt8,
+    Int64,
     Int64
-) -> Void = { context, fileId, reqId, direction, fileName, totalBytes, transferredBytes, status, localPath, digest, error, createdAtMs in
+) -> Void = { context, fileId, reqId, direction, fileName, totalBytes, transferredBytes, status, localPath, digest, error, createdAtMs, kind, recalledAtMs, readAtMs in
     guard let context, let fileId, let reqId, let fileName else { return }
     let localStr = localPath.map { String(cString: $0) }
     let digestStr = digest.map { String(cString: $0) }
@@ -668,6 +743,7 @@ private let receiveFileTransferItem: @convention(c) (
             fileId: String(cString: fileId),
             requestId: String(cString: reqId),
             direction: ChatMessageDirection(rawValue: direction) ?? .incoming,
+            kind: FileMessageKind(rawValue: kind) ?? .file,
             fileName: String(cString: fileName),
             totalBytes: totalBytes,
             transferredBytes: transferredBytes,
@@ -675,8 +751,81 @@ private let receiveFileTransferItem: @convention(c) (
             localPath: localStr?.isEmpty == false ? localStr : nil,
             digest: digestStr?.isEmpty == false ? digestStr : nil,
             error: errorStr?.isEmpty == false ? errorStr : nil,
-            createdAtMs: createdAtMs
+            createdAtMs: createdAtMs,
+            recalledAtMs: recalledAtMs > 0 ? recalledAtMs : nil,
+            readAtMs: readAtMs > 0 ? readAtMs : nil
         )
+    )
+}
+
+private final class TimelinePageReceiver {
+    var items: [ChatTimelineItem] = []
+}
+
+private let receiveTimelineMessage: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UInt8,
+    Int64,
+    Int64,
+    Int64
+) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs, recalledAtMs, readAtMs in
+    guard let context, let senderId, let messageId, let text else { return }
+    Unmanaged<TimelinePageReceiver>.fromOpaque(context).takeUnretainedValue().items.append(
+        .message(ChatMessage(
+            senderId: String(cString: senderId),
+            messageId: String(cString: messageId),
+            direction: ChatMessageDirection(rawValue: direction) ?? .incoming,
+            text: String(cString: text),
+            status: ChatMessageStatus(rawValue: status) ?? .received,
+            createdAtMs: createdAtMs,
+            recalledAtMs: recalledAtMs > 0 ? recalledAtMs : nil,
+            readAtMs: readAtMs > 0 ? readAtMs : nil
+        ))
+    )
+}
+
+private let receiveTimelineFile: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UInt64,
+    UInt64,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    Int64,
+    Int64,
+    Int64
+) -> Void = { context, fileId, reqId, direction, kind, fileName, totalBytes, transferredBytes, status, localPath, digest, error, createdAtMs, recalledAtMs, readAtMs in
+    guard let context, let fileId, let reqId, let fileName else { return }
+    let localStr = localPath.map { String(cString: $0) }
+    let digestStr = digest.map { String(cString: $0) }
+    let errorStr = error.map { String(cString: $0) }
+    Unmanaged<TimelinePageReceiver>.fromOpaque(context).takeUnretainedValue().items.append(
+        .file(FileTransferItem(
+            fileId: String(cString: fileId),
+            requestId: String(cString: reqId),
+            direction: ChatMessageDirection(rawValue: direction) ?? .incoming,
+            kind: FileMessageKind(rawValue: kind) ?? .file,
+            fileName: String(cString: fileName),
+            totalBytes: totalBytes,
+            transferredBytes: transferredBytes,
+            status: FileTransferStatus(rawValue: status) ?? .pending,
+            localPath: localStr?.isEmpty == false ? localStr : nil,
+            digest: digestStr?.isEmpty == false ? digestStr : nil,
+            error: errorStr?.isEmpty == false ? errorStr : nil,
+            createdAtMs: createdAtMs,
+            recalledAtMs: recalledAtMs > 0 ? recalledAtMs : nil,
+            readAtMs: readAtMs > 0 ? readAtMs : nil
+        ))
     )
 }
 
@@ -1312,6 +1461,86 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
+    func markConversationRead(path: String, peerId: String) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return false
+            }
+            return peerId.withCString { peerPtr in
+                dropcat_core_mark_conversation_read(active, peerPtr) == 0
+            }
+        }
+    }
+
+    func recallMessage(path: String, peerId: String, messageId: String) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return false
+            }
+            return peerId.withCString { peerPtr in
+                messageId.withCString { msgPtr in
+                    dropcat_core_recall_message(active, peerPtr, msgPtr) == 0
+                }
+            }
+        }
+    }
+
+    func recallFile(path: String, peerId: String, fileId: String) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return false
+            }
+            return peerId.withCString { peerPtr in
+                fileId.withCString { filePtr in
+                    dropcat_core_recall_file(active, peerPtr, filePtr) == 0
+                }
+            }
+        }
+    }
+
+    func timelinePage(
+        path: String,
+        peerId: String,
+        mode: UInt8,
+        before: ChatTimelineItem?,
+        limit: Int
+    ) -> ([ChatTimelineItem], Bool, UInt64)? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return nil
+            }
+            let receiver = TimelinePageReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            var hasMore: UInt8 = 0
+            var sequence: UInt64 = 0
+            let beforeId = before?.timelineCursorId ?? ""
+            let beforeKind = before?.timelineKindCode ?? 0
+            let beforeCreatedAt = before?.createdAtMs ?? 0
+            let code = withExtendedLifetime(receiver) {
+                peerId.withCString { peerPtr in
+                    beforeId.withCString { cursorPtr in
+                        dropcat_core_timeline_page(
+                            active,
+                            peerPtr,
+                            mode,
+                            beforeCreatedAt,
+                            beforeKind,
+                            before == nil ? nil : cursorPtr,
+                            limit,
+                            receiveTimelineMessage,
+                            receiveTimelineFile,
+                            context,
+                            &hasMore,
+                            &sequence
+                        )
+                    }
+                }
+            }
+            guard code == 0 else { return nil }
+            return (receiver.items, hasMore != 0, sequence)
+        }
+    }
+
     func messages(path: String, peerId: String) -> ([ChatMessage], UInt64)? {
         queue.sync {
             guard let active = ensureOpenLocked(path: path) else {
@@ -1378,6 +1607,42 @@ private final class SerialCoreHandle: @unchecked Sendable {
                 constPtrs.withUnsafeBufferPointer { arrPtr in
                     reqBuf.withUnsafeMutableBufferPointer { outPtr in
                         dropcat_core_send_files(
+                            active,
+                            peerPtr,
+                            arrPtr.baseAddress,
+                            constPtrs.count,
+                            outPtr.baseAddress,
+                            outPtr.count
+                        )
+                    }
+                }
+            }
+            if code == DROPCAT_SEND_FILES_ERR_RELAY_TOO_LARGE {
+                return .relayFileTooLarge
+            }
+            guard code == 0 else { return .failed }
+            let reqId = String(cString: reqBuf)
+            return reqId.isEmpty ? .failed : .ok(reqId)
+        }
+    }
+
+    func sendImages(path: String, peerId: String, filePaths: [String]) -> SendFilesOutcome {
+        queue.sync {
+            guard !filePaths.isEmpty, let active = ensureOpenLocked(path: path) else {
+                return .failed
+            }
+            let cStrings = filePaths.map { strdup($0) }
+            defer {
+                for ptr in cStrings {
+                    if let ptr { free(ptr) }
+                }
+            }
+            let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+            var reqBuf = [CChar](repeating: 0, count: 64)
+            let code: Int32 = peerId.withCString { peerPtr in
+                constPtrs.withUnsafeBufferPointer { arrPtr in
+                    reqBuf.withUnsafeMutableBufferPointer { outPtr in
+                        dropcat_core_send_images(
                             active,
                             peerPtr,
                             arrPtr.baseAddress,
@@ -1781,6 +2046,9 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var selectedChatPeerId: String?
     @Published private(set) var activeChatMessages: [ChatMessage] = []
     @Published private(set) var activeChatFiles: [FileTransferItem] = []
+    @Published private(set) var chatTimeline: [ChatTimelineItem] = []
+    @Published private(set) var chatHasMoreOlder = false
+    @Published private(set) var chatIsLoadingOlder = false
     @Published private(set) var pendingFileOffers: [PendingFileOffer] = []
     @Published private(set) var conversationSummaries: [String: DeviceConversationSummary] = [:]
     @Published private(set) var unreadCounts: [String: Int] = [:]
@@ -2370,7 +2638,7 @@ final class CoreBridge: ObservableObject {
             while !Task.isCancelled {
                 guard let self, self.runtimeGeneration == currentGeneration else { return }
                 await self.syncRuntimeSnapshot(databaseURL: databaseURL)
-                try? await Task.sleep(nanoseconds: 200_000_000)
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
     }
@@ -2651,11 +2919,10 @@ final class CoreBridge: ObservableObject {
             return false
         }
         databaseIssue = nil
-        let shouldRestartNetwork = listenPort > 0
         refreshHistory(databaseURL: targetURL)
-        if shouldRestartNetwork {
-            _ = await startNetworkRuntime(databaseURL: targetURL)
-        }
+        // The failed startup that produced the recovery UI may have left
+        // listenPort == 0; always try to start the runtime after a reset.
+        _ = await startNetworkRuntime(databaseURL: targetURL)
         return true
     }
 
@@ -3468,6 +3735,17 @@ final class CoreBridge: ObservableObject {
             unreadCounts.removeValue(forKey: peerId)
         }
         updateDockBadge()
+        sendReadReceipt(peerId: peerId, databaseURL: activeDatabaseURL)
+    }
+
+    private func sendReadReceipt(peerId: String, databaseURL: URL?) {
+        let handle = coreHandle
+        // The FFI uses a serialized DB queue and may wait on a write lock.
+        Task.detached(priority: .utility) {
+            if let path = try? Self.resolveDatabaseURL(databaseURL) {
+                _ = handle.markConversationRead(path: path.path, peerId: peerId)
+            }
+        }
     }
 
     private func displayNameForPeer(_ peerId: String) -> String {
@@ -3519,9 +3797,24 @@ final class CoreBridge: ObservableObject {
             let prevNotified = lastNotifiedIncomingCounts[peerId] ?? 0
             // 若历史曾被清空导致计数变小，回正基线
             if item.incomingCount < prevNotified {
+                // A recall lowers incoming_count without clearing history.
+                // Shift the read baseline down with it instead of treating the
+                // drop as a reset, which would hide still-unread messages.
+                let decrease = prevNotified - item.incomingCount
+                let currentBase = lastReadIncomingCounts[peerId] ?? 0
+                let readBase = currentBase > decrease ? currentBase - decrease : 0
+                lastReadIncomingCounts[peerId] = readBase
                 lastNotifiedIncomingCounts[peerId] = item.incomingCount
-                lastReadIncomingCounts[peerId] = item.incomingCount
-                nextUnread.removeValue(forKey: peerId)
+                if item.incomingCount == 0 && item.latestTimestampMs == 0 {
+                    nextUnread.removeValue(forKey: peerId)
+                } else {
+                    let delta = item.incomingCount > readBase ? Int(item.incomingCount - readBase) : 0
+                    if delta > 0 {
+                        nextUnread[peerId] = delta
+                    } else {
+                        nextUnread.removeValue(forKey: peerId)
+                    }
+                }
                 continue
             }
 
@@ -3593,8 +3886,8 @@ final class CoreBridge: ObservableObject {
         }
         chatGeneration &+= 1
         if selectedChatPeerId != peerId {
-            activeChatMessages = []
-            activeChatFiles = []
+            applyChatTimeline([])
+            chatHasMoreOlder = false
             lastChatSequence = 0
         }
         selectedChatPeerId = peerId
@@ -3602,17 +3895,53 @@ final class CoreBridge: ObservableObject {
         chatTransportNotice = nil
         markConversationRead(peerId: peerId)
         await refreshActiveChatMessages(databaseURL: databaseURL)
-        markConversationRead(peerId: peerId)
     }
 
     func closeChat() {
         chatGeneration &+= 1
         selectedChatPeerId = nil
-        activeChatMessages = []
-        activeChatFiles = []
+        applyChatTimeline([])
+        chatHasMoreOlder = false
+        chatIsLoadingOlder = false
         chatErrorNotice = nil
         chatTransportNotice = nil
         lastChatSequence = 0
+    }
+
+    private func applyChatTimeline(_ items: [ChatTimelineItem]) {
+        // Keep the latest occurrence of each item ID so newer reads (e.g.
+        // `latest` page after `window`) overwrite stale pending states.
+        var byId: [String: ChatTimelineItem] = [:]
+        byId.reserveCapacity(items.count)
+        for item in items {
+            byId[item.id] = item
+        }
+        let sorted = byId.values.sorted { lhs, rhs in
+            if lhs.createdAtMs != rhs.createdAtMs {
+                return lhs.createdAtMs < rhs.createdAtMs
+            }
+            if lhs.timelineSortKindRank != rhs.timelineSortKindRank {
+                return lhs.timelineSortKindRank < rhs.timelineSortKindRank
+            }
+            return lhs.timelineSortId < rhs.timelineSortId
+        }
+        if chatTimeline != sorted {
+            chatTimeline = sorted
+        }
+        let messages = sorted.compactMap { item -> ChatMessage? in
+            if case .message(let message) = item { return message }
+            return nil
+        }
+        let files = sorted.compactMap { item -> FileTransferItem? in
+            if case .file(let file) = item { return file }
+            return nil
+        }
+        if activeChatMessages != messages {
+            activeChatMessages = messages
+        }
+        if activeChatFiles != files {
+            activeChatFiles = files
+        }
     }
 
     func refreshActiveChatMessages(databaseURL: URL? = nil) async {
@@ -3623,14 +3952,45 @@ final class CoreBridge: ObservableObject {
         let targetURL = databaseURL ?? activeDatabaseURL
         let currentChatGen = chatGeneration
         let handle = coreHandle
-        let result = await Task.detached(priority: .userInitiated) { () -> ([ChatMessage], [FileTransferItem], UInt64)? in
+        let oldest = chatTimeline.first
+        let limit = max(20, chatTimeline.count + 20)
+        let result = await Task.detached(priority: .userInitiated) { () -> ([ChatTimelineItem], Bool, UInt64)? in
             do {
                 let path = try Self.resolveDatabaseURL(targetURL)
-                guard let (msgs, msgSeq) = handle.messages(path: path.path, peerId: peerId) else {
+                if oldest == nil {
+                    return handle.timelinePage(
+                        path: path.path,
+                        peerId: peerId,
+                        mode: 0,
+                        before: nil,
+                        limit: 20
+                    )
+                }
+                guard let window = handle.timelinePage(
+                    path: path.path,
+                    peerId: peerId,
+                    mode: 3,
+                    before: oldest,
+                    limit: limit
+                ) else {
                     return nil
                 }
-                let (files, fileSeq) = handle.files(path: path.path, peerId: peerId) ?? ([], msgSeq)
-                return (msgs, files, max(msgSeq, fileSeq))
+                // New items may carry timestamps older than the current oldest
+                // (different device clocks); merge the latest page as well.
+                let latest = handle.timelinePage(
+                    path: path.path,
+                    peerId: peerId,
+                    mode: 0,
+                    before: nil,
+                    limit: 20
+                )
+                var items = window.0
+                var sequence = window.2
+                if let latest {
+                    items.append(contentsOf: latest.0)
+                    sequence = max(sequence, latest.2)
+                }
+                return (items, window.1, sequence)
             } catch {
                 return nil
             }
@@ -3641,13 +4001,56 @@ final class CoreBridge: ObservableObject {
               !Task.isCancelled else {
             return
         }
-        if let (messages, files, sequence) = result {
-            if activeChatMessages != messages {
-                activeChatMessages = messages
+        if let (items, hasMore, sequence) = result {
+            let previousReadableIds = Set(chatTimeline.filter(\.isReadableIncoming).map(\.id))
+            applyChatTimeline(items)
+            if oldest == nil {
+                chatHasMoreOlder = hasMore
             }
-            if activeChatFiles != files {
-                activeChatFiles = files
+            lastChatSequence = sequence
+            if chatTimeline.contains(where: { $0.isReadableIncoming && !previousReadableIds.contains($0.id) }) {
+                sendReadReceipt(peerId: peerId, databaseURL: targetURL)
             }
+        }
+    }
+
+    func loadOlderChatMessages(databaseURL: URL? = nil) async {
+        guard let peerId = selectedChatPeerId,
+              let oldest = chatTimeline.first,
+              chatHasMoreOlder,
+              !chatIsLoadingOlder else {
+            return
+        }
+        chatIsLoadingOlder = true
+        defer { chatIsLoadingOlder = false }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let currentChatGen = chatGeneration
+        let handle = coreHandle
+        let result = await Task.detached(priority: .userInitiated) { () -> ([ChatTimelineItem], Bool, UInt64)? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.timelinePage(
+                    path: path.path,
+                    peerId: peerId,
+                    mode: 1,
+                    before: oldest,
+                    limit: 20
+                )
+            } catch {
+                return nil
+            }
+        }.value
+        guard chatGeneration == currentChatGen,
+              selectedChatPeerId == peerId,
+              !Task.isCancelled else {
+            return
+        }
+        if let (items, hasMore, sequence) = result {
+            applyChatTimeline(chatTimeline + items)
+            chatHasMoreOlder = hasMore
             lastChatSequence = sequence
         }
     }
@@ -3720,6 +4123,62 @@ final class CoreBridge: ObservableObject {
     }
 
     @discardableResult
+    func recallMessage(peerId: String, messageId: String, databaseURL: URL? = nil) async -> Bool {
+        guard onlineDeviceIDs.contains(peerId) else {
+            chatErrorNotice = "对方当前离线，无法撤回消息。"
+            return false
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.recallMessage(path: path.path, peerId: peerId, messageId: messageId)
+            } catch {
+                return false
+            }
+        }.value
+        if !ok {
+            chatErrorNotice = "无法撤回该消息；仅已送达的文本消息可撤回，且对端版本需支持撤回。"
+        }
+        if selectedChatPeerId == peerId {
+            await refreshActiveChatMessages(databaseURL: targetURL)
+        }
+        return ok
+    }
+
+    @discardableResult
+    func recallFile(peerId: String, fileId: String, databaseURL: URL? = nil) async -> Bool {
+        guard onlineDeviceIDs.contains(peerId) else {
+            chatErrorNotice = "对方当前离线，无法撤回或取消发送。"
+            return false
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.recallFile(path: path.path, peerId: peerId, fileId: fileId)
+            } catch {
+                return false
+            }
+        }.value
+        if !ok {
+            chatErrorNotice = "无法撤回：普通文件已被对方接收并保存，或对端版本不支持撤回。"
+        }
+        if selectedChatPeerId == peerId {
+            await refreshActiveChatMessages(databaseURL: targetURL)
+        }
+        return ok
+    }
+
+    @discardableResult
     func clearHistory(peerId: String, databaseURL: URL? = nil) async -> Bool {
         if let databaseURL {
             activeDatabaseURL = databaseURL
@@ -3778,8 +4237,9 @@ final class CoreBridge: ObservableObject {
             }
             if selectedChatPeerId == deviceId {
                 selectedChatPeerId = nil
-                activeChatMessages = []
-                activeChatFiles = []
+                applyChatTimeline([])
+                chatHasMoreOlder = false
+                chatIsLoadingOlder = false
             }
             unreadCounts.removeValue(forKey: deviceId)
             lastReadIncomingCounts.removeValue(forKey: deviceId)
@@ -3835,6 +4295,43 @@ final class CoreBridge: ObservableObject {
             return nil
         case .failed:
             chatErrorNotice = "无法发起文件传输请求，请确认所选均为普通文件且对方处于在线状态。"
+            return nil
+        }
+    }
+
+    func sendImages(to peerId: String, fileURLs: [URL], databaseURL: URL? = nil) async -> String? {
+        guard !fileURLs.isEmpty else { return nil }
+        guard onlineDeviceIDs.contains(peerId) else {
+            chatErrorNotice = "对方当前离线，无法发送图片。"
+            return nil
+        }
+        if let databaseURL {
+            activeDatabaseURL = databaseURL
+        }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let filePaths = fileURLs.map(\.path)
+        let outcome = await Task.detached(priority: .userInitiated) { () -> SerialCoreHandle.SendFilesOutcome in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.sendImages(path: path.path, peerId: peerId, filePaths: filePaths)
+            } catch {
+                return .failed
+            }
+        }.value
+
+        switch outcome {
+        case .ok(let reqId):
+            chatErrorNotice = nil
+            if selectedChatPeerId == peerId {
+                await refreshActiveChatMessages(databaseURL: targetURL)
+            }
+            return reqId
+        case .relayFileTooLarge:
+            chatErrorNotice = "图片超过中继小文件上限（200 MB），请改用直连、AWDL 或有线后再试。"
+            return nil
+        case .failed:
+            chatErrorNotice = "无法发送图片，请确认文件为支持的图片格式且对方在线。"
             return nil
         }
     }
@@ -4110,8 +4607,9 @@ final class CoreBridge: ObservableObject {
         runtimeNotice = nil
         chatGeneration &+= 1
         selectedChatPeerId = nil
-        activeChatMessages = []
-        activeChatFiles = []
+        applyChatTimeline([])
+        chatHasMoreOlder = false
+        chatIsLoadingOlder = false
         pendingFileOffers = []
         autoAcceptingOfferIds.removeAll()
         conversationSummaries = [:]

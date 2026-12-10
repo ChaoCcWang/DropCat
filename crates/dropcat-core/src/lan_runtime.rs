@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -9,8 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dropcat_storage::{
-    Direction as StoredDirection, EndpointTransport, MessageStatus as StoredMessageStatus,
-    PairingState, TransferStatus as StoredTransferStatus,
+    Direction as StoredDirection, EndpointTransport, FileKind as StoredFileKind,
+    MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState,
+    TimelineKind as StoredTimelineKind, TransferStatus as StoredTransferStatus,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ConnectionCommon, ServerConnection};
@@ -19,8 +20,9 @@ use sha2::{Digest, Sha256};
 use crate::crypto_session::{EncryptedMessageFrame, MessageCryptoSession, SessionRole};
 use crate::diag_log::{log_info, log_warn, short_id};
 use crate::file_transfer::{
-    available_disk_space, canonicalize_save_dir, sanitize_file_name,
-    validate_outgoing_regular_file, StagedFileReceiver,
+    available_disk_space, canonicalize_save_dir, is_supported_image_name, sanitize_file_name,
+    sniff_image_file, validate_outgoing_regular_file, StagedFileReceiver, MAX_IMAGE_BATCH_BYTES,
+    MAX_IMAGE_BYTES,
 };
 use crate::network_info::{collect_local_exchangeable_endpoints, is_safe_probe_peer_ip};
 use crate::pairing::{PairingAbortReason, PairingCandidate, PairingPhase};
@@ -28,7 +30,10 @@ use crate::relay_runtime::RelayCandidateSource;
 use crate::sas_pairing::{
     EstablishedPairingSas, InitiatorSas, PairingChannelBinding, ResponderSas,
 };
-use crate::service::CoreService;
+use crate::service::{
+    CoreService, RECALL_OUTCOME_ALREADY_COMPLETED, RECALL_OUTCOME_APPLIED,
+    RECALL_OUTCOME_NOT_FOUND, RECALL_OUTCOME_REJECTED,
+};
 use crate::tls_identity::{
     build_client_config, build_dynamic_server_config, derive_message_session_from_tls_auto_salt,
     export_tls_secret, extract_authenticated_peer, validate_p256_spki, ExternalP256Signer,
@@ -39,7 +44,7 @@ use crate::wire::{
     encode_frame, try_decode_buffered, EndpointAddr, FileOfferEntry, WireFrame,
     MAX_FILES_PER_OFFER, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
 };
-use crate::{CoreError, DeviceId, MessageId, PROTOCOL_VERSION};
+use crate::{CoreError, DeviceId, MessageId, CRYPTO_PROTOCOL_VERSION};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 47890;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,6 +52,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const IO_POLL_SLICE: Duration = Duration::from_millis(40);
 const FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
+/// 出站文本消息在活跃连接上等待 ACK 的超时阈值；超时后转为 Unknown 以便用户重试（晚到的 ACK 仍可将其推进为 Acknowledged）。
+const MESSAGE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// 旧连接被新连接替换且仍有未确认文本消息时的最长排空等待时间。
+const REPLACED_CONN_PENDING_DRAIN: Duration = Duration::from_millis(1500);
 const PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 128 * 1024;
 /// 单个会话内允许排在 `FramedTlsTransport` 之前的未写出 `FileChunk` 上限（防止慢中继链路无界堆积与进度卡死）。
 const MAX_QUEUED_FILE_CHUNKS: usize = 16;
@@ -221,12 +230,14 @@ struct OutgoingFileItem {
     file_id_hex: String,
     path: PathBuf,
     size: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 struct OutgoingFileRequest {
     peer_id: String,
     files: Vec<OutgoingFileItem>,
     started: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -243,8 +254,12 @@ struct OnlinePeerEntry {
     remote_addr: String,
     transport_kind: TransportKind,
     manual_override: bool,
+    /// Wire minor advertised by the peer; new frames are gated on this value.
+    peer_minor: u16,
     outgoing: mpsc::Sender<WireFrame>,
     crypto: Arc<Mutex<MessageCryptoSession>>,
+    /// Outgoing text messages sent on this connection awaiting MessageAck.
+    pending_acks: Arc<Mutex<Vec<(String, Instant)>>>,
 }
 
 /// 局域网安全传输运行时：管理统一 TCP/TLS 1.3 监听端口、首次配对通道、已配对重连与在线状态。
@@ -407,6 +422,8 @@ impl LanRuntime {
             #[cfg(test)]
             cooldown_override_for_test: Arc::new(Mutex::new(None)),
         });
+
+        let _ = runtime.service.mark_all_pending_messages_unknown();
 
         let accept_rt = Arc::clone(&runtime);
         let handle = thread::Builder::new()
@@ -1040,6 +1057,22 @@ impl LanRuntime {
         Ok(true)
     }
 
+    /// Feature level introduced with wire minor 1: read receipts, recall and image messages.
+    pub const CHAT_EXTENSION_MINOR: u16 = 1;
+
+    fn peer_supports_chat_extensions(&self, peer_id: &str) -> bool {
+        self.online_peers
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(peer_id).map(|entry| entry.peer_minor))
+            .is_some_and(|minor| minor >= Self::CHAT_EXTENSION_MINOR)
+    }
+
+    /// 是否已确认对端支持本版本的聊天扩展帧。
+    pub fn peer_chat_extensions_supported(&self, peer_id: &str) -> bool {
+        self.peer_supports_chat_extensions(peer_id)
+    }
+
     pub fn has_active_file_transfer(&self, peer_id: &str) -> bool {
         let Ok(ft) = self.file_transfers.lock() else {
             return false;
@@ -1277,7 +1310,7 @@ impl LanRuntime {
         if text.is_empty() || text.len() > MAX_MESSAGE_TEXT_BYTES {
             return Err(CoreError::InvalidInput);
         }
-        let (outgoing, crypto) = {
+        let (outgoing, crypto, pending_acks) = {
             let guard = self
                 .online_peers
                 .lock()
@@ -1285,7 +1318,11 @@ impl LanRuntime {
             let Some(entry) = guard.get(peer_id) else {
                 return Err(CoreError::Unavailable);
             };
-            (entry.outgoing.clone(), Arc::clone(&entry.crypto))
+            (
+                entry.outgoing.clone(),
+                Arc::clone(&entry.crypto),
+                Arc::clone(&entry.pending_acks),
+            )
         };
 
         let msg_id_bytes = generate_message_id_bytes()?;
@@ -1300,6 +1337,10 @@ impl LanRuntime {
             text,
             created_at_ms,
         )?;
+
+        if let Ok(mut pending) = pending_acks.lock() {
+            pending.push((msg_id_hex.clone(), Instant::now()));
+        }
 
         let plain = encode_message_plaintext(created_at_ms, text)?;
         let send_result = {
@@ -1319,6 +1360,9 @@ impl LanRuntime {
         };
 
         if let Err(err) = send_result {
+            if let Ok(mut pending) = pending_acks.lock() {
+                pending.retain(|(id, _)| id != &msg_id_hex);
+            }
             let _ = self.service.mark_outgoing_message_status(
                 &sender_hex,
                 &msg_id_hex,
@@ -1336,7 +1380,7 @@ impl LanRuntime {
             return Err(CoreError::Unavailable);
         }
         let msg_id_bytes = parse_message_id_hex(message_id_hex)?;
-        let (outgoing, crypto) = {
+        let (outgoing, crypto, pending_acks) = {
             let guard = self
                 .online_peers
                 .lock()
@@ -1344,13 +1388,22 @@ impl LanRuntime {
             let Some(entry) = guard.get(peer_id) else {
                 return Err(CoreError::Unavailable);
             };
-            (entry.outgoing.clone(), Arc::clone(&entry.crypto))
+            (
+                entry.outgoing.clone(),
+                Arc::clone(&entry.crypto),
+                Arc::clone(&entry.pending_acks),
+            )
         };
 
         let sender_hex = self.local_id.to_string();
         let (msg, _) = self
             .service
             .prepare_retry_message(&sender_hex, peer_id, message_id_hex)?;
+
+        if let Ok(mut pending) = pending_acks.lock() {
+            pending.retain(|(id, _)| id != message_id_hex);
+            pending.push((message_id_hex.to_owned(), Instant::now()));
+        }
 
         let plain = encode_message_plaintext(msg.created_at, &msg.text)?;
         let send_result = {
@@ -1370,6 +1423,9 @@ impl LanRuntime {
         };
 
         if let Err(err) = send_result {
+            if let Ok(mut pending) = pending_acks.lock() {
+                pending.retain(|(id, _)| id != message_id_hex);
+            }
             let _ = self.service.mark_outgoing_message_status(
                 &sender_hex,
                 message_id_hex,
@@ -1380,12 +1436,197 @@ impl LanRuntime {
         Ok(())
     }
 
+    /// Persists the receiver's read watermark and, when the peer supports the
+    /// extension, sends a read receipt immediately.
+    pub fn mark_conversation_read(
+        &self,
+        peer_id: &str,
+    ) -> Result<Option<StoredReadState>, CoreError> {
+        let now_ms = current_unix_millis();
+        let state = self.service.mark_conversation_read(peer_id, now_ms)?;
+        if let Some(state) = &state {
+            self.send_read_receipt_if_supported(peer_id, state);
+        }
+        Ok(state)
+    }
+
+    fn send_read_receipt_if_supported(&self, peer_id: &str, state: &StoredReadState) {
+        if !self.peer_supports_chat_extensions(peer_id) {
+            return;
+        }
+        let Ok(target_id) = parse_message_id_hex(&state.last_read_id) else {
+            return;
+        };
+        let kind = match state.last_read_kind {
+            StoredTimelineKind::Message => 1,
+            StoredTimelineKind::File => 2,
+        };
+        let outgoing = self
+            .online_peers
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(peer_id).map(|entry| entry.outgoing.clone()));
+        if let Some(outgoing) = outgoing {
+            let _ = outgoing.send(WireFrame::ReadReceipt {
+                created_at_ms: state.last_read_created_at,
+                kind,
+                target_id,
+                read_at_ms: state.updated_at,
+            });
+        }
+    }
+
+    /// Re-sends the persisted read watermark after a connection is established.
+    fn send_stored_read_receipt_on_connect(&self, peer_id: &str) {
+        if !self.peer_supports_chat_extensions(peer_id) {
+            return;
+        }
+        if let Ok(Some(state)) = self.service.read_state_for_peer(peer_id) {
+            self.send_read_receipt_if_supported(peer_id, &state);
+        }
+    }
+
+    fn send_recall_frame(
+        &self,
+        peer_id: &str,
+        target_kind: u8,
+        target_id_hex: &str,
+    ) -> Result<(), CoreError> {
+        let target_id = parse_message_id_hex(target_id_hex)?;
+        let outgoing = self
+            .online_peers
+            .lock()
+            .map_err(|_| CoreError::Unavailable)?
+            .get(peer_id)
+            .map(|entry| entry.outgoing.clone())
+            .ok_or(CoreError::Unavailable)?;
+        outgoing
+            .send(WireFrame::Recall {
+                target_kind,
+                target_id,
+            })
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    /// 撤回自己的文本消息。仅已确认消息可撤回，且对端必须支持扩展帧。
+    pub fn recall_message(&self, peer_id: &str, message_id_hex: &str) -> Result<(), CoreError> {
+        if !self.peer_supports_chat_extensions(peer_id) {
+            return Err(CoreError::InvalidInput);
+        }
+        let now_ms = current_unix_millis();
+        self.service
+            .recall_message(peer_id, message_id_hex, now_ms)?;
+        self.send_recall_frame(peer_id, 1, message_id_hex)
+    }
+
+    /// 撤回/取消图片或文件。传输中的文件按整批未完成文件取消；已完成图片只隐藏。
+    pub fn recall_file(&self, peer_id: &str, file_id_hex: &str) -> Result<(), CoreError> {
+        if !self.peer_supports_chat_extensions(peer_id) {
+            return Err(CoreError::InvalidInput);
+        }
+        let file = self.service.file_for_peer(peer_id, file_id_hex)?;
+        let now_ms = current_unix_millis();
+        if file.status == StoredTransferStatus::Completed {
+            if file.kind == StoredFileKind::File {
+                return Err(CoreError::InvalidInput);
+            }
+            self.service.recall_file(peer_id, file_id_hex, now_ms)?;
+            return self.send_recall_frame(peer_id, 2, file_id_hex);
+        }
+
+        // Cancel unfinished files in the same request. Completed siblings stay visible.
+        let mut targets = vec![file_id_hex.to_owned()];
+        let siblings = {
+            let mut ft = self
+                .file_transfers
+                .lock()
+                .map_err(|_| CoreError::Unavailable)?;
+            if let Some(request) = ft.outgoing_requests.get_mut(&file.request_id) {
+                request.cancel.store(true, Ordering::SeqCst);
+                request.files.iter().map(|item| item.file_id_hex.clone()).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+        for sibling in siblings {
+            if sibling == file_id_hex {
+                continue;
+            }
+            if self
+                .service
+                .file_for_peer(peer_id, &sibling)
+                .map(|f| f.status != StoredTransferStatus::Completed)
+                .unwrap_or(false)
+            {
+                targets.push(sibling);
+            }
+        }
+        for target in targets {
+            if self
+                .service
+                .file_for_peer(peer_id, &target)
+                .map(|f| f.status == StoredTransferStatus::Completed)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let _ = self.service.recall_file(peer_id, &target, now_ms);
+            let _ = self.service.update_file_transfer(
+                &target,
+                StoredTransferStatus::Failed,
+                0,
+                Some("已取消发送".into()),
+                now_ms,
+            );
+            self.send_recall_frame(peer_id, 2, &target)?;
+        }
+        Ok(())
+    }
+
     /// 发起多文件接收请求：校验全部路径为合法普通文件（拒绝目录和符号链接），
     /// 仅发送包含文件名和大小的 FileOffer；在接收端显式确认前绝不读取或发送任何文件内容。
+    /// 发送普通文件；接收端仍需逐次确认。
     pub fn send_files(
         self: &Arc<Self>,
         peer_id: &str,
         paths: Vec<PathBuf>,
+    ) -> Result<String, CoreError> {
+        self.send_files_with_kind(peer_id, paths, StoredFileKind::File, false)
+    }
+
+    /// 发送图片消息。对端支持扩展且图片通过预检时自动接收；否则退回普通文件确认流程。
+    pub fn send_images(
+        self: &Arc<Self>,
+        peer_id: &str,
+        paths: Vec<PathBuf>,
+    ) -> Result<String, CoreError> {
+        if paths.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut total = 0u64;
+        for path in &paths {
+            let (name, size) =
+                validate_outgoing_regular_file(path).map_err(|_| CoreError::InvalidInput)?;
+            if !is_supported_image_name(&name) {
+                return self.send_files(peer_id, paths.clone());
+            }
+            if size > MAX_IMAGE_BYTES {
+                return self.send_files(peer_id, paths.clone());
+            }
+            total = total.saturating_add(size);
+        }
+        if total > MAX_IMAGE_BATCH_BYTES || !self.peer_supports_chat_extensions(peer_id) {
+            return self.send_files(peer_id, paths);
+        }
+        self.send_files_with_kind(peer_id, paths, StoredFileKind::Image, true)
+    }
+
+    fn send_files_with_kind(
+        self: &Arc<Self>,
+        peer_id: &str,
+        paths: Vec<PathBuf>,
+        kind: StoredFileKind,
+        image_offer: bool,
     ) -> Result<String, CoreError> {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(CoreError::Unavailable);
@@ -1410,6 +1651,7 @@ impl LanRuntime {
 
         let mut offer_entries = Vec::with_capacity(paths.len());
         let mut req_items = Vec::with_capacity(paths.len());
+        let cancel = Arc::new(AtomicBool::new(false));
         for path in paths {
             let (safe_name, size) =
                 validate_outgoing_regular_file(&path).map_err(|_| CoreError::InvalidInput)?;
@@ -1439,6 +1681,7 @@ impl LanRuntime {
                 file_id_hex,
                 path,
                 size,
+                cancel: Arc::clone(&cancel),
             });
         }
 
@@ -1448,6 +1691,7 @@ impl LanRuntime {
                 &item.file_id_hex,
                 &request_id_hex,
                 StoredDirection::Outgoing,
+                kind,
                 &entry.name,
                 entry.size,
                 Some(item.path.to_string_lossy().into_owned()),
@@ -1467,17 +1711,23 @@ impl LanRuntime {
                     peer_id: peer_id.to_owned(),
                     files: req_items,
                     started: false,
+                    cancel,
                 },
             );
         }
 
-        if outgoing
-            .send(WireFrame::FileOffer {
+        let offer = if image_offer {
+            WireFrame::ImageOffer {
                 request_id: request_id_bytes,
                 files: offer_entries,
-            })
-            .is_err()
-        {
+            }
+        } else {
+            WireFrame::FileOffer {
+                request_id: request_id_bytes,
+                files: offer_entries,
+            }
+        };
+        if outgoing.send(offer).is_err() {
             if let Ok(mut ft) = self.file_transfers.lock() {
                 if let Some(req) = ft.outgoing_requests.remove(&request_id_hex) {
                     let ts = current_unix_millis();
@@ -2303,6 +2553,7 @@ struct FramedTlsTransport {
     stream: TcpStream,
     conn: Connection,
     plain_buf: Vec<u8>,
+    peer_minor: Option<u16>,
 }
 
 impl FramedTlsTransport {
@@ -2311,7 +2562,12 @@ impl FramedTlsTransport {
             stream,
             conn,
             plain_buf: Vec::new(),
+            peer_minor: None,
         }
+    }
+
+    fn peer_minor(&self) -> u16 {
+        self.peer_minor.unwrap_or(0)
     }
 
     fn write_encoded_flushing(&mut self, mut data: &[u8]) -> io::Result<()> {
@@ -2358,7 +2614,8 @@ impl FramedTlsTransport {
     fn recv_until(&mut self, timeout: Duration, shutdown: &AtomicBool) -> io::Result<WireFrame> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some((_, frame)) = try_decode_buffered(&mut self.plain_buf)? {
+            if let Some((version, frame)) = try_decode_buffered(&mut self.plain_buf)? {
+                self.peer_minor = Some(version.minor);
                 return Ok(frame);
             }
             if shutdown.load(Ordering::SeqCst) {
@@ -2398,7 +2655,8 @@ impl FramedTlsTransport {
             self.conn.write_tls(&mut self.stream)?;
         }
         let open = self.step_read()?;
-        while let Some((_, frame)) = try_decode_buffered(&mut self.plain_buf)? {
+        while let Some((version, frame)) = try_decode_buffered(&mut self.plain_buf)? {
+            self.peer_minor = Some(version.minor);
             incoming.push(frame);
         }
         Ok(open)
@@ -2622,7 +2880,7 @@ fn run_outbound_pairing_on(
     };
 
     let binding = PairingChannelBinding {
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version: CRYPTO_PROTOCOL_VERSION,
         initiator_id: rt.local_id,
         responder_id: peer_id,
         tls_exporter_secret: exporter,
@@ -2729,7 +2987,7 @@ fn run_inbound_connection(
     let message_crypto = derive_message_session_from_tls_auto_salt(
         &conn,
         SessionRole::Server,
-        PROTOCOL_VERSION,
+        CRYPTO_PROTOCOL_VERSION,
         &peer_id,
         &rt.local_id,
     );
@@ -2782,7 +3040,7 @@ fn run_inbound_connection(
             let _ = rt.service.notify_change();
 
             let binding = PairingChannelBinding {
-                protocol_version: PROTOCOL_VERSION,
+                protocol_version: CRYPTO_PROTOCOL_VERSION,
                 initiator_id: peer_id,
                 responder_id: rt.local_id,
                 tls_exporter_secret: exporter,
@@ -3311,7 +3569,7 @@ fn run_outbound_paired(
     let Ok(crypto) = derive_message_session_from_tls_auto_salt(
         &conn,
         SessionRole::Client,
-        PROTOCOL_VERSION,
+        CRYPTO_PROTOCOL_VERSION,
         &rt.local_id,
         &peer_id,
     ) else {
@@ -3458,6 +3716,7 @@ fn run_authenticated_session_loop(
     let chunk_inflight = Arc::new(AtomicUsize::new(0));
     let session_alive = Arc::new(AtomicBool::new(true));
     let shared_crypto = Arc::new(Mutex::new(crypto));
+    let pending_acks: Arc<Mutex<Vec<(String, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let Ok(mut peers) = rt.online_peers.lock() else {
             return;
@@ -3533,8 +3792,10 @@ fn run_authenticated_session_loop(
                 remote_addr: session_addr_str.clone(),
                 transport_kind,
                 manual_override,
+                peer_minor: transport.peer_minor(),
                 outgoing: tx.clone(),
                 crypto: Arc::clone(&shared_crypto),
+                pending_acks: Arc::clone(&pending_acks),
             },
         );
         // 若刚从更高优先级通道断线并在短期内通过低优先级重连上线，启动回退防抖冷却窗口。
@@ -3561,6 +3822,7 @@ fn run_authenticated_session_loop(
             }
         }
     }
+    rt.send_stored_read_receipt_on_connect(&peer_key);
     log_info(
         "lan",
         format!(
@@ -3604,8 +3866,17 @@ fn run_authenticated_session_loop(
         match session_state {
             Some(Some(true)) => {}
             Some(Some(false)) => {
+                let has_pending = pending_acks
+                    .lock()
+                    .map(|p| !p.is_empty())
+                    .unwrap_or(false);
+                let drain_window = if has_pending {
+                    REPLACED_CONN_PENDING_DRAIN
+                } else {
+                    Duration::from_millis(400)
+                };
                 let deadline = *replaced_drain_deadline
-                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(400));
+                    .get_or_insert_with(|| Instant::now() + drain_window);
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -3613,6 +3884,26 @@ fn run_authenticated_session_loop(
             Some(None) | None => {
                 // 已被主动解除配对或下线：立即切断连接，不做排空延迟。
                 break;
+            }
+        }
+
+        // 活跃连接上超过超时阈值仍未收到 ACK 的出站消息转为 Unknown，避免 UI 永久卡在“发送中…”。
+        if let Ok(mut pending) = pending_acks.lock() {
+            let now = Instant::now();
+            let mut timed_out = Vec::new();
+            pending.retain(|(id, sent_at)| {
+                if now.duration_since(*sent_at) >= MESSAGE_ACK_TIMEOUT {
+                    timed_out.push(id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            drop(pending);
+            for msg_id in timed_out {
+                let _ = rt
+                    .service
+                    .mark_message_unknown_if_pending(&local_key, &msg_id);
             }
         }
 
@@ -3740,10 +4031,87 @@ fn run_authenticated_session_loop(
                 }
                 WireFrame::MessageAck { message_id } => {
                     let msg_id_hex = hex_encode_16(&message_id);
+                    if let Ok(mut pending) = pending_acks.lock() {
+                        pending.retain(|(id, _)| id != &msg_id_hex);
+                    }
                     let _ = rt.service.mark_outgoing_message_status(
                         &local_key,
                         &msg_id_hex,
                         StoredMessageStatus::Acknowledged,
+                    );
+                }
+                WireFrame::ReadReceipt {
+                    created_at_ms,
+                    kind,
+                    target_id,
+                    read_at_ms,
+                } => {
+                    let kind = match kind {
+                        1 => Some(StoredTimelineKind::Message),
+                        2 => Some(StoredTimelineKind::File),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let target_hex = hex_encode_16(&target_id);
+                        let _ = rt.service.mark_outgoing_read_receipt(
+                            &peer_key,
+                            kind,
+                            &target_hex,
+                            created_at_ms,
+                            read_at_ms,
+                        );
+                    }
+                }
+                WireFrame::Recall {
+                    target_kind,
+                    target_id,
+                } => {
+                    let target_hex = hex_encode_16(&target_id);
+                    let now_ms = current_unix_millis();
+                    let outcome = match target_kind {
+                        1 => rt
+                            .service
+                            .apply_incoming_message_recall(&peer_key, &target_hex, now_ms)
+                            .unwrap_or(RECALL_OUTCOME_REJECTED),
+                        2 => {
+                            let outcome = rt
+                                .service
+                                .apply_incoming_file_recall(&peer_key, &target_hex, now_ms)
+                                .unwrap_or(RECALL_OUTCOME_REJECTED);
+                            if outcome == RECALL_OUTCOME_APPLIED {
+                                remove_incoming_file_for_recall(rt, &peer_key, &target_hex);
+                            }
+                            outcome
+                        }
+                        _ => RECALL_OUTCOME_NOT_FOUND,
+                    };
+                    let _ = tx.send(WireFrame::RecallResult {
+                        target_kind,
+                        target_id,
+                        outcome,
+                    });
+                }
+                WireFrame::RecallResult {
+                    target_kind,
+                    target_id,
+                    outcome,
+                } => {
+                    if target_kind == 2
+                        && (outcome == RECALL_OUTCOME_ALREADY_COMPLETED
+                            || outcome == RECALL_OUTCOME_REJECTED)
+                    {
+                        let target_hex = hex_encode_16(&target_id);
+                        let _ = rt.service.revert_file_recall(&peer_key, &target_hex);
+                    }
+                }
+                WireFrame::ImageOffer { request_id, files } => {
+                    handle_incoming_image_offer(
+                        rt,
+                        &peer_key,
+                        &peer_name,
+                        request_id,
+                        files,
+                        &tx,
                     );
                 }
                 WireFrame::FileOffer { request_id, files } => {
@@ -3855,6 +4223,17 @@ fn run_authenticated_session_loop(
     } else {
         false
     };
+    // 无论本连接是正常断线还是被新连接替换，在该连接上发送但仍未收到 ACK 的消息都转为 Unknown，
+    // 防止因连接替换（was_current == false）而永久卡在 Pending（“发送中…”）。
+    let leftover_pending: Vec<String> = pending_acks
+        .lock()
+        .map(|mut pending| pending.drain(..).map(|(id, _)| id).collect())
+        .unwrap_or_default();
+    for msg_id in leftover_pending {
+        let _ = rt
+            .service
+            .mark_message_unknown_if_pending(&local_key, &msg_id);
+    }
     if was_current {
         log_info(
             "lan",
@@ -4361,6 +4740,102 @@ fn expire_stale_file_offers(rt: &LanRuntime, peer_key: &str, tx: &mpsc::Sender<W
     let _ = rt.service.notify_change();
 }
 
+fn handle_incoming_image_offer(
+    rt: &LanRuntime,
+    peer_key: &str,
+    peer_name: &str,
+    request_id: [u8; 16],
+    files: Vec<FileOfferEntry>,
+    tx: &mpsc::Sender<WireFrame>,
+) {
+    let reject = |reason_code: u8| {
+        let _ = tx.send(WireFrame::FileOfferResponse {
+            request_id,
+            accepted: false,
+            reason_code,
+        });
+    };
+    if files.is_empty() || files.len() > MAX_FILES_PER_OFFER {
+        reject(4);
+        return;
+    }
+    let mut sanitized = Vec::with_capacity(files.len());
+    let mut total = 0u64;
+    for entry in files {
+        let Ok(safe_name) = sanitize_file_name(&entry.name) else {
+            reject(4);
+            return;
+        };
+        if !is_supported_image_name(&safe_name)
+            || entry.size == 0
+            || entry.size > MAX_IMAGE_BYTES
+        {
+            reject(6);
+            return;
+        }
+        total = total.saturating_add(entry.size);
+        if total > MAX_IMAGE_BATCH_BYTES {
+            reject(6);
+            return;
+        }
+        sanitized.push(FileOfferEntry {
+            file_id: entry.file_id,
+            name: safe_name,
+            size: entry.size,
+        });
+    }
+    let Some(media_root) = rt.service.media_cache_dir() else {
+        reject(3);
+        return;
+    };
+    let save_dir = media_root.join(peer_key);
+    if fs::create_dir_all(&save_dir).is_err() {
+        reject(3);
+        return;
+    }
+
+    let req_hex = hex_encode_16(&request_id);
+    let now_ms = current_unix_millis();
+    for f in &sanitized {
+        let _ = rt.service.create_file_record(
+            peer_key,
+            &hex_encode_16(&f.file_id),
+            &req_hex,
+            StoredDirection::Incoming,
+            StoredFileKind::Image,
+            &f.name,
+            f.size,
+            None,
+            StoredTransferStatus::Pending,
+            now_ms,
+        );
+    }
+    if let Ok(mut ft) = rt.file_transfers.lock() {
+        ft.pending_offers.insert(
+            req_hex.clone(),
+            PendingIncomingOffer {
+                request_id_bytes: request_id,
+                peer_id: peer_key.to_owned(),
+                peer_name: peer_name.to_owned(),
+                files: sanitized,
+                expires_at: Instant::now() + FILE_OFFER_TIMEOUT,
+            },
+        );
+    }
+    if rt.accept_file_offer(&req_hex, &save_dir).is_err() {
+        let still_pending = rt
+            .file_transfers
+            .lock()
+            .ok()
+            .and_then(|mut ft| ft.pending_offers.remove(&req_hex))
+            .is_some();
+        if still_pending {
+            reject(3);
+        }
+    }
+    let _ = rt.service.notify_change();
+}
+
 fn handle_incoming_file_offer(
     rt: &LanRuntime,
     peer_key: &str,
@@ -4423,6 +4898,7 @@ fn handle_incoming_file_offer(
             &hex_encode_16(&f.file_id),
             &req_hex,
             StoredDirection::Incoming,
+            StoredFileKind::File,
             &f.name,
             f.size,
             None,
@@ -4518,6 +4994,7 @@ fn handle_file_offer_response(
                     file_id_hex: f.file_id_hex.clone(),
                     path: f.path.clone(),
                     size: f.size,
+                    cancel: Arc::clone(&req.cancel),
                 })
                 .collect(),
         )
@@ -4563,6 +5040,16 @@ fn stream_outgoing_files(
         if rt.shutdown.load(Ordering::SeqCst) {
             break;
         }
+        if item.cancel.load(Ordering::SeqCst) {
+            let _ = rt.service.update_file_transfer(
+                &item.file_id_hex,
+                StoredTransferStatus::Failed,
+                0,
+                Some("已取消发送".into()),
+                current_unix_millis(),
+            );
+            return;
+        }
         let Ok(mut file) = File::open(&item.path) else {
             let _ = rt.service.update_file_transfer(
                 &item.file_id_hex,
@@ -4589,6 +5076,16 @@ fn stream_outgoing_files(
         let mut sent = 0u64;
         loop {
             if rt.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if item.cancel.load(Ordering::SeqCst) {
+                let _ = rt.service.update_file_transfer(
+                    &item.file_id_hex,
+                    StoredTransferStatus::Failed,
+                    sent,
+                    Some("已取消发送".into()),
+                    current_unix_millis(),
+                );
                 return;
             }
             let n = match file.read(&mut buf) {
@@ -4822,6 +5319,27 @@ fn handle_incoming_file_complete(
     };
 
     let expected_hex = hex_encode_32_bytes(&sha256);
+    if let Ok(file) = rt.service.file_for_peer(peer_key, &key.1) {
+        if file.kind == StoredFileKind::Image
+            && !sniff_image_file(receiver.temp_path()).unwrap_or(false)
+        {
+            let msg = "图片内容校验失败".to_owned();
+            let _ = rt.service.update_file_transfer(
+                &key.1,
+                StoredTransferStatus::Failed,
+                0,
+                Some(msg.clone()),
+                current_unix_millis(),
+            );
+            let _ = tx.send(WireFrame::FileResult {
+                request_id,
+                file_id,
+                ok: false,
+                error: msg,
+            });
+            return;
+        }
+    }
     match receiver.finalize_and_commit(&expected_hex) {
         Ok((final_path, actual_hex)) => {
             let final_str = final_path.to_string_lossy().into_owned();
@@ -4940,8 +5458,53 @@ fn handle_outgoing_file_result(
     }
 }
 
-fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, request_id: [u8; 16], reason: String) {
-    let req_hex = hex_encode_16(&request_id);
+/// Removes a recalled file from pending offers and active incoming transfers.
+/// Returns true when an unfinished transfer was actually removed.
+fn remove_incoming_file_for_recall(rt: &LanRuntime, peer_key: &str, file_id_hex: &str) -> bool {
+    let mut removed = false;
+    if let Ok(mut ft) = rt.file_transfers.lock() {
+        let request_ids: Vec<String> = ft
+            .pending_offers
+            .iter()
+            .filter(|(_, offer)| offer.peer_id == peer_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for request_id in request_ids {
+            if let Some(offer) = ft.pending_offers.get_mut(&request_id) {
+                let before = offer.files.len();
+                offer.files.retain(|f| hex_encode_16(&f.file_id) != file_id_hex);
+                if offer.files.len() != before {
+                    removed = true;
+                }
+                if offer.files.is_empty() {
+                    ft.pending_offers.remove(&request_id);
+                }
+            }
+        }
+        let active_keys: Vec<(String, String)> = ft
+            .active_incoming
+            .keys()
+            .filter(|(_, file_id)| file_id == file_id_hex)
+            .cloned()
+            .collect();
+        for key in active_keys {
+            ft.active_incoming.remove(&key);
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = rt.service.update_file_transfer(
+            file_id_hex,
+            StoredTransferStatus::Failed,
+            0,
+            Some("对方已撤回".into()),
+            current_unix_millis(),
+        );
+    }
+    removed
+}
+
+fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, request_id: [u8; 16], reason: String) {    let req_hex = hex_encode_16(&request_id);
     let now_ms = current_unix_millis();
     let err_text = if reason.is_empty() {
         "对方取消了文件传输".into()
@@ -5058,7 +5621,7 @@ fn hex_encode_32_bytes(bytes: &[u8; 32]) -> String {
     out
 }
 
-fn current_unix_millis() -> i64 {
+pub(crate) fn current_unix_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -5147,6 +5710,7 @@ fn describe_abort_reason(reason: PairingAbortReason) -> String {
 mod tests {
     use super::*;
     use crate::tls_identity::tests::TestExternalP256Signer;
+    use dropcat_storage::Device as StoredDevice;
 
     fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
         // CI 运行器（尤其 Windows）通常比本地慢数倍。网络/TLS 用例的固定等待窗口
@@ -7321,5 +7885,306 @@ mod tests {
         rt_a.stop();
         rt_b.stop();
         let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn chat_extension_frames_are_gated_on_peer_minor() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(
+            CoreService::open(dir.path().join("gate.sqlite"), &crate::test_database_key())
+                .unwrap(),
+        );
+        let signer = TestExternalP256Signer::generate();
+        let rt = LanRuntime::start(
+            service,
+            Arc::clone(&signer) as Arc<dyn ExternalP256Signer>,
+            "Gate".into(),
+            0,
+        )
+        .unwrap();
+        let local = DeviceId::from_fingerprint([0x11; 32]);
+        let peer = DeviceId::from_fingerprint([0x22; 32]);
+        let crypto = MessageCryptoSession::from_exporter_secret(
+            &[0x33; 32],
+            &[0x44; 16],
+            SessionRole::Client,
+            CRYPTO_PROTOCOL_VERSION,
+            &local,
+            &peer,
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        {
+            let mut peers = rt.online_peers.lock().unwrap();
+            peers.insert(
+                "peer".into(),
+                OnlinePeerEntry {
+                    conn_id: 1,
+                    display_name: "Peer".into(),
+                    remote_addr: "127.0.0.1:1".into(),
+                    transport_kind: TransportKind::Lan,
+                    manual_override: false,
+                    peer_minor: 0,
+                    outgoing: tx.clone(),
+                    crypto: Arc::new(Mutex::new(crypto)),
+                    pending_acks: Arc::new(Mutex::new(Vec::new())),
+                },
+            );
+        }
+        assert!(!rt.peer_chat_extensions_supported("peer"));
+        if let Ok(mut peers) = rt.online_peers.lock() {
+            peers.get_mut("peer").unwrap().peer_minor = 1;
+        }
+        assert!(rt.peer_chat_extensions_supported("peer"));
+        rt.stop();
+    }
+
+    #[test]
+    fn mark_conversation_read_sends_receipt_only_for_supported_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(
+            CoreService::open(dir.path().join("receipt.sqlite"), &crate::test_database_key())
+                .unwrap(),
+        );
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Peer".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        service
+            .record_incoming_message(
+                "peer",
+                "00112233445566778899aabbccddeeff",
+                "hello",
+                1000,
+            )
+            .unwrap();
+        let signer = TestExternalP256Signer::generate();
+        let rt = LanRuntime::start(
+            Arc::clone(&service),
+            Arc::clone(&signer) as Arc<dyn ExternalP256Signer>,
+            "Receipt".into(),
+            0,
+        )
+        .unwrap();
+        let local = DeviceId::from_fingerprint([0x11; 32]);
+        let peer = DeviceId::from_fingerprint([0x22; 32]);
+        let crypto = MessageCryptoSession::from_exporter_secret(
+            &[0x33; 32],
+            &[0x44; 16],
+            SessionRole::Client,
+            CRYPTO_PROTOCOL_VERSION,
+            &local,
+            &peer,
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut peers = rt.online_peers.lock().unwrap();
+            peers.insert(
+                "peer".into(),
+                OnlinePeerEntry {
+                    conn_id: 1,
+                    display_name: "Peer".into(),
+                    remote_addr: "127.0.0.1:1".into(),
+                    transport_kind: TransportKind::Lan,
+                    manual_override: false,
+                    peer_minor: 1,
+                    outgoing: tx,
+                    crypto: Arc::new(Mutex::new(crypto)),
+                    pending_acks: Arc::new(Mutex::new(Vec::new())),
+                },
+            );
+        }
+        let state = rt.mark_conversation_read("peer").unwrap().unwrap();
+        assert_eq!(state.last_read_id, "00112233445566778899aabbccddeeff");
+        match rx.try_recv() {
+            Ok(WireFrame::ReadReceipt {
+                created_at_ms,
+                kind,
+                read_at_ms,
+                ..
+            }) => {
+                assert_eq!(created_at_ms, 1000);
+                assert_eq!(kind, 1);
+                assert!(read_at_ms >= 1000);
+            }
+            other => panic!("expected read receipt, got {other:?}"),
+        }
+
+        if let Ok(mut peers) = rt.online_peers.lock() {
+            peers.get_mut("peer").unwrap().peer_minor = 0;
+        }
+        rt.mark_conversation_read("peer").unwrap();
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        rt.stop();
+    }
+
+    #[test]
+    fn send_images_uses_image_offer_only_for_supported_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(
+            CoreService::open(dir.path().join("images.sqlite"), &crate::test_database_key())
+                .unwrap(),
+        );
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Peer".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        let signer = TestExternalP256Signer::generate();
+        let rt = LanRuntime::start(
+            Arc::clone(&service),
+            Arc::clone(&signer) as Arc<dyn ExternalP256Signer>,
+            "Images".into(),
+            0,
+        )
+        .unwrap();
+        let local = DeviceId::from_fingerprint([0x11; 32]);
+        let peer = DeviceId::from_fingerprint([0x22; 32]);
+        let crypto = MessageCryptoSession::from_exporter_secret(
+            &[0x33; 32],
+            &[0x44; 16],
+            SessionRole::Client,
+            CRYPTO_PROTOCOL_VERSION,
+            &local,
+            &peer,
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut peers = rt.online_peers.lock().unwrap();
+            peers.insert(
+                "peer".into(),
+                OnlinePeerEntry {
+                    conn_id: 1,
+                    display_name: "Peer".into(),
+                    remote_addr: "127.0.0.1:1".into(),
+                    transport_kind: TransportKind::Lan,
+                    manual_override: false,
+                    peer_minor: 0,
+                    outgoing: tx,
+                    crypto: Arc::new(Mutex::new(crypto)),
+                    pending_acks: Arc::new(Mutex::new(Vec::new())),
+                },
+            );
+        }
+        let image = dir.path().join("photo.png");
+        fs::write(&image, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+        rt.send_images("peer", vec![image.clone()]).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(WireFrame::FileOffer { .. })));
+
+        if let Ok(mut peers) = rt.online_peers.lock() {
+            peers.get_mut("peer").unwrap().peer_minor = 1;
+        }
+        rt.send_images("peer", vec![image]).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(WireFrame::ImageOffer { .. })));
+        rt.stop();
+    }
+
+    #[test]
+    fn image_offer_is_auto_accepted_into_media_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(
+            CoreService::open(dir.path().join("auto.sqlite"), &crate::test_database_key())
+                .unwrap(),
+        );
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Peer".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        let signer = TestExternalP256Signer::generate();
+        let rt = LanRuntime::start(
+            Arc::clone(&service),
+            Arc::clone(&signer) as Arc<dyn ExternalP256Signer>,
+            "Auto".into(),
+            0,
+        )
+        .unwrap();
+        let local = DeviceId::from_fingerprint([0x11; 32]);
+        let peer = DeviceId::from_fingerprint([0x22; 32]);
+        let crypto = MessageCryptoSession::from_exporter_secret(
+            &[0x33; 32],
+            &[0x44; 16],
+            SessionRole::Client,
+            CRYPTO_PROTOCOL_VERSION,
+            &local,
+            &peer,
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut peers = rt.online_peers.lock().unwrap();
+            peers.insert(
+                "peer".into(),
+                OnlinePeerEntry {
+                    conn_id: 1,
+                    display_name: "Peer".into(),
+                    remote_addr: "127.0.0.1:1".into(),
+                    transport_kind: TransportKind::Lan,
+                    manual_override: false,
+                    peer_minor: 1,
+                    outgoing: tx,
+                    crypto: Arc::new(Mutex::new(crypto)),
+                    pending_acks: Arc::new(Mutex::new(Vec::new())),
+                },
+            );
+        }
+        let request_id = [0x55; 16];
+        let (reject_tx, _reject_rx) = mpsc::channel();
+        handle_incoming_image_offer(
+            &rt,
+            "peer",
+            "Peer",
+            request_id,
+            vec![FileOfferEntry {
+                file_id: [0x66; 16],
+                name: "photo.png".into(),
+                size: 8,
+            }],
+            &reject_tx,
+        );
+        // The handler uses its own tx for responses only when rejecting; the
+        // accepted response is sent through the fake peer's outgoing channel.
+        match rx.try_recv() {
+            Ok(WireFrame::FileOfferResponse { accepted, .. }) => assert!(accepted),
+            other => panic!("expected accepted image offer, got {other:?}"),
+        }
+        let files = service.files_for_peer("peer").unwrap().0;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].kind, StoredFileKind::Image);
+        assert_eq!(files[0].status, StoredTransferStatus::Accepted);
+        rt.stop();
     }
 }

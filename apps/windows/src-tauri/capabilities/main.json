@@ -3,5 +3,5 @@
   "identifier": "main-window",
   "description": "允许主窗口订阅并取消订阅核心状态事件。",
   "windows": ["main"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "notification:default"]
 }

@@ -6,6 +6,7 @@ import {
   extractReleaseTagFromUrl,
   formatBytes,
   formatDeviceTitle,
+  formatMessageTime,
   GITHUB_EXPANDED_ASSETS_URL,
   GITHUB_LATEST_MANIFEST_URL,
   GITHUB_LATEST_RELEASE_PAGE_URL,
@@ -277,6 +278,7 @@ function createHarness(overrides = {}) {
   let nowMs = 1000;
   let nextTimerId = 1;
   const timers = new Map();
+  const timeouts = new Map();
   const clipboardWrites = [];
   const win = {
     innerWidth: 440,
@@ -307,6 +309,20 @@ function createHarness(overrides = {}) {
       return id;
     },
     clearInterval(id) { timers.delete(id); },
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      const handle = setImmediate(() => {
+        timeouts.delete(id);
+        fn();
+      });
+      timeouts.set(id, handle);
+      return id;
+    },
+    clearTimeout(id) {
+      const handle = timeouts.get(id);
+      if (handle) clearImmediate(handle);
+      timeouts.delete(id);
+    },
     get activeTimerCount() { return timers.size; },
     tickTimers() { for (const { fn } of [...timers.values()]) fn(); },
   };
@@ -414,6 +430,15 @@ function createHarness(overrides = {}) {
       case 'discovered_candidates': return structuredClone(state.candidates);
       case 'messages_list': return structuredClone(state.messages[args.peerId] ?? []);
       case 'files_list': return structuredClone(state.files[args.peerId] ?? []);
+      case 'timeline_page': {
+        const items = [
+          ...(state.messages[args.peerId] ?? []).map((data) => ({ type: 'message', data })),
+          ...(state.files[args.peerId] ?? []).map((data) => ({ type: 'file', data })),
+        ].sort((left, right) => Number(left.data.created_at_ms) - Number(right.data.created_at_ms)
+          || (left.type === 'file' ? 0 : 1) - (right.type === 'file' ? 0 : 1));
+        return { items: structuredClone(items), has_more: false, sequence: 1 };
+      }
+      case 'mark_conversation_read': return true;
       case 'get_settings': return structuredClone(state.settings);
       case 'save_settings': state.settings = structuredClone(args.settings); return true;
       case 'set_launch_at_login':
@@ -630,6 +655,98 @@ test('navigation flow (devices -> discovery -> chat -> settings), unauthenticate
   h.win.triggerBeforeUnload();
 });
 
+test('sending a message returns to the bottom from history without showing a new-message pill', async (t) => {
+  const h = createHarness({ handlers: {
+    send_message: ({ peerId, text }, state) => {
+      state.messages[peerId].push({ sender_id: 'self', message_id: 'sent', direction: 'outgoing', text, status: 'pending', created_at_ms: 5000 });
+      return 'sent';
+    },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const body = h.root.querySelector('.page-scroll');
+  body.scrollHeight = 600;
+  body.scrollTop = 100;
+
+  const input = h.root.querySelector('#chat-text');
+  input.value = '从历史记录发送';
+  input.dispatch('input');
+  input.dispatch('keydown', { key: 'Enter' });
+  await flush();
+
+  assert.match(body.innerHTML, /从历史记录发送/);
+  assert.ok(body.scrollTop >= body.scrollHeight - body.clientHeight, 'sending should scroll to the bottom');
+  assert.doesNotMatch(body.innerHTML, /有新消息/);
+});
+
+test('timeline refresh follows layout changes at the bottom and only flags new incoming items in history', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const body = h.root.querySelector('.page-scroll');
+  const files = h.state.files['dev-online'];
+  const messages = h.state.messages['dev-online'];
+  // Model the layout growing when a file status adds a progress bar.
+  Object.defineProperty(body, 'scrollHeight', {
+    get: () => body.innerHTML.includes('准备传输') ? 680 : 600,
+  });
+  body.scrollTop = body.scrollHeight - body.clientHeight;
+  files[0].status = 'accepted';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.match(body.innerHTML, /准备传输/);
+  assert.ok(body.scrollTop >= body.scrollHeight - body.clientHeight, 'a height change must not unpin the bottom');
+  assert.doesNotMatch(body.innerHTML, /有新消息/);
+
+  body.scrollTop = 100;
+  messages.push({ sender_id: 'self', message_id: 'sent', direction: 'outgoing', text: '已发送', status: 'acknowledged', created_at_ms: 6000 });
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.match(body.innerHTML, /已发送/);
+  assert.equal(body.scrollTop, 100);
+  assert.doesNotMatch(body.innerHTML, /有新消息/);
+
+  // The peer's timestamp can put a new incoming item before the latest sent one.
+  messages.push({ sender_id: 'dev-online', message_id: 'received', direction: 'incoming', text: '新来的消息', status: 'received', created_at_ms: 5000 });
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.match(body.innerHTML, /新来的消息/);
+  assert.equal(body.scrollTop, 100);
+  const pill = body.querySelector('button[data-action="scroll-latest"]');
+  assert.ok(pill);
+  pill.dispatch('click');
+  assert.ok(body.scrollTop >= body.scrollHeight - body.clientHeight);
+  assert.doesNotMatch(body.innerHTML, /有新消息/);
+});
+
+test('loading older incoming items preserves the viewport without marking them as new', async (t) => {
+  const current = { sender_id: 'self', message_id: 'current', direction: 'outgoing', text: '最近的消息', status: 'acknowledged', created_at_ms: 5000 };
+  const older = { sender_id: 'dev-online', message_id: 'older', direction: 'incoming', text: '更早的消息', status: 'received', created_at_ms: 1000 };
+  const h = createHarness({ handlers: {
+    timeline_page: ({ mode }) => mode === 'before'
+      ? { items: [{ type: 'message', data: older }], has_more: false }
+      : { items: [{ type: 'message', data: current }], has_more: true },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const body = h.root.querySelector('.page-scroll');
+  Object.defineProperty(body, 'scrollHeight', { get: () => body.innerHTML.includes('更早的消息') ? 700 : 600 });
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  assert.ok(body.scrollTop >= body.scrollHeight - body.clientHeight);
+
+  body.scrollTop = 20;
+  body.dispatch('scroll');
+  await flush();
+  assert.match(body.innerHTML, /更早的消息/);
+  assert.equal(body.scrollTop, 120);
+  assert.doesNotMatch(body.innerHTML, /有新消息/);
+});
+
 test('inline device note edit & inline unpair do not navigate into chat', async () => {
   const h = createHarness();
   await h.app.ready;
@@ -799,7 +916,7 @@ test('beforeunload releases all listeners, stops timers, and ignores late async 
   resolveListen();
   await flush();
 
-  assert.equal(unlistenCalls, 3);
+  assert.equal(unlistenCalls, 4);
   assert.equal(h.win.activeTimerCount, 0);
   // Snapshot should not even have been applied after close
   if (resolveSnapshot) {
@@ -847,6 +964,42 @@ test('device list displays latest preview, unread red dot, system notification, 
   assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /unread-badge/);
 
   h.win.triggerBeforeUnload();
+});
+
+test('an open chat sends read receipts for new incoming messages and completed transfers only', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+  const receipts = () => h.calls.filter((c) => c.cmd === 'mark_conversation_read').map((c) => c.args.peerId);
+  const initial = receipts().length;
+  assert.ok(initial > 0, 'opening the chat marks existing history read');
+
+  const incoming = { sender_id: 'dev-online', message_id: 'live', direction: 'incoming', text: '会话打开时收到', status: 'received', created_at_ms: 6000 };
+  h.state.messages['dev-online'].push(incoming);
+  h.state.messages['dev-offline'].push({ ...incoming, sender_id: 'dev-offline', message_id: 'other' });
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.deepEqual(receipts().slice(initial), ['dev-online']);
+
+  const file = h.state.files['dev-online'][0];
+  file.transferred_bytes = 1500;
+  h.state.messages['dev-online'][1].status = 'acknowledged';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(receipts().length, initial + 1, 'outgoing status and incoming progress do not resend read receipts');
+
+  file.status = 'completed';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.deepEqual(receipts().slice(initial), ['dev-online', 'dev-online']);
+
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  h.state.messages['dev-online'].push({ ...incoming, message_id: 'not-open' });
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(receipts().length, initial + 2, 'a closed chat does not send a receipt');
 });
 
 test('GitHub release updater parses semver, validates URLs, shows banner and opens release download', async () => {
@@ -1187,6 +1340,8 @@ test('relay settings, connection test, relay badge and 200MB error message work'
   await flush();
   h.root.querySelector('button[data-action="settings"]').dispatch('click');
   await flush();
+  h.root.querySelector('button[data-action="edit-relay"]').dispatch('click');
+  await flush();
   const urlInput = h.root.querySelector('#relay-url');
   urlInput.value = 'wss://relay.chaocc.cn:19443/ws';
   urlInput.dispatch('input');
@@ -1326,6 +1481,35 @@ test('composer uses one input box, keeps send at bottom-right, and pastes files 
   });
   await flush();
   assert.equal(textareaAfter.value, '粘贴文本');
+  h.win.triggerBeforeUnload();
+});
+
+test('formatMessageTime omits date for today and includes YYYY-MM-DD for other days, and native clipboard image paste sends image', async () => {
+  const now = new Date(2026, 11, 10, 14, 30, 0);
+  const sameDay = new Date(2026, 11, 10, 9, 5, 7).getTime();
+  const prevDay = new Date(2026, 11, 9, 23, 59, 59).getTime();
+  assert.equal(formatMessageTime(sameDay, now), '09:05:07');
+  assert.equal(formatMessageTime(prevDay, now), '2026-12-09 23:59:59');
+
+  const h = createHarness({
+    handlers: {
+      clipboard_file_paths: () => [],
+      clipboard_image_path: () => 'C:\\Users\\Alice\\AppData\\Local\\DropCat\\pasted\\clipboard-1.png',
+      send_images: () => 'req-img',
+    },
+  });
+  await h.app.ready;
+  await flush();
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const chatHtml = h.root.querySelector('.page-scroll').innerHTML;
+  assert.ok(chatHtml.indexOf('timeline-time') < chatHtml.indexOf('msg-bubble'));
+
+  const textarea = h.root.querySelector('#chat-text');
+  textarea.dispatch('paste', { clipboardData: { getData: () => '' } });
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'clipboard_image_path'));
+  assert.ok(h.calls.some((c) => c.cmd === 'send_images' && c.args.paths[0].endsWith('clipboard-1.png')));
   h.win.triggerBeforeUnload();
 });
 

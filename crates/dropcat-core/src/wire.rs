@@ -75,6 +75,9 @@ enum FrameTag {
     PathProbeAck = 0x15,
     MessageEncrypted = 0x20,
     MessageAck = 0x21,
+    ReadReceipt = 0x22,
+    Recall = 0x23,
+    RecallResult = 0x24,
     FileOffer = 0x30,
     FileOfferResponse = 0x31,
     FileChunk = 0x32,
@@ -83,6 +86,8 @@ enum FrameTag {
     /// 接收端已落盘字节数回报，用于让发送端展示真实接收进度。
     FileProgress = 0x36,
     FileCancel = 0x35,
+    /// 图片消息请求；接收端按策略自动接收，不进入人工确认流程。
+    ImageOffer = 0x37,
 }
 
 impl TryFrom<u8> for FrameTag {
@@ -106,6 +111,9 @@ impl TryFrom<u8> for FrameTag {
             0x15 => Ok(Self::PathProbeAck),
             0x20 => Ok(Self::MessageEncrypted),
             0x21 => Ok(Self::MessageAck),
+            0x22 => Ok(Self::ReadReceipt),
+            0x23 => Ok(Self::Recall),
+            0x24 => Ok(Self::RecallResult),
             0x30 => Ok(Self::FileOffer),
             0x31 => Ok(Self::FileOfferResponse),
             0x32 => Ok(Self::FileChunk),
@@ -113,6 +121,7 @@ impl TryFrom<u8> for FrameTag {
             0x34 => Ok(Self::FileResult),
             0x35 => Ok(Self::FileCancel),
             0x36 => Ok(Self::FileProgress),
+            0x37 => Ok(Self::ImageOffer),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "未知的控制协议帧类型",
@@ -181,8 +190,31 @@ pub enum WireFrame {
     MessageAck {
         message_id: [u8; 16],
     },
+    /// 接收端已读水位：覆盖到 `created_at`、`kind` 与 `target_id` 对应的入站项。
+    ReadReceipt {
+        created_at_ms: i64,
+        kind: u8,
+        target_id: [u8; 16],
+        read_at_ms: i64,
+    },
+    /// 发送方撤回文本或文件/图片。
+    Recall {
+        target_kind: u8,
+        target_id: [u8; 16],
+    },
+    /// 接收方对撤回请求的处理结果（主要用于文件完成竞态）。
+    RecallResult {
+        target_kind: u8,
+        target_id: [u8; 16],
+        outcome: u8,
+    },
     /// 发起多文件接收请求（确认前绝不发送文件内容）。
     FileOffer {
+        request_id: [u8; 16],
+        files: Vec<FileOfferEntry>,
+    },
+    /// 发起图片消息请求；接收端按类型/大小/内容校验后自动接收。
+    ImageOffer {
         request_id: [u8; 16],
         files: Vec<FileOfferEntry>,
     },
@@ -243,7 +275,11 @@ impl WireFrame {
             Self::PathProbeAck { .. } => FrameTag::PathProbeAck,
             Self::MessageEncrypted { .. } => FrameTag::MessageEncrypted,
             Self::MessageAck { .. } => FrameTag::MessageAck,
+            Self::ReadReceipt { .. } => FrameTag::ReadReceipt,
+            Self::Recall { .. } => FrameTag::Recall,
+            Self::RecallResult { .. } => FrameTag::RecallResult,
             Self::FileOffer { .. } => FrameTag::FileOffer,
+            Self::ImageOffer { .. } => FrameTag::ImageOffer,
             Self::FileOfferResponse { .. } => FrameTag::FileOfferResponse,
             Self::FileChunk { .. } => FrameTag::FileChunk,
             Self::FileComplete { .. } => FrameTag::FileComplete,
@@ -349,38 +385,41 @@ impl WireFrame {
                 Ok(buf)
             }
             Self::MessageAck { message_id } => Ok(message_id.to_vec()),
-            Self::FileOffer { request_id, files } => {
-                if files.is_empty() || files.len() > MAX_FILES_PER_OFFER {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "文件列表数量无效",
-                    ));
-                }
-                let mut buf = Vec::with_capacity(18 + files.len() * 48);
-                buf.extend_from_slice(request_id);
-                buf.extend_from_slice(&(files.len() as u16).to_be_bytes());
-                for item in files {
-                    let name_bytes = item.name.as_bytes();
-                    if name_bytes.is_empty()
-                        || name_bytes.len() > crate::file_transfer::MAX_FILE_NAME_BYTES
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "文件名长度无效",
-                        ));
-                    }
-                    buf.extend_from_slice(&item.file_id);
-                    buf.extend_from_slice(&item.size.to_be_bytes());
-                    buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
-                    buf.extend_from_slice(name_bytes);
-                }
-                if buf.len() > MAX_CONTROL_FRAME_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "文件请求元数据超限",
-                    ));
-                }
+            Self::ReadReceipt {
+                created_at_ms,
+                kind,
+                target_id,
+                read_at_ms,
+            } => {
+                let mut buf = Vec::with_capacity(33);
+                buf.extend_from_slice(&created_at_ms.to_be_bytes());
+                buf.push(*kind);
+                buf.extend_from_slice(target_id);
+                buf.extend_from_slice(&read_at_ms.to_be_bytes());
                 Ok(buf)
+            }
+            Self::Recall {
+                target_kind,
+                target_id,
+            } => {
+                let mut buf = Vec::with_capacity(17);
+                buf.push(*target_kind);
+                buf.extend_from_slice(target_id);
+                Ok(buf)
+            }
+            Self::RecallResult {
+                target_kind,
+                target_id,
+                outcome,
+            } => {
+                let mut buf = Vec::with_capacity(18);
+                buf.push(*target_kind);
+                buf.extend_from_slice(target_id);
+                buf.push(*outcome);
+                Ok(buf)
+            }
+            Self::FileOffer { request_id, files } | Self::ImageOffer { request_id, files } => {
+                encode_file_entries(request_id, files)
             }
             Self::FileOfferResponse {
                 request_id,
@@ -663,56 +702,65 @@ impl WireFrame {
                     .map_err(|_| invalid("消息确认 ID 长度必须为 16 字节"))?;
                 Ok(Self::MessageAck { message_id })
             }
-            FrameTag::FileOffer => {
-                if payload.len() < 18 {
-                    return Err(invalid("文件请求帧长度不足"));
+            FrameTag::ReadReceipt => {
+                if payload.len() != 33 {
+                    return Err(invalid("已读回执帧长度无效"));
                 }
-                let request_id: [u8; 16] = payload[0..16]
-                    .try_into()
-                    .map_err(|_| invalid("文件请求 ID 无效"))?;
-                let count = usize::from(u16::from_be_bytes([payload[16], payload[17]]));
-                if count == 0 || count > MAX_FILES_PER_OFFER {
-                    return Err(invalid("文件请求条目数无效"));
-                }
-                let mut cursor = 18usize;
-                let mut files = Vec::with_capacity(count);
-                for _ in 0..count {
-                    if cursor + 26 > payload.len() {
-                        return Err(invalid("文件条目截断"));
-                    }
-                    let file_id: [u8; 16] = payload[cursor..cursor + 16]
+                let created_at_ms = i64::from_be_bytes(
+                    payload[0..8]
                         .try_into()
-                        .map_err(|_| invalid("文件 ID 无效"))?;
-                    cursor += 16;
-                    let size = u64::from_be_bytes(
-                        payload[cursor..cursor + 8]
-                            .try_into()
-                            .map_err(|_| invalid("文件大小无效"))?,
-                    );
-                    cursor += 8;
-                    let name_len =
-                        usize::from(u16::from_be_bytes([payload[cursor], payload[cursor + 1]]));
-                    cursor += 2;
-                    if name_len == 0
-                        || name_len > crate::file_transfer::MAX_FILE_NAME_BYTES
-                        || cursor + name_len > payload.len()
-                    {
-                        return Err(invalid("文件名长度无效"));
-                    }
-                    let name = std::str::from_utf8(&payload[cursor..cursor + name_len])
-                        .map_err(|_| invalid("文件名不是有效 UTF-8"))?
-                        .to_owned();
-                    cursor += name_len;
-                    files.push(FileOfferEntry {
-                        file_id,
-                        name,
-                        size,
-                    });
+                        .map_err(|_| invalid("已读回执时间无效"))?,
+                );
+                let kind = payload[8];
+                let target_id: [u8; 16] = payload[9..25]
+                    .try_into()
+                    .map_err(|_| invalid("已读回执 ID 无效"))?;
+                let read_at_ms = i64::from_be_bytes(
+                    payload[25..33]
+                        .try_into()
+                        .map_err(|_| invalid("已读回执时间无效"))?,
+                );
+                Ok(Self::ReadReceipt {
+                    created_at_ms,
+                    kind,
+                    target_id,
+                    read_at_ms,
+                })
+            }
+            FrameTag::Recall => {
+                if payload.len() != 17 {
+                    return Err(invalid("撤回帧长度无效"));
                 }
-                if cursor != payload.len() {
-                    return Err(invalid("文件请求帧包含多余字节"));
+                let target_kind = payload[0];
+                let target_id: [u8; 16] = payload[1..17]
+                    .try_into()
+                    .map_err(|_| invalid("撤回目标 ID 无效"))?;
+                Ok(Self::Recall {
+                    target_kind,
+                    target_id,
+                })
+            }
+            FrameTag::RecallResult => {
+                if payload.len() != 18 {
+                    return Err(invalid("撤回结果帧长度无效"));
                 }
+                let target_kind = payload[0];
+                let target_id: [u8; 16] = payload[1..17]
+                    .try_into()
+                    .map_err(|_| invalid("撤回目标 ID 无效"))?;
+                Ok(Self::RecallResult {
+                    target_kind,
+                    target_id,
+                    outcome: payload[17],
+                })
+            }
+            FrameTag::FileOffer => {
+                let (request_id, files) = decode_file_entries(payload)?;
                 Ok(Self::FileOffer { request_id, files })
+            }
+            FrameTag::ImageOffer => {
+                let (request_id, files) = decode_file_entries(payload)?;
+                Ok(Self::ImageOffer { request_id, files })
             }
             FrameTag::FileOfferResponse => {
                 if payload.len() != 18 {
@@ -826,6 +874,93 @@ impl WireFrame {
             }
         }
     }
+}
+
+fn encode_file_entries(
+    request_id: &[u8; 16],
+    files: &[FileOfferEntry],
+) -> io::Result<Vec<u8>> {
+    if files.is_empty() || files.len() > MAX_FILES_PER_OFFER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "文件列表数量无效",
+        ));
+    }
+    let mut buf = Vec::with_capacity(18 + files.len() * 48);
+    buf.extend_from_slice(request_id);
+    buf.extend_from_slice(&(files.len() as u16).to_be_bytes());
+    for item in files {
+        let name_bytes = item.name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > crate::file_transfer::MAX_FILE_NAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "文件名长度无效",
+            ));
+        }
+        buf.extend_from_slice(&item.file_id);
+        buf.extend_from_slice(&item.size.to_be_bytes());
+        buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(name_bytes);
+    }
+    if buf.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "文件请求元数据超限",
+        ));
+    }
+    Ok(buf)
+}
+
+fn decode_file_entries(payload: &[u8]) -> io::Result<([u8; 16], Vec<FileOfferEntry>)> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg);
+    if payload.len() < 18 {
+        return Err(invalid("文件请求帧长度不足"));
+    }
+    let request_id: [u8; 16] = payload[0..16]
+        .try_into()
+        .map_err(|_| invalid("文件请求 ID 无效"))?;
+    let count = usize::from(u16::from_be_bytes([payload[16], payload[17]]));
+    if count == 0 || count > MAX_FILES_PER_OFFER {
+        return Err(invalid("文件请求条目数无效"));
+    }
+    let mut cursor = 18usize;
+    let mut files = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cursor + 26 > payload.len() {
+            return Err(invalid("文件条目截断"));
+        }
+        let file_id: [u8; 16] = payload[cursor..cursor + 16]
+            .try_into()
+            .map_err(|_| invalid("文件 ID 无效"))?;
+        cursor += 16;
+        let size = u64::from_be_bytes(
+            payload[cursor..cursor + 8]
+                .try_into()
+                .map_err(|_| invalid("文件大小无效"))?,
+        );
+        cursor += 8;
+        let name_len = usize::from(u16::from_be_bytes([payload[cursor], payload[cursor + 1]]));
+        cursor += 2;
+        if name_len == 0
+            || name_len > crate::file_transfer::MAX_FILE_NAME_BYTES
+            || cursor + name_len > payload.len()
+        {
+            return Err(invalid("文件名长度无效"));
+        }
+        let name = std::str::from_utf8(&payload[cursor..cursor + name_len])
+            .map_err(|_| invalid("文件名不是有效 UTF-8"))?
+            .to_owned();
+        cursor += name_len;
+        files.push(FileOfferEntry {
+            file_id,
+            name,
+            size,
+        });
+    }
+    if cursor != payload.len() {
+        return Err(invalid("文件请求帧包含多余字节"));
+    }
+    Ok((request_id, files))
 }
 
 pub fn encode_frame(frame: &WireFrame) -> io::Result<Vec<u8>> {
@@ -983,12 +1118,35 @@ mod tests {
             WireFrame::MessageAck {
                 message_id: [0x66; 16],
             },
+            WireFrame::ReadReceipt {
+                created_at_ms: 1_700_000_000_000,
+                kind: 1,
+                target_id: [0x67; 16],
+                read_at_ms: 1_700_000_001_000,
+            },
+            WireFrame::Recall {
+                target_kind: 1,
+                target_id: [0x68; 16],
+            },
+            WireFrame::RecallResult {
+                target_kind: 2,
+                target_id: [0x69; 16],
+                outcome: 2,
+            },
             WireFrame::FileOffer {
                 request_id: [0x71; 16],
                 files: vec![FileOfferEntry {
                     file_id: [0x72; 16],
                     name: "抛猫设计.pdf".into(),
                     size: 123456,
+                }],
+            },
+            WireFrame::ImageOffer {
+                request_id: [0x73; 16],
+                files: vec![FileOfferEntry {
+                    file_id: [0x74; 16],
+                    name: "screenshot.png".into(),
+                    size: 2048,
                 }],
             },
             WireFrame::FileOfferResponse {
@@ -1104,5 +1262,26 @@ mod tests {
         assert!(read_frame(&mut io::Cursor::new(bad_probe)).is_err());
         let bad_probe_ack = raw_frame(FrameTag::PathProbeAck, &[1, 2, 3, 4]);
         assert!(read_frame(&mut io::Cursor::new(bad_probe_ack)).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_chat_extension_frames() {
+        assert!(WireFrame::decode_payload(FrameTag::ReadReceipt, &[0u8; 32]).is_err());
+        assert!(WireFrame::decode_payload(FrameTag::Recall, &[1u8; 16]).is_err());
+        assert!(WireFrame::decode_payload(FrameTag::RecallResult, &[1u8; 19]).is_err());
+
+        let valid_offer = WireFrame::ImageOffer {
+            request_id: [0x11; 16],
+            files: vec![FileOfferEntry {
+                file_id: [0x22; 16],
+                name: "a.png".into(),
+                size: 1,
+            }],
+        };
+        let encoded = valid_offer.encode_payload().unwrap();
+        assert!(WireFrame::decode_payload(FrameTag::ImageOffer, &encoded).is_ok());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(WireFrame::decode_payload(FrameTag::ImageOffer, &trailing).is_err());
     }
 }

@@ -1,14 +1,16 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dropcat_storage::{
     Conversation as StoredConversation, DatabaseKey, Device as StoredDevice, DeviceEndpoint,
-    Direction as StoredDirection, EndpointTransport, Error as StorageError,
+    Direction as StoredDirection, EndpointTransport, Error as StorageError, FileKind as StoredFileKind,
     FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
-    MessageStatus as StoredMessageStatus, PairingState, Storage, Transfer as StoredTransfer,
+    MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState, Storage,
+    TimelineCursor as StoredTimelineCursor, TimelineEntry as StoredTimelineEntry,
+    TimelineKind as StoredTimelineKind, Transfer as StoredTransfer,
     TransferStatus as StoredTransferStatus,
 };
 
@@ -51,6 +53,28 @@ pub const TRANSFER_STATUS_COMPLETED: u8 = 3;
 pub const TRANSFER_STATUS_FAILED: u8 = 4;
 pub const TRANSFER_STATUS_REJECTED: u8 = 5;
 
+pub const FILE_KIND_FILE: u8 = 0;
+pub const FILE_KIND_IMAGE: u8 = 1;
+pub const TIMELINE_KIND_MESSAGE: u8 = 1;
+pub const TIMELINE_KIND_FILE: u8 = 2;
+
+pub const TIMELINE_PAGE_LATEST: u8 = 0;
+pub const TIMELINE_PAGE_BEFORE: u8 = 1;
+pub const TIMELINE_PAGE_AFTER: u8 = 2;
+pub const TIMELINE_PAGE_FROM: u8 = 3;
+
+pub const RECALL_OUTCOME_APPLIED: u8 = 1;
+pub const RECALL_OUTCOME_ALREADY_COMPLETED: u8 = 2;
+pub const RECALL_OUTCOME_NOT_FOUND: u8 = 3;
+pub const RECALL_OUTCOME_REJECTED: u8 = 4;
+
+pub fn file_kind_code(kind: StoredFileKind) -> u8 {
+    match kind {
+        StoredFileKind::File => FILE_KIND_FILE,
+        StoredFileKind::Image => FILE_KIND_IMAGE,
+    }
+}
+
 pub fn transfer_status_code(status: StoredTransferStatus) -> u8 {
     match status {
         StoredTransferStatus::Pending => TRANSFER_STATUS_PENDING,
@@ -67,6 +91,7 @@ pub struct FileTransferRecord {
     pub file_id: String,
     pub request_id: String,
     pub direction: StoredDirection,
+    pub kind: StoredFileKind,
     pub name: String,
     pub size: u64,
     pub bytes_transferred: u64,
@@ -75,6 +100,67 @@ pub struct FileTransferRecord {
     pub digest: Option<String>,
     pub error: Option<String>,
     pub created_at: i64,
+    pub recalled_at: Option<i64>,
+    pub read_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TimelineItem {
+    Message(StoredMessage),
+    File(FileTransferRecord),
+}
+
+impl TimelineItem {
+    pub fn created_at(&self) -> i64 {
+        match self {
+            Self::Message(message) => message.created_at,
+            Self::File(file) => file.created_at,
+        }
+    }
+
+    pub fn kind(&self) -> StoredTimelineKind {
+        match self {
+            Self::Message(_) => StoredTimelineKind::Message,
+            Self::File(_) => StoredTimelineKind::File,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Message(message) => &message.id,
+            Self::File(file) => &file.file_id,
+        }
+    }
+
+    pub fn direction(&self) -> StoredDirection {
+        match self {
+            Self::Message(message) => message.direction,
+            Self::File(file) => file.direction,
+        }
+    }
+
+    pub fn cursor(&self) -> StoredTimelineCursor {
+        StoredTimelineCursor {
+            created_at: self.created_at(),
+            kind: self.kind(),
+            id: self.id().to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TimelineQuery {
+    Latest,
+    Before(StoredTimelineCursor),
+    From(StoredTimelineCursor),
+    After(StoredTimelineCursor),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimelinePageResult {
+    pub items: Vec<TimelineItem>,
+    pub has_more: bool,
+    pub sequence: EventSequence,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -182,6 +268,14 @@ impl CoreService {
     pub fn open_in_memory(key: &DatabaseKey) -> Result<Self, StorageError> {
         let storage = Storage::open_in_memory(key)?;
         Ok(Self::from_storage(storage))
+    }
+
+    /// Application-managed media cache used for auto-accepted image messages.
+    pub fn media_cache_dir(&self) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.storage.media_cache_dir())
     }
 
     /// Degraded service for the recovery UI: real pairing data with an empty
@@ -609,6 +703,8 @@ impl CoreService {
             text: text.to_owned(),
             status: StoredMessageStatus::Pending,
             created_at: created_at_ms,
+            recalled_at: None,
+            read_at: None,
         };
         guard
             .storage
@@ -681,6 +777,8 @@ impl CoreService {
             text: text.to_owned(),
             status: StoredMessageStatus::Received,
             created_at: created_at_ms,
+            recalled_at: None,
+            read_at: None,
         };
         match guard.storage.insert_message(&msg) {
             Ok(outcome) => {
@@ -713,6 +811,38 @@ impl CoreService {
             Err(StorageError::NotFound) => Err(CoreError::InvalidInput),
             Err(_) => Err(CoreError::Unavailable),
         }
+    }
+
+    /// 仅当指定出站消息仍处于 Pending 时转为 Unknown（超时或被替换连接关闭后兜底，避免卡在发送中）。
+    pub fn mark_message_unknown_if_pending(
+        &self,
+        sender_id: &str,
+        message_id: &str,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let changed = guard
+            .storage
+            .mark_message_unknown_if_pending(sender_id, message_id)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(if changed {
+            guard.record_change()
+        } else {
+            EventSequence(guard.sequence)
+        })
+    }
+
+    /// 运行时启动时将上次进程遗留的 Pending 出站消息标记为 Unknown（结果未知，可安全重试）。
+    pub fn mark_all_pending_messages_unknown(&self) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let changed = guard
+            .storage
+            .mark_all_pending_messages_unknown()
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(if changed > 0 {
+            guard.record_change()
+        } else {
+            EventSequence(guard.sequence)
+        })
     }
 
     /// 连接断开时，将该会话中所有尚未收到对端确认的 Pending 出站消息标记为 Unknown（结果未知，可安全重试）。
@@ -774,6 +904,349 @@ impl CoreService {
         Ok((messages, seq))
     }
 
+    /// 记录接收方已读到的最新入站时间线项，返回可供运行时补发的水位。
+    pub fn mark_conversation_read(
+        &self,
+        peer_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<StoredReadState>, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        let Some(entry) = guard
+            .storage
+            .latest_incoming_timeline_entry(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        let state = StoredReadState {
+            conversation_id: conv.id,
+            last_read_created_at: entry.created_at(),
+            last_read_kind: entry.kind(),
+            last_read_id: entry.id().to_owned(),
+            updated_at: now_ms,
+        };
+        guard
+            .storage
+            .set_read_state(&state)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(Some(state))
+    }
+
+    pub fn read_state_for_peer(
+        &self,
+        peer_id: &str,
+    ) -> Result<Option<StoredReadState>, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        guard
+            .storage
+            .read_state(&conv.id)
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    /// 收到对端已读回执后，将水位之前的出站消息/文件标记为已读。
+    pub fn mark_outgoing_read_through(
+        &self,
+        peer_id: &str,
+        cursor: &StoredTimelineCursor,
+        read_at_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(EventSequence(guard.sequence));
+        };
+        let changed = guard
+            .storage
+            .set_outgoing_read_through(&conv.id, cursor, read_at_ms)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(if changed > 0 {
+            guard.record_change()
+        } else {
+            EventSequence(guard.sequence)
+        })
+    }
+
+    /// 收到对端已读回执后，用发送方本地时间解析目标项，避免两端时钟偏差。
+    pub fn mark_outgoing_read_receipt(
+        &self,
+        peer_id: &str,
+        kind: StoredTimelineKind,
+        target_id: &str,
+        fallback_created_at: i64,
+        read_at_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(EventSequence(guard.sequence));
+        };
+        let created_at = match kind {
+            StoredTimelineKind::Message => guard
+                .storage
+                .messages(&conv.id)
+                .map_err(|_| CoreError::Unavailable)?
+                .into_iter()
+                .find(|m| m.id == target_id && m.direction == StoredDirection::Outgoing)
+                .map(|m| m.created_at),
+            StoredTimelineKind::File => guard
+                .storage
+                .file(target_id)
+                .map_err(|_| CoreError::Unavailable)?
+                .filter(|f| {
+                    f.conversation_id == conv.id && f.direction == StoredDirection::Outgoing
+                })
+                .map(|f| f.created_at),
+        };
+        let cursor = StoredTimelineCursor {
+            created_at: created_at.unwrap_or(fallback_created_at),
+            kind,
+            id: target_id.to_owned(),
+        };
+        let changed = guard
+            .storage
+            .set_outgoing_read_through(&conv.id, &cursor, read_at_ms)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(if changed > 0 {
+            guard.record_change()
+        } else {
+            EventSequence(guard.sequence)
+        })
+    }
+
+    pub fn file_for_peer(
+        &self,
+        peer_id: &str,
+        file_id: &str,
+    ) -> Result<FileTransferRecord, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        let Some(file) = guard
+            .storage
+            .file(file_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        if file.conversation_id != conv.id {
+            return Err(CoreError::InvalidInput);
+        }
+        Self::file_transfer_record(&guard.storage, file)
+    }
+
+    /// 发送方撤回自己的文本消息；只允许已确认的消息，保留正文用于重新编辑。
+    pub fn recall_message(
+        &self,
+        peer_id: &str,
+        message_id: &str,
+        now_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        let messages = guard
+            .storage
+            .messages(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        let Some(message) = messages.into_iter().find(|m| {
+            m.id == message_id && m.direction == StoredDirection::Outgoing
+        }) else {
+            return Err(CoreError::InvalidInput);
+        };
+        if message.status != StoredMessageStatus::Acknowledged {
+            return Err(CoreError::InvalidInput);
+        }
+        guard
+            .storage
+            .set_message_recalled(
+                &message.sender_id,
+                &message.id,
+                StoredDirection::Outgoing,
+                now_ms,
+                false,
+            )
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 发送方撤回/取消图片或文件；已完成普通文件不可撤回。
+    pub fn recall_file(
+        &self,
+        peer_id: &str,
+        file_id: &str,
+        now_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        let Some(file) = guard
+            .storage
+            .file(file_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+        if file.conversation_id != conv.id || file.direction != StoredDirection::Outgoing {
+            return Err(CoreError::InvalidInput);
+        }
+        let latest = guard
+            .storage
+            .latest_transfer(file_id)
+            .map_err(|_| CoreError::Unavailable)?;
+        if file.kind == StoredFileKind::File
+            && latest
+                .as_ref()
+                .is_some_and(|tx| tx.status == StoredTransferStatus::Completed)
+        {
+            return Err(CoreError::InvalidInput);
+        }
+        guard
+            .storage
+            .set_file_recalled(file_id, now_ms)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
+    /// 接收方应用文本撤回：清空正文并写墓碑。重复撤回幂等。
+    pub fn apply_incoming_message_recall(
+        &self,
+        peer_id: &str,
+        message_id: &str,
+        now_ms: i64,
+    ) -> Result<u8, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(RECALL_OUTCOME_NOT_FOUND);
+        };
+        let messages = guard
+            .storage
+            .messages(&conv.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        let Some(message) = messages.into_iter().find(|m| {
+            m.id == message_id && m.direction == StoredDirection::Incoming
+        }) else {
+            return Ok(RECALL_OUTCOME_NOT_FOUND);
+        };
+        if message.recalled_at.is_none() {
+            guard
+                .storage
+                .set_message_recalled(
+                    &message.sender_id,
+                    &message.id,
+                    StoredDirection::Incoming,
+                    now_ms,
+                    true,
+                )
+                .map_err(|_| CoreError::Unavailable)?;
+            guard.record_change();
+        }
+        Ok(RECALL_OUTCOME_APPLIED)
+    }
+
+    /// 接收方应用文件/图片撤回。已完成普通文件拒绝撤回，已完成图片只隐藏。
+    pub fn apply_incoming_file_recall(
+        &self,
+        peer_id: &str,
+        file_id: &str,
+        now_ms: i64,
+    ) -> Result<u8, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(RECALL_OUTCOME_NOT_FOUND);
+        };
+        let Some(file) = guard
+            .storage
+            .file(file_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(RECALL_OUTCOME_NOT_FOUND);
+        };
+        if file.conversation_id != conv.id || file.direction != StoredDirection::Incoming {
+            return Ok(RECALL_OUTCOME_NOT_FOUND);
+        }
+        let latest = guard
+            .storage
+            .latest_transfer(file_id)
+            .map_err(|_| CoreError::Unavailable)?;
+        if file.kind == StoredFileKind::File
+            && latest
+                .as_ref()
+                .is_some_and(|tx| tx.status == StoredTransferStatus::Completed)
+        {
+            return Ok(RECALL_OUTCOME_ALREADY_COMPLETED);
+        }
+        if file.recalled_at.is_none() {
+            guard
+                .storage
+                .set_file_recalled(file_id, now_ms)
+                .map_err(|_| CoreError::Unavailable)?;
+            guard.record_change();
+        }
+        Ok(RECALL_OUTCOME_APPLIED)
+    }
+
+    /// 对端拒绝已完成文件撤回时，撤销本地墓碑，保留文件气泡。
+    pub fn revert_file_recall(
+        &self,
+        peer_id: &str,
+        file_id: &str,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        if guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+            .is_none()
+        {
+            return Ok(EventSequence(guard.sequence));
+        }
+        let _ = guard.storage.clear_file_recalled(file_id);
+        Ok(guard.record_change())
+    }
+
     /// 清除指定设备的聊天和文件记录（仅删 SQLite 记录，绝不删除磁盘中已接收文件）。
     pub fn clear_peer_history(&self, peer_id: &str) -> Result<EventSequence, CoreError> {
         let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
@@ -824,6 +1297,7 @@ impl CoreService {
         file_id: &str,
         request_id: &str,
         direction: StoredDirection,
+        kind: StoredFileKind,
         name: &str,
         size: u64,
         local_path: Option<String>,
@@ -843,6 +1317,9 @@ impl CoreService {
             digest: None,
             local_path,
             created_at: now_ms,
+            kind,
+            recalled_at: None,
+            read_at: None,
         };
         let transfer = StoredTransfer {
             id: format!("tx:{file_id}"),
@@ -916,6 +1393,39 @@ impl CoreService {
         Ok(guard.record_change())
     }
 
+    fn file_transfer_record(
+        storage: &Storage,
+        file: StoredFileRecord,
+    ) -> Result<FileTransferRecord, CoreError> {
+        let latest = storage
+            .latest_transfer(&file.id)
+            .map_err(|_| CoreError::Unavailable)?;
+        let (status, bytes_transferred, error) = match latest {
+            Some(tx) => (
+                tx.status,
+                u64::try_from(tx.bytes_transferred).unwrap_or(0),
+                tx.error,
+            ),
+            None => (StoredTransferStatus::Pending, 0, None),
+        };
+        Ok(FileTransferRecord {
+            file_id: file.id,
+            request_id: file.request_id,
+            direction: file.direction,
+            kind: file.kind,
+            name: file.name,
+            size: u64::try_from(file.size).unwrap_or(0),
+            bytes_transferred,
+            status,
+            local_path: file.local_path,
+            digest: file.digest,
+            error,
+            created_at: file.created_at,
+            recalled_at: file.recalled_at,
+            read_at: file.read_at,
+        })
+    }
+
     /// 读取指定设备的文件传输记录及最新进度。
     pub fn files_for_peer(
         &self,
@@ -936,34 +1446,52 @@ impl CoreService {
             .map_err(|_| CoreError::Unavailable)?;
         let mut out = Vec::with_capacity(files.len());
         for f in files {
-            let transfers = guard
-                .storage
-                .transfers(&f.id)
-                .map_err(|_| CoreError::Unavailable)?;
-            let latest = transfers.into_iter().last();
-            let (status, bytes_transferred, error) = match latest {
-                Some(tx) => (
-                    tx.status,
-                    u64::try_from(tx.bytes_transferred).unwrap_or(0),
-                    tx.error,
-                ),
-                None => (StoredTransferStatus::Pending, 0, None),
-            };
-            out.push(FileTransferRecord {
-                file_id: f.id,
-                request_id: f.request_id,
-                direction: f.direction,
-                name: f.name,
-                size: u64::try_from(f.size).unwrap_or(0),
-                bytes_transferred,
-                status,
-                local_path: f.local_path,
-                digest: f.digest,
-                error,
-                created_at: f.created_at,
-            });
+            out.push(Self::file_transfer_record(&guard.storage, f)?);
         }
         Ok((out, seq))
+    }
+
+    /// 读取指定设备的合并时间线页，文本、图片与文件共用统一游标。
+    pub fn timeline_page_for_peer(
+        &self,
+        peer_id: &str,
+        query: &TimelineQuery,
+        limit: usize,
+    ) -> Result<TimelinePageResult, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let seq = EventSequence(guard.sequence);
+        let Some(conv) = guard
+            .storage
+            .conversation_for_device(peer_id)
+            .map_err(|_| CoreError::Unavailable)?
+        else {
+            return Ok(TimelinePageResult {
+                items: Vec::new(),
+                has_more: false,
+                sequence: seq,
+            });
+        };
+        let page = match query {
+            TimelineQuery::Latest => guard.storage.timeline_latest(&conv.id, limit),
+            TimelineQuery::Before(cursor) => guard.storage.timeline_before(&conv.id, cursor, limit),
+            TimelineQuery::From(cursor) => guard.storage.timeline_from(&conv.id, cursor, limit),
+            TimelineQuery::After(cursor) => guard.storage.timeline_after(&conv.id, cursor, limit),
+        }
+        .map_err(|_| CoreError::Unavailable)?;
+        let mut items = Vec::with_capacity(page.entries.len());
+        for entry in page.entries {
+            items.push(match entry {
+                StoredTimelineEntry::Message(message) => TimelineItem::Message(message),
+                StoredTimelineEntry::File(file) => {
+                    TimelineItem::File(Self::file_transfer_record(&guard.storage, file)?)
+                }
+            });
+        }
+        Ok(TimelinePageResult {
+            items,
+            has_more: page.has_more,
+            sequence: seq,
+        })
     }
 
     /// 汇总每个历史设备的最近一条消息/文件预览、时间及入站消息总数（用于设备列表展示预览与未读红点）。
@@ -982,41 +1510,46 @@ impl CoreService {
             else {
                 continue;
             };
-            let messages = guard
+            let latest = guard
                 .storage
-                .messages(&conv.id)
-                .map_err(|_| CoreError::Unavailable)?;
-            let files = guard
+                .timeline_latest(&conv.id, 1)
+                .map_err(|_| CoreError::Unavailable)?
+                .entries
+                .into_iter()
+                .next();
+            let incoming_count = guard
                 .storage
-                .files(&conv.id)
+                .incoming_count(&conv.id)
                 .map_err(|_| CoreError::Unavailable)?;
-
-            let mut incoming_count = 0u64;
-            let mut latest_ts = 0i64;
-            let mut latest_preview = String::new();
-            let mut latest_is_incoming = false;
-
-            for m in &messages {
-                if m.direction == StoredDirection::Incoming {
-                    incoming_count = incoming_count.saturating_add(1);
+            let (latest_ts, latest_preview, latest_is_incoming) = match latest {
+                Some(StoredTimelineEntry::Message(message)) => {
+                    let preview = if message.recalled_at.is_some() {
+                        "撤回了一条消息".to_owned()
+                    } else {
+                        format_preview_text(&message.text)
+                    };
+                    (
+                        message.created_at,
+                        preview,
+                        message.direction == StoredDirection::Incoming,
+                    )
                 }
-                if m.created_at >= latest_ts {
-                    latest_ts = m.created_at;
-                    latest_preview = format_preview_text(&m.text);
-                    latest_is_incoming = m.direction == StoredDirection::Incoming;
+                Some(StoredTimelineEntry::File(file)) => {
+                    let preview = if file.recalled_at.is_some() {
+                        "撤回了一条文件消息".to_owned()
+                    } else if file.kind == StoredFileKind::Image {
+                        format_preview_text(&format!("[图片] {}", file.name))
+                    } else {
+                        format_preview_text(&format!("[文件] {}", file.name))
+                    };
+                    (
+                        file.created_at,
+                        preview,
+                        file.direction == StoredDirection::Incoming,
+                    )
                 }
-            }
-            for f in &files {
-                if f.direction == StoredDirection::Incoming {
-                    incoming_count = incoming_count.saturating_add(1);
-                }
-                if f.created_at >= latest_ts {
-                    latest_ts = f.created_at;
-                    latest_preview = format_preview_text(&format!("[文件] {}", f.name));
-                    latest_is_incoming = f.direction == StoredDirection::Incoming;
-                }
-            }
-
+                None => (0, String::new(), false),
+            };
             if latest_ts > 0 || incoming_count > 0 {
                 summaries.push(ConversationSummary {
                     device_id: dev.id,
@@ -2225,6 +2758,70 @@ pub unsafe extern "C" fn dropcat_core_retry_message(
     }
 }
 
+/// 撤回发送方自己的文本消息；对端不支持扩展帧或消息未确认时返回 -1。
+///
+/// # Safety
+/// `handle`、`peer_id`、`message_id` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_recall_message(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    message_id: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() || message_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok(msg_id_str) = CStr::from_ptr(message_id).to_str() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.recall_message(peer_str, msg_id_str) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// 撤回/取消图片或文件；已完成普通文件或对端不支持扩展帧时返回 -1。
+///
+/// # Safety
+/// `handle`、`peer_id`、`file_id` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_recall_file(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    file_id: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() || file_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok(file_id_str) = CStr::from_ptr(file_id).to_str() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.recall_file(peer_str, file_id_str) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
 /// 同步读取指定设备的历史文字消息列表（离线状态下同样可只读展示）。
 /// 字符串指针仅在同步回调期间有效。
 ///
@@ -2235,7 +2832,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
     handle: *const DropCatCoreHandle,
     peer_id: *const c_char,
     callback: Option<
-        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64),
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64, i64, i64),
     >,
     context: *mut c_void,
     out_sequence: *mut u64,
@@ -2265,6 +2862,8 @@ pub unsafe extern "C" fn dropcat_core_messages(
                 CString::new(m.text)?,
                 message_status_code(m.status),
                 m.created_at,
+                m.recalled_at.unwrap_or(0),
+                m.read_at.unwrap_or(0),
             ))
         })
         .collect::<Result<_, std::ffi::NulError>>();
@@ -2274,7 +2873,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
     if !out_sequence.is_null() {
         *out_sequence = seq.0;
     }
-    for (sender_id, id, direction, text, status, created_at) in rows {
+    for (sender_id, id, direction, text, status, created_at, recalled_at, read_at) in rows {
         callback(
             context,
             sender_id.as_ptr(),
@@ -2283,9 +2882,206 @@ pub unsafe extern "C" fn dropcat_core_messages(
             text.as_ptr(),
             status,
             created_at,
+            recalled_at,
+            read_at,
         );
     }
     0
+}
+
+/// 读取合并时间线分页；消息与文件回调按页内顺序调用，字符串仅在回调期间有效。
+///
+/// `mode`: 0=最新一页，1=游标之前，2=游标之后。`before_id` 为游标项 ID（32 位十六进制）。
+///
+/// # Safety
+/// 句柄、peer_id、回调与 out 参数必须有效；游标字符串在调用期间有效。
+#[no_mangle]
+#[allow(clippy::type_complexity)]
+pub unsafe extern "C" fn dropcat_core_timeline_page(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    mode: u8,
+    before_created_at: i64,
+    before_kind: u8,
+    before_id: *const c_char,
+    limit: usize,
+    message_callback: Option<
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64, i64, i64),
+    >,
+    file_callback: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            u8,
+            u8,
+            *const c_char,
+            u64,
+            u64,
+            u8,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            i64,
+            i64,
+            i64,
+        ),
+    >,
+    context: *mut c_void,
+    out_has_more: *mut u8,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(message_callback) = message_callback else {
+        return -1;
+    };
+    let Some(file_callback) = file_callback else {
+        return -1;
+    };
+    if peer_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let query = match mode {
+        TIMELINE_PAGE_LATEST => TimelineQuery::Latest,
+        TIMELINE_PAGE_BEFORE | TIMELINE_PAGE_AFTER | TIMELINE_PAGE_FROM => {
+            if before_id.is_null() {
+                return -1;
+            }
+            let Ok(before_id_str) = CStr::from_ptr(before_id).to_str() else {
+                return -1;
+            };
+            let kind = match before_kind {
+                TIMELINE_KIND_MESSAGE => StoredTimelineKind::Message,
+                TIMELINE_KIND_FILE => StoredTimelineKind::File,
+                _ => return -1,
+            };
+            if before_id_str.is_empty() {
+                return -1;
+            }
+            let cursor = StoredTimelineCursor {
+                created_at: before_created_at,
+                kind,
+                id: before_id_str.to_owned(),
+            };
+            if mode == TIMELINE_PAGE_BEFORE {
+                TimelineQuery::Before(cursor)
+            } else if mode == TIMELINE_PAGE_FROM {
+                TimelineQuery::From(cursor)
+            } else {
+                TimelineQuery::After(cursor)
+            }
+        }
+        _ => return -1,
+    };
+    let Ok(page) = handle.service.timeline_page_for_peer(peer_str, &query, limit) else {
+        return -2;
+    };
+    if !out_has_more.is_null() {
+        *out_has_more = u8::from(page.has_more);
+    }
+    if !out_sequence.is_null() {
+        *out_sequence = page.sequence.0;
+    }
+    for item in page.items {
+        match item {
+            TimelineItem::Message(message) => {
+                let Ok(sender_id) = CString::new(message.sender_id) else {
+                    return -3;
+                };
+                let Ok(id) = CString::new(message.id) else {
+                    return -3;
+                };
+                let Ok(text) = CString::new(message.text) else {
+                    return -3;
+                };
+                message_callback(
+                    context,
+                    sender_id.as_ptr(),
+                    id.as_ptr(),
+                    message_direction_code(message.direction),
+                    text.as_ptr(),
+                    message_status_code(message.status),
+                    message.created_at,
+                    message.recalled_at.unwrap_or(0),
+                    message.read_at.unwrap_or(0),
+                );
+            }
+            TimelineItem::File(file) => {
+                let Ok(file_id) = CString::new(file.file_id) else {
+                    return -3;
+                };
+                let Ok(request_id) = CString::new(file.request_id) else {
+                    return -3;
+                };
+                let Ok(name) = CString::new(file.name) else {
+                    return -3;
+                };
+                let Ok(local_path) = CString::new(file.local_path.unwrap_or_default()) else {
+                    return -3;
+                };
+                let Ok(digest) = CString::new(file.digest.unwrap_or_default()) else {
+                    return -3;
+                };
+                let Ok(error) = CString::new(file.error.unwrap_or_default()) else {
+                    return -3;
+                };
+                file_callback(
+                    context,
+                    file_id.as_ptr(),
+                    request_id.as_ptr(),
+                    message_direction_code(file.direction),
+                    file_kind_code(file.kind),
+                    name.as_ptr(),
+                    file.size,
+                    file.bytes_transferred,
+                    transfer_status_code(file.status),
+                    local_path.as_ptr(),
+                    digest.as_ptr(),
+                    error.as_ptr(),
+                    file.created_at,
+                    file.recalled_at.unwrap_or(0),
+                    file.read_at.unwrap_or(0),
+                );
+            }
+        }
+    }
+    0
+}
+
+/// 记录接收方已读到的最新入站时间线项；运行时在线且对端支持扩展帧时立即发送已读回执。
+///
+/// # Safety
+/// `handle`、`peer_id` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_mark_conversation_read(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    if let Some(rt) = current_runtime(handle) {
+        return match rt.mark_conversation_read(peer_str) {
+            Ok(_) => 0,
+            Err(_) => -2,
+        };
+    }
+    let now_ms = crate::lan_runtime::current_unix_millis();
+    match handle.service.mark_conversation_read(peer_str, now_ms) {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
 }
 
 /// 清除指定设备的本地消息与文件记录（仅删除 SQLite 记录，不删除磁盘上已保存的文件）。
@@ -2395,6 +3191,64 @@ pub unsafe extern "C" fn dropcat_core_send_files(
         return -2;
     };
     match rt.send_files(peer_str, path_bufs) {
+        Ok(req_id) => {
+            if !out_request_id_buf.is_null() && out_request_id_cap > req_id.len() {
+                let bytes = req_id.as_bytes();
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out_request_id_buf.cast::<u8>(),
+                    bytes.len(),
+                );
+                *out_request_id_buf.add(bytes.len()) = 0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(CoreError::RelayFileTooLarge) => SEND_FILES_ERR_RELAY_FILE_TOO_LARGE,
+        Err(_) => -2,
+    }
+}
+
+/// 向已认证在线设备发送图片消息；对端不支持扩展或图片超限时退回普通文件确认流程。
+///
+/// # Safety
+/// `handle`、`peer_id` 与 `paths[0..path_count]` 必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_send_images(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    paths: *const *const c_char,
+    path_count: usize,
+    out_request_id_buf: *mut c_char,
+    out_request_id_cap: usize,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() || paths.is_null() || path_count == 0 {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let path_ptrs = std::slice::from_raw_parts(paths, path_count);
+    let mut path_bufs = Vec::with_capacity(path_count);
+    for &p in path_ptrs {
+        if p.is_null() {
+            return -1;
+        }
+        let Ok(s) = CStr::from_ptr(p).to_str() else {
+            return -1;
+        };
+        if s.is_empty() {
+            return -1;
+        }
+        path_bufs.push(std::path::PathBuf::from(s));
+    }
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.send_images(peer_str, path_bufs) {
         Ok(req_id) => {
             if !out_request_id_buf.is_null() && out_request_id_cap > req_id.len() {
                 let bytes = req_id.as_bytes();
@@ -2567,6 +3421,9 @@ pub unsafe extern "C" fn dropcat_core_files(
             *const c_char,
             *const c_char,
             i64,
+            u8,
+            i64,
+            i64,
         ),
     >,
     context: *mut c_void,
@@ -2602,6 +3459,9 @@ pub unsafe extern "C" fn dropcat_core_files(
                 CString::new(f.digest.unwrap_or_default())?,
                 CString::new(f.error.unwrap_or_default())?,
                 f.created_at,
+                file_kind_code(f.kind),
+                f.recalled_at.unwrap_or(0),
+                f.read_at.unwrap_or(0),
             ))
         })
         .collect::<Result<_, std::ffi::NulError>>();
@@ -2611,7 +3471,22 @@ pub unsafe extern "C" fn dropcat_core_files(
     if !out_sequence.is_null() {
         *out_sequence = seq.0;
     }
-    for (fid, rid, dir, name, size, bytes_tx, status, local_path, digest, error, created_at) in rows
+    for (
+        fid,
+        rid,
+        dir,
+        name,
+        size,
+        bytes_tx,
+        status,
+        local_path,
+        digest,
+        error,
+        created_at,
+        kind,
+        recalled_at,
+        read_at,
+    ) in rows
     {
         callback(
             context,
@@ -2626,6 +3501,9 @@ pub unsafe extern "C" fn dropcat_core_files(
             digest.as_ptr(),
             error.as_ptr(),
             created_at,
+            kind,
+            recalled_at,
+            read_at,
         );
     }
     0
@@ -3382,6 +4260,8 @@ mod tests {
                         text: "hello".into(),
                         status: StoredMessageStatus::Received,
                         created_at: 2,
+                        recalled_at: None,
+                        read_at: None,
                     })
                 },
                 true,
@@ -3808,6 +4688,7 @@ mod tests {
                 "f1",
                 "req1",
                 StoredDirection::Incoming,
+                StoredFileKind::File,
                 "photo.png",
                 512,
                 None,
@@ -3824,6 +4705,351 @@ mod tests {
         assert!(summaries[0].latest_is_incoming);
         // 1 incoming message + 1 incoming file
         assert_eq!(summaries[0].incoming_count, 2);
+    }
+
+    #[test]
+    fn timeline_page_returns_mixed_items_with_cursor_and_has_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("timeline.sqlite");
+        let service = CoreService::open(&db, &crate::test_database_key()).unwrap();
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-1".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Mac Studio".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        service
+            .record_incoming_message("peer-1", "m1", "first", 1000)
+            .unwrap();
+        service
+            .prepare_outgoing_message("self", "peer-1", "m2", "second", 2000)
+            .unwrap();
+        service
+            .create_file_record(
+                "peer-1",
+                "f1",
+                "req1",
+                StoredDirection::Incoming,
+                StoredFileKind::File,
+                "doc.pdf",
+                512,
+                None,
+                StoredTransferStatus::Completed,
+                3000,
+            )
+            .unwrap();
+        service
+            .create_file_record(
+                "peer-1",
+                "f2",
+                "req2",
+                StoredDirection::Outgoing,
+                StoredFileKind::Image,
+                "photo.png",
+                1024,
+                Some("/cache/photo.png".into()),
+                StoredTransferStatus::Completed,
+                4000,
+            )
+            .unwrap();
+
+        let latest = service
+            .timeline_page_for_peer("peer-1", &TimelineQuery::Latest, 2)
+            .unwrap();
+        assert!(latest.has_more);
+        assert_eq!(
+            latest.items.iter().map(TimelineItem::id).collect::<Vec<_>>(),
+            vec!["f2", "f1"]
+        );
+        assert!(matches!(
+            latest.items.first(),
+            Some(TimelineItem::File(file)) if file.kind == StoredFileKind::Image
+        ));
+
+        let before = service
+            .timeline_page_for_peer(
+                "peer-1",
+                &TimelineQuery::Before(StoredTimelineCursor {
+                    created_at: 3000,
+                    kind: StoredTimelineKind::File,
+                    id: "f1".into(),
+                }),
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            before.items.iter().map(TimelineItem::id).collect::<Vec<_>>(),
+            vec!["m2", "m1"]
+        );
+
+        let empty = service
+            .timeline_page_for_peer(
+                "missing-peer",
+                &TimelineQuery::Latest,
+                20,
+            )
+            .unwrap();
+        assert!(empty.items.is_empty());
+        assert!(!empty.has_more);
+    }
+
+    #[test]
+    fn read_receipt_watermark_marks_outgoing_items_monotonically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("read.sqlite");
+        let service = CoreService::open(&db, &crate::test_database_key()).unwrap();
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-1".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Mac Studio".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        service
+            .record_incoming_message("peer-1", "m1", "incoming", 1000)
+            .unwrap();
+        service
+            .prepare_outgoing_message("self", "peer-1", "m2", "outgoing", 1500)
+            .unwrap();
+        service
+            .mark_outgoing_message_status("self", "m2", StoredMessageStatus::Acknowledged)
+            .unwrap();
+        service
+            .create_file_record(
+                "peer-1",
+                "f1",
+                "req1",
+                StoredDirection::Incoming,
+                StoredFileKind::File,
+                "incoming.pdf",
+                10,
+                None,
+                StoredTransferStatus::Completed,
+                2000,
+            )
+            .unwrap();
+        service
+            .create_file_record(
+                "peer-1",
+                "f2",
+                "req2",
+                StoredDirection::Outgoing,
+                StoredFileKind::Image,
+                "outgoing.png",
+                20,
+                None,
+                StoredTransferStatus::Completed,
+                2500,
+            )
+            .unwrap();
+
+        let state = service.mark_conversation_read("peer-1", 3000).unwrap().unwrap();
+        assert_eq!(state.last_read_id, "f1");
+        assert_eq!(state.last_read_kind, StoredTimelineKind::File);
+        assert_eq!(
+            service.read_state_for_peer("peer-1").unwrap(),
+            Some(state.clone())
+        );
+
+        let cursor = StoredTimelineCursor {
+            created_at: state.last_read_created_at,
+            kind: state.last_read_kind,
+            id: state.last_read_id.clone(),
+        };
+        service
+            .mark_outgoing_read_through("peer-1", &cursor, 4000)
+            .unwrap();
+        let files = service.files_for_peer("peer-1").unwrap().0;
+        let f2 = files.iter().find(|f| f.file_id == "f2").unwrap();
+        assert_eq!(f2.read_at, None);
+        let messages = service.messages_for_peer("peer-1").unwrap().0;
+        let m2 = messages.iter().find(|m| m.id == "m2").unwrap();
+        assert_eq!(m2.read_at, Some(4000));
+
+        // Older receipts never overwrite an existing read timestamp.
+        let older = StoredTimelineCursor {
+            created_at: 0,
+            kind: StoredTimelineKind::Message,
+            id: "m1".into(),
+        };
+        service
+            .mark_outgoing_read_through("peer-1", &older, 5000)
+            .unwrap();
+        let messages = service.messages_for_peer("peer-1").unwrap().0;
+        let m2 = messages.iter().find(|m| m.id == "m2").unwrap();
+        assert_eq!(m2.read_at, Some(4000));
+
+        // Recalled incoming items are skipped when advancing the watermark.
+        service
+            .with_storage(
+                |store| {
+                    store.set_file_recalled("f1", 6000)?;
+                    Ok(())
+                },
+                true,
+            )
+            .unwrap();
+        let state = service.mark_conversation_read("peer-1", 7000).unwrap().unwrap();
+        assert_eq!(state.last_read_id, "m1");
+        assert!(service.mark_conversation_read("missing", 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn recall_rules_cover_text_image_and_completed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("recall.sqlite");
+        let service = CoreService::open(&db, &crate::test_database_key()).unwrap();
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-1".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Mac Studio".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        service
+            .record_incoming_message("peer-1", "m1", "from peer", 1000)
+            .unwrap();
+        service
+            .prepare_outgoing_message("self", "peer-1", "m2", "from me", 2000)
+            .unwrap();
+        assert!(service.recall_message("peer-1", "m2", 3000).is_err());
+        service
+            .mark_outgoing_message_status("self", "m2", StoredMessageStatus::Acknowledged)
+            .unwrap();
+        service.recall_message("peer-1", "m2", 3000).unwrap();
+        let messages = service.messages_for_peer("peer-1").unwrap().0;
+        let m2 = messages.iter().find(|m| m.id == "m2").unwrap();
+        assert!(m2.recalled_at.is_some());
+        assert_eq!(m2.text, "from me");
+        assert!(service.recall_message("peer-1", "m1", 3000).is_err());
+
+        let outcome = service
+            .apply_incoming_message_recall("peer-1", "m1", 4000)
+            .unwrap();
+        assert_eq!(outcome, RECALL_OUTCOME_APPLIED);
+        let messages = service.messages_for_peer("peer-1").unwrap().0;
+        let m1 = messages.iter().find(|m| m.id == "m1").unwrap();
+        assert!(m1.recalled_at.is_some());
+        assert_eq!(m1.text, "");
+        assert_eq!(
+            service
+                .apply_incoming_message_recall("peer-1", "m1", 5000)
+                .unwrap(),
+            RECALL_OUTCOME_APPLIED
+        );
+        assert_eq!(
+            service
+                .apply_incoming_message_recall("peer-1", "missing", 5000)
+                .unwrap(),
+            RECALL_OUTCOME_NOT_FOUND
+        );
+
+        service
+            .create_file_record(
+                "peer-1",
+                "f-file",
+                "req-file",
+                StoredDirection::Outgoing,
+                StoredFileKind::File,
+                "doc.pdf",
+                10,
+                None,
+                StoredTransferStatus::Completed,
+                6000,
+            )
+            .unwrap();
+        assert!(service.recall_file("peer-1", "f-file", 7000).is_err());
+
+        service
+            .create_file_record(
+                "peer-1",
+                "f-image",
+                "req-image",
+                StoredDirection::Outgoing,
+                StoredFileKind::Image,
+                "photo.png",
+                10,
+                None,
+                StoredTransferStatus::Completed,
+                7000,
+            )
+            .unwrap();
+        service.recall_file("peer-1", "f-image", 8000).unwrap();
+
+        service
+            .create_file_record(
+                "peer-1",
+                "f-incoming-image",
+                "req-in",
+                StoredDirection::Incoming,
+                StoredFileKind::Image,
+                "in.png",
+                10,
+                None,
+                StoredTransferStatus::Completed,
+                8000,
+            )
+            .unwrap();
+        assert_eq!(
+            service
+                .apply_incoming_file_recall("peer-1", "f-incoming-image", 9000)
+                .unwrap(),
+            RECALL_OUTCOME_APPLIED
+        );
+        service.revert_file_recall("peer-1", "f-incoming-image").unwrap();
+        let files = service.files_for_peer("peer-1").unwrap().0;
+        assert!(files
+            .iter()
+            .find(|f| f.file_id == "f-incoming-image")
+            .unwrap()
+            .recalled_at
+            .is_none());
+
+        service
+            .create_file_record(
+                "peer-1",
+                "f-incoming-file",
+                "req-in-file",
+                StoredDirection::Incoming,
+                StoredFileKind::File,
+                "in.pdf",
+                10,
+                None,
+                StoredTransferStatus::Completed,
+                9000,
+            )
+            .unwrap();
+        assert_eq!(
+            service
+                .apply_incoming_file_recall("peer-1", "f-incoming-file", 10000)
+                .unwrap(),
+            RECALL_OUTCOME_ALREADY_COMPLETED
+        );
     }
 
     #[test]

@@ -481,3 +481,307 @@ pub fn pick_save_directory(initial_dir: Option<&Path>) -> Option<String> {
         .pick_folder()
         .and_then(|p| p.to_str().map(str::to_owned))
 }
+
+const MAX_PASTED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Saves clipboard image bytes into the app-managed pasted-image cache.
+pub fn save_pasted_image(bytes: &[u8], extension: &str) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("剪贴板图片为空。".into());
+    }
+    if bytes.len() > MAX_PASTED_IMAGE_BYTES {
+        return Err("图片超过 20 MiB，无法通过粘贴发送。".into());
+    }
+    let ext = match extension.trim().to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        "gif" => "gif",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        _ => return Err("不支持的剪贴板图片格式。".into()),
+    };
+    let dir = default_data_dir().join("pasted");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建图片缓存目录：{e}"))?;
+    let path = dir.join(format!(
+        "clipboard-{}.{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        ext
+    ));
+    std::fs::write(&path, bytes).map_err(|e| format!("无法写入图片缓存：{e}"))?;
+    Ok(path)
+}
+
+/// Converts a Win32 CF_DIB / CF_DIBV5 payload (BITMAPINFOHEADER + pixels) to PNG bytes.
+fn dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Cursor;
+
+    if dib.len() < 40 {
+        return Err("剪贴板位图数据不完整。".into());
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().map_err(|_| "无效位图头")?);
+    if bi_size < 40 || (bi_size as usize) > dib.len() {
+        return Err("剪贴板位图头长度无效。".into());
+    }
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().map_err(|_| "无效位深")?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().map_err(|_| "无效压缩方式")?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().map_err(|_| "无效调色板数")?);
+
+    let extra_bytes: u32 = if bit_count <= 8 {
+        let colors = if clr_used > 0 {
+            clr_used
+        } else {
+            1u32.checked_shl(u32::from(bit_count)).unwrap_or(0)
+        };
+        colors.saturating_mul(4)
+    } else if bi_size == 40 && compression == 3 {
+        // BI_BITFIELDS on BITMAPINFOHEADER carries 3 DWORD masks after the header.
+        12
+    } else if bi_size == 40 && compression == 6 {
+        // BI_ALPHABITFIELDS carries 4 DWORD masks.
+        16
+    } else {
+        clr_used.saturating_mul(4)
+    };
+
+    let pixel_offset = 14u32
+        .checked_add(bi_size)
+        .and_then(|v| v.checked_add(extra_bytes))
+        .ok_or_else(|| "位图偏移溢出。".to_owned())?;
+    let file_size = u32::try_from(14usize.saturating_add(dib.len()))
+        .map_err(|_| "剪贴板位图过大。".to_owned())?;
+
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 4]);
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+        .map_err(|e| format!("无法解码剪贴板位图：{e}"))?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("无法编码剪贴板图片：{e}"))?;
+    Ok(png)
+}
+
+/// Reads an image directly from the Windows clipboard (`PNG`, `CF_DIBV5`, or `CF_DIB`),
+/// writes it into the app's pasted-image cache as a PNG file, and returns its path.
+/// Returns `Ok(None)` if no image data is present on the clipboard.
+#[cfg(target_os = "windows")]
+pub fn clipboard_image_path() -> Result<Option<PathBuf>, String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5};
+
+    unsafe fn copy_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+        if IsClipboardFormatAvailable(format) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 || size > MAX_PASTED_IMAGE_BYTES.saturating_mul(4) {
+            return None;
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+        GlobalUnlock(handle);
+        Some(bytes)
+    }
+
+    let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+    let png_format = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
+
+    let has_png = png_format != 0 && unsafe { IsClipboardFormatAvailable(png_format) } != 0;
+    let has_dibv5 = unsafe { IsClipboardFormatAvailable(u32::from(CF_DIBV5)) } != 0;
+    let has_dib = unsafe { IsClipboardFormatAvailable(u32::from(CF_DIB)) } != 0;
+    if !has_png && !has_dibv5 && !has_dib {
+        return Ok(None);
+    }
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return Ok(None);
+    }
+
+    let raw_png = if has_png {
+        unsafe { copy_clipboard_bytes(png_format) }
+    } else {
+        None
+    };
+    let raw_dib = if raw_png.is_none() {
+        if has_dibv5 {
+            unsafe { copy_clipboard_bytes(u32::from(CF_DIBV5)) }
+                .or_else(|| unsafe { copy_clipboard_bytes(u32::from(CF_DIB)) })
+        } else {
+            unsafe { copy_clipboard_bytes(u32::from(CF_DIB)) }
+        }
+    } else {
+        None
+    };
+    unsafe { CloseClipboard() };
+
+    if let Some(png) = raw_png {
+        if png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+            return save_pasted_image(&png, "png").map(Some);
+        }
+    }
+    if let Some(dib) = raw_dib {
+        let png = dib_to_png_bytes(&dib)?;
+        return save_pasted_image(&png, "png").map(Some);
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn clipboard_image_path() -> Result<Option<PathBuf>, String> {
+    Ok(None)
+}
+
+/// Renders a small PNG thumbnail as a data URL for the chat timeline.
+pub fn image_thumbnail_data_url(path: &Path) -> Result<String, String> {
+    use base64::Engine as _;
+    use std::io::Cursor;
+
+    const MAX_DIMENSION: u32 = 8192;
+    const MAX_PIXELS: u64 = 24_000_000;
+    static DECODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| format!("无法读取图片：{e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式：{e}"))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("无法读取图片尺寸：{e}"))?;
+    if width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || u64::from(width).saturating_mul(u64::from(height)) > MAX_PIXELS
+    {
+        return Err("图片尺寸过大，无法生成缩略图。".into());
+    }
+
+    // Serialize decodes so opening a chat cannot spawn several large decodes.
+    let _guard = DECODE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let image = image::open(path).map_err(|e| format!("无法读取图片：{e}"))?;
+    let thumb = image.thumbnail(512, 512);
+    let mut png = Vec::new();
+    thumb
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("无法生成缩略图：{e}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    Ok(format!("data:image/png;base64,{encoded}"))
+}
+
+/// Registers a Start Menu shortcut carrying the app's AppUserModelID so Windows
+/// toast notifications work for both installed and portable builds.
+#[cfg(target_os = "windows")]
+pub fn ensure_notification_shortcut() {
+    if let Err(err) = unsafe { create_notification_shortcut() } {
+        dropcat_core::diag_log::log_warn("win", format!("无法注册通知快捷方式：{err}"));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_notification_shortcut() {}
+
+#[cfg(target_os = "windows")]
+unsafe fn create_notification_shortcut() -> Result<(), String> {
+    use windows::core::{Interface, HSTRING, PWSTR};
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PROPVARIANT,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    const APP_ID: &str = "com.dropcat.desktop";
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| "无法确定程序目录".to_owned())?;
+    let appdata = std::env::var_os("APPDATA").ok_or_else(|| "APPDATA 不可用".to_owned())?;
+    let start_menu = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs");
+    std::fs::create_dir_all(&start_menu).map_err(|e| e.to_string())?;
+    let link_path = start_menu.join("DropCat.lnk");
+
+    let link: IShellLinkW =
+        CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+    let exe_h = HSTRING::from(exe.to_string_lossy().as_ref());
+    let dir_h = HSTRING::from(exe_dir.to_string_lossy().as_ref());
+    link.SetPath(&exe_h).map_err(|e| e.to_string())?;
+    link.SetWorkingDirectory(&dir_h).map_err(|e| e.to_string())?;
+    link.SetIconLocation(&exe_h, 0).map_err(|e| e.to_string())?;
+
+    let store: IPropertyStore = link.cast().map_err(|e| e.to_string())?;
+    let wide: Vec<u16> = APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    let memory = CoTaskMemAlloc(bytes) as *mut u16;
+    if memory.is_null() {
+        return Err("无法分配通知标识内存".to_owned());
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), memory, wide.len());
+    let mut variant = PROPVARIANT::default();
+    {
+        let inner = &mut *variant.Anonymous.Anonymous;
+        inner.vt = VT_LPWSTR;
+        inner.Anonymous.pwszVal = PWSTR(memory);
+    }
+    let set_result = store
+        .SetValue(&PKEY_AppUserModel_ID, &variant)
+        .map_err(|e| e.to_string())
+        .and_then(|_| store.Commit().map_err(|e| e.to_string()));
+    let _ = PropVariantClear(&mut variant);
+    set_result?;
+
+    let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+    let link_h = HSTRING::from(link_path.to_string_lossy().as_ref());
+    persist.Save(&link_h, true).map_err(|e| e.to_string())?;
+    dropcat_core::diag_log::log_info(
+        "win",
+        format!("已注册通知快捷方式：{}", link_path.display()),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dib_to_png_bytes_converts_valid_24bit_dib() {
+        // Minimal 1x1 24-bit BI_RGB BITMAPINFOHEADER + 1 padded pixel row (4 bytes).
+        let mut dib = vec![0u8; 44];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes()); // biWidth
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes()); // biBitCount
+        dib[40..44].copy_from_slice(&[0x10, 0x20, 0x30, 0x00]); // BGR + padding
+
+        let png = dib_to_png_bytes(&dib).expect("valid DIB should convert to PNG");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+    }
+}

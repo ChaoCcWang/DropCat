@@ -10,10 +10,77 @@ private enum Page {
     case settings
 }
 
+private struct ChatToast: Equatable {
+    let text: String
+    let isError: Bool
+}
+
+/// Click-through AppKit tracking area used for bubble hover. SwiftUI `.onHover`
+/// stops firing when the window/tracking state gets stale; `activeAlways`
+/// keeps the menu button responsive without requiring a key window.
+private struct HoverTrackingView: NSViewRepresentable {
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> HoverTrackingNSView {
+        let view = HoverTrackingNSView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ view: HoverTrackingNSView, context: Context) {
+        view.onChange = onChange
+    }
+}
+
+private final class HoverTrackingNSView: NSView {
+    var onChange: ((Bool) -> Void)?
+    private var trackingAreaRef: NSTrackingArea?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef {
+            removeTrackingArea(trackingAreaRef)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onChange?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onChange?(false)
+    }
+}
+
 struct RootView: View {
     @State private var page: Page = .devices
     @ObservedObject var core: CoreBridge
     @ObservedObject var updater: AppUpdater
+    @State private var toast: ChatToast?
+    @State private var toastGeneration = 0
+
+    private func showToast(_ text: String, error: Bool = false) {
+        toastGeneration &+= 1
+        let generation = toastGeneration
+        toast = ChatToast(text: text, isError: error)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if toastGeneration == generation {
+                toast = nil
+            }
+        }
+    }
 
     private func resolvedDevice(fallback: HistoricalDevice) -> HistoricalDevice {
         if case .loaded(let devices) = core.deviceHistory,
@@ -113,7 +180,9 @@ struct RootView: View {
                         Task { _ = await core.clearSession(deviceId: deviceId) }
                     },
                     updateDeviceNote: { deviceId, note in
-                        await core.updateDeviceNote(deviceId: deviceId, note: note)
+                        let ok = await core.updateDeviceNote(deviceId: deviceId, note: note)
+                        showToast(ok ? "备注已保存" : "无法保存备注，请重试", error: !ok)
+                        return ok
                     },
                     updateBannerRelease: updater.visibleBannerRelease,
                     updateInstallState: updater.installState,
@@ -136,6 +205,12 @@ struct RootView: View {
                     availablePaths: availablePaths,
                     messages: core.activeChatMessages,
                     files: core.activeChatFiles,
+                    timeline: core.chatTimeline,
+                    hasMoreOlder: core.chatHasMoreOlder,
+                    isLoadingOlder: core.chatIsLoadingOlder,
+                    loadOlder: {
+                        Task { await core.loadOlderChatMessages() }
+                    },
                     errorNotice: core.chatErrorNotice,
                     isSwitchingTransport: core.isSwitchingTransport,
                     transportNotice: core.chatTransportNotice,
@@ -155,8 +230,17 @@ struct RootView: View {
                     sendFiles: { urls in
                         _ = await core.sendFiles(to: device.id, fileURLs: urls)
                     },
+                    sendImages: { urls in
+                        _ = await core.sendImages(to: device.id, fileURLs: urls)
+                    },
                     retryMessage: { messageId in
                         Task { await core.retryMessage(peerId: device.id, messageId: messageId) }
+                    },
+                    recallMessage: { messageId in
+                        Task { await core.recallMessage(peerId: device.id, messageId: messageId) }
+                    },
+                    recallFile: { fileId in
+                        Task { await core.recallFile(peerId: device.id, fileId: fileId) }
                     },
                     clearHistory: {
                         Task { await core.clearHistory(peerId: device.id) }
@@ -232,7 +316,11 @@ struct RootView: View {
                     refreshNetwork: core.refreshNetwork,
                     refreshIdentity: { core.refreshIdentity() },
                     refreshSettings: { Task { await core.refreshSettings() } },
-                    saveSettings: { updated in Task { _ = await core.saveSettings(updated) } },
+                    saveSettings: { updated in
+                        let ok = await core.saveSettings(updated)
+                        showToast(ok ? "已保存" : "保存失败，请重试", error: !ok)
+                        return ok
+                    },
                     awdlP2PEnabled: core.awdlP2PEnabled,
                     awdlState: core.awdlState,
                     setAwdlP2PEnabled: { enabled in core.setAwdlP2PEnabled(enabled) },
@@ -240,7 +328,9 @@ struct RootView: View {
                     relayTestOutcome: core.relayTestOutcome,
                     isTestingRelay: core.isTestingRelay,
                     saveRelaySettings: { enabled, url in
-                        Task { _ = await core.saveRelaySettings(enabled: enabled, url: url) }
+                        let ok = await core.saveRelaySettings(enabled: enabled, url: url)
+                        showToast(ok ? "已保存" : "保存失败，请重试", error: !ok)
+                        return ok
                     },
                     testRelayConnection: { url in
                         Task { _ = await core.testRelayConnection(url: url) }
@@ -262,6 +352,19 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .overlay { modalOverlay }
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast.text)
+                    .font(.caption)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(toast.isError ? Color.red.opacity(0.92) : Color.black.opacity(0.82))
+                    .clipShape(Capsule())
+                    .padding(.bottom, 24)
+                    .transition(.opacity)
+            }
+        }
         .onAppear { core.start() }
         .onChange(of: core.activePairing.phase) { phase in
             // 双方确认完成后自动关闭配对确认面板并回到设备列表。
@@ -609,6 +712,14 @@ private struct DevicesView: View {
                         Text("无法读取本地设备记录，请检查数据目录并重试。")
                             .foregroundColor(.secondary)
                     case .loaded(let devices):
+                        let sortedDevices = devices.sorted { lhs, rhs in
+                            let leftTs = conversationSummaries[lhs.id]?.latestTimestampMs ?? 0
+                            let rightTs = conversationSummaries[rhs.id]?.latestTimestampMs ?? 0
+                            if leftTs != rightTs {
+                                return leftTs > rightTs
+                            }
+                            return formattedDeviceTitle(lhs) < formattedDeviceTitle(rhs)
+                        }
                         if devices.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("暂无已配对或历史设备。")
@@ -627,7 +738,7 @@ private struct DevicesView: View {
                             )
                         } else {
                             VStack(spacing: 10) {
-                                ForEach(devices) { device in
+                                ForEach(sortedDevices) { device in
                                     let isOnline = device.pairingState == .available && onlineDeviceIDs.contains(device.id)
                                     let onlineInfo = onlineDevices.first(where: { $0.deviceId == device.id })
                                     let summary = conversationSummaries[device.id]
@@ -682,21 +793,31 @@ private struct DevicesView: View {
                                                 TextField("输入备注（留空清除）", text: $draftNoteText)
                                                     .textFieldStyle(.roundedBorder)
                                                     .controlSize(.small)
-                                                Button("保存") {
+                                                    .onExitCommand { editingNoteDeviceId = nil }
+                                                Button {
                                                     let clean = draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
                                                     let id = device.id
-                                                    editingNoteDeviceId = nil
                                                     Task {
-                                                        _ = await updateDeviceNote(id, clean.isEmpty ? nil : clean)
+                                                        if await updateDeviceNote(id, clean.isEmpty ? nil : clean) {
+                                                            editingNoteDeviceId = nil
+                                                        }
                                                     }
+                                                } label: {
+                                                    Image(systemName: "checkmark.circle.fill")
                                                 }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.small)
-                                                Button("取消") {
+                                                .buttonStyle(.plain)
+                                                .foregroundColor(.accentColor)
+                                                .help("保存")
+                                                .accessibilityLabel("保存备注")
+                                                Button {
                                                     editingNoteDeviceId = nil
+                                                } label: {
+                                                    Image(systemName: "xmark.circle")
                                                 }
-                                                .buttonStyle(.bordered)
-                                                .controlSize(.small)
+                                                .buttonStyle(.plain)
+                                                .foregroundColor(.secondary)
+                                                .help("取消")
+                                                .accessibilityLabel("取消编辑备注")
                                             }
                                         }
 
@@ -866,25 +987,6 @@ private struct DevicesView: View {
     }
 }
 
-private enum ChatTimelineItem: Identifiable, Equatable {
-    case message(ChatMessage)
-    case file(FileTransferItem)
-
-    var id: String {
-        switch self {
-        case .message(let m): return "msg:\(m.id)"
-        case .file(let f): return "file:\(f.id)"
-        }
-    }
-
-    var createdAtMs: Int64 {
-        switch self {
-        case .message(let m): return m.createdAtMs
-        case .file(let f): return f.createdAtMs
-        }
-    }
-}
-
 /// 消息气泡文本：支持选中，并用中文“全选 / 复制”替换系统默认右键菜单。
 private struct SelectableMessageText: NSViewRepresentable {
     let text: String
@@ -985,6 +1087,7 @@ private struct ChatInputField: NSViewRepresentable {
     @Binding var text: String
     let onSubmit: () -> Void
     let onFilesReceived: ([URL]) -> Void
+    let onImagesReceived: ([URL]) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1006,6 +1109,9 @@ private struct ChatInputField: NSViewRepresentable {
         }
         textView.onFilesReceived = { [weak coordinator = context.coordinator] urls in
             coordinator?.receiveFiles(urls)
+        }
+        textView.onImagesReceived = { [weak coordinator = context.coordinator] urls in
+            coordinator?.receiveImages(urls)
         }
         textView.isEditable = true
         textView.isSelectable = true
@@ -1037,6 +1143,9 @@ private struct ChatInputField: NSViewRepresentable {
         }
         textView.onFilesReceived = { [weak coordinator = context.coordinator] urls in
             coordinator?.receiveFiles(urls)
+        }
+        textView.onImagesReceived = { [weak coordinator = context.coordinator] urls in
+            coordinator?.receiveImages(urls)
         }
         // 输入法组合（marked text）期间 textView.string 与绑定值不一致，但这段文本
         // 归输入法所有：此时覆盖 string 会丢弃未提交的候选，导致整个组合过程被取消。
@@ -1082,6 +1191,11 @@ private struct ChatInputField: NSViewRepresentable {
             guard !urls.isEmpty else { return }
             parent.onFilesReceived(urls)
         }
+
+        func receiveImages(_ urls: [URL]) {
+            guard !urls.isEmpty else { return }
+            parent.onImagesReceived(urls)
+        }
     }
 }
 
@@ -1106,6 +1220,7 @@ private final class ChatInputScrollView: NSScrollView {
 private final class ChatInputTextView: NSTextView {
     var onSubmit: ((String) -> Void)?
     var onFilesReceived: (([URL]) -> Void)?
+    var onImagesReceived: (([URL]) -> Void)?
     var placeholderText: String?
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1138,13 +1253,132 @@ private final class ChatInputTextView: NSTextView {
         super.keyDown(with: event)
     }
 
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)) {
+            let pasteboard = NSPasteboard.general
+            if !draggedFileURLs(from: pasteboard).isEmpty || hasPasteboardImage(pasteboard) {
+                return true
+            }
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
     override func paste(_ sender: Any?) {
-        let urls = draggedFileURLs(from: NSPasteboard.general)
-        if !urls.isEmpty, let onFilesReceived {
-            onFilesReceived(urls)
+        let pasteboard = NSPasteboard.general
+        let urls = draggedFileURLs(from: pasteboard)
+        if !urls.isEmpty {
+            let images = urls.filter(isImageURL)
+            if images.count == urls.count, let onImagesReceived {
+                onImagesReceived(images.map(stageImageFile))
+                return
+            }
+            if let onFilesReceived {
+                onFilesReceived(urls)
+                return
+            }
+        }
+        if let staged = stagePasteboardImage(from: pasteboard),
+           let onImagesReceived {
+            onImagesReceived([staged])
             return
         }
         super.paste(sender)
+    }
+
+    private func hasPasteboardImage(_ pasteboard: NSPasteboard) -> Bool {
+        let imageTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            .tiff,
+            NSPasteboard.PasteboardType(UTType.jpeg.identifier),
+            NSPasteboard.PasteboardType(UTType.gif.identifier),
+            NSPasteboard.PasteboardType(UTType.webP.identifier),
+            NSPasteboard.PasteboardType(UTType.bmp.identifier),
+            NSPasteboard.PasteboardType(UTType.image.identifier),
+        ]
+        if pasteboard.availableType(from: imageTypes) != nil {
+            return true
+        }
+        return NSImage.canInit(with: pasteboard)
+    }
+
+    private func stagePasteboardImage(from pasteboard: NSPasteboard) -> URL? {
+        if let png = pasteboard.data(forType: .png),
+           let staged = writePastedImageData(png, extension: "png") {
+            return staged
+        }
+        let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+        if let jpeg = pasteboard.data(forType: jpegType),
+           let staged = writePastedImageData(jpeg, extension: "jpg") {
+            return staged
+        }
+        let gifType = NSPasteboard.PasteboardType(UTType.gif.identifier)
+        if let gif = pasteboard.data(forType: gifType),
+           let staged = writePastedImageData(gif, extension: "gif") {
+            return staged
+        }
+        let webpType = NSPasteboard.PasteboardType(UTType.webP.identifier)
+        if let webp = pasteboard.data(forType: webpType),
+           let staged = writePastedImageData(webp, extension: "webp") {
+            return staged
+        }
+        if let tiff = pasteboard.data(forType: .tiff),
+           let staged = stageTIFFAsPNG(tiff) {
+            return staged
+        }
+        if let image = NSImage(pasteboard: pasteboard),
+           let tiff = image.tiffRepresentation,
+           let staged = stageTIFFAsPNG(tiff) {
+            return staged
+        }
+        return nil
+    }
+
+    private func isImageURL(_ url: URL) -> Bool {
+        UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+    }
+
+    private func pastedCacheDirectory() -> URL? {
+        guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = base.appendingPathComponent("DropCat/pasted", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        } catch {
+            return nil
+        }
+    }
+
+    private func stageImageFile(_ url: URL) -> URL {
+        guard let dir = pastedCacheDirectory() else { return url }
+        let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension
+        let target = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        do {
+            try FileManager.default.copyItem(at: url, to: target)
+            return target
+        } catch {
+            return url
+        }
+    }
+
+    private func writePastedImageData(_ data: Data, extension ext: String) -> URL? {
+        guard let dir = pastedCacheDirectory() else { return nil }
+        let target = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        do {
+            try data.write(to: target, options: .atomic)
+            return target
+        } catch {
+            return nil
+        }
+    }
+
+    private func stageTIFFAsPNG(_ data: Data) -> URL? {
+        guard let rep = NSBitmapImageRep(data: data),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            return nil
+        }
+        return writePastedImageData(png, extension: "png")
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -1174,6 +1408,58 @@ private final class ChatInputTextView: NSTextView {
     }
 }
 
+struct ChatScrollMetrics: Equatable {
+    let contentFrame: CGRect
+    let viewportHeight: CGFloat
+
+    var isNearBottom: Bool { distanceFromBottom <= 36 }
+    var distanceFromBottom: CGFloat { contentFrame.maxY - viewportHeight }
+
+    func needsBottomCorrection(from previous: Self) -> Bool {
+        let resized = contentFrame.height != previous.contentFrame.height || viewportHeight != previous.viewportHeight
+        return resized && distanceFromBottom > 1
+    }
+}
+
+enum ChatTimelineScrollUpdate: Equatable {
+    case none, followBottom, showNewMessages
+
+    static func resolve(previousIds: [String], current: [ChatTimelineItem], followsBottom: Bool, restoringHistory: Bool) -> Self {
+        guard !current.isEmpty else { return .none }
+        if previousIds.isEmpty { return .followBottom }
+        let knownIds = Set(previousIds)
+        // A history page prepends entries; those are not newly sent or received.
+        let candidates = restoringHistory ? current.drop(while: { !knownIds.contains($0.id) }) : current[...]
+        var hasNewIncoming = false
+        for item in candidates where !knownIds.contains(item.id) {
+            let direction: ChatMessageDirection
+            switch item {
+            case .message(let message):
+                guard message.recalledAtMs == nil else { continue }
+                direction = message.direction
+            case .file(let file):
+                guard file.recalledAtMs == nil else { continue }
+                direction = file.direction
+            }
+            if direction == .outgoing || followsBottom { return .followBottom }
+            hasNewIncoming = true
+        }
+        return hasNewIncoming ? .showNewMessages : .none
+    }
+}
+
+private struct ChatScrollMetricsKey: PreferenceKey {
+    static let defaultValue: ChatScrollMetrics? = nil
+
+    static func reduce(value: inout ChatScrollMetrics?, nextValue: () -> ChatScrollMetrics?) {
+        value = nextValue() ?? value
+    }
+}
+
+private enum ChatScrollAnchor: Hashable {
+    case viewport, bottom
+}
+
 private struct ChatView: View {
     let device: HistoricalDevice
     let isOnline: Bool
@@ -1181,6 +1467,10 @@ private struct ChatView: View {
     let availablePaths: [PeerTransportPath]
     let messages: [ChatMessage]
     let files: [FileTransferItem]
+    let timeline: [ChatTimelineItem]
+    let hasMoreOlder: Bool
+    let isLoadingOlder: Bool
+    let loadOlder: () -> Void
     let errorNotice: String?
     let isSwitchingTransport: Bool
     let transportNotice: ChatTransportNotice?
@@ -1189,7 +1479,10 @@ private struct ChatView: View {
     let onCloseChat: () -> Void
     let sendMessage: (String) async -> String?
     let sendFiles: ([URL]) async -> Void
+    let sendImages: ([URL]) async -> Void
     let retryMessage: (String) -> Void
+    let recallMessage: (String) -> Void
+    let recallFile: (String) -> Void
     let clearHistory: () -> Void
     let clearSession: () -> Void
     let connectPaired: () -> Void
@@ -1202,6 +1495,14 @@ private struct ChatView: View {
     @State private var pendingSwitchPath: PeerTransportPath?
     @State private var showSwitchTransferWarning = false
     @State private var isDropTargeted = false
+    @State private var followsBottom = true
+    @State private var isScrollingToBottom = false
+    @State private var visibleTimelineIds: [String] = []
+    @State private var scrollMetrics: ChatScrollMetrics?
+    @State private var hasNewMessages = false
+    @State private var pendingOlderAnchor: String?
+    @State private var hoveredTimelineId: String?
+    @State private var lastOlderLoadAt = Date.distantPast
 
     private var deviceTitle: String {
         if let note = device.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
@@ -1215,24 +1516,479 @@ private struct ChatView: View {
     }
 
     private var timelineItems: [ChatTimelineItem] {
-        let merged: [ChatTimelineItem] = messages.map { .message($0) } + files.map { .file($0) }
-        return merged.sorted { lhs, rhs in
-            if lhs.createdAtMs != rhs.createdAtMs {
-                return lhs.createdAtMs < rhs.createdAtMs
+        timeline
+    }
+
+    private func copyTextToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    private func copyImageToPasteboard(_ path: String) {
+        guard let image = NSImage(contentsOfFile: path) else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects([image])
+    }
+
+    @ViewBuilder
+    private func hoverMenuLabel(isVisible: Bool) -> some View {
+        Image(systemName: "ellipsis.circle")
+            .font(.system(size: 14))
+            .foregroundColor(.gray)
+            .frame(width: 20, height: 20)
+            .contentShape(Rectangle())
+            .opacity(isVisible ? 1 : 0)
+            .allowsHitTesting(isVisible)
+    }
+
+    @ViewBuilder
+    private func messageHoverMenu(_ msg: ChatMessage) -> some View {
+        Menu {
+            Button("复制") {
+                copyTextToPasteboard(msg.text)
             }
-            return lhs.id < rhs.id
+            if msg.direction == .outgoing, isOnline, msg.status == .acknowledged {
+                Button("撤回", role: .destructive) {
+                    recallMessage(msg.messageId)
+                }
+            }
+        } label: {
+            hoverMenuLabel(isVisible: hoveredTimelineId == msg.id)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .tint(.gray)
+        .fixedSize()
+        .opacity(hoveredTimelineId == msg.id ? 1 : 0)
+        .allowsHitTesting(hoveredTimelineId == msg.id)
+        .accessibilityLabel("消息菜单")
+    }
+
+    @ViewBuilder
+    private func fileHoverMenu(_ file: FileTransferItem) -> some View {
+        let unfinished = file.status == .pending || file.status == .accepted || file.status == .transferring
+        Menu {
+            if let path = file.localPath {
+                Button("打开目录") {
+                    let url = URL(fileURLWithPath: path)
+                    if FileManager.default.fileExists(atPath: path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        NSWorkspace.shared.open(url.deletingLastPathComponent())
+                    }
+                }
+                Button("复制路径") {
+                    copyTextToPasteboard(path)
+                }
+            }
+            if file.kind == .image, let path = file.localPath {
+                Button("复制图片") {
+                    copyImageToPasteboard(path)
+                }
+            }
+            if isOnline, file.direction == .outgoing {
+                if unfinished {
+                    Button("取消发送", role: .destructive) {
+                        recallFile(file.fileId)
+                    }
+                } else if file.status == .completed, file.kind == .image {
+                    Button("撤回", role: .destructive) {
+                        recallFile(file.fileId)
+                    }
+                } else if (file.status == .failed || file.status == .rejected),
+                          let path = file.localPath {
+                    Button("重新发送") {
+                        Task { await sendFiles([URL(fileURLWithPath: path)]) }
+                    }
+                }
+            }
+        } label: {
+            hoverMenuLabel(isVisible: hoveredTimelineId == file.id)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .tint(.gray)
+        .fixedSize()
+        .opacity(hoveredTimelineId == file.id ? 1 : 0)
+        .allowsHitTesting(hoveredTimelineId == file.id)
+        .accessibilityLabel("文件消息菜单")
+    }
+
+    @ViewBuilder
+    private func messageRow(_ msg: ChatMessage) -> some View {
+        if msg.recalledAtMs != nil {
+            HStack(spacing: 8) {
+                Spacer()
+                Text(msg.direction == .outgoing ? "你撤回了一条消息" : "对方撤回了一条消息")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if msg.direction == .outgoing, !msg.text.isEmpty {
+                    Button("重新编辑") {
+                        draftText = msg.text
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 4)
+        } else {
+            HStack {
+                if msg.direction == .outgoing {
+                    Spacer(minLength: 48)
+                }
+                VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 4) {
+                    Text(formatTimestamp(msg.createdAtMs))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    HStack(alignment: .bottom, spacing: 6) {
+                        if msg.direction == .outgoing {
+                            messageHoverMenu(msg)
+                        }
+                        SelectableMessageText(
+                            text: msg.text,
+                            isOutgoing: msg.direction == .outgoing
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(msg.direction == .outgoing ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.30))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(
+                                    msg.direction == .outgoing ? Color.clear : Color(nsColor: .separatorColor),
+                                    lineWidth: 1
+                                )
+                        )
+                        if msg.direction == .incoming {
+                            messageHoverMenu(msg)
+                        }
+                    }
+                    .overlay(HoverTrackingView { hovering in
+                        if hovering {
+                            hoveredTimelineId = msg.id
+                        } else if hoveredTimelineId == msg.id {
+                            hoveredTimelineId = nil
+                        }
+                    })
+
+                    if msg.direction == .outgoing {
+                        HStack(spacing: 6) {
+                            Text(messageStatusLabel(msg))
+                                .font(.caption2)
+                                .foregroundColor(messageStatusColor(msg))
+                            if isOnline && (msg.status == .failed || msg.status == .unknown) {
+                                Button("重试") {
+                                    retryMessage(msg.messageId)
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption2)
+                            }
+                        }
+                    }
+                }
+                if msg.direction == .incoming {
+                    Spacer(minLength: 48)
+                }
+            }
         }
     }
 
-    private func formatTimestamp(_ ms: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+    @ViewBuilder
+    private func fileRow(_ file: FileTransferItem) -> some View {
+        if file.recalledAtMs != nil {
+            HStack {
+                Spacer()
+                Text(file.direction == .outgoing
+                     ? (file.kind == .image ? "你撤回了一条图片消息" : "你撤回了一条文件消息")
+                     : (file.kind == .image ? "对方撤回了一条图片消息" : "对方撤回了一条文件消息"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(nsColor: .separatorColor).opacity(0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                Spacer()
+            }
+        } else {
+            HStack {
+                if file.direction == .outgoing {
+                    Spacer(minLength: 48)
+                }
+                VStack(alignment: file.direction == .outgoing ? .trailing : .leading, spacing: 4) {
+                    Text(formatTimestamp(file.createdAtMs))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    HStack(alignment: .bottom, spacing: 6) {
+                        if file.direction == .outgoing {
+                            fileHoverMenu(file)
+                        }
+                        if file.kind == .image,
+                           let path = file.localPath,
+                           file.status != .failed,
+                           file.status != .rejected,
+                           file.direction == .outgoing || file.status == .completed {
+                            ImageMessageBubble(
+                                localPath: path,
+                                onOpen: {
+                                    let url = URL(fileURLWithPath: path)
+                                    if FileManager.default.fileExists(atPath: path) {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                            )
+                        } else {
+                            FileMessageBubble(
+                                file: file,
+                                isOnline: isOnline,
+                                sizeText: formatByteCount(file.totalBytes),
+                                transferredText: formatByteCount(file.transferredBytes),
+                                onOpenFolder: { path in
+                                    let url = URL(fileURLWithPath: path)
+                                    if FileManager.default.fileExists(atPath: path) {
+                                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                                    } else {
+                                        NSWorkspace.shared.open(url.deletingLastPathComponent())
+                                    }
+                                },
+                                onResend: { path in
+                                    Task { await sendFiles([URL(fileURLWithPath: path)]) }
+                                }
+                            )
+                        }
+                        if file.direction == .incoming {
+                            fileHoverMenu(file)
+                        }
+                    }
+                    .overlay(HoverTrackingView { hovering in
+                        if hovering {
+                            hoveredTimelineId = file.id
+                        } else if hoveredTimelineId == file.id {
+                            hoveredTimelineId = nil
+                        }
+                    })
+
+                    fileMetaRow(file)
+                }
+                if file.direction == .incoming {
+                    Spacer(minLength: 48)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fileMetaRow(_ file: FileTransferItem) -> some View {
+        HStack(spacing: 6) {
+            Text(fileMetaLabel(file))
+                .font(.caption2)
+                .foregroundColor(file.readAtMs != nil ? .accentColor : .secondary)
+        }
+    }
+
+    private func fileMetaLabel(_ file: FileTransferItem) -> String {
+        if file.direction == .outgoing {
+            if file.readAtMs != nil { return "已读" }
+            return file.kind == .image ? "已发送" : "发出文件"
+        }
+        return file.kind == .image ? "收到图片" : "收到文件"
+    }
+
+    private func messageStatusLabel(_ msg: ChatMessage) -> String {
+        if msg.readAtMs != nil && msg.status == .acknowledged {
+            return "已读"
+        }
+        return msg.status.displayLabel
+    }
+
+    private func messageStatusColor(_ msg: ChatMessage) -> Color {
+        if msg.status == .failed || msg.status == .unknown {
+            return .orange
+        }
+        return msg.readAtMs != nil ? .accentColor : .secondary
+    }
+
+    private static let todayTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private static let fullTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    private func formatTimestamp(_ ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+        let formatter = Calendar.current.isDateInToday(date) ? Self.todayTimeFormatter : Self.fullTimeFormatter
         return formatter.string(from: date)
     }
 
     private func formatByteCount(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
+    }
+
+    private var chatTimelineRows: some View {
+        LazyVStack(alignment: .leading, spacing: 12) {
+            if isLoadingOlder {
+                HStack {
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Text("正在加载更早消息…")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+            }
+            if timelineItems.isEmpty {
+                Text("暂无消息或文件记录。可将普通文件拖入窗口发送。")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 40)
+            }
+            ForEach(timelineItems) { item in
+                switch item {
+                case .message(let msg): messageRow(msg).id(item.id)
+                case .file(let file): fileRow(file).id(item.id)
+                }
+            }
+        }
+    }
+
+    private var chatTimelineView: some View {
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                GeometryReader { viewport in
+                    chatTimelineScrollView(proxy, viewportHeight: viewport.size.height)
+                }
+                if hasNewMessages {
+                    newMessagesButton(proxy)
+                }
+            }
+        }
+    }
+
+    private func chatTimelineScrollView(_ proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                chatTimelineRows
+                    .padding([.top, .horizontal], 16)
+                // Scroll to the end of the bottom padding, not the last bubble.
+                Color.clear.frame(height: 16).id(ChatScrollAnchor.bottom)
+                    .allowsHitTesting(false)
+            }
+            .background {
+                GeometryReader { content in
+                    Color.clear.preference(key: ChatScrollMetricsKey.self, value: ChatScrollMetrics(
+                        contentFrame: content.frame(in: .named(ChatScrollAnchor.viewport)),
+                        viewportHeight: viewportHeight
+                    ))
+                }
+            }
+        }
+        // Use the chat surface behind the scroll view instead of mixing its
+        // AppKit background with the surrounding SwiftUI window background.
+        .scrollContentBackground(.hidden)
+        .clipped()
+        .coordinateSpace(name: ChatScrollAnchor.viewport)
+        .onPreferenceChange(ChatScrollMetricsKey.self) { metrics in
+            guard let metrics else { return }
+            let previous = scrollMetrics
+            scrollMetrics = metrics
+            if pendingOlderAnchor != nil || isScrollingToBottom { return }
+            if followsBottom, let previous, metrics.needsBottomCorrection(from: previous) {
+                scrollChatToBottom(proxy)
+            } else {
+                followsBottom = metrics.isNearBottom
+                if followsBottom {
+                    hasNewMessages = false
+                } else if metrics.contentFrame.minY >= -48 {
+                    requestOlderMessages()
+                }
+            }
+        }
+        .onAppear {
+            visibleTimelineIds = timelineItems.map(\.id)
+            if !visibleTimelineIds.isEmpty { scrollChatToBottom(proxy) }
+        }
+        .onChange(of: timelineItems.map(\.id)) { ids in
+            let previousIds = visibleTimelineIds
+            visibleTimelineIds = ids
+            let update = ChatTimelineScrollUpdate.resolve(
+                previousIds: previousIds, current: timelineItems, followsBottom: followsBottom,
+                restoringHistory: pendingOlderAnchor != nil
+            )
+            switch update {
+            case .followBottom:
+                pendingOlderAnchor = nil
+                scrollChatToBottom(proxy)
+            case .showNewMessages:
+                hasNewMessages = true
+            case .none:
+                if ids.isEmpty {
+                    hasNewMessages = false
+                    followsBottom = true
+                }
+            }
+            if let anchor = pendingOlderAnchor, ids.first != previousIds.first {
+                DispatchQueue.main.async {
+                    guard pendingOlderAnchor == anchor else { return }
+                    proxy.scrollTo(anchor, anchor: .top)
+                    pendingOlderAnchor = nil
+                }
+            }
+        }
+        .onChange(of: isLoadingOlder) { loading in
+            // A failed or empty page does not change the timeline IDs.
+            if !loading, let anchor = pendingOlderAnchor, anchor == timelineItems.first?.id {
+                pendingOlderAnchor = nil
+            }
+        }
+    }
+
+    private func newMessagesButton(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            pendingOlderAnchor = nil
+            scrollChatToBottom(proxy)
+        } label: {
+            Text("有新消息")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.accentColor, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.18), radius: 6, y: 4)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func requestOlderMessages() {
+        guard hasMoreOlder, !isLoadingOlder, pendingOlderAnchor == nil,
+              Date().timeIntervalSince(lastOlderLoadAt) > 0.4,
+              let anchor = timelineItems.first?.id else { return }
+        lastOlderLoadAt = Date()
+        pendingOlderAnchor = anchor
+        loadOlder()
+    }
+
+    private func scrollChatToBottom(_ proxy: ScrollViewProxy) {
+        followsBottom = true
+        hasNewMessages = false
+        guard !isScrollingToBottom else { return }
+        isScrollingToBottom = true
+        DispatchQueue.main.async {
+            proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+            isScrollingToBottom = false
+        }
     }
 
     var body: some View {
@@ -1350,98 +2106,7 @@ private struct ChatView: View {
                 Divider()
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if timelineItems.isEmpty {
-                            Text("暂无消息或文件记录。可将普通文件拖入窗口发送。")
-                                .font(.callout)
-                                .foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.top, 40)
-                        } else {
-                            ForEach(timelineItems) { item in
-                                switch item {
-                                case .message(let msg):
-                                    HStack {
-                                        if msg.direction == .outgoing {
-                                            Spacer(minLength: 48)
-                                        }
-                                        VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 4) {
-                                            SelectableMessageText(
-                                                text: msg.text,
-                                                isOutgoing: msg.direction == .outgoing
-                                            )
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 8)
-                                                .background(msg.direction == .outgoing ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.30))
-                                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 12)
-                                                        .strokeBorder(
-                                                            msg.direction == .outgoing ? Color.clear : Color(nsColor: .separatorColor),
-                                                            lineWidth: 1
-                                                        )
-                                                )
-
-                                            HStack(spacing: 6) {
-                                                Text(formatTimestamp(msg.createdAtMs))
-                                                    .font(.caption2)
-                                                    .foregroundColor(.secondary)
-                                                if msg.direction == .outgoing {
-                                                    Text(msg.status.displayLabel)
-                                                        .font(.caption2)
-                                                        .foregroundColor(msg.status == .failed || msg.status == .unknown ? .orange : .secondary)
-                                                    if isOnline && (msg.status == .failed || msg.status == .unknown) {
-                                                        Button("重试") {
-                                                            retryMessage(msg.messageId)
-                                                        }
-                                                        .buttonStyle(.link)
-                                                        .font(.caption2)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if msg.direction == .incoming {
-                                            Spacer(minLength: 48)
-                                        }
-                                    }
-                                    .id(item.id)
-
-                                case .file(let file):
-                                    FileMessageBubble(
-                                        file: file,
-                                        isOnline: isOnline,
-                                        timestampText: formatTimestamp(file.createdAtMs),
-                                        sizeText: formatByteCount(file.totalBytes),
-                                        transferredText: formatByteCount(file.transferredBytes),
-                                        onOpenFolder: { path in
-                                            let url = URL(fileURLWithPath: path)
-                                            if FileManager.default.fileExists(atPath: path) {
-                                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                                            } else {
-                                                NSWorkspace.shared.open(url.deletingLastPathComponent())
-                                            }
-                                        },
-                                        onResend: { path in
-                                            Task { await sendFiles([URL(fileURLWithPath: path)]) }
-                                        }
-                                    )
-                                    .id(item.id)
-                                }
-                            }
-                        }
-                    }
-                    .padding(16)
-                }
-                .onChange(of: timelineItems.last?.id) { lastId in
-                    if let lastId {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(lastId, anchor: .bottom)
-                        }
-                    }
-                }
-            }
+            chatTimelineView
             .overlay {
                 if isDropTargeted && isOnline {
                     RoundedRectangle(cornerRadius: 12)
@@ -1483,6 +2148,9 @@ private struct ChatView: View {
                         onSubmit: submitMessage,
                         onFilesReceived: { urls in
                             Task { await sendFiles(urls) }
+                        },
+                        onImagesReceived: { urls in
+                            Task { await sendImages(urls) }
                         }
                     )
                     .frame(height: 56)
@@ -1536,6 +2204,8 @@ private struct ChatView: View {
                     .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
             }
         }
+        // Paint one opaque, appearance-aware surface behind the timeline and editor.
+        .background(Color(nsColor: .textBackgroundColor))
         .onAppear { onOpenChat() }
         .onDisappear { onCloseChat() }
         .alert("清空本地聊天记录", isPresented: $showClearAlert) {
@@ -1708,10 +2378,37 @@ enum FileNameDisplayFormatter {
     }
 }
 
+private struct ImageMessageBubble: View {
+    let localPath: String
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            if let image = NSImage(contentsOfFile: localPath) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 220, maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    )
+            } else {
+                Label("图片", systemImage: "photo")
+                    .font(.caption)
+                    .padding(12)
+                    .background(Color(nsColor: .separatorColor).opacity(0.25))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 private struct FileMessageBubble: View {
     let file: FileTransferItem
     let isOnline: Bool
-    let timestampText: String
     let sizeText: String
     let transferredText: String
     let onOpenFolder: (String) -> Void
@@ -1766,12 +2463,7 @@ private struct FileMessageBubble: View {
     }
 
     var body: some View {
-        HStack {
-            if isOutgoing {
-                Spacer(minLength: 40)
-            }
-            VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
-                VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: isOutgoing ? "arrow.up.doc.fill" : "arrow.down.doc.fill")
                             .font(.system(size: 22))
@@ -1857,7 +2549,8 @@ private struct FileMessageBubble: View {
                             .controlSize(.mini)
                         }
 
-                        if isOnline && isOutgoing && (file.status == .failed || file.status == .rejected),
+                        if isOnline && isOutgoing
+                            && (file.status == .failed || file.status == .rejected),
                            let path = file.localPath {
                             Button {
                                 onResend(path)
@@ -1867,6 +2560,13 @@ private struct FileMessageBubble: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
+                        }
+
+                        if isOutgoing && file.status == .completed && file.kind == .file {
+                            Image(systemName: "info.circle")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .help("文件已被对方接收并保存，无法撤回")
                         }
 
                         Spacer(minLength: 0)
@@ -1883,20 +2583,6 @@ private struct FileMessageBubble: View {
                             lineWidth: 1
                         )
                 )
-
-                HStack(spacing: 6) {
-                    Text(timestampText)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Text(isOutgoing ? "发出文件" : "收到文件")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-            }
-            if !isOutgoing {
-                Spacer(minLength: 40)
-            }
-        }
     }
 }
 
@@ -2821,14 +3507,14 @@ private struct SettingsView: View {
     let refreshNetwork: () -> Void
     let refreshIdentity: () -> Void
     let refreshSettings: () -> Void
-    let saveSettings: (AppSettingsModel) -> Void
+    let saveSettings: (AppSettingsModel) async -> Bool
     let awdlP2PEnabled: Bool
     let awdlState: AwdlTransportState
     let setAwdlP2PEnabled: (Bool) -> Void
     let relayStatus: RelayStatusModel
     let relayTestOutcome: RelayTestOutcome?
     let isTestingRelay: Bool
-    let saveRelaySettings: (Bool, String) -> Void
+    let saveRelaySettings: (Bool, String) async -> Bool
     let testRelayConnection: (String) -> Void
     let setLaunchAtLogin: (Bool) -> Void
     let setCustomDownloadDirectory: (URL?) -> Void
@@ -2844,6 +3530,8 @@ private struct SettingsView: View {
 
     @State private var draftDeviceName = ""
     @State private var draftRelayURL = ""
+    @State private var editingDeviceName = false
+    @State private var editingRelayURL = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2871,22 +3559,56 @@ private struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     SettingsSection(title: "设备") {
                         IdentitySettingRow(state: localIdentity, refresh: refreshIdentity)
-                        HStack(spacing: 12) {
-                            Image(systemName: "pencil")
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "megaphone")
                                 .frame(width: 20)
                                 .foregroundColor(.secondary)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("广播展示名称（留空使用系统名）")
-                                TextField(deviceName ?? "抛猫设备", text: $draftDeviceName)
-                                    .textFieldStyle(.roundedBorder)
+                                if editingDeviceName {
+                                    TextField("留空使用系统名", text: $draftDeviceName)
+                                        .textFieldStyle(.roundedBorder)
+                                } else {
+                                    Text(appSettings.deviceName?.isEmpty == false ? appSettings.deviceName! : "使用系统名")
+                                        .foregroundColor(.secondary)
+                                }
                             }
-                            Button("保存") {
-                                var updated = appSettings
-                                let clean = draftDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-                                updated.deviceName = clean.isEmpty ? nil : clean
-                                saveSettings(updated)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if editingDeviceName {
+                                Button {
+                                    var updated = appSettings
+                                    let clean = draftDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    updated.deviceName = clean.isEmpty ? nil : clean
+                                    Task {
+                                        if await saveSettings(updated) {
+                                            editingDeviceName = false
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "checkmark.circle.fill")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.accentColor)
+                                .help("保存")
+                                Button {
+                                    editingDeviceName = false
+                                } label: {
+                                    Image(systemName: "xmark.circle")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.secondary)
+                                .help("取消")
+                            } else {
+                                Button {
+                                    draftDeviceName = appSettings.deviceName ?? ""
+                                    editingDeviceName = true
+                                } label: {
+                                    Image(systemName: "pencil")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.secondary)
+                                .help("编辑")
                             }
-                            .controlSize(.small)
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)
@@ -2999,7 +3721,7 @@ private struct SettingsView: View {
                                     let urlToUse = draftRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                         ? appSettings.relayURL
                                         : draftRelayURL
-                                    saveRelaySettings(enabled, urlToUse)
+                                    Task { _ = await saveRelaySettings(enabled, urlToUse) }
                                 }
                             ))
                             .labelsHidden()
@@ -3019,13 +3741,48 @@ private struct SettingsView: View {
                                 .foregroundColor(.secondary)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("中继服务地址（WSS）")
-                                TextField("wss://relay.example.com/ws", text: $draftRelayURL)
-                                    .textFieldStyle(.roundedBorder)
+                                if editingRelayURL {
+                                    TextField("wss://relay.example.com/ws", text: $draftRelayURL)
+                                        .textFieldStyle(.roundedBorder)
+                                } else {
+                                    Text(appSettings.relayURL.isEmpty ? "未设置" : appSettings.relayURL)
+                                        .foregroundColor(.secondary)
+                                        .textSelection(.enabled)
+                                }
                             }
-                            Button("保存") {
-                                saveRelaySettings(appSettings.relayEnabled, draftRelayURL)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if editingRelayURL {
+                                Button {
+                                    Task {
+                                        if await saveRelaySettings(appSettings.relayEnabled, draftRelayURL) {
+                                            editingRelayURL = false
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "checkmark.circle.fill")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.accentColor)
+                                .help("保存")
+                                Button {
+                                    editingRelayURL = false
+                                } label: {
+                                    Image(systemName: "xmark.circle")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.secondary)
+                                .help("取消")
+                            } else {
+                                Button {
+                                    draftRelayURL = appSettings.relayURL
+                                    editingRelayURL = true
+                                } label: {
+                                    Image(systemName: "pencil")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.secondary)
+                                .help("编辑")
                             }
-                            .controlSize(.small)
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)
@@ -3127,7 +3884,7 @@ private struct SettingsView: View {
                                 set: { newValue in
                                     var updated = appSettings
                                     updated.fileTransferPrompt = newValue
-                                    saveSettings(updated)
+                                    Task { _ = await saveSettings(updated) }
                                 }
                             ))
                             .labelsHidden()
@@ -3167,14 +3924,19 @@ private struct SettingsView: View {
                                 .frame(width: 20)
                                 .foregroundColor(.secondary)
                             VStack(alignment: .leading, spacing: 4) {
-                                Toggle("登录时启动", isOn: Binding(
-                                    get: { appSettings.launchAtLogin && loginItemStatus == .enabled },
-                                    set: { setLaunchAtLogin($0) }
-                                ))
+                                Text("登录时启动")
                                 Text("实际系统状态：\(loginItemStatus.label)")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Toggle("", isOn: Binding(
+                                get: { appSettings.launchAtLogin && loginItemStatus == .enabled },
+                                set: { setLaunchAtLogin($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)
@@ -3184,14 +3946,19 @@ private struct SettingsView: View {
                             Image(systemName: "menubar.rectangle")
                                 .frame(width: 20)
                                 .foregroundColor(.secondary)
-                            Toggle("关闭窗口后后台驻留菜单栏", isOn: Binding(
+                            Text("关闭窗口后后台驻留菜单栏")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Toggle("", isOn: Binding(
                                 get: { appSettings.backgroundOnClose },
                                 set: { enabled in
                                     var updated = appSettings
                                     updated.backgroundOnClose = enabled
-                                    saveSettings(updated)
+                                    Task { _ = await saveSettings(updated) }
                                 }
                             ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)
@@ -3480,7 +4247,7 @@ private struct SettingsSection<Content: View>: View {
         VStack(alignment: .leading, spacing: 9) {
             Text(title)
                 .font(.headline)
-            VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 content
             }
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))

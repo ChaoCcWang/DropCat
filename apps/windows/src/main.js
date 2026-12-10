@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 
 const htmlEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export function escapeHtml(value) {
@@ -29,8 +30,40 @@ export function mergeChatTimeline(messages, files) {
   return [
     ...messages.map((data) => ({ type: 'message', key: `msg:${data.sender_id}:${data.message_id}`, data })),
     ...files.map((data) => ({ type: 'file', key: `file:${data.file_id}`, data })),
-  ].sort((left, right) => left.data.created_at_ms - right.data.created_at_ms
-    || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+  ].sort(compareTimelineItems);
+}
+
+const timelineKindRank = (item) => item.type === 'file' ? 0 : 1;
+const timelineRawId = (item) => item.type === 'message' ? item.data.message_id : item.data.file_id;
+
+export function compareTimelineItems(left, right) {
+  const created = Number(left.data.created_at_ms) - Number(right.data.created_at_ms);
+  if (created !== 0) return created;
+  const kind = timelineKindRank(left) - timelineKindRank(right);
+  if (kind !== 0) return kind;
+  const leftId = timelineRawId(left);
+  const rightId = timelineRawId(right);
+  return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+}
+
+export function timelineItemKey(item) {
+  return item.type === 'message'
+    ? `msg:${item.data.sender_id}:${item.data.message_id}`
+    : `file:${item.data.file_id}`;
+}
+
+export function timelineItemCursor(item) {
+  return item.type === 'message'
+    ? { created_at_ms: Number(item.data.created_at_ms), kind: 'message', id: item.data.message_id }
+    : { created_at_ms: Number(item.data.created_at_ms), kind: 'file', id: item.data.file_id };
+}
+
+export function applyTimelineItems(chat, items, replace = false) {
+  const merged = new Map();
+  for (const item of [...(replace ? [] : (chat.timeline ?? [])), ...items]) merged.set(timelineItemKey(item), item);
+  chat.timeline = [...merged.values()].sort(compareTimelineItems);
+  chat.messages = chat.timeline.filter((item) => item.type === 'message').map((item) => item.data);
+  chat.files = chat.timeline.filter((item) => item.type === 'file').map((item) => item.data);
 }
 
 export const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/ChaoCcWang/DropCat/releases/latest';
@@ -351,6 +384,8 @@ const iconPaths = {
   forward: '<path d="m9 5 7 7-7 7"/>',
   settings: '<path d="M10 3h4l.5 2.5 2 .9 2.2-1.2 2.1 2.1-1.2 2.2.9 2 2.5.5v3l-2.5.5-.9 2 1.2 2.2-2.1 2.1-2.2-1.2-2 .9-.5 2.5h-4l-.5-2.5-2-.9-2.2 1.2-2.1-2.1 1.2-2.2-.9-2L1 15v-3l2.5-.5.9-2-1.2-2.2 2.1-2.1 2.2 1.2 2-.9Z" transform="translate(1 0) scale(.92)"/><circle cx="12" cy="12.4" r="3"/>',
   pencil: '<path d="m4 16-1 5 5-1L21 7l-4-4L4 16zm10-10 4 4"/>',
+  check: '<path d="m5 12 5 5L20 6"/>',
+  more: '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>',
   refresh: '<path d="M20 4v6h-6M20 10a8 8 0 1 0 0 5"/>',
   close: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
   lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
@@ -368,6 +403,7 @@ const disabled = (condition) => condition ? ' disabled' : '';
 const dataAction = (action, id) => `data-action="${e(action)}"${id == null ? '' : ` data-id="${e(id)}"`}`;
 const button = (label, action, { id, css = '', blocked = false, glyph } = {}) => `<button type="button" class="${css === 'link' ? 'btn-link' : `btn ${e(css)}`}" ${dataAction(action, id)}${disabled(blocked)}>${glyph ? icon(glyph) : ''}${e(label)}</button>`;
 const iconButton = (label, glyph, action, { id, css = '', blocked = false } = {}) => `<button type="button" class="icon-btn ${e(css)}" ${dataAction(action, id)} title="${e(label)}" aria-label="${e(label)}"${disabled(blocked)}>${icon(glyph)}</button>`;
+const submitIcon = (label, blocked = false) => `<button type="submit" class="icon-btn" title="${e(label)}" aria-label="${e(label)}"${disabled(blocked)}>${icon('check')}</button>`;
 const submit = (label, blocked = false, id = '') => `<button type="submit" class="btn btn-primary"${id ? ` id="${e(id)}"` : ''}${disabled(blocked)}>${e(label)}</button>`;
 const pill = (label, tone = 'neutral') => `<span class="pill pill-${e(tone)}">${e(label)}</span>`;
 const notice = (message) => {
@@ -387,23 +423,53 @@ function formatTime(ms) {
   return Number.isFinite(date.getTime()) ? dateFormatter.format(date) : '—';
 }
 
+const pad2 = (n) => String(n).padStart(2, '0');
+export function formatMessageTime(ms, now = new Date()) {
+  const date = new Date(Number(ms));
+  if (!Number.isFinite(date.getTime())) return '—';
+  const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  const isToday = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  if (isToday) return time;
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${time}`;
+}
+
 const messageLabels = new Map([
   ['pending', '发送中…'], ['acknowledged', '已送达'], ['failed', '发送失败'], ['unknown', '结果未知'], ['received', '已接收'],
 ]);
 const retryMessageStatus = (status) => status === 'failed' || status === 'unknown';
 const isOutgoing = (item) => item.direction === 'outgoing';
+const isReadableIncoming = ({ type, data }) => data.direction === 'incoming' && !data.recalled_at_ms
+  && (type === 'message' || data.status === 'completed');
 const canOpenFile = (file) => file.local_path && (isOutgoing(file) || file.status === 'completed');
 const canResendFile = (file) => file.local_path && isOutgoing(file) && (file.status === 'failed' || file.status === 'rejected');
+
+const bubbleMenuButton = (id, kind) => `<button type="button" class="bubble-menu-btn" data-action="bubble-menu" data-id="${e(id)}" data-kind="${kind}" aria-label="消息菜单" title="更多">${icon('more')}</button>`;
 
 function renderTextBubble(msg, online, busy) {
   const outgoing = isOutgoing(msg);
   const retry = retryMessageStatus(msg.status);
+  const read = outgoing && msg.status === 'acknowledged' && msg.read_at_ms;
+  const statusLabel = read ? '已读' : (messageLabels.get(msg.status) ?? '状态未知');
+  if (msg.recalled_at_ms) {
+    return `<article class="timeline-row recalled">
+      <div class="recalled-bubble"><span>${outgoing ? '你撤回了一条消息' : '对方撤回了一条消息'}</span>
+        ${outgoing ? button('重新编辑', 'reedit-message', { id: msg.message_id, css: 'link', blocked: busy }) : ''}
+      </div>
+    </article>`;
+  }
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
-    <div class="msg-bubble">${e(msg.text)}</div>
-    <div class="timeline-meta"><time>${e(formatTime(msg.created_at_ms))}</time>
-      ${outgoing ? `<span class="${retry ? 'meta-warn' : ''}">${e(messageLabels.get(msg.status) ?? '状态未知')}</span>` : ''}
-      ${outgoing && online && retry ? button('重试', 'retry-message', { id: msg.message_id, css: 'link', blocked: busy }) : ''}
+    <div class="timeline-time"><time>${e(formatMessageTime(msg.created_at_ms))}</time></div>
+    <div class="bubble-line text-bubble-line">
+      ${outgoing ? bubbleMenuButton(msg.message_id, 'message') : ''}
+      <div class="msg-bubble">${e(msg.text)}</div>
+      ${outgoing ? '' : bubbleMenuButton(msg.message_id, 'message')}
     </div>
+    ${outgoing ? `<div class="timeline-meta">
+      <span class="${retry ? 'meta-warn' : read ? 'meta-read' : ''}">${e(statusLabel)}</span>
+      ${online && retry ? button('重试', 'retry-message', { id: msg.message_id, css: 'link', blocked: busy }) : ''}
+    </div>` : ''}
   </article>`;
 }
 
@@ -433,9 +499,40 @@ export function splitDisplayFileName(fileName) {
   return { stem: name.slice(0, dotIndex), ext };
 }
 
+function renderImageBubble(file, online, busy = false) {
+  const outgoing = isOutgoing(file);
+  const unfinished = file.status === 'pending' || file.status === 'accepted' || file.status === 'transferring';
+  const read = outgoing && file.read_at_ms;
+  const statusLabel = unfinished ? '发送中…' : (read ? '已读' : (outgoing ? '已发送' : '收到图片'));
+  return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
+    <div class="timeline-time"><time>${e(formatMessageTime(file.created_at_ms))}</time></div>
+    <div class="bubble-line">
+      ${outgoing ? bubbleMenuButton(file.file_id, 'file') : ''}
+      <div class="chat-image-wrap">
+        <button type="button" class="chat-image-button" data-action="open-file" data-id="${e(file.file_id)}"${disabled(busy)} aria-label="打开图片">
+          <img class="chat-image" data-image-path="${e(file.local_path)}" alt="图片">
+        </button>
+      </div>
+      ${outgoing ? '' : bubbleMenuButton(file.file_id, 'file')}
+    </div>
+    <div class="timeline-meta">
+      <span class="${read ? 'meta-read' : ''}">${e(statusLabel)}</span>
+    </div>
+  </article>`;
+}
+
 export function renderFileBubble(file, online, busy = false) {
   const outgoing = isOutgoing(file);
   const transferring = file.status === 'transferring' || file.status === 'accepted';
+  if (file.recalled_at_ms) {
+    const kindLabel = file.kind === 'image' ? '图片' : '文件';
+    return `<article class="timeline-row recalled">
+      <div class="recalled-bubble"><span>${outgoing ? `你撤回了一条${kindLabel}消息` : `对方撤回了一条${kindLabel}消息`}</span></div>
+    </article>`;
+  }
+  if (file.kind === 'image' && file.local_path && file.status !== 'failed' && file.status !== 'rejected' && (outgoing || file.status === 'completed')) {
+    return renderImageBubble(file, online, busy);
+  }
   const ratio = Number(file.transferred_bytes) / Number(file.total_bytes);
   const percentage = file.total_bytes > 0 && Number.isFinite(ratio) ? Math.round(Math.max(0, Math.min(1, ratio)) * 100) : 0;
   const [label, tone] = new Map([
@@ -443,22 +540,32 @@ export function renderFileBubble(file, online, busy = false) {
     ['transferring', [`传输中 ${percentage}%`, 'transferring']], ['completed', ['完成', 'success']],
     ['failed', ['失败', 'danger']], ['rejected', ['拒绝', 'warning']],
   ]).get(file.status) ?? ['状态未知', 'neutral'];
+  const completedFileHint = outgoing && file.status === 'completed' && file.kind !== 'image'
+    ? '<span class="file-hint" title="文件已被对方接收并保存，无法撤回">已接收，无法撤回</span>'
+    : '';
   const actions = (canOpenFile(file) ? button('打开目录', 'open-file', { id: file.file_id, css: small, glyph: 'folder', blocked: busy }) : '')
-    + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '');
+    + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '')
+    + completedFileHint;
   const { stem, ext } = splitDisplayFileName(file.name);
+  const fileIcon = file.kind === 'image' ? 'incoming' : (outgoing ? 'outgoing' : 'incoming');
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
-    <div class="file-bubble">
-      <div class="file-bubble-head">
-        <span class="file-icon tone-${e(tone)}">${icon(outgoing ? 'outgoing' : 'incoming')}</span>
-        <div class="file-info"><div class="file-name" title="${e(file.name)}"><span class="file-name-stem">${e(stem)}</span>${ext ? `<span class="file-name-ext">${e(ext)}</span>` : ''}</div>
-          <div class="file-size">${e(formatBytes(file.total_bytes))}${file.status === 'transferring' && file.total_bytes > 0 ? ` · ${percentage}%` : ''}</div>
-        </div>${pill(label, tone)}
+    <div class="timeline-time"><time>${e(formatMessageTime(file.created_at_ms))}</time></div>
+    <div class="bubble-line">
+      ${outgoing ? bubbleMenuButton(file.file_id, 'file') : ''}
+      <div class="file-bubble">
+        <div class="file-bubble-head">
+          <span class="file-icon tone-${e(tone)}">${icon(fileIcon)}</span>
+          <div class="file-info"><div class="file-name" title="${e(file.name)}"><span class="file-name-stem">${e(stem)}</span>${ext ? `<span class="file-name-ext">${e(ext)}</span>` : ''}</div>
+            <div class="file-size">${e(formatBytes(file.total_bytes))}${file.status === 'transferring' && file.total_bytes > 0 ? ` · ${percentage}%` : ''}</div>
+          </div>${pill(label, tone)}
+        </div>
+        ${file.error ? `<div class="file-error${file.status === 'rejected' ? ' warning' : ''}">${e(file.error)}</div>` : ''}
+        ${actions ? `<div class="file-actions">${actions}</div>` : ''}
+        ${transferring ? `<progress class="file-progress" max="100" value="${e(percentage)}" aria-label="文件传输进度"></progress>` : ''}
       </div>
-      ${file.error ? `<div class="file-error${file.status === 'rejected' ? ' warning' : ''}">${e(file.error)}</div>` : ''}
-      ${actions ? `<div class="file-actions">${actions}</div>` : ''}
-      ${transferring ? `<progress class="file-progress" max="100" value="${e(percentage)}" aria-label="文件传输进度"></progress>` : ''}
+      ${outgoing ? '' : bubbleMenuButton(file.file_id, 'file')}
     </div>
-    <div class="timeline-meta"><time>${e(formatTime(file.created_at_ms))}</time><span>${outgoing ? '发出文件' : '收到文件'}</span></div>
+    <div class="timeline-meta"><span class="${outgoing && file.read_at_ms ? 'meta-read' : ''}">${e(outgoing ? (file.read_at_ms ? '发出文件 · 已读' : '发出文件') : '收到文件')}</span></div>
   </article>`;
 }
 
@@ -581,7 +688,7 @@ function renderDevice(device, state) {
       ${unread > 0 ? `<span class="unread-badge" aria-label="未读消息 ${unread} 条">${unread > 99 ? '99+' : unread}</span>` : ''}
     </div></div>
     ${editable ? `<form class="inline-editor" data-form="note" data-id="${e(id)}">
-      <input class="text-input" id="device-note" aria-label="备注" placeholder="输入备注（留空清除）" value="${e(state.note.text)}">${submit('保存', state.busy.has('note'))}${cancellation('cancel-note')}
+      <input class="text-input" id="device-note" aria-label="备注" placeholder="输入备注（留空清除）" value="${e(state.note.text)}">${submitIcon('保存', state.busy.has('note'))}${iconButton('取消', 'close', 'cancel-note', { css: 'sm' })}
     </form>` : ''}
     ${preview ? `<div class="device-preview-row"><span class="device-preview-sender${Number(device.latest_is_incoming) ? ' incoming' : ''}">${e(previewSender)}</span><span class="device-preview${unread > 0 ? ' unread' : ''}" title="${e(preview)}">${e(preview)}</span>${previewTime ? `<span class="device-preview-time">${e(previewTime)}</span>` : ''}</div>` : ''}
     <div class="device-card-bottom"><div class="device-meta">
@@ -816,9 +923,12 @@ function renderTransportStrip(state) {
 function renderChatTimeline(state) {
   const chat = state.chat;
   const online = Boolean(onlineInfo(state, chatDevice(state)));
-  const items = mergeChatTimeline(chat.messages, chat.files);
-  return items.length ? items.map(({ type, data }) => type === 'file' ? renderFileBubble(data, online, chat.busy) : renderTextBubble(data, online, chat.busy)).join('')
+  const items = chat.timeline;
+  const loadingOlder = chat.loadingOlder ? '<div class="chat-loading-older" role="status">正在加载更早消息…</div>' : '';
+  const body = items.length ? items.map(({ type, data }) => type === 'file' ? renderFileBubble(data, online, chat.busy) : renderTextBubble(data, online, chat.busy)).join('')
     : `<p class="chat-empty">${chat.loading ? '正在读取聊天和文件记录…' : `暂无消息或文件记录。${online ? '可将普通文件拖入窗口发送。' : ''}`}</p>`;
+  const newMessages = chat.hasNewMessages ? '<button type="button" class="new-messages-pill" data-action="scroll-latest">有新消息</button>' : '';
+  return `${loadingOlder}${body}${newMessages}`;
 }
 
 function renderChatComposer(state) {
@@ -871,9 +981,12 @@ function renderSettings(state) {
     + (identity ? '' : settingText(state.deviceError ? '无法读取本机身份' : '正在检查本机身份…'));
   const identityControls = canReset && !state.resetIdentity ? button('重置身份', 'ask-reset', { css: 'btn-sm btn-danger' }) : '';
   const resetRow = canReset && state.resetIdentity ? `<div class="setting-row"><div class="inline-confirm"><p>重置将生成新的本机身份，原有设备将不再信任本机，需重新配对。</p><div class="inline-confirm-actions">${cancellation('cancel-reset')}${button('确认重置身份', 'reset-identity', { css: 'btn-sm btn-danger', blocked: state.busy.has('reset-identity') })}</div></div></div>` : '';
-  const nameControl = `<form class="setting-inline-form" data-form="name">
-    <input class="text-input" id="device-name" aria-label="广播展示名称" value="${e(state.nameDraft ?? settings?.device_name ?? '')}" placeholder="留空使用系统名" autocomplete="off"${disabled(!settings)}>${submit('保存', !settings || settingsBusy)}
-  </form>`;
+  const nameControl = state.nameEditing
+    ? `<form class="setting-inline-form" data-form="name">
+        <input class="text-input" id="device-name" aria-label="广播展示名称" value="${e(state.nameDraft ?? settings?.device_name ?? '')}" placeholder="留空使用系统名" autocomplete="off"${disabled(!settings)}>
+        ${submitIcon('保存', !settings || settingsBusy)}${iconButton('取消', 'close', 'cancel-name', { css: 'sm' })}
+      </form>`
+    : `<div class="setting-readonly"><span>${e(settings?.device_name || '使用系统名')}</span>${iconButton('编辑', 'pencil', 'edit-name', { css: 'sm', blocked: !settings || settingsBusy })}</div>`;
   const networkControls = button('刷新', 'refresh-network', { css: small, blocked: state.networkLoading });
   const deviceGroup = settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
     + settingRow('广播展示名称（留空使用系统名）', nameControl)
@@ -893,9 +1006,12 @@ function renderSettings(state) {
     + settingText(`连接状态：${relayStatus?.state_label ?? (settings?.relay_enabled ? '连接中…' : '已关闭')}${relayStatus?.online ? ` · 已匹配 ${relayStatus.matched_peers ?? 0} 台设备` : ''}`)
     + (relayStatus?.daily_budget_bytes > 0 ? settingText(`今日流量：${formatBytes(relayStatus.used_bytes_today ?? 0)} / ${formatBytes(relayStatus.daily_budget_bytes)}`) : '')
     + (relayStatus?.last_error && !relayStatus.online && settings?.relay_enabled ? settingText(relayStatus.last_error, 'warning') : '');
-  const relayUrlControl = `<form class="setting-inline-form" data-form="relay-url">
-    <input class="text-input" id="relay-url" aria-label="中继服务地址" value="${e(relayUrlValue)}" placeholder="wss://relay.example.com/ws" spellcheck="false" autocomplete="off"${disabled(!settings)}>${submit('保存', !settings || settingsBusy)}
-  </form>`;
+  const relayUrlControl = state.relayEditing
+    ? `<form class="setting-inline-form" data-form="relay-url">
+        <input class="text-input" id="relay-url" aria-label="中继服务地址" value="${e(relayUrlValue)}" placeholder="wss://relay.example.com/ws" spellcheck="false" autocomplete="off"${disabled(!settings)}>
+        ${submitIcon('保存', !settings || settingsBusy)}${iconButton('取消', 'close', 'cancel-relay', { css: 'sm' })}
+      </form>`
+    : `<div class="setting-readonly"><span class="mono">${e(settings?.relay_url || '未设置')}</span>${iconButton('编辑', 'pencil', 'edit-relay', { css: 'sm', blocked: !settings || settingsBusy })}</div>`;
   const relayTestControl = `<div class="update-inline-actions">
     ${button(relayTesting ? '测试中…' : '测试连接', 'test-relay', { css: small, blocked: relayTesting })}
   </div>
@@ -906,7 +1022,7 @@ function renderSettings(state) {
 
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.12';
+  const appVersion = state.core?.app_version || '0.1.13';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -961,6 +1077,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     clearSessionId: null,
     settings: null, network: {}, offerChoice: null, busy: new Set(),
     unreadCounts: new Map(),
+    nameEditing: false, relayEditing: false, toast: null,
     update: { status: 'idle' },
     dismissedUpdateVersion: dismissedStored,
   };
@@ -969,8 +1086,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   root.innerHTML = `<main class="shell" id="main-content"><div class="inline-panel-host"></div><div class="page-host">
     <header class="top-bar"></header><div class="page-strip"></div><div class="page-notice"></div>
     <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div>
-  </div></main>`;
-  const regions = Object.fromEntries(['inline-panel-host', 'page-host', 'top-bar', 'page-strip', 'page-notice', 'page-scroll', 'page-footer']
+  </div></main><div class="toast-host" role="status" aria-live="polite"></div>`;
+  const regions = Object.fromEntries(['inline-panel-host', 'page-host', 'top-bar', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'toast-host']
     .map((key) => [key, root.querySelector(`.${key}`)]));
   const panel = regions['inline-panel-host'];
   const header = regions['top-bar'];
@@ -978,9 +1095,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const feedback = regions['page-notice'];
   const body = regions['page-scroll'];
   const footer = regions['page-footer'];
+  const toastHost = regions['toast-host'];
   const rendered = new Map();
   let displayedView;
-  let lastTimelineKey;
+  let toastTimer;
   let contextMenuEl = null;
 
   function patch(region, markup, preserveFocus = true) {
@@ -1007,8 +1125,29 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     return Math.min(180, Math.max(0, Math.ceil((state.deadline - hostWindow.performance.now()) / 1000)));
   }
 
+  function renderToast() {
+    if (!state.toast) return '';
+    return `<div class="toast${state.toast.error ? ' error' : ''}">${e(state.toast.text)}</div>`;
+  }
+
+  function showToast(text, error = false) {
+    state.toast = { text, error };
+    if (toastTimer !== undefined) hostWindow.clearTimeout?.(toastTimer);
+    toastTimer = hostWindow.setTimeout(() => {
+      toastTimer = undefined;
+      state.toast = null;
+      if (!closing) render();
+    }, 2000);
+    if (!closing) render();
+  }
+
+  const atChatBottom = () => body.scrollHeight - body.clientHeight - body.scrollTop < 36;
+
   function render() {
     if (closing) return;
+    // Read the old viewport before notices, banners or the composer change its height.
+    const scrollTop = body.scrollTop;
+    const atEnd = atChatBottom();
     closeContextMenu();
     const changed = displayedView !== state.view;
     const provideFocus = changed && displayedView !== undefined;
@@ -1038,20 +1177,53 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       <span>剩余 <span data-countdown>${e(timerText(seconds))}</span>，到期自动停止发现未知设备</span></div>
       ${button('退出', 'exit-mode', { css: small, blocked: state.busy.has('pairing-mode') })}</div>` : '', !changed);
     patch(feedback, notice(state.view.notice), !changed);
-    const scrollTop = body.scrollTop;
-    const atEnd = body.scrollHeight - body.clientHeight - scrollTop < 36;
+    patch(toastHost, renderToast(), !changed);
+    const jumpToLatest = changed || chat?.scrollToLatest;
+    const preserve = jumpToLatest ? null : chat?.preserveScroll;
+    const followLatest = jumpToLatest || (atEnd && !preserve);
+    if (chatPage && chat && followLatest) chat.hasNewMessages = false;
     patch(body, historyError ? renderHistoryRecovery(state) : chatPage ? renderChatTimeline(state) : state.page === 'devices' ? renderDevices(state)
       : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
     patch(footer, historyError ? '' : chatPage ? renderChatComposer(state) : '', !changed);
-    if (chatPage) {
-      const items = mergeChatTimeline(chat.messages, chat.files);
-      const lastKey = items.at(-1)?.key;
-      if (changed || (atEnd && lastKey !== lastTimelineKey)) body.scrollTop = body.scrollHeight;
-      else body.scrollTop = scrollTop;
-      lastTimelineKey = lastKey;
-    } else if (changed) body.scrollTop = 0;
-    else body.scrollTop = scrollTop;
+    if (chatPage && chat) {
+      if (preserve) {
+        body.scrollTop = preserve.top + (body.scrollHeight - preserve.height);
+        if (!chat.loadingOlder) chat.preserveScroll = null;
+      } else if (followLatest) {
+        body.scrollTop = body.scrollHeight;
+        chat.scrollToLatest = false;
+        chat.preserveScroll = null;
+      } else body.scrollTop = scrollTop;
+    } else body.scrollTop = changed ? 0 : scrollTop;
     if (provideFocus) header.querySelector('h1')?.focus({ preventScroll: true });
+    if (chatPage) hydrateChatImages();
+  }
+
+  const imageThumbnailCache = new Map();
+
+  function hydrateChatImages() {
+    if (closing) return;
+    root.querySelectorAll('img[data-image-path]').forEach((img) => {
+      const path = img.dataset.imagePath;
+      if (!path || img.dataset.loaded) return;
+      const cached = imageThumbnailCache.get(path);
+      if (cached) {
+        img.src = cached;
+        img.dataset.loaded = '1';
+        return;
+      }
+      img.dataset.loaded = 'pending';
+      void call('image_thumbnail', { path }).then((src) => {
+        if (typeof src !== 'string' || !src) return;
+        imageThumbnailCache.set(path, src);
+        if (img.isConnected) {
+          img.src = src;
+          img.dataset.loaded = '1';
+        }
+      }).catch(() => {
+        img.dataset.loaded = 'error';
+      });
+    });
   }
 
   function tickCountdown() {
@@ -1079,7 +1251,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  function sendSystemNotification(title, body, peerId) {
+  function sendLegacyNotification(title, body, peerId) {
     const Notif = hostWindow.Notification;
     if (!Notif) return;
     const emit = () => {
@@ -1102,6 +1274,25 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
+  async function sendSystemNotification(title, body, peerId) {
+    // Browser test doubles do not expose Tauri internals; keep the legacy path
+    // there so the shell tests can observe notifications.
+    if (!hostWindow.__TAURI_INTERNALS__) {
+      sendLegacyNotification(title, body, peerId);
+      return;
+    }
+    try {
+      let granted = await isPermissionGranted();
+      if (!granted) {
+        granted = (await requestPermission()) === 'granted';
+      }
+      if (!granted) return;
+      sendNotification(peerId ? { title, body, extra: { peerId } } : { title, body });
+    } catch {
+      // Notifications are best-effort; never block chat updates on them.
+    }
+  }
+
   function playAlertTone() {
     try {
       const Ctx = hostWindow.AudioContext || hostWindow.webkitAudioContext;
@@ -1121,12 +1312,17 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
+  function sendReadReceipt(peerId) {
+    void call('mark_conversation_read', { peerId }).catch(() => {});
+  }
+
   function markDeviceRead(peerId) {
     const dev = state.devices?.find((item) => item.id === peerId);
     const count = Number(dev?.incoming_count ?? 0);
     readIncoming.set(peerId, count);
     notifiedIncoming.set(peerId, count);
     state.unreadCounts.delete(peerId);
+    sendReadReceipt(peerId);
   }
 
   function syncUnreadFromDevices(devices) {
@@ -1145,9 +1341,20 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       const count = Number(dev.incoming_count ?? 0);
       const prevNotified = notifiedIncoming.get(dev.id) ?? 0;
       if (count < prevNotified) {
-        readIncoming.set(dev.id, count);
+        // Recall lowers incoming_count without clearing history. Move the read
+        // baseline down instead of clearing the unread badge.
+        const decrease = prevNotified - count;
+        const currentBase = readIncoming.get(dev.id) ?? 0;
+        const readBase = Math.max(0, currentBase - decrease);
+        readIncoming.set(dev.id, readBase);
         notifiedIncoming.set(dev.id, count);
-        state.unreadCounts.delete(dev.id);
+        if (count === 0 && Number(dev.latest_timestamp_ms ?? 0) === 0) {
+          state.unreadCounts.delete(dev.id);
+        } else {
+          const delta = Math.max(0, count - readBase);
+          if (delta > 0) state.unreadCounts.set(dev.id, delta);
+          else state.unreadCounts.delete(dev.id);
+        }
         continue;
       }
       if (activePeer === dev.id) {
@@ -1165,7 +1372,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         const preview = dev.latest_preview || '收到新消息';
         if (state.settings?.message_notifications !== false) {
           playAlertTone();
-          sendSystemNotification(`来自 ${peerName} 的新消息`, preview, dev.id);
+          void sendSystemNotification(`来自 ${peerName} 的新消息`, preview, dev.id);
         }
       }
     }
@@ -1187,14 +1394,59 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (closing || !chat) return;
     const revision = ++chat.revision;
     const peerId = chat.peerId;
-    const [messages, files] = await Promise.allSettled([call('messages_list', { peerId }), call('files_list', { peerId })]);
+    const oldest = chat.timeline?.[0];
+    const mode = oldest ? 'from' : 'latest';
+    const limit = oldest ? Math.max(20, chat.timeline.length + 20) : 20;
+    const page = await call('timeline_page', {
+      peerId,
+      mode,
+      before: oldest ? timelineItemCursor(oldest) : null,
+      limit,
+    }).catch(() => null);
+    const latest = oldest
+      ? await call('timeline_page', { peerId, mode: 'latest', before: null, limit: 20 }).catch(() => null)
+      : null;
     if (closing || state.chat !== chat || chat.revision !== revision) return;
-    if (messages.status === 'fulfilled') chat.messages = messages.value;
-    if (files.status === 'fulfilled') chat.files = files.value;
-    chat.loading = false;
-    if ((messages.status === 'rejected' || files.status === 'rejected') && !state.view.notice) {
-      state.view.notice = { text: '无法读取聊天或文件记录，请返回后重试。', error: true };
+    if (page && Array.isArray(page.items)) {
+      const items = [...page.items, ...(latest && Array.isArray(latest.items) ? latest.items : [])];
+      const previousKeys = oldest && !chat.hasNewMessages && !atChatBottom()
+        ? new Set(chat.timeline.map(timelineItemKey)) : null;
+      const previousReadableKeys = new Set(chat.timeline.filter(isReadableIncoming).map(timelineItemKey));
+      applyTimelineItems(chat, items, true);
+      if (chat.timeline.some((item) => isReadableIncoming(item) && !previousReadableKeys.has(timelineItemKey(item)))) {
+        sendReadReceipt(peerId);
+      }
+      if (previousKeys) {
+        chat.hasNewMessages = chat.timeline.some((item) => item.data.direction === 'incoming'
+          && !item.data.recalled_at_ms && !previousKeys.has(timelineItemKey(item)));
+      }
+      if (!oldest) chat.hasMoreOlder = Boolean(page.has_more);
+    } else if (!state.view.notice) {
+      state.view.notice = { text: '无法读取聊天记录，请返回后重试。', error: true };
     }
+    chat.loading = false;
+    render();
+  }
+
+  async function loadOlderChat(chat = state.chat) {
+    if (closing || !chat || !chat.hasMoreOlder || chat.loadingOlder) return;
+    const oldest = chat.timeline?.[0];
+    if (!oldest) return;
+    chat.loadingOlder = true;
+    chat.preserveScroll = { height: body.scrollHeight, top: body.scrollTop };
+    render();
+    const page = await call('timeline_page', {
+      peerId: chat.peerId,
+      mode: 'before',
+      before: timelineItemCursor(oldest),
+      limit: 20,
+    }).catch(() => null);
+    if (closing || state.chat !== chat) return;
+    if (page && Array.isArray(page.items)) {
+      applyTimelineItems(chat, page.items);
+      chat.hasMoreOlder = Boolean(page.has_more);
+    }
+    chat.loadingOlder = false;
     render();
   }
 
@@ -1367,7 +1619,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (closing || (page === state.page && (!device || state.chat?.peerId === device.id))) return;
     state.page = page;
     state.view = {};
-    state.chat = device ? { peerId: device.id, title: formatDeviceTitle(device), draft: '', messages: [], files: [], revision: 0, loading: true } : null;
+    state.chat = device ? {
+      peerId: device.id,
+      title: formatDeviceTitle(device),
+      draft: '',
+      messages: [],
+      files: [],
+      timeline: [],
+      hasMoreOlder: false,
+      loadingOlder: false,
+      hasNewMessages: false,
+      scrollToLatest: false,
+      preserveScroll: null,
+      revision: 0,
+      loading: true,
+    } : null;
     if (page === 'chat' && device) markDeviceRead(device.id);
     state.note = null;
     state.unpairId = null;
@@ -1472,9 +1738,25 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }, false);
   }
 
+  async function sendToChat(chat, command, args, failure) {
+    await requireSuccess(command, { peerId: chat.peerId, ...args }, failure);
+    chat.scrollToLatest = true;
+  }
+
   async function sendPaths(chat, paths) {
     const valid = Array.isArray(paths) ? paths.filter((path) => typeof path === 'string' && path.length > 0) : [];
-    if (valid.length && chatAvailable(chat)) await requireSuccess('send_files', { peerId: chat.peerId, paths: valid }, '无法发送文件，请检查设备连接与文件路径。');
+    if (valid.length && chatAvailable(chat)) await sendToChat(chat, 'send_files', { paths: valid }, '无法发送文件，请检查设备连接与文件路径。');
+  }
+
+  async function sendImagePaths(chat, paths) {
+    const valid = Array.isArray(paths) ? paths.filter((path) => typeof path === 'string' && path.length > 0) : [];
+    if (valid.length && chatAvailable(chat)) await sendToChat(chat, 'send_images', { paths: valid }, '无法发送图片，请检查格式与设备连接。');
+  }
+
+  const imageExtensions = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'heic', 'heif', 'avif']);
+  function isImagePath(path) {
+    const ext = String(path ?? '').split('.').pop()?.toLowerCase();
+    return imageExtensions.has(ext);
   }
 
   function connectPairing(host, port) {
@@ -1595,7 +1877,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.12';
+    const currentVersion = state.core?.app_version || '0.1.13';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -1654,6 +1936,28 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'refresh-scan': void refreshScan(); break;
       case 'refresh-network': void refreshNetwork(); break;
       case 'refresh-settings': void refreshSettings(); break;
+      case 'edit-name':
+        state.nameEditing = true;
+        state.nameDraft = state.settings?.device_name ?? '';
+        render();
+        root.querySelector('#device-name')?.focus();
+        break;
+      case 'cancel-name':
+        state.nameEditing = false;
+        state.nameDraft = null;
+        render();
+        break;
+      case 'edit-relay':
+        state.relayEditing = true;
+        state.relayUrlDraft = state.settings?.relay_url ?? '';
+        render();
+        root.querySelector('#relay-url')?.focus();
+        break;
+      case 'cancel-relay':
+        state.relayEditing = false;
+        state.relayUrlDraft = null;
+        render();
+        break;
       case 'edit-note':
         if (device) {
           state.note = state.note?.id === id ? null : { id, text: device.note ?? '' };
@@ -1724,6 +2028,33 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'retry-message': {
         const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && retryMessageStatus(item.status));
         if (message) void runChat('重试发送失败。', (chat) => requireSuccess('retry_message', { peerId: chat.peerId, messageId: message.message_id }, '重试发送失败。'));
+        break;
+      }
+      case 'bubble-menu':
+        openBubbleMenu(event, id, control.dataset.kind);
+        break;
+      case 'recall-message': {
+        const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && item.status === 'acknowledged' && !item.recalled_at_ms);
+        if (message) void runChat('撤回消息失败。', (chat) => requireSuccess('recall_message', { peerId: chat.peerId, messageId: message.message_id }, '撤回消息失败。'));
+        break;
+      }
+      case 'recall-file': {
+        const file = state.chat?.files.find((item) => String(item.file_id) === id && isOutgoing(item) && !item.recalled_at_ms);
+        if (file) void runChat('撤回文件失败。', (chat) => requireSuccess('recall_file', { peerId: chat.peerId, fileId: file.file_id }, '撤回文件失败。'));
+        break;
+      }
+      case 'reedit-message': {
+        const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && item.recalled_at_ms);
+        if (message && state.chat) {
+          state.chat.draft = state.chat.draft ? `${state.chat.draft}\n${message.text}` : message.text;
+          render();
+          root.querySelector('#chat-text')?.focus();
+        }
+        break;
+      }
+      case 'scroll-latest': {
+        if (state.chat) state.chat.scrollToLatest = true;
+        render();
         break;
       }
       case 'open-file': case 'resend-file': {
@@ -1886,11 +2217,17 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       const draft = state.note;
       if (!draft || draft.id !== event.target.dataset.id) return;
       const failure = '无法保存备注，请重试。';
-      void perform('note', failure, async () => {
-        await requireSuccess('update_device_note', { deviceId: draft.id, note: draft.text.trim() || null }, failure);
-        if (!closing && state.note === draft) state.note = null;
-        await refreshState();
-      });
+      void (async () => {
+        try {
+          await requireSuccess('update_device_note', { deviceId: draft.id, note: draft.text.trim() || null }, failure);
+          if (!closing && state.note === draft) state.note = null;
+          await refreshState();
+          showToast('备注已保存');
+        } catch (error) {
+          showToast(errorText(error, failure), true);
+        }
+        if (!closing) render();
+      })();
     } else if (form === 'manual') {
       const endpoint = validateManualEndpoint(state.manual.host, state.manual.port);
       if (endpoint.error) {
@@ -1901,21 +2238,39 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       const text = state.chat?.draft.trim();
       if (text) void runChat('消息发送失败，请重试。', async (chat) => {
         const draft = chat.draft;
-        await requireSuccess('send_message', { peerId: chat.peerId, text }, '消息发送失败，请重试。');
+        await sendToChat(chat, 'send_message', { text }, '消息发送失败，请重试。');
         if (!closing && state.chat === chat && chat.draft === draft) chat.draft = '';
       });
     } else if (form === 'name' && state.settings && !state.settingsLoading) {
       const draft = state.nameDraft ?? state.settings.device_name ?? '';
-      void perform('settings', '无法保存广播展示名称。', async (stillHere) => {
-        await saveSettings({ device_name: draft.trim() || null });
-        if (!closing && stillHere() && state.nameDraft === draft) state.nameDraft = null;
-      });
+      void (async () => {
+        try {
+          await saveSettings({ device_name: draft.trim() || null });
+          if (!closing && state.nameDraft === draft) {
+            state.nameDraft = null;
+            state.nameEditing = false;
+          }
+          showToast('已保存');
+        } catch (error) {
+          showToast(errorText(error, '无法保存广播展示名称。'), true);
+        }
+        if (!closing) render();
+      })();
     } else if (form === 'relay-url' && state.settings && !state.settingsLoading) {
       const draft = state.relayUrlDraft ?? state.settings.relay_url ?? '';
-      void perform('settings', '无法保存中继服务地址。', async (stillHere) => {
-        await saveSettings({ relay_url: draft.trim() || null });
-        if (!closing && stillHere() && state.relayUrlDraft === draft) state.relayUrlDraft = null;
-      });
+      void (async () => {
+        try {
+          await saveSettings({ relay_url: draft.trim() || null });
+          if (!closing && state.relayUrlDraft === draft) {
+            state.relayUrlDraft = null;
+            state.relayEditing = false;
+          }
+          showToast('已保存');
+        } catch (error) {
+          showToast(errorText(error, '无法保存中继服务地址。'), true);
+        }
+        if (!closing) render();
+      })();
     }
   }
 
@@ -2027,6 +2382,74 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     contextMenuEl = menu;
   }
 
+  function openBubbleMenu(event, id, kind) {
+    closeContextMenu();
+    const doc = root.ownerDocument;
+    const body = doc?.body;
+    if (!doc || !body) return;
+    const menu = doc.createElement('div');
+    menu.className = 'context-menu';
+    menu.setAttribute('role', 'menu');
+    const addItem = (label, handler, danger = false) => {
+      const item = doc.createElement('button');
+      item.setAttribute('type', 'button');
+      item.className = `context-menu-item${danger ? ' danger' : ''}`;
+      item.textContent = label;
+      item.addEventListener('click', (menuEvent) => {
+        menuEvent.preventDefault?.();
+        menuEvent.stopPropagation?.();
+        closeContextMenu();
+        handler();
+      });
+      menu.appendChild(item);
+    };
+    if (kind === 'message') {
+      const message = state.chat?.messages.find((item) => String(item.message_id) === id);
+      if (!message) return;
+      addItem('复制', () => copyText(message.text));
+      if (isOutgoing(message) && message.status === 'acknowledged' && !message.recalled_at_ms) {
+        addItem('撤回', () => {
+          void runChat('撤回消息失败。', (chat) => requireSuccess('recall_message', { peerId: chat.peerId, messageId: message.message_id }, '撤回消息失败。'));
+        }, true);
+      }
+    } else {
+      const file = state.chat?.files.find((item) => String(item.file_id) === id);
+      if (!file) return;
+      if (file.local_path) {
+        addItem('打开目录', () => {
+          void runChat('无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: file.local_path }, '无法打开文件目录。'), false);
+        });
+        addItem('复制路径', () => copyText(file.local_path));
+      }
+      if (isOutgoing(file) && !file.recalled_at_ms) {
+        const unfinished = file.status === 'pending' || file.status === 'accepted' || file.status === 'transferring';
+        if (unfinished || (file.status === 'completed' && file.kind === 'image')) {
+          addItem(unfinished ? '取消发送' : '撤回', () => {
+            void runChat('撤回文件失败。', (chat) => requireSuccess('recall_file', { peerId: chat.peerId, fileId: file.file_id }, '撤回文件失败。'));
+          }, true);
+        } else if ((file.status === 'failed' || file.status === 'rejected') && file.local_path) {
+          addItem('重新发送', () => {
+            void runChat('无法重新发送文件。', (chat) => sendPaths(chat, [file.local_path]));
+          });
+        }
+      }
+    }
+    if (!menu.childElementCount) return;
+    const rect = event?.target?.getBoundingClientRect?.();
+    const left = rect ? rect.right + 6 : (Number(event?.clientX) || 0);
+    const top = rect ? rect.top : (Number(event?.clientY) || 0);
+    menu.style.position = 'fixed';
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.style.zIndex = '1000';
+    body.appendChild(menu);
+    contextMenuEl = menu;
+    const outside = (outsideEvent) => {
+      if (!menu.contains(outsideEvent.target)) closeContextMenu();
+    };
+    hostWindow.setTimeout(() => doc.addEventListener('click', outside, { once: true }), 0);
+  }
+
   function contextMenu(event) {
     if (closing) return;
     const bubble = event.target?.closest?.('.msg-bubble');
@@ -2054,15 +2477,46 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function paste(event) {
     if (closing || event.target?.id !== 'chat-text' || !state.chat) return;
-    // 资源管理器复制的文件在剪贴板中以路径形式存在；有文件就发送文件，否则按普通文本粘贴。
+    // 顺序：资源管理器复制的文件 -> 浏览器/WebView 剪贴板图片 -> Win32 原生剪贴板图片 -> 普通文本。
     event.preventDefault?.();
     const text = event.clipboardData?.getData?.('text') ?? '';
+    const itemImages = Array.from(event.clipboardData?.items ?? [])
+      .filter((item) => item.kind === 'file' && String(item.type || '').startsWith('image/'))
+      .map((item) => item.getAsFile?.())
+      .filter(Boolean);
+    const fileImages = itemImages.length
+      ? itemImages
+      : Array.from(event.clipboardData?.files ?? []).filter((file) => String(file?.type || '').startsWith('image/'));
     void (async () => {
       let paths = [];
       try { paths = await call('clipboard_file_paths'); } catch { paths = []; }
       if (closing) return;
       if (Array.isArray(paths) && paths.length && state.chat) {
-        void runChat('无法发送粘贴的文件。', (chat) => sendPaths(chat, paths));
+        const send = paths.every(isImagePath) ? sendImagePaths : sendPaths;
+        void runChat('无法发送粘贴的文件。', (chat) => send(chat, paths));
+        return;
+      }
+      if (fileImages.length) {
+        const staged = [];
+        for (const file of fileImages) {
+          try {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const ext = (String(file.type || '').split('/')[1] || 'png').replace('jpeg', 'jpg');
+            const path = await call('save_pasted_image', { data: Array.from(bytes), extension: ext });
+            if (typeof path === 'string' && path) staged.push(path);
+          } catch { /* ignore this image and continue */ }
+        }
+        if (closing) return;
+        if (staged.length && state.chat) {
+          void runChat('无法发送粘贴的图片。', (chat) => sendImagePaths(chat, staged));
+          return;
+        }
+      }
+      let nativeImage = null;
+      try { nativeImage = await call('clipboard_image_path'); } catch { nativeImage = null; }
+      if (closing) return;
+      if (typeof nativeImage === 'string' && nativeImage && state.chat) {
+        void runChat('无法发送粘贴的图片。', (chat) => sendImagePaths(chat, [nativeImage]));
         return;
       }
       insertChatText(event.target, text);
@@ -2088,6 +2542,15 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   root.addEventListener('change', change);
   root.addEventListener('submit', submitForm);
   root.addEventListener('paste', paste);
+  body.addEventListener('scroll', () => {
+    const chat = state.chat;
+    if (state.page !== 'chat' || !chat) return;
+    if (atChatBottom()) {
+      if (chat.hasNewMessages) render();
+    } else if (body.scrollTop <= 48) {
+      void loadOlderChat(chat);
+    }
+  }, { passive: true });
   root.addEventListener('keydown', keydown);
   // 默认右键菜单已移除；文本消息气泡使用自定义“全选 / 复制”菜单。
   root.addEventListener('contextmenu', contextMenu);
@@ -2108,6 +2571,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     register('core-status', (status) => { coreRevision += 1; state.core = status; render(); }),
     register('dropcat-state-changed', () => { scheduleStateRefresh(); }),
     register('dropcat-file-drop', (payload) => { void runChat('无法发送拖入的文件。', (chat) => sendPaths(chat, payload?.paths)); }),
+    register('dropcat-open-chat', (payload) => {
+      const peerId = payload?.peer_id;
+      if (!peerId) return;
+      const dev = state.devices?.find((item) => item.id === peerId);
+      if (dev) navigate('chat', dev);
+    }),
   ]).then(async () => {
     if (!closing) await Promise.all([checkCore(), refreshState(), refreshSettings()]);
     if (!closing) scheduleAutoUpdateCheck();

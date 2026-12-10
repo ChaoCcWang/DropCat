@@ -357,7 +357,7 @@ impl MessageCryptoSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PROTOCOL_VERSION;
+    use crate::{CRYPTO_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -404,12 +404,12 @@ mod tests {
             "3dfc6d04cd6f308c5096698440b3db5b4828b200ebfa25c5b7a3633be0"
         );
 
-        // 同时验证当前 PROTOCOL_VERSION (2.0) 密文域分离且双向加解密正常。
+        // 同时验证当前 CRYPTO_PROTOCOL_VERSION (2.0) 密文域分离且双向加解密正常。
         let mut client_v2 = MessageCryptoSession::from_exporter_secret(
             &secret,
             &salt,
             SessionRole::Client,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &client_id,
             &server_id,
         )
@@ -418,7 +418,7 @@ mod tests {
             &secret,
             &salt,
             SessionRole::Server,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &client_id,
             &server_id,
         )
@@ -451,7 +451,7 @@ mod tests {
             &secret,
             &salt,
             SessionRole::Client,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &client_id,
             &server_id,
         )
@@ -460,7 +460,7 @@ mod tests {
             &secret,
             &salt,
             SessionRole::Server,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &client_id,
             &server_id,
         )
@@ -513,7 +513,7 @@ mod tests {
             &secret,
             &salt,
             SessionRole::Client,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &client_id,
             &server_id,
             2,
@@ -538,7 +538,7 @@ mod tests {
             &secret,
             &[0x99; 16],
             SessionRole::Server,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &client_id,
             &server_id,
         )
@@ -547,7 +547,7 @@ mod tests {
             &secret,
             &salt,
             SessionRole::Client,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &client_id,
             &server_id,
         )
@@ -569,12 +569,39 @@ mod tests {
                 &secret,
                 &salt,
                 SessionRole::Client,
-                PROTOCOL_VERSION,
+                CRYPTO_PROTOCOL_VERSION,
                 &client_id,
                 &client_id,
             )
             .err(),
             Some(CryptoSessionError::KeyDerivationFailed)
         );
+    }
+
+    #[test]
+    fn wire_minor_bump_keeps_crypto_domain_frozen() {
+        assert_eq!(PROTOCOL_VERSION.major, CRYPTO_PROTOCOL_VERSION.major);
+        assert_ne!(PROTOCOL_VERSION.minor, CRYPTO_PROTOCOL_VERSION.minor);
+        let (secret, salt, client_id, server_id) = fixture();
+        let mut client = MessageCryptoSession::from_exporter_secret(
+            &secret,
+            &salt,
+            SessionRole::Client,
+            CRYPTO_PROTOCOL_VERSION,
+            &client_id,
+            &server_id,
+        )
+        .unwrap();
+        let mut server = MessageCryptoSession::from_exporter_secret(
+            &secret,
+            &salt,
+            SessionRole::Server,
+            CRYPTO_PROTOCOL_VERSION,
+            &client_id,
+            &server_id,
+        )
+        .unwrap();
+        let frame = client.encrypt(MessageId([9; 16]), b"wire-compatible").unwrap();
+        assert_eq!(server.decrypt(&frame).unwrap(), b"wire-compatible");
     }
 }

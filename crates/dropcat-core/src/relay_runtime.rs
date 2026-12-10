@@ -2754,6 +2754,7 @@ mod tests {
                 "ffeeddccbbaa99887766554433221100",
                 "11223344556677889900aabbccddeeff",
                 dropcat_storage::Direction::Outgoing,
+                dropcat_storage::FileKind::File,
                 secret_file,
                 1024,
                 None,

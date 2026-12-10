@@ -351,7 +351,7 @@ mod tests {
         drive_in_memory_handshake, export_tls_secret, extract_authenticated_peer,
         ExternalP256Signer, PeerCertPolicy, TLS_PAIRING_EXPORTER_LABEL,
     };
-    use crate::{MessageId, PROTOCOL_VERSION};
+    use crate::{MessageId, CRYPTO_PROTOCOL_VERSION};
 
     #[test]
     fn full_two_device_pairing_then_pinned_mtls_and_aead_messages() {
@@ -386,13 +386,13 @@ mod tests {
 
         // 2. 运行 Matrix SAS 先承诺后揭示协商。
         let binding_a = PairingChannelBinding {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: CRYPTO_PROTOCOL_VERSION,
             initiator_id: alice_id,
             responder_id: seen_bob_id,
             tls_exporter_secret: exporter_a,
         };
         let binding_b = PairingChannelBinding {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: CRYPTO_PROTOCOL_VERSION,
             initiator_id: seen_alice_id,
             responder_id: bob_id,
             tls_exporter_secret: exporter_b,
@@ -568,7 +568,7 @@ mod tests {
             &r_client,
             &salt,
             SessionRole::Client,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &alice_id,
             &bob_id,
         )
@@ -577,7 +577,7 @@ mod tests {
             &r_server,
             &salt,
             SessionRole::Server,
-            PROTOCOL_VERSION,
+            CRYPTO_PROTOCOL_VERSION,
             &alice_id,
             &bob_id,
         )
@@ -632,13 +632,13 @@ mod tests {
 
         // 即使 Mallory 尝试原样转发 Bob 与 Alice 的 SAS 公钥与承诺：
         let binding_a = PairingChannelBinding {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: CRYPTO_PROTOCOL_VERSION,
             initiator_id: alice_id,
             responder_id: mallory_id,
             tls_exporter_secret: exp_tls1,
         };
         let binding_b = PairingChannelBinding {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: CRYPTO_PROTOCOL_VERSION,
             initiator_id: mallory_id,
             responder_id: bob_id,
             tls_exporter_secret: exp_tls2,
@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn commitment_mismatch_rejects_responder_key_substitution() {
         let binding = PairingChannelBinding {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: CRYPTO_PROTOCOL_VERSION,
             initiator_id: DeviceId::from_fingerprint([1; 32]),
             responder_id: DeviceId::from_fingerprint([2; 32]),
             tls_exporter_secret: [3; 32],
@@ -684,7 +684,7 @@ mod tests {
         // 禁止本机与自身 DeviceId 执行配对。
         let same = DeviceId::from_fingerprint([7; 32]);
         let self_binding = PairingChannelBinding {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: CRYPTO_PROTOCOL_VERSION,
             initiator_id: same,
             responder_id: same,
             tls_exporter_secret: [9; 32],

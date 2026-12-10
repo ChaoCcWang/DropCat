@@ -1253,13 +1253,13 @@ progress.pairing-progress::-moz-progress-bar {
 }
 
 .msg-bubble {
-  max-width: 82%;
+  min-width: 0;
   padding: 9px 12px;
   border-radius: 12px;
   font-size: 13px;
   line-height: 1.5;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   user-select: text;
 }
 
@@ -1275,6 +1275,11 @@ progress.pairing-progress::-moz-progress-bar {
   border: 1px solid #dde3ec;
 }
 
+.timeline-time {
+  font-size: 11px;
+  color: #728296;
+}
+
 .timeline-meta {
   display: flex;
   align-items: center;
@@ -1285,6 +1290,10 @@ progress.pairing-progress::-moz-progress-bar {
 
 .timeline-meta .meta-warn {
   color: #b86211;
+}
+
+.timeline-meta .meta-read {
+  color: var(--accent, #2f6fed);
 }
 
 /* File message bubble */
@@ -1903,3 +1912,178 @@ progress.file-progress::-moz-progress-bar {
 }
 
 /* Custom desktop context menu removed */
+
+.recalled-bubble {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(127, 127, 127, 0.14);
+  color: var(--muted-foreground, #6b7280);
+  font-size: 12px;
+}
+
+.recalled-bubble .link-button {
+  font-size: 11px;
+}
+
+.file-hint {
+  font-size: 11px;
+  color: var(--muted-foreground, #6b7280);
+  align-self: center;
+}
+
+.chat-image-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+}
+
+.timeline-row.outgoing .chat-image-wrap {
+  align-items: flex-end;
+}
+
+.chat-image-button {
+  padding: 0;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(127, 127, 127, 0.12);
+  cursor: pointer;
+  max-width: 240px;
+}
+
+.chat-image {
+  display: block;
+  max-width: 240px;
+  max-height: 240px;
+  min-width: 80px;
+  min-height: 80px;
+  object-fit: cover;
+}
+
+.chat-image[data-loaded='error'] {
+  display: none;
+}
+
+.chat-loading-older {
+  text-align: center;
+  font-size: 11px;
+  color: var(--muted-foreground, #6b7280);
+  padding: 6px 0 10px;
+}
+
+.new-messages-pill {
+  position: sticky;
+  bottom: 12px;
+  margin: 0 auto;
+  display: block;
+  border: 1px solid var(--accent, #2f6fed);
+  background: var(--accent, #2f6fed);
+  color: #fff;
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+
+.setting-readonly {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-start;
+  font-size: 13px;
+  color: var(--foreground, #111827);
+  max-width: 260px;
+}
+
+.setting-readonly span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast-host {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 1000;
+  pointer-events: none;
+}
+
+.toast {
+  background: rgba(17, 24, 39, 0.92);
+  color: #fff;
+  border-radius: 999px;
+  padding: 8px 16px;
+  font-size: 12px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
+}
+
+.toast.error {
+  background: rgba(185, 28, 28, 0.95);
+}
+
+.bubble-line {
+  --bubble-menu-size: 22px;
+  --bubble-menu-gap: 6px;
+  display: flex;
+  align-items: flex-end;
+  gap: var(--bubble-menu-gap);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.bubble-line.text-bubble-line {
+  /* Cap against the chat row, with separate space for the hover menu. */
+  max-width: min(100%, calc(82% + var(--bubble-menu-size) + var(--bubble-menu-gap)));
+}
+
+.timeline-row.outgoing .bubble-line {
+  justify-content: flex-end;
+}
+
+.timeline-row.incoming .bubble-line {
+  justify-content: flex-start;
+}
+
+.bubble-menu-btn {
+  flex: 0 0 auto;
+  width: var(--bubble-menu-size);
+  height: var(--bubble-menu-size);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #9aa0a6;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.bubble-line:hover .bubble-menu-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.bubble-menu-btn:hover {
+  background: rgba(127, 127, 127, 0.16);
+}
+
+.bubble-menu-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.timeline-row.recalled {
+  align-items: center;
+}
+
+.context-menu-item.danger {
+  color: #b91c1c;
+}

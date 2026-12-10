@@ -15,7 +15,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 /// SQLCipher raw-key length. Keys are stored as `PRAGMA key = "x'<hex>'"`.
 pub const DATABASE_KEY_LEN: usize = 32;
@@ -180,6 +180,8 @@ db_enum!(TransferStatus { Pending => "pending", Accepted => "accepted", Transfer
 // the stored state alone never proves the peer completed its side.
 db_enum!(PairingState { None => "none", PendingConfirmation => "pending_confirmation", CommitUncertain => "commit_uncertain", Available => "available" });
 db_enum!(EndpointTransport { Awdl => "awdl", Lan => "lan", Relay => "relay" });
+db_enum!(FileKind { File => "file", Image => "image" });
+db_enum!(TimelineKind { Message => "message", File => "file" });
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceEndpoint {
@@ -218,6 +220,8 @@ pub struct Message {
     pub text: String,
     pub status: MessageStatus,
     pub created_at: i64,
+    pub recalled_at: Option<i64>,
+    pub read_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +242,75 @@ pub struct FileRecord {
     pub digest: Option<String>,
     pub local_path: Option<String>,
     pub created_at: i64,
+    pub kind: FileKind,
+    pub recalled_at: Option<i64>,
+    pub read_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadState {
+    pub conversation_id: String,
+    pub last_read_created_at: i64,
+    pub last_read_kind: TimelineKind,
+    pub last_read_id: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineCursor {
+    pub created_at: i64,
+    pub kind: TimelineKind,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineEntry {
+    Message(Message),
+    File(FileRecord),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelinePage {
+    pub entries: Vec<TimelineEntry>,
+    pub has_more: bool,
+}
+
+impl TimelineEntry {
+    pub fn created_at(&self) -> i64 {
+        match self {
+            Self::Message(message) => message.created_at,
+            Self::File(file) => file.created_at,
+        }
+    }
+
+    pub fn kind(&self) -> TimelineKind {
+        match self {
+            Self::Message(_) => TimelineKind::Message,
+            Self::File(_) => TimelineKind::File,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Message(message) => &message.id,
+            Self::File(file) => &file.id,
+        }
+    }
+
+    pub fn direction(&self) -> Direction {
+        match self {
+            Self::Message(message) => message.direction,
+            Self::File(file) => file.direction,
+        }
+    }
+
+    pub fn cursor(&self) -> TimelineCursor {
+        TimelineCursor {
+            created_at: self.created_at(),
+            kind: self.kind(),
+            id: self.id().to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +362,7 @@ impl Default for Settings {
 pub struct Storage {
     devices: Connection,
     history: Connection,
+    history_path: Option<PathBuf>,
 }
 
 impl Storage {
@@ -302,7 +376,11 @@ impl Storage {
         }
         let devices = open_devices_store(&devices_path)?;
         let history = open_history_store(history_path, key)?;
-        Ok(Self { devices, history })
+        Ok(Self {
+            devices,
+            history,
+            history_path: Some(history_path.to_path_buf()),
+        })
     }
 
     pub fn open_in_memory(key: &DatabaseKey) -> Result<Self> {
@@ -310,7 +388,11 @@ impl Storage {
         initialize_devices(&mut devices)?;
         let mut history = Connection::open_in_memory()?;
         initialize_history(&mut history, key)?;
-        Ok(Self { devices, history })
+        Ok(Self {
+            devices,
+            history,
+            history_path: None,
+        })
     }
 
     /// Opens the real plaintext device store with a throwaway in-memory history
@@ -323,7 +405,19 @@ impl Storage {
         let mut history = Connection::open_in_memory()?;
         let ephemeral_key = DatabaseKey::generate()?;
         initialize_history(&mut history, &ephemeral_key)?;
-        Ok(Self { devices, history })
+        Ok(Self {
+            devices,
+            history,
+            history_path: Some(history_path.to_path_buf()),
+        })
+    }
+
+    /// Application-managed media cache next to the encrypted history database.
+    /// `None` for in-memory stores, which never auto-accept images.
+    pub fn media_cache_dir(&self) -> Option<PathBuf> {
+        let path = self.history_path.as_ref()?;
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        Some(parent.join("media"))
     }
 
     // Inserts must not claim a completed pairing; only update_pairing_state moves
@@ -348,7 +442,7 @@ impl Storage {
         Ok(self.devices.query_row("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices WHERE id=?1", [id], device_row).optional()?)
     }
     pub fn devices(&self) -> Result<Vec<Device>> {
-        let mut stmt = self.devices.prepare("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices ORDER BY name, id")?;
+        let mut stmt = self.devices.prepare_cached("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices ORDER BY name, id")?;
         let devices = stmt
             .query_map([], device_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -387,6 +481,10 @@ impl Storage {
             )?;
             history_tx.execute(
                 "DELETE FROM files WHERE conversation_id=?1",
+                [conversation_id],
+            )?;
+            history_tx.execute(
+                "DELETE FROM conversation_read_state WHERE conversation_id=?1",
                 [conversation_id],
             )?;
             history_tx.commit()?;
@@ -505,24 +603,24 @@ impl Storage {
         let tx = self
             .history
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = tx.query_row("SELECT sender_id, id, conversation_id, direction, text, status, created_at FROM messages WHERE sender_id=?1 AND id=?2", params![message.sender_id, message.id], message_row).optional()?;
+        let existing = tx.query_row("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at FROM messages WHERE sender_id=?1 AND id=?2", params![message.sender_id, message.id], message_row).optional()?;
         if let Some(old) = existing {
             if old.conversation_id != message.conversation_id
                 || old.direction != message.direction
-                || old.text != message.text
                 || old.created_at != message.created_at
+                || (old.recalled_at.is_none() && old.text != message.text)
             {
                 return Err(Error::MessageConflict);
             }
             tx.commit()?;
             return Ok(InsertMessage::Duplicate);
         }
-        tx.execute("INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![message.sender_id, message.id, message.conversation_id, message.direction.as_str(), message.text, message.status.as_str(), message.created_at])?;
+        tx.execute("INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![message.sender_id, message.id, message.conversation_id, message.direction.as_str(), message.text, message.status.as_str(), message.created_at, message.recalled_at, message.read_at])?;
         tx.commit()?;
         Ok(InsertMessage::Inserted)
     }
     pub fn messages(&self, conversation_id: &str) -> Result<Vec<Message>> {
-        let mut stmt = self.history.prepare("SELECT sender_id, id, conversation_id, direction, text, status, created_at FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
+        let mut stmt = self.history.prepare_cached("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
         let messages = stmt
             .query_map([conversation_id], message_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -554,6 +652,330 @@ impl Storage {
         Ok(())
     }
 
+    /// Transitions one outgoing message from Pending to Unknown without touching
+    /// already acknowledged or failed messages. Returns whether a row changed.
+    pub fn mark_message_unknown_if_pending(&self, sender_id: &str, id: &str) -> Result<bool> {
+        let changed = self.history.execute(
+            "UPDATE messages SET status='unknown' WHERE sender_id=?1 AND id=?2 AND direction='outgoing' AND status='pending'",
+            params![sender_id, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Transitions any leftover Pending outgoing messages (e.g. from a prior crash
+    /// or restart) to Unknown so they can be retried instead of staying stuck.
+    pub fn mark_all_pending_messages_unknown(&self) -> Result<usize> {
+        let changed = self.history.execute(
+            "UPDATE messages SET status='unknown' WHERE direction='outgoing' AND status='pending'",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// Marks one message as recalled. Incoming recall clears the body so the
+    /// receiver no longer keeps the content; outgoing recall keeps it for re-editing.
+    pub fn set_message_recalled(
+        &self,
+        sender_id: &str,
+        id: &str,
+        direction: Direction,
+        recalled_at: i64,
+        clear_text: bool,
+    ) -> Result<()> {
+        let changed = if clear_text {
+            self.history.execute(
+                "UPDATE messages SET recalled_at=?4, text='' WHERE sender_id=?1 AND id=?2 AND direction=?3",
+                params![sender_id, id, direction.as_str(), recalled_at],
+            )?
+        } else {
+            self.history.execute(
+                "UPDATE messages SET recalled_at=?4 WHERE sender_id=?1 AND id=?2 AND direction=?3",
+                params![sender_id, id, direction.as_str(), recalled_at],
+            )?
+        };
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn set_file_recalled(&self, id: &str, recalled_at: i64) -> Result<()> {
+        let changed = self.history.execute(
+            "UPDATE files SET recalled_at=?2 WHERE id=?1",
+            params![id, recalled_at],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Marks previously unread outgoing messages/files at or before the cursor as
+    /// read. Existing read timestamps are never overwritten by an older receipt.
+    pub fn set_outgoing_read_through(
+        &self,
+        conversation_id: &str,
+        cursor: &TimelineCursor,
+        read_at: i64,
+    ) -> Result<usize> {
+        let before = cursor.created_at;
+        let same_kind_is_message = cursor.kind == TimelineKind::Message;
+        let message_changed = if same_kind_is_message {
+            self.history.execute(
+                "UPDATE messages SET read_at=?3
+                 WHERE conversation_id=?1 AND direction='outgoing' AND status='acknowledged' AND read_at IS NULL
+                   AND (created_at < ?2 OR (created_at = ?2 AND id <= ?4))",
+                params![conversation_id, before, read_at, cursor.id],
+            )?
+        } else {
+            self.history.execute(
+                "UPDATE messages SET read_at=?3
+                 WHERE conversation_id=?1 AND direction='outgoing' AND status='acknowledged' AND read_at IS NULL
+                   AND created_at < ?2",
+                params![conversation_id, before, read_at],
+            )?
+        };
+        let file_changed = if same_kind_is_message {
+            self.history.execute(
+                "UPDATE files SET read_at=?3
+                 WHERE conversation_id=?1 AND direction='outgoing' AND read_at IS NULL
+                   AND created_at <= ?2
+                   AND (SELECT status FROM transfers t
+                        WHERE t.file_id=files.id ORDER BY t.updated_at DESC, t.id DESC LIMIT 1) = 'completed'",
+                params![conversation_id, before, read_at],
+            )?
+        } else {
+            self.history.execute(
+                "UPDATE files SET read_at=?3
+                 WHERE conversation_id=?1 AND direction='outgoing' AND read_at IS NULL
+                   AND (created_at < ?2 OR (created_at = ?2 AND id <= ?4))
+                   AND (SELECT status FROM transfers t
+                        WHERE t.file_id=files.id ORDER BY t.updated_at DESC, t.id DESC LIMIT 1) = 'completed'",
+                params![conversation_id, before, read_at, cursor.id],
+            )?
+        };
+        Ok(message_changed + file_changed)
+    }
+
+    pub fn read_state(&self, conversation_id: &str) -> Result<Option<ReadState>> {
+        self.history
+            .query_row(
+                "SELECT conversation_id, last_read_created_at, last_read_kind, last_read_id, updated_at
+                 FROM conversation_read_state WHERE conversation_id=?1",
+                [conversation_id],
+                |r| {
+                    Ok(ReadState {
+                        conversation_id: r.get(0)?,
+                        last_read_created_at: r.get(1)?,
+                        last_read_kind: TimelineKind::from_db(r.get(2)?, 2)?,
+                        last_read_id: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn set_read_state(&self, state: &ReadState) -> Result<()> {
+        self.history.execute(
+            "INSERT INTO conversation_read_state
+             (conversation_id, last_read_created_at, last_read_kind, last_read_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+               last_read_created_at=excluded.last_read_created_at,
+               last_read_kind=excluded.last_read_kind,
+               last_read_id=excluded.last_read_id,
+               updated_at=excluded.updated_at",
+            params![
+                state.conversation_id,
+                state.last_read_created_at,
+                state.last_read_kind.as_str(),
+                state.last_read_id,
+                state.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Latest timeline items, newest first.
+    pub fn timeline_latest(&self, conversation_id: &str, limit: usize) -> Result<TimelinePage> {
+        self.query_timeline(conversation_id, None, "DESC", limit)
+    }
+
+    /// Items strictly older than the cursor, newest first.
+    pub fn timeline_before(
+        &self,
+        conversation_id: &str,
+        cursor: &TimelineCursor,
+        limit: usize,
+    ) -> Result<TimelinePage> {
+        self.query_timeline(conversation_id, Some(("<", cursor)), "DESC", limit)
+    }
+
+    /// Items at or newer than the cursor, oldest first.
+    pub fn timeline_from(
+        &self,
+        conversation_id: &str,
+        cursor: &TimelineCursor,
+        limit: usize,
+    ) -> Result<TimelinePage> {
+        self.query_timeline(conversation_id, Some((">=", cursor)), "ASC", limit)
+    }
+
+    /// Items strictly newer than the cursor, oldest first.
+    pub fn timeline_after(
+        &self,
+        conversation_id: &str,
+        cursor: &TimelineCursor,
+        limit: usize,
+    ) -> Result<TimelinePage> {
+        self.query_timeline(conversation_id, Some((">", cursor)), "ASC", limit)
+    }
+
+    fn query_timeline(
+        &self,
+        conversation_id: &str,
+        cursor: Option<(&str, &TimelineCursor)>,
+        order: &str,
+        limit: usize,
+    ) -> Result<TimelinePage> {
+        if limit == 0 {
+            return Ok(TimelinePage {
+                entries: Vec::new(),
+                has_more: false,
+            });
+        }
+        const BASE: &str = "
+            SELECT item_kind, id, conversation_id, direction, created_at, recalled_at, read_at,
+                   text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id
+            FROM (
+                SELECT 'message' AS item_kind, id, conversation_id, direction, created_at,
+                       recalled_at, read_at, text, status AS message_status,
+                       NULL AS file_kind, NULL AS name, NULL AS size, NULL AS digest, NULL AS local_path,
+                       sender_id, NULL AS request_id
+                FROM messages WHERE conversation_id=?1
+                UNION ALL
+                SELECT 'file' AS item_kind, id, conversation_id, direction, created_at,
+                       recalled_at, read_at, NULL AS text, NULL AS message_status,
+                       kind AS file_kind, name, size, digest, local_path,
+                       NULL AS sender_id, request_id
+                FROM files WHERE conversation_id=?1
+            )";
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let sql = if let Some((operator, _)) = cursor {
+            format!(
+                "{BASE} WHERE (created_at, item_kind, id) {operator} (?2, ?3, ?4)
+                 ORDER BY created_at {order}, item_kind {order}, id {order} LIMIT ?5"
+            )
+        } else {
+            format!(
+                "{BASE} ORDER BY created_at {order}, item_kind {order}, id {order} LIMIT ?2"
+            )
+        };
+        let mut stmt = self.history.prepare_cached(&sql)?;
+        let mut rows = match cursor {
+            Some((_, cursor)) => stmt.query(params![
+                conversation_id,
+                cursor.created_at,
+                cursor.kind.as_str(),
+                cursor.id,
+                fetch
+            ])?,
+            None => stmt.query(params![conversation_id, fetch])?,
+        };
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(timeline_entry_from_row(row)?);
+        }
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        Ok(TimelinePage { entries, has_more })
+    }
+
+    /// Latest incoming timeline item that is still visible, used as the read watermark.
+    pub fn latest_incoming_timeline_entry(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<TimelineEntry>> {
+        let mut stmt = self.history.prepare_cached(
+            "SELECT item_kind, id, conversation_id, direction, created_at, recalled_at, read_at,
+                    text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id
+             FROM (
+                 SELECT 'message' AS item_kind, id, conversation_id, direction, created_at,
+                        recalled_at, read_at, text, status AS message_status,
+                        NULL AS file_kind, NULL AS name, NULL AS size, NULL AS digest, NULL AS local_path,
+                        sender_id, NULL AS request_id
+                 FROM messages WHERE conversation_id=?1
+                 UNION ALL
+                 SELECT 'file' AS item_kind, id, conversation_id, direction, created_at,
+                        recalled_at, read_at, NULL AS text, NULL AS message_status,
+                        kind AS file_kind, name, size, digest, local_path,
+                        NULL AS sender_id, request_id
+                 FROM files WHERE conversation_id=?1
+                   AND (SELECT status FROM transfers t
+                        WHERE t.file_id=files.id ORDER BY t.updated_at DESC, t.id DESC LIMIT 1) = 'completed'
+             )
+             WHERE direction='incoming' AND recalled_at IS NULL
+             ORDER BY created_at DESC, item_kind DESC, id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([conversation_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(timeline_entry_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Total incoming items that are still visible, for device-list unread counts.
+    pub fn incoming_count(&self, conversation_id: &str) -> Result<u64> {
+        let mut stmt = self.history.prepare_cached(
+            "SELECT COUNT(*) FROM (
+                 SELECT direction, recalled_at FROM messages WHERE conversation_id=?1
+                 UNION ALL
+                 SELECT direction, recalled_at FROM files WHERE conversation_id=?1
+             ) WHERE direction='incoming' AND recalled_at IS NULL",
+        )?;
+        let count: i64 = stmt.query_row([conversation_id], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Latest transfer attempt for one file.
+    pub fn latest_transfer(&self, file_id: &str) -> Result<Option<Transfer>> {
+        let mut stmt = self.history.prepare_cached(
+            "SELECT id, file_id, status, bytes_transferred, updated_at, error
+             FROM transfers WHERE file_id=?1 ORDER BY updated_at DESC, id DESC LIMIT 1",
+        )?;
+        stmt.query_row([file_id], |r| {
+            Ok(Transfer {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                status: TransferStatus::from_db(r.get(2)?, 2)?,
+                bytes_transferred: r.get(3)?,
+                updated_at: r.get(4)?,
+                error: r.get(5)?,
+            })
+        })
+        .optional()
+        .map_err(Error::from)
+    }
+
+    /// Files whose latest transfer is still pending, accepted, or transferring.
+    pub fn active_file_records(&self, conversation_id: &str) -> Result<Vec<FileRecord>> {
+        let mut stmt = self.history.prepare_cached(
+            "SELECT f.id, f.conversation_id, f.request_id, f.direction, f.name, f.size,
+                    f.digest, f.local_path, f.created_at, f.kind, f.recalled_at, f.read_at
+             FROM files f
+             WHERE f.conversation_id=?1 AND (
+                 SELECT status FROM transfers t
+                 WHERE t.file_id=f.id ORDER BY t.updated_at DESC, t.id DESC LIMIT 1
+             ) IN ('pending', 'accepted', 'transferring')",
+        )?;
+        let files = stmt
+            .query_map([conversation_id], file_record_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(files)
+    }
+
     // The file record and its initial transfer are persisted atomically.
     pub fn create_file_transfer(&mut self, file: &FileRecord, transfer: &Transfer) -> Result<()> {
         let conversation_exists: bool = self.devices.query_row(
@@ -567,7 +989,7 @@ impl Storage {
         let tx = self
             .history
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO files (id, conversation_id, request_id, direction, name, size, digest, local_path, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![file.id, file.conversation_id, file.request_id, file.direction.as_str(), file.name, file.size, file.digest, file.local_path, file.created_at])?;
+        tx.execute("INSERT INTO files (id, conversation_id, request_id, direction, name, size, digest, local_path, created_at, kind, recalled_at, read_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", params![file.id, file.conversation_id, file.request_id, file.direction.as_str(), file.name, file.size, file.digest, file.local_path, file.created_at, file.kind.as_str(), file.recalled_at, file.read_at])?;
         tx.execute("INSERT INTO transfers (id, file_id, status, bytes_transferred, updated_at, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![transfer.id, transfer.file_id, transfer.status.as_str(), transfer.bytes_transferred, transfer.updated_at, transfer.error])?;
         // A caller must not create a file with an unrelated initial transfer.
         if transfer.file_id != file.id {
@@ -604,26 +1026,38 @@ impl Storage {
         Ok(())
     }
     pub fn files(&self, conversation_id: &str) -> Result<Vec<FileRecord>> {
-        let mut stmt = self.history.prepare("SELECT id, conversation_id, request_id, direction, name, size, digest, local_path, created_at FROM files WHERE conversation_id=?1 ORDER BY created_at, id")?;
+        let mut stmt = self.history.prepare_cached("SELECT id, conversation_id, request_id, direction, name, size, digest, local_path, created_at, kind, recalled_at, read_at FROM files WHERE conversation_id=?1 ORDER BY created_at, id")?;
         let files = stmt
-            .query_map([conversation_id], |r| {
-                Ok(FileRecord {
-                    id: r.get(0)?,
-                    conversation_id: r.get(1)?,
-                    request_id: r.get(2)?,
-                    direction: Direction::from_db(r.get(3)?, 3)?,
-                    name: r.get(4)?,
-                    size: r.get(5)?,
-                    digest: r.get(6)?,
-                    local_path: r.get(7)?,
-                    created_at: r.get(8)?,
-                })
-            })?
+            .query_map([conversation_id], file_record_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(files)
     }
+    pub fn file(&self, id: &str) -> Result<Option<FileRecord>> {
+        self.history
+            .query_row(
+                "SELECT id, conversation_id, request_id, direction, name, size, digest,
+                        local_path, created_at, kind, recalled_at, read_at
+                 FROM files WHERE id=?1",
+                [id],
+                file_record_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn clear_file_recalled(&self, id: &str) -> Result<()> {
+        let changed = self.history.execute(
+            "UPDATE files SET recalled_at=NULL WHERE id=?1",
+            [id],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn transfers(&self, file_id: &str) -> Result<Vec<Transfer>> {
-        let mut stmt = self.history.prepare("SELECT id, file_id, status, bytes_transferred, updated_at, error FROM transfers WHERE file_id=?1 ORDER BY updated_at, id")?;
+        let mut stmt = self.history.prepare_cached("SELECT id, file_id, status, bytes_transferred, updated_at, error FROM transfers WHERE file_id=?1 ORDER BY updated_at, id")?;
         let transfers = stmt
             .query_map([file_id], |r| {
                 Ok(Transfer {
@@ -693,6 +1127,10 @@ impl Storage {
             "DELETE FROM files WHERE conversation_id=?1",
             [conversation_id],
         )?;
+        tx.execute(
+            "DELETE FROM conversation_read_state WHERE conversation_id=?1",
+            [conversation_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -741,7 +1179,7 @@ impl Storage {
     }
 
     pub fn list_device_endpoints(&self, device_id: &str) -> Result<Vec<DeviceEndpoint>> {
-        let mut stmt = self.devices.prepare(
+        let mut stmt = self.devices.prepare_cached(
             "SELECT device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms
              FROM device_endpoints
              WHERE device_id = ?1
@@ -834,6 +1272,9 @@ fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
     if version == 0 {
         tx.execute_batch(HISTORY_SCHEMA)?;
     }
+    if version > 0 && version < 7 {
+        tx.execute_batch(MIGRATION_V7)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -891,6 +1332,9 @@ fn migrate_legacy_schema(conn: &mut Connection) -> Result<()> {
     }
     if version < 6 {
         tx.execute_batch(MIGRATION_V6)?;
+    }
+    if version < 7 {
+        tx.execute_batch(MIGRATION_V7)?;
     }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1039,11 +1483,11 @@ fn create_history_from_legacy(
     for (table, columns) in [
         (
             "messages",
-            "sender_id, id, conversation_id, direction, text, status, created_at",
+            "sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at",
         ),
         (
             "files",
-            "id, conversation_id, request_id, direction, name, size, digest, local_path, created_at",
+            "id, conversation_id, request_id, direction, name, size, digest, local_path, created_at, kind, recalled_at, read_at",
         ),
         (
             "transfers",
@@ -1338,7 +1782,62 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         text: r.get(4)?,
         status: MessageStatus::from_db(r.get(5)?, 5)?,
         created_at: r.get(6)?,
+        recalled_at: r.get(7)?,
+        read_at: r.get(8)?,
     })
+}
+
+fn file_record_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
+    Ok(FileRecord {
+        id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        request_id: r.get(2)?,
+        direction: Direction::from_db(r.get(3)?, 3)?,
+        name: r.get(4)?,
+        size: r.get(5)?,
+        digest: r.get(6)?,
+        local_path: r.get(7)?,
+        created_at: r.get(8)?,
+        kind: FileKind::from_db(r.get(9)?, 9)?,
+        recalled_at: r.get(10)?,
+        read_at: r.get(11)?,
+    })
+}
+
+fn timeline_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineEntry> {
+    let item_kind: String = r.get(0)?;
+    match item_kind.as_str() {
+        "message" => Ok(TimelineEntry::Message(Message {
+            sender_id: r.get(14)?,
+            id: r.get(1)?,
+            conversation_id: r.get(2)?,
+            direction: Direction::from_db(r.get(3)?, 3)?,
+            text: r.get(7)?,
+            status: MessageStatus::from_db(r.get(8)?, 8)?,
+            created_at: r.get(4)?,
+            recalled_at: r.get(5)?,
+            read_at: r.get(6)?,
+        })),
+        "file" => Ok(TimelineEntry::File(FileRecord {
+            id: r.get(1)?,
+            conversation_id: r.get(2)?,
+            request_id: r.get(15)?,
+            direction: Direction::from_db(r.get(3)?, 3)?,
+            name: r.get(10)?,
+            size: r.get(11)?,
+            digest: r.get(12)?,
+            local_path: r.get(13)?,
+            created_at: r.get(4)?,
+            kind: FileKind::from_db(r.get(9)?, 9)?,
+            recalled_at: r.get(5)?,
+            read_at: r.get(6)?,
+        })),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("invalid timeline item kind: {other}").into(),
+        )),
+    }
 }
 
 // Plaintext pairing/device store. It deliberately does not depend on the
@@ -1381,11 +1880,14 @@ CREATE TABLE messages (
     text TEXT NOT NULL,
     status TEXT NOT NULL,
     created_at INTEGER NOT NULL,
+    recalled_at INTEGER,
+    read_at INTEGER,
     PRIMARY KEY(sender_id, id),
     CHECK((direction='incoming' AND status='received') OR
           (direction='outgoing' AND status IN ('pending', 'acknowledged', 'failed', 'unknown')))
 );
 CREATE INDEX messages_conversation ON messages(conversation_id, created_at);
+CREATE INDEX messages_conversation_order ON messages(conversation_id, created_at, id);
 CREATE TABLE files (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
     conversation_id TEXT NOT NULL CHECK(length(conversation_id)>0),
@@ -1395,9 +1897,13 @@ CREATE TABLE files (
     size INTEGER NOT NULL CHECK(size>=0),
     digest TEXT,
     local_path TEXT,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'file' CHECK(kind IN ('file', 'image')),
+    recalled_at INTEGER,
+    read_at INTEGER
 );
 CREATE INDEX files_conversation ON files(conversation_id, created_at);
+CREATE INDEX files_conversation_order ON files(conversation_id, created_at, id);
 CREATE TABLE transfers (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
     file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -1407,6 +1913,13 @@ CREATE TABLE transfers (
     error TEXT
 );
 CREATE INDEX transfers_file ON transfers(file_id, updated_at);
+CREATE TABLE conversation_read_state (
+    conversation_id TEXT PRIMARY KEY NOT NULL CHECK(length(conversation_id)>0),
+    last_read_created_at INTEGER NOT NULL,
+    last_read_kind TEXT NOT NULL CHECK(last_read_kind IN ('message', 'file')),
+    last_read_id TEXT NOT NULL CHECK(length(last_read_id)>0),
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE settings (
     id INTEGER PRIMARY KEY CHECK(id=1),
     device_name TEXT,
@@ -1516,6 +2029,23 @@ CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_v
 const MIGRATION_V6: &str = r#"
 ALTER TABLE settings ADD COLUMN relay_enabled INTEGER NOT NULL DEFAULT 0 CHECK(relay_enabled IN (0, 1));
 ALTER TABLE settings ADD COLUMN relay_url TEXT;
+"#;
+
+const MIGRATION_V7: &str = r#"
+ALTER TABLE messages ADD COLUMN recalled_at INTEGER;
+ALTER TABLE messages ADD COLUMN read_at INTEGER;
+ALTER TABLE files ADD COLUMN kind TEXT NOT NULL DEFAULT 'file' CHECK(kind IN ('file', 'image'));
+ALTER TABLE files ADD COLUMN recalled_at INTEGER;
+ALTER TABLE files ADD COLUMN read_at INTEGER;
+CREATE INDEX messages_conversation_order ON messages(conversation_id, created_at, id);
+CREATE INDEX files_conversation_order ON files(conversation_id, created_at, id);
+CREATE TABLE conversation_read_state (
+    conversation_id TEXT PRIMARY KEY NOT NULL CHECK(length(conversation_id)>0),
+    last_read_created_at INTEGER NOT NULL,
+    last_read_kind TEXT NOT NULL CHECK(last_read_kind IN ('message', 'file')),
+    last_read_id TEXT NOT NULL CHECK(length(last_read_id)>0),
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 #[cfg(test)]

@@ -303,6 +303,11 @@ final class CorePairingIntegrationTests: XCTestCase {
                 && bMsgs.contains(where: { $0.messageId == msgAB && $0.status == .received })
         }
         XCTAssertTrue(deliveredBoth, "双向 AEAD 加密消息应完成持久化确认；A=\(bridgeA.activeChatMessages), B=\(bridgeB.activeChatMessages)")
+        let readBoth = try await waitUntil(timeout: 6.0) {
+            bridgeA.activeChatMessages.contains(where: { $0.messageId == msgAB && $0.readAtMs != nil })
+                && bridgeB.activeChatMessages.contains(where: { $0.messageId == msgBA && $0.readAtMs != nil })
+        }
+        XCTAssertTrue(readBoth, "双方停留在同一个会话时，新消息应直接回执已读")
 
         // B 退出后直接确认收到消息前的预览和未读提醒：先把 A 退回首页（未打开 B 聊天）再接收消息
         await bridgeA.closeChat()
@@ -313,9 +318,13 @@ final class CorePairingIntegrationTests: XCTestCase {
                 && bridgeA.conversationSummaries[idB]?.latestPreview == "设备列表未读红点与系统通知测试"
         }
         XCTAssertTrue(unreadVisible, "未打开聊天页收到消息应更新预览与未读红点；unread=\(bridgeA.unreadCounts), summary=\(bridgeA.conversationSummaries)")
-        bridgeA.markConversationRead(peerId: idB)
-        XCTAssertNil(bridgeA.unreadCounts[idB])
+        XCTAssertNil(bridgeB.activeChatMessages.first(where: { $0.messageId == msgUnread })?.readAtMs)
         await bridgeA.openChat(peerId: idB, databaseURL: dbA)
+        XCTAssertNil(bridgeA.unreadCounts[idB])
+        let readOnOpen = try await waitUntil(timeout: 6.0) {
+            bridgeB.activeChatMessages.contains(where: { $0.messageId == msgUnread && $0.readAtMs != nil })
+        }
+        XCTAssertTrue(readOnOpen, "打开会话后应将此前收到的消息回执已读")
 
         // B 下线后，A 发送新消息必须被拒绝（无离线队列），但历史只读仍保留。
         bridgeB.stop()
@@ -435,6 +444,10 @@ final class CorePairingIntegrationTests: XCTestCase {
                 && bridgeB.activeChatFiles.allSatisfy { $0.status == .completed }
         }
         XCTAssertTrue(bothCompleted, "A=\(bridgeA.activeChatFiles), B=\(bridgeB.activeChatFiles)")
+        let bothFilesRead = try await waitUntil(timeout: 6.0) {
+            bridgeA.activeChatFiles.count == 2 && bridgeA.activeChatFiles.allSatisfy { $0.readAtMs != nil }
+        }
+        XCTAssertTrue(bothFilesRead, "会话保持打开时，完成传输的文件应回执已读")
 
         // 验证原文件未被覆盖，且新文件保存为 photo (1).bin，内容完全一致
         XCTAssertEqual(try Data(contentsOf: existingPhoto), Data("original-do-not-overwrite".utf8))

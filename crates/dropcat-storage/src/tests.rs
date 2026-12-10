@@ -35,6 +35,8 @@ fn message() -> Message {
         text: "hello".into(),
         status: MessageStatus::Received,
         created_at: 2,
+        recalled_at: None,
+        read_at: None,
     }
 }
 fn message_with_text(text: &str) -> Message {
@@ -54,6 +56,9 @@ fn file(path: Option<String>) -> FileRecord {
         digest: None,
         local_path: path,
         created_at: 3,
+        kind: FileKind::File,
+        recalled_at: None,
+        read_at: None,
     }
 }
 fn transfer() -> Transfer {
@@ -964,8 +969,7 @@ fn plaintext_database_migrates_records_version_and_hides_markers() {
         conn.execute_batch(MIGRATION_V4).unwrap();
         conn.execute_batch(MIGRATION_V5).unwrap();
         conn.execute_batch(MIGRATION_V6).unwrap();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
         conn.execute(
             "INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state)
              VALUES ('peer', X'010203', 'SecretLaptopMarker', 'SecretNoteMarker', '192.0.2.1:1234', 1, 'available')",
@@ -1007,8 +1011,6 @@ fn plaintext_database_migrates_records_version_and_hides_markers() {
             [],
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .unwrap();
     }
     // Empty sidecar files must not survive a successful migration.
     for suffix in ["-journal", "-wal", "-shm"] {
@@ -1165,8 +1167,7 @@ fn split_migration_rerun_overwrites_existing_device_store() {
         conn.execute_batch(MIGRATION_V4).unwrap();
         conn.execute_batch(MIGRATION_V5).unwrap();
         conn.execute_batch(MIGRATION_V6).unwrap();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
         conn.execute(
             "INSERT INTO devices (id, public_key, name, paired, pairing_state)
              VALUES ('peer', X'01', 'Laptop', 1, 'available')",
@@ -1391,4 +1392,179 @@ fn sync_file_flushes_a_closed_database_temp_file() {
     fs::write(&path, b"sqlite temp").unwrap();
     sync_file(&path).unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"sqlite temp");
+}
+
+#[test]
+fn v7_recall_read_state_and_media_cache_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let mut store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(store.media_cache_dir(), Some(dir.path().join("media")));
+    setup(&store);
+
+    let incoming = message();
+    store.insert_message(&incoming).unwrap();
+    let outgoing = Message {
+        sender_id: "self".into(),
+        id: "m2".into(),
+        conversation_id: "chat".into(),
+        direction: Direction::Outgoing,
+        text: "outgoing".into(),
+        status: MessageStatus::Acknowledged,
+        created_at: 5,
+        recalled_at: None,
+        read_at: None,
+    };
+    store.insert_message(&outgoing).unwrap();
+
+    store
+        .set_message_recalled("peer", "m1", Direction::Incoming, 10, true)
+        .unwrap();
+    let recalled = store.messages("chat").unwrap();
+    let m1 = recalled.iter().find(|m| m.id == "m1").unwrap();
+    assert_eq!(m1.text, "");
+    assert_eq!(m1.recalled_at, Some(10));
+
+    store
+        .set_message_recalled("self", "m2", Direction::Outgoing, 11, false)
+        .unwrap();
+    let m2 = store
+        .messages("chat")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == "m2")
+        .unwrap();
+    assert_eq!(m2.text, "outgoing");
+    assert_eq!(m2.recalled_at, Some(11));
+
+    // A recalled incoming message tolerates a duplicate original delivery.
+    assert_eq!(
+        store.insert_message(&incoming).unwrap(),
+        InsertMessage::Duplicate
+    );
+
+    let mut outgoing_file = file(None);
+    outgoing_file.id = "f2".into();
+    outgoing_file.conversation_id = "chat".into();
+    outgoing_file.request_id = "request-2".into();
+    outgoing_file.direction = Direction::Outgoing;
+    outgoing_file.created_at = 4;
+    let mut outgoing_transfer = transfer();
+    outgoing_transfer.id = "t2".into();
+    outgoing_transfer.file_id = "f2".into();
+    outgoing_transfer.status = TransferStatus::Completed;
+    store
+        .create_file_transfer(&outgoing_file, &outgoing_transfer)
+        .unwrap();
+    store.set_file_recalled("f2", 12).unwrap();
+    assert_eq!(
+        store
+            .files("chat")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == "f2")
+            .unwrap()
+            .recalled_at,
+        Some(12)
+    );
+
+    let cursor = TimelineCursor {
+        created_at: 5,
+        kind: TimelineKind::Message,
+        id: "m2".into(),
+    };
+    store
+        .set_outgoing_read_through("chat", &cursor, 20)
+        .unwrap();
+    let after = store.messages("chat").unwrap();
+    assert_eq!(
+        after.iter().find(|m| m.id == "m2").unwrap().read_at,
+        Some(20)
+    );
+    let after_file = store
+        .files("chat")
+        .unwrap()
+        .into_iter()
+        .find(|f| f.id == "f2")
+        .unwrap();
+    assert_eq!(after_file.read_at, Some(20));
+
+    let state = ReadState {
+        conversation_id: "chat".into(),
+        last_read_created_at: 5,
+        last_read_kind: TimelineKind::Message,
+        last_read_id: "m2".into(),
+        updated_at: 21,
+    };
+    store.set_read_state(&state).unwrap();
+    assert_eq!(store.read_state("chat").unwrap(), Some(state));
+
+    store.clear_history("chat").unwrap();
+    assert!(store.messages("chat").unwrap().is_empty());
+    assert!(store.files("chat").unwrap().is_empty());
+    assert_eq!(store.read_state("chat").unwrap(), None);
+}
+
+#[test]
+fn timeline_pagination_orders_messages_and_files_with_keyset_cursor() {
+    let mut store = Storage::open_in_memory(&test_key()).unwrap();
+    setup(&store);
+    for (id, created_at) in [("m1", 1), ("m2", 2), ("m3", 3)] {
+        let mut msg = message();
+        msg.id = id.into();
+        msg.created_at = created_at;
+        store.insert_message(&msg).unwrap();
+    }
+    let mut f1 = file(None);
+    f1.id = "f1".into();
+    f1.created_at = 2;
+    let mut t1 = transfer();
+    t1.id = "t1".into();
+    t1.file_id = "f1".into();
+    store.create_file_transfer(&f1, &t1).unwrap();
+
+    let mut f2 = file(None);
+    f2.id = "f2".into();
+    f2.created_at = 4;
+    f2.kind = FileKind::Image;
+    let mut t2 = transfer();
+    t2.id = "t2".into();
+    t2.file_id = "f2".into();
+    t2.status = TransferStatus::Completed;
+    store.create_file_transfer(&f2, &t2).unwrap();
+
+    let latest = store.timeline_latest("chat", 10).unwrap();
+    let ids: Vec<&str> = latest.entries.iter().map(|e| e.id()).collect();
+    assert_eq!(ids, vec!["f2", "m3", "m2", "f1", "m1"]);
+    assert!(!latest.has_more);
+
+    let page = store.timeline_latest("chat", 2).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert!(page.has_more);
+    assert_eq!(page.entries[0].id(), "f2");
+
+    let cursor = TimelineCursor {
+        created_at: 2,
+        kind: TimelineKind::Message,
+        id: "m2".into(),
+    };
+    let before = store.timeline_before("chat", &cursor, 10).unwrap();
+    let before_ids: Vec<&str> = before.entries.iter().map(|e| e.id()).collect();
+    assert_eq!(before_ids, vec!["f1", "m1"]);
+
+    let after = store.timeline_after("chat", &cursor, 10).unwrap();
+    let after_ids: Vec<&str> = after.entries.iter().map(|e| e.id()).collect();
+    assert_eq!(after_ids, vec!["m3", "f2"]);
+
+    // f2 is the newest incoming item; m3 is next once f2 is recalled.
+    let latest_incoming = store.latest_incoming_timeline_entry("chat").unwrap().unwrap();
+    assert_eq!(latest_incoming.id(), "f2");
+    store.set_file_recalled("f2", 9).unwrap();
+    let latest_incoming = store.latest_incoming_timeline_entry("chat").unwrap().unwrap();
+    assert_eq!(latest_incoming.id(), "m3");
+    assert_eq!(store.incoming_count("chat").unwrap(), 4);
+
+    let active = store.active_file_records("chat").unwrap();
+    assert_eq!(active.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["f1"]);
+    assert_eq!(store.latest_transfer("f2").unwrap().unwrap().status, TransferStatus::Completed);
 }

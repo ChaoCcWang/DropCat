@@ -339,6 +339,20 @@ int32_t dropcat_core_retry_message(
     const char *message_id
 );
 
+// 撤回发送方自己的文本消息；未确认或对端不支持扩展帧时返回 -1。
+int32_t dropcat_core_recall_message(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *message_id
+);
+
+// 撤回/取消图片或文件；已完成普通文件或对端不支持扩展帧时返回 -1。
+int32_t dropcat_core_recall_file(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *file_id
+);
+
 // 同步读取指定设备的历史文字消息列表（离线只读可用）；字符串指针仅在回调期间有效。
 int32_t dropcat_core_messages(
     const DropCatCoreHandle *handle,
@@ -350,10 +364,18 @@ int32_t dropcat_core_messages(
         uint8_t direction,
         const char *text,
         uint8_t status,
-        int64_t created_at_ms
+        int64_t created_at_ms,
+        int64_t recalled_at_ms,
+        int64_t read_at_ms
     ),
     void *context,
     uint64_t *out_sequence
+);
+
+// 记录接收方已读到的最新入站时间线项；在线且对端支持扩展帧时立即发送已读回执。
+int32_t dropcat_core_mark_conversation_read(
+    const DropCatCoreHandle *handle,
+    const char *peer_id
 );
 
 // 清除指定设备的本地消息与文件记录（不删除磁盘文件）。
@@ -384,8 +406,24 @@ enum {
     DROPCAT_TRANSFER_REJECTED = 5,
 };
 
+// 文件消息类型。
+enum {
+    DROPCAT_FILE_KIND_FILE = 0,
+    DROPCAT_FILE_KIND_IMAGE = 1,
+};
+
 // 向已认证在线设备发送多文件接收请求；遇到目录、符号链接或不存在文件时整批拒绝。
 int32_t dropcat_core_send_files(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *const *paths,
+    size_t path_count,
+    char *out_request_id_buf,
+    size_t out_request_id_cap
+);
+
+// 发送图片消息；对端不支持扩展或图片超限时退回普通文件确认流程。
+int32_t dropcat_core_send_images(
     const DropCatCoreHandle *handle,
     const char *peer_id,
     const char *const *paths,
@@ -420,6 +458,49 @@ int32_t dropcat_core_reject_file_offer(
     const char *request_id
 );
 
+// 合并时间线分页：消息与文件回调按页内顺序调用。
+// mode: 0=最新，1=游标之前，2=游标之后；before_kind: 1=消息，2=文件。
+int32_t dropcat_core_timeline_page(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    uint8_t mode,
+    int64_t before_created_at,
+    uint8_t before_kind,
+    const char *before_id,
+    size_t limit,
+    void (*message_callback)(
+        void *context,
+        const char *sender_id,
+        const char *message_id,
+        uint8_t direction,
+        const char *text,
+        uint8_t status,
+        int64_t created_at_ms,
+        int64_t recalled_at_ms,
+        int64_t read_at_ms
+    ),
+    void (*file_callback)(
+        void *context,
+        const char *file_id,
+        const char *request_id,
+        uint8_t direction,
+        uint8_t kind,
+        const char *file_name,
+        uint64_t total_bytes,
+        uint64_t transferred_bytes,
+        uint8_t status,
+        const char *local_path,
+        const char *digest,
+        const char *error,
+        int64_t created_at_ms,
+        int64_t recalled_at_ms,
+        int64_t read_at_ms
+    ),
+    void *context,
+    uint8_t *out_has_more,
+    uint64_t *out_sequence
+);
+
 // 同步读取指定设备的文件传输记录与进度。
 int32_t dropcat_core_files(
     const DropCatCoreHandle *handle,
@@ -436,7 +517,10 @@ int32_t dropcat_core_files(
         const char *local_path,
         const char *digest,
         const char *error,
-        int64_t created_at_ms
+        int64_t created_at_ms,
+        uint8_t kind,
+        int64_t recalled_at_ms,
+        int64_t read_at_ms
     ),
     void *context,
     uint64_t *out_sequence

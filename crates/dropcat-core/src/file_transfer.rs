@@ -8,8 +8,60 @@ use sha2::{Digest, Sha256};
 pub const MAX_FILE_NAME_BYTES: usize = 255;
 /// 流式分块读写大小（64 KiB），兼顾吞吐与内存占用。
 pub const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// 单张图片自动接收上限。
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// 单批图片自动接收总大小上限。
+pub const MAX_IMAGE_BATCH_BYTES: u64 = 50 * 1024 * 1024;
 /// 同名文件防覆盖自动递增最大尝试次数。
 const MAX_COLLISION_INDEX: u32 = 10_000;
+
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
+
+/// Checks a file name extension before an image offer is auto-accepted.
+pub fn is_supported_image_name(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    IMAGE_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Validates common image magic bytes without decoding the full file.
+pub fn sniff_image_bytes(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return true;
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return true;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    if bytes.starts_with(b"BM") {
+        return true;
+    }
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        return true;
+    }
+    false
+}
+
+pub fn sniff_image_file(path: &Path) -> Result<bool, FileSecurityError> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 32];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let read = file.read(&mut header[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(sniff_image_bytes(&header[..filled]))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileSecurityError {
@@ -328,6 +380,10 @@ impl StagedFileReceiver {
     }
 
     /// 校验总长度和 SHA-256 摘要，并采用非覆盖策略（同名自动追加 ` (1)`、` (2)`…）原子落盘。
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
     pub fn finalize_and_commit(
         mut self,
         expected_sha256_hex: &str,
@@ -522,5 +578,31 @@ mod tests {
         ));
         drop(recv4);
         assert!(!save_dir.join(".dropcat-part-t4.tmp").exists());
+    }
+
+    #[test]
+    fn image_extension_and_magic_validation() {
+        assert!(is_supported_image_name("photo.PNG"));
+        assert!(is_supported_image_name("a.b.webp"));
+        assert!(!is_supported_image_name("photo.exe"));
+        assert!(!is_supported_image_name("no-extension"));
+
+        assert!(sniff_image_bytes(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+        assert!(sniff_image_bytes(&[0xff, 0xd8, 0xff, 0xe0]));
+        assert!(sniff_image_bytes(b"GIF89a...."));
+        assert!(sniff_image_bytes(b"RIFF\0\0\0\0WEBPVP8 "));
+        assert!(sniff_image_bytes(b"BM\0\0"));
+        assert!(sniff_image_bytes(b"II*\0rest"));
+        assert!(!sniff_image_bytes(b"\0\0\0\x20ftypheic"));
+        assert!(!sniff_image_bytes(b"MZ\x90\0"));
+        assert!(!sniff_image_bytes(b"not an image"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fake.png");
+        fs::write(&path, b"plain text").unwrap();
+        assert!(!sniff_image_file(&path).unwrap());
+        let png = dir.path().join("real.png");
+        fs::write(&png, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+        assert!(sniff_image_file(&png).unwrap());
     }
 }

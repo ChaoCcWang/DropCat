@@ -99,7 +99,7 @@ final class CoreBridgeTests: XCTestCase {
         }
         bridge.start()
         await fulfillment(of: [delivered], timeout: 5)
-        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 0, available: false))
+        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 1, available: false))
         bridge.stop()
         XCTAssertNil(bridge.status)
         subscription.cancel()
@@ -294,6 +294,54 @@ final class CoreBridgeTests: XCTestCase {
 }
 
 final class WindowLayoutTests: XCTestCase {
+    func testChatScrollFollowsConsecutiveSendsEvenWhenLastBubbleIsNotAtBottom() {
+        let first = chatMessage("one", direction: .outgoing)
+        let second = chatMessage("two", direction: .outgoing)
+        let third = chatMessage("three", direction: .outgoing)
+
+        XCTAssertEqual(chatScrollUpdate(from: [], to: [first]), .followBottom)
+        XCTAssertEqual(chatScrollUpdate(from: [first], to: [first, second]), .followBottom)
+        XCTAssertEqual(chatScrollUpdate(from: [first, second], to: [first, second, third]), .followBottom)
+    }
+
+    func testChatScrollOnlyShowsNewIncomingWhenBrowsingHistory() {
+        let current = chatMessage("current", direction: .outgoing)
+        let received = chatMessage("incoming", direction: .incoming)
+        let recalled = chatMessage("recalled", direction: .incoming, recalled: true)
+
+        XCTAssertEqual(chatScrollUpdate(from: [current], to: [received, current]), .showNewMessages)
+        XCTAssertEqual(chatScrollUpdate(from: [current], to: [current, received], followsBottom: true), .followBottom)
+        XCTAssertEqual(chatScrollUpdate(from: [current], to: [received, current], restoringHistory: true), .none)
+        XCTAssertEqual(chatScrollUpdate(from: [current], to: [received, current, chatMessage("new", direction: .incoming)], restoringHistory: true), .showNewMessages)
+        XCTAssertEqual(chatScrollUpdate(from: [current], to: [current, recalled]), .none)
+        let read = chatMessage("current", direction: .outgoing, readAtMs: 100)
+        XCTAssertEqual(chatScrollUpdate(from: [current], to: [read]), .none)
+    }
+
+    func testChatScrollCorrectsBottomAfterContentResizesButNotAfterUserScroll() {
+        let pinned = ChatScrollMetrics(contentFrame: CGRect(x: 0, y: -200, width: 400, height: 600), viewportHeight: 400)
+        let grew = ChatScrollMetrics(contentFrame: CGRect(x: 0, y: -200, width: 400, height: 660), viewportHeight: 400)
+        let scrolled = ChatScrollMetrics(contentFrame: CGRect(x: 0, y: -140, width: 400, height: 600), viewportHeight: 400)
+        let smallerViewport = ChatScrollMetrics(contentFrame: pinned.contentFrame, viewportHeight: 360)
+        XCTAssertTrue(pinned.isNearBottom)
+        XCTAssertFalse(grew.isNearBottom)
+        XCTAssertTrue(grew.needsBottomCorrection(from: pinned))
+        XCTAssertTrue(smallerViewport.needsBottomCorrection(from: pinned))
+        XCTAssertFalse(scrolled.needsBottomCorrection(from: pinned))
+    }
+
+    private func chatMessage(_ id: String, direction: ChatMessageDirection, recalled: Bool = false, readAtMs: Int64? = nil) -> ChatTimelineItem {
+        .message(ChatMessage(senderId: "sender", messageId: id, direction: direction, text: id,
+                             status: direction == .incoming ? .received : .acknowledged,
+                             createdAtMs: 1, recalledAtMs: recalled ? 2 : nil, readAtMs: readAtMs))
+    }
+
+    private func chatScrollUpdate(from previous: [ChatTimelineItem], to current: [ChatTimelineItem],
+                                  followsBottom: Bool = false, restoringHistory: Bool = false) -> ChatTimelineScrollUpdate {
+        ChatTimelineScrollUpdate.resolve(previousIds: previous.map(\.id), current: current,
+                                         followsBottom: followsBottom, restoringHistory: restoringHistory)
+    }
+
     func testUsesDefaultContentSizeAndCentersInVisibleFrame() {
         let screen = NSRect(x: 100, y: 50, width: 1440, height: 1200)
         let frame = WindowLayout.initialFrame(in: screen, frameInsets: NSSize(width: 0, height: 28))
