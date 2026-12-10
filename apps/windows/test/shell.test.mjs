@@ -3,12 +3,18 @@ import test from 'node:test';
 import {
   compareSemver,
   escapeHtml,
+  extractReleaseTagFromUrl,
   formatBytes,
   formatDeviceTitle,
+  GITHUB_EXPANDED_ASSETS_URL,
+  GITHUB_LATEST_MANIFEST_URL,
+  GITHUB_LATEST_RELEASE_PAGE_URL,
+  GITHUB_LATEST_RELEASE_URL,
   isAllowedGitHubUrl,
   mergeChatTimeline,
   mountApp,
   parseGitHubRelease,
+  parseReleaseAssetsHtml,
   parseSemver,
   renderFileBubble,
   splitDisplayFileName,
@@ -444,6 +450,8 @@ function createHarness(overrides = {}) {
       case 'open_in_explorer':
       case 'open_release_url':
         return true;
+      case 'fetch_update_resource':
+        return { status: 404, url: args.url, body: '', rate_limit_reset: null };
       case 'download_and_open_update':
         return 'C:\\Temp\\DropCat-update-0.2.0.exe';
       case 'send_message':
@@ -908,6 +916,106 @@ test('GitHub release updater parses semver, validates URLs, shows banner and ope
   h.root.querySelector('button[data-action="check-updates"]').dispatch('click');
   await flush();
   assert.equal(fetchCount, 2);
+
+  h.win.triggerBeforeUnload();
+});
+
+test('update check prefers latest.json and resolves the Windows asset from expanded assets without the API', async () => {
+  const manifest = {
+    tag_name: 'v0.2.0',
+    name: '抛猫 v0.2.0',
+    body: '',
+    draft: false,
+    prerelease: false,
+    html_url: 'https://github.com/ChaoCcWang/DropCat/releases/tag/v0.2.0',
+    assets: [{
+      name: 'DropCat-0.2.0-macOS-universal.dmg',
+      browser_download_url: 'https://github.com/ChaoCcWang/DropCat/releases/download/v0.2.0/DropCat-0.2.0-macOS-universal.dmg',
+    }],
+  };
+  const assetsHtml = [
+    '<a href="/ChaoCcWang/DropCat/releases/download/v0.2.0/DropCat-0.2.0-Windows-x64-setup.exe">',
+    '<a href="/ChaoCcWang/DropCat/releases/download/v0.2.0/DropCat-0.2.0-macOS-universal.dmg">',
+  ].join('');
+  const requests = [];
+  const h = createHarness({
+    fetch: async (url) => {
+      requests.push(url);
+      if (url === GITHUB_LATEST_MANIFEST_URL) return { status: 200, json: async () => manifest };
+      if (url === `${GITHUB_EXPANDED_ASSETS_URL}v0.2.0`) return { status: 200, text: async () => assetsHtml };
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  await h.app.ready;
+  await flush();
+
+  assert.deepEqual(requests, [GITHUB_LATEST_MANIFEST_URL, `${GITHUB_EXPANDED_ASSETS_URL}v0.2.0`]);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /发现新版本 v0\.2\.0/);
+  h.root.querySelector('button[data-action="open-update-download"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'download_and_open_update'
+    && c.args.url.endsWith('DropCat-0.2.0-Windows-x64-setup.exe')
+    && c.args.version === '0.2.0'));
+
+  h.win.triggerBeforeUnload();
+});
+
+test('update check falls back to the releases/latest redirect when latest.json is unavailable', async () => {
+  const finalUrl = 'https://github.com/ChaoCcWang/DropCat/releases/tag/v0.2.0';
+  const requests = [];
+  const h = createHarness({
+    fetch: async (url) => {
+      requests.push(url);
+      if (url === GITHUB_LATEST_MANIFEST_URL) return { status: 404, url, text: async () => '', json: async () => ({}) };
+      if (url === GITHUB_LATEST_RELEASE_PAGE_URL) return { status: 200, url: finalUrl, text: async () => '' };
+      if (url === `${GITHUB_EXPANDED_ASSETS_URL}v0.2.0`) {
+        return {
+          status: 200,
+          text: async () => '<a href="/ChaoCcWang/DropCat/releases/download/v0.2.0/DropCat-0.2.0-Windows-x64-setup.exe">x</a>',
+        };
+      }
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  await h.app.ready;
+  await flush();
+
+  assert.deepEqual(requests, [
+    GITHUB_LATEST_MANIFEST_URL,
+    GITHUB_LATEST_RELEASE_PAGE_URL,
+    `${GITHUB_EXPANDED_ASSETS_URL}v0.2.0`,
+  ]);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /发现新版本 v0\.2\.0/);
+  assert.equal(extractReleaseTagFromUrl(finalUrl), 'v0.2.0');
+  assert.equal(extractReleaseTagFromUrl('https://evil.example.com/ChaoCcWang/DropCat/releases/tag/v0.2.0'), null);
+  assert.equal(parseReleaseAssetsHtml('<a href="/Other/Repo/releases/download/v1/a.exe">').length, 0);
+  assert.equal(parseReleaseAssetsHtml('<a href="/ChaoCcWang/DropCat/releases/download/v0.2.0/a.exe">')[0].name, 'a.exe');
+
+  h.win.triggerBeforeUnload();
+});
+
+test('manual update check reports the API quota reset time when every feed is rate limited', async () => {
+  const reset = Math.floor(Date.now() / 1000) + 120;
+  const h = createHarness({
+    fetch: async (url) => {
+      if (url === GITHUB_LATEST_MANIFEST_URL) return { status: 500, url, text: async () => '' };
+      if (url === GITHUB_LATEST_RELEASE_PAGE_URL) return { status: 500, url, text: async () => '' };
+      if (url === GITHUB_LATEST_RELEASE_URL) return { status: 403, url, rateLimitReset: reset, text: async () => '{}' };
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  await h.app.ready;
+  await flush();
+
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="check-updates"]').dispatch('click');
+  await flush();
+  await flush();
+
+  const html = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(html, /GitHub API 请求受限/);
+  assert.match(html, /约 2 分钟/);
 
   h.win.triggerBeforeUnload();
 });

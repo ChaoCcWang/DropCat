@@ -35,6 +35,10 @@ export function mergeChatTimeline(messages, files) {
 
 export const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/ChaoCcWang/DropCat/releases/latest';
 export const GITHUB_RELEASES_PAGE_URL = 'https://github.com/ChaoCcWang/DropCat/releases';
+// 以下两个地址走 GitHub 网页/CDN，不消耗 api.github.com 的未认证配额（60 次/小时/IP）。
+export const GITHUB_LATEST_MANIFEST_URL = 'https://github.com/ChaoCcWang/DropCat/releases/latest/download/latest.json';
+export const GITHUB_LATEST_RELEASE_PAGE_URL = 'https://github.com/ChaoCcWang/DropCat/releases/latest';
+export const GITHUB_EXPANDED_ASSETS_URL = 'https://github.com/ChaoCcWang/DropCat/releases/expanded_assets/';
 
 export function parseSemver(raw) {
   const cleaned = String(raw ?? '').trim().replace(/^[vV]/, '');
@@ -149,6 +153,175 @@ export function parseGitHubRelease(payload, currentVersion) {
       downloadUrl,
     },
   };
+}
+
+export function extractReleaseTagFromUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl ?? '').trim());
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com') return null;
+    const prefix = '/chaoccwang/dropcat/releases/tag/';
+    if (!parsed.pathname.toLowerCase().startsWith(prefix)) return null;
+    const tag = decodeURIComponent(parsed.pathname.slice(prefix.length)).replace(/^\/+|\/+$/g, '');
+    return tag || null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseReleaseAssetsHtml(html) {
+  const pattern = /\/ChaoCcWang\/DropCat\/releases\/download\/[^"'<>\s]+/gi;
+  const seen = new Set();
+  const assets = [];
+  for (const match of String(html ?? '').matchAll(pattern)) {
+    const path = match[0];
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const downloadUrl = `https://github.com${path}`;
+    if (!isAllowedGitHubUrl(downloadUrl)) continue;
+    let name = '';
+    try {
+      name = decodeURIComponent(new URL(downloadUrl).pathname.split('/').pop() ?? '');
+    } catch {
+      name = '';
+    }
+    if (name) assets.push({ name, browser_download_url: downloadUrl });
+  }
+  return assets;
+}
+
+// 整次更新检查的总时间预算，避免多条回退链路叠加导致“检查中”等待过久。
+const UPDATE_CHECK_BUDGET_MS = 20000;
+
+function remainingCheckBudget(deadline) {
+  return Math.max(1000, deadline - Date.now());
+}
+
+function createInvokeFetcher(call) {
+  return async (url, options = {}) => {
+    const headers = options.headers ?? {};
+    const accept = headers.Accept ?? headers.accept ?? null;
+    const apiVersion = headers['X-GitHub-Api-Version'] ?? headers['x-github-api-version'] ?? null;
+    const result = await call('fetch_update_resource', {
+      url,
+      accept,
+      timeoutMs: options.timeoutMs ?? null,
+      apiVersion,
+    });
+    const body = String(result?.body ?? '');
+    return {
+      status: Number(result?.status ?? 0),
+      url: String(result?.url ?? url),
+      rateLimitReset: result?.rate_limit_reset ?? null,
+      text: async () => body,
+      json: async () => JSON.parse(body),
+    };
+  };
+}
+
+async function fetchWindowsAssetUrl(fetcher, tagName, deadline) {
+  try {
+    const response = await fetcher(`${GITHUB_EXPANDED_ASSETS_URL}${encodeURIComponent(tagName)}`, {
+      method: 'GET',
+      headers: { Accept: 'text/html' },
+      timeoutMs: remainingCheckBudget(deadline),
+    });
+    if (response?.status !== 200 || typeof response.text !== 'function') return null;
+    return selectWindowsAssetUrl(parseReleaseAssetsHtml(await response.text()));
+  } catch {
+    return null;
+  }
+}
+
+function rateLimitMessage(response) {
+  const reset = Number(response?.rateLimitReset);
+  if (Number.isFinite(reset) && reset > 0) {
+    const minutes = Math.max(1, Math.ceil((reset * 1000 - Date.now()) / 60000));
+    return `GitHub API 请求受限（当前出口 IP 配额已用完），约 ${minutes} 分钟后可重试；也可直接打开发布页手动下载。`;
+  }
+  return 'GitHub API 请求受限，请稍后再试或直接打开发布页。';
+}
+
+// 更新检查优先走不占 API 配额的路径：
+// 1. Release 附件 latest.json（GitHub CDN）；
+// 2. github.com/.../releases/latest 的 302 跳转读取 tag；
+// 3. 最后才回退到 api.github.com。
+async function fetchLatestRelease(fetcher, currentVersion) {
+  const current = parseSemver(currentVersion);
+  if (!current) {
+    return { status: 'error', message: `本机版本号格式无效（${currentVersion}）` };
+  }
+  const deadline = Date.now() + UPDATE_CHECK_BUDGET_MS;
+  const request = (url, headers) => fetcher(url, {
+    method: 'GET',
+    headers,
+    timeoutMs: remainingCheckBudget(deadline),
+  });
+
+  try {
+    const response = await request(GITHUB_LATEST_MANIFEST_URL, { Accept: 'application/json' });
+    if (response?.status === 200) {
+      const parsed = parseGitHubRelease(await response.json(), currentVersion);
+      if (parsed.status !== 'error') {
+        if (parsed.status === 'available' && parsed.release && !parsed.release.downloadUrl) {
+          // latest.json 由 macOS 流程生成，可能没有 Windows 资产，按 tag 从网页补齐。
+          parsed.release.downloadUrl = await fetchWindowsAssetUrl(fetcher, parsed.release.tagName, deadline);
+        }
+        return parsed;
+      }
+    }
+  } catch {
+    // 继续尝试网页重定向路径。
+  }
+
+  try {
+    const response = await request(GITHUB_LATEST_RELEASE_PAGE_URL, { Accept: 'text/html' });
+    const tag = extractReleaseTagFromUrl(response?.url);
+    if (tag) {
+      const latest = parseSemver(tag);
+      if (!latest) {
+        return { status: 'error', message: `远端版本号格式不受支持（${tag}）` };
+      }
+      if (compareSemver(latest, current) <= 0) {
+        return { status: 'up-to-date', currentVersion: current.normalized };
+      }
+      return {
+        status: 'available',
+        currentVersion: current.normalized,
+        release: {
+          tagName: tag,
+          version: latest.normalized,
+          title: `抛猫 ${tag}`,
+          notes: '',
+          releasePageUrl: String(response.url),
+          downloadUrl: await fetchWindowsAssetUrl(fetcher, tag, deadline),
+        },
+      };
+    }
+    if (response?.status === 404) {
+      return { status: 'none', currentVersion: current.normalized };
+    }
+  } catch {
+    // 继续尝试 API 兜底。
+  }
+
+  try {
+    const response = await request(GITHUB_LATEST_RELEASE_URL, {
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    });
+    if (response?.status === 200) {
+      return parseGitHubRelease(await response.json(), currentVersion);
+    }
+    if (response?.status === 404) {
+      return { status: 'none', currentVersion: current.normalized };
+    }
+    if (response?.status === 403 || response?.status === 429) {
+      return { status: 'error', message: rateLimitMessage(response) };
+    }
+    return { status: 'error', message: `检查更新失败（HTTP ${response?.status ?? '未知'}）。` };
+  } catch {
+    return { status: 'error', message: '无法连接 GitHub，请检查网络后重试。' };
+  }
 }
 
 export function validateManualEndpoint(hostValue, portValue) {
@@ -766,7 +939,7 @@ const errorText = (error, fallback) => typeof error === 'string' && error.trim()
 
 // The controller only requires a root element and injected platform services;
 // the production entry point below supplies Tauri, and tests supply doubles.
-export function mountApp(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window, fetch: fetcher = hostWindow?.fetch?.bind(hostWindow) } = {}) {
+export function mountApp(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window, fetch: fetcher = createInvokeFetcher(call) } = {}) {
   let closing = false;
   let coreRevision = 0;
   let countdown;
@@ -1420,62 +1593,28 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   }
 
   async function checkUpdates(manual = false) {
-    if (closing || typeof fetcher !== 'function') {
-      if (manual && !closing) {
-        state.update = { status: 'error', message: '当前环境不支持网络检查更新，请直接打开发布页。' };
-        render();
-      }
-      return;
-    }
+    if (closing) return;
     const revision = ++updateRevision;
     const currentVersion = state.core?.app_version || '0.1.12';
     if (manual) {
       state.update = { status: 'checking' };
       render();
     }
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timeoutId = controller ? hostWindow.setTimeout?.(() => controller.abort(), 10000) : null;
+    let result;
     try {
-      const response = await fetcher(GITHUB_LATEST_RELEASE_URL, {
-        method: 'GET',
-        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
-        signal: controller?.signal,
-      });
-      if (closing || revision !== updateRevision) return;
-      if (response.status === 200) {
-        const payload = await response.json();
-        if (closing || revision !== updateRevision) return;
-        const parsed = parseGitHubRelease(payload, currentVersion);
-        if (manual || parsed.status === 'available') {
-          state.update = parsed;
-          render();
-        }
-      } else if (response.status === 404) {
-        if (manual) {
-          state.update = { status: 'none', currentVersion };
-          render();
-        }
-      } else if (response.status === 403 || response.status === 429) {
-        if (manual) {
-          state.update = { status: 'error', message: 'GitHub API 请求受限，请稍后再试或直接打开发布页。' };
-          render();
-        }
-      } else if (manual) {
-        state.update = { status: 'error', message: `检查更新失败（HTTP ${response.status}）。` };
-        render();
-      }
+      result = await fetchLatestRelease(fetcher, currentVersion);
     } catch {
-      if (!closing && revision === updateRevision && manual) {
-        state.update = { status: 'error', message: '无法连接 GitHub，请检查网络后重试。' };
-        render();
-      }
-    } finally {
-      if (timeoutId != null) hostWindow.clearTimeout?.(timeoutId);
+      result = { status: 'error', message: '无法连接 GitHub，请检查网络后重试。' };
+    }
+    if (closing || revision !== updateRevision) return;
+    if (manual || result.status === 'available') {
+      state.update = result;
+      render();
     }
   }
 
   function scheduleAutoUpdateCheck() {
-    if (closing || typeof fetcher !== 'function') return;
+    if (closing) return;
     const now = Date.now();
     try {
       const last = Number(hostWindow?.localStorage?.getItem('dropcat.updater.lastAutoCheckAt') ?? 0);

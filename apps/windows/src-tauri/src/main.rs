@@ -58,6 +58,16 @@ struct NetworkAddress {
     is_loopback: bool,
 }
 
+/// 更新检查所需的 GitHub 资源响应。由 Rust 侧发起请求，避免 WebView 的 CORS/CSP
+/// 限制，并让 latest.json / 网页重定向等免 API 配额路径可用。
+#[derive(serde::Serialize)]
+struct UpdateResource {
+    status: u16,
+    url: String,
+    body: String,
+    rate_limit_reset: Option<u64>,
+}
+
 #[tauri::command]
 async fn core_status(
     app: tauri::AppHandle,
@@ -410,6 +420,99 @@ async fn open_release_url(url: String) -> Result<bool, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// 更新检查允许访问的 GitHub 地址：仅本仓库 Release、API 与 Release 资产 CDN，HTTPS。
+fn is_allowed_update_fetch_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    match host.as_str() {
+        "github.com" => path.starts_with("/chaoccwang/dropcat/"),
+        "api.github.com" => path.starts_with("/repos/chaoccwang/dropcat/"),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
+/// 抓取更新检查所需的 GitHub 页面/清单。
+///
+/// 前端运行在 WebView 中，`fetch` 访问 github.com 会被 CORS 拒绝、访问其他域名还会被
+/// CSP 拦截，因此统一由 Rust 侧发起请求；`latest.json` 与 `/releases/latest` 跳转都
+/// 不消耗 api.github.com 的 60 次/小时/IP 配额。
+#[tauri::command]
+async fn fetch_update_resource(
+    url: String,
+    accept: Option<String>,
+    timeout_ms: Option<u64>,
+    api_version: Option<String>,
+) -> Result<UpdateResource, String> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "更新地址无效".to_string())?;
+    if !is_allowed_update_fetch_url(&parsed) {
+        return Err("拒绝访问未受信任的更新地址".into());
+    }
+    let accept = accept.filter(|value| {
+        matches!(
+            value.as_str(),
+            "application/json" | "text/html" | "application/vnd.github+json"
+        )
+    });
+    let api_version = api_version.filter(|value| {
+        !value.is_empty()
+            && value.len() <= 32
+            && value.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
+    });
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(1_000, 15_000));
+    let connect_timeout = Duration::from_secs(5).min(timeout);
+    let client = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("更新请求重定向次数过多")
+            } else if !is_allowed_update_fetch_url(attempt.url()) {
+                attempt.error("更新请求重定向到未受信任的地址")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .user_agent(concat!("DropCat/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| "无法初始化更新检查网络客户端".to_string())?;
+    let mut request = client.get(parsed);
+    if let Some(accept) = accept {
+        request = request.header(reqwest::header::ACCEPT, accept);
+    }
+    if let Some(api_version) = api_version {
+        request = request.header("x-github-api-version", api_version);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("无法连接 GitHub：{error}"))?;
+    let status = response.status().as_u16();
+    let final_url = response.url().clone();
+    if !is_allowed_update_fetch_url(&final_url) {
+        return Err("更新请求被重定向到未受信任的地址".into());
+    }
+    let rate_limit_reset = response
+        .headers()
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("读取更新响应失败：{error}"))?;
+    Ok(UpdateResource {
+        status,
+        url: final_url.to_string(),
+        body,
+        rate_limit_reset,
+    })
+}
+
 #[tauri::command]
 async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsDto, String> {
     let st = Arc::clone(state.inner());
@@ -631,6 +734,7 @@ fn main() {
             reject_file_offer,
             open_in_explorer,
             open_release_url,
+            fetch_update_resource,
             get_settings,
             save_settings,
             test_relay_connection,
@@ -924,4 +1028,48 @@ fn build_desktop_error_html(retry_url: &str, status_code: i32) -> String {
 </body>
 </html>"#
     )
+}
+
+#[cfg(test)]
+mod update_fetch_tests {
+    use super::is_allowed_update_fetch_url;
+
+    fn allowed(raw: &str) -> bool {
+        is_allowed_update_fetch_url(&reqwest::Url::parse(raw).unwrap())
+    }
+
+    #[test]
+    fn allows_only_dropcat_https_endpoints() {
+        assert!(allowed(
+            "https://github.com/ChaoCcWang/DropCat/releases/latest"
+        ));
+        assert!(allowed(
+            "https://github.com/ChaoCcWang/DropCat/releases/latest/download/latest.json"
+        ));
+        assert!(allowed(
+            "https://github.com/ChaoCcWang/DropCat/releases/expanded_assets/v0.1.12"
+        ));
+        assert!(allowed(
+            "https://api.github.com/repos/ChaoCcWang/DropCat/releases/latest"
+        ));
+        assert!(allowed(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/x"
+        ));
+        assert!(!allowed(
+            "https://github.com/other/repo/releases/latest"
+        ));
+        assert!(!allowed(
+            "http://github.com/ChaoCcWang/DropCat/releases/latest"
+        ));
+        assert!(!allowed(
+            "https://evil.example.com/ChaoCcWang/DropCat/"
+        ));
+        assert!(!allowed(
+            "https://api.github.com/repos/other/repo/releases/latest"
+        ));
+        assert!(!allowed(
+            "https://raw.githubusercontent.com/ChaoCcWang/DropCat/main/README.md"
+        ));
+        assert!(!allowed("file:///etc/passwd"));
+    }
 }

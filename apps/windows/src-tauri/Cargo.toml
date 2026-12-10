@@ -22,6 +22,7 @@ dropcat-core = { path = "../../../crates/dropcat-core", default-features = false
 dropcat-relay-proto = { path = "../../../crates/dropcat-relay-proto" }
 dropcat-storage = { path = "../../../crates/dropcat-storage", default-features = false }
 mdns-sd = { version = "=0.22.1", default-features = false }
+reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls", "http2", "system-proxy"] }
 rfd = { version = "=0.18.0", default-features = false }
 tauri = { version = "=2.13.0", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
