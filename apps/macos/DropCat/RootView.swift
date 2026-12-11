@@ -4035,9 +4035,13 @@ private struct SettingsView: View {
 
                     SettingsSection(title: "关于") {
                         HStack(spacing: 12) {
-                            Image(systemName: "pawprint")
-                                .frame(width: 20)
-                                .foregroundColor(.secondary)
+                            if let icon = DropCatAppIcon.image {
+                                Image(nsImage: icon)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 20, height: 20)
+                                    .accessibilityHidden(true)
+                            }
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("抛猫（DropCat）")
                                 Text("版本 \(appVersion) · 局域网安全文件与消息工具")

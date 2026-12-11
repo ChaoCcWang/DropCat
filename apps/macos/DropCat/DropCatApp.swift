@@ -6,6 +6,19 @@ private enum MainWindowID {
     static let main = "main"
 }
 
+@MainActor
+enum DropCatAppIcon {
+    static let image = (Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String)
+        .flatMap { Bundle.main.url(forResource: $0, withExtension: nil) }
+        .flatMap { NSImage(contentsOf: $0) }
+
+    static let menuBarImage: NSImage? = {
+        guard let icon = image?.copy() as? NSImage else { return nil }
+        icon.size = NSSize(width: 18, height: 18)
+        return icon
+    }()
+}
+
 final class DropCatAppDelegate: NSObject, NSApplicationDelegate {
     weak var core: CoreBridge?
     weak var permissions: PermissionOnboarding?
@@ -18,10 +31,6 @@ final class DropCatAppDelegate: NSObject, NSApplicationDelegate {
             self?.showMainWindow()
             self?.core?.requestOpenChatFromNotification(peerId: peerId)
         }
-        // 统一使用系统渲染的应用图标（Dock 静态图标与运行态图标一致）。
-        // macOS 26 会自动把旧的透明 icns 合成到圆角方形背景上，直接用 icns 会导致
-        // 运行前后的 Dock 图标不一致，因此以系统合成后的图标为准。
-        NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -621,8 +630,16 @@ struct DropCatApp: App {
             }
         }
 
-        MenuBarExtra("抛猫", systemImage: "pawprint") {
+        MenuBarExtra {
             DropCatMenuBarContent(core: core, updater: updater, appDelegate: appDelegate)
+        } label: {
+            if let icon = DropCatAppIcon.menuBarImage {
+                Image(nsImage: icon)
+                    .renderingMode(.original)
+                    .accessibilityLabel("抛猫")
+            } else {
+                Text("抛猫")
+            }
         }
     }
 }

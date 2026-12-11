@@ -164,6 +164,7 @@ jobs:
             -only-testing:DropCatTests/AppUpdaterTests \
             -only-testing:DropCatTests/WindowLayoutTests \
             -only-testing:DropCatTests/DiscoveryAndPairingModeTests/testAppBundleDeclaresChineseNameLocalNetworkAndBonjourServices \
+            -only-testing:DropCatTests/DiscoveryAndPairingModeTests/testBundleIncludesFullResolutionAppIcon \
             test
 
       - name: Build macOS Release app
@@ -191,12 +192,6 @@ jobs:
           else
             lipo "${APP_PATH}/Contents/MacOS/DropCat" -verify_arch arm64
           fi
-
-          # 使用完整 10 档 PNG 重新生成 AppIcon.icns，保证包内包含全尺寸图标
-          rm -rf "${PWD}/.build/AppIcon.iconset"
-          mkdir -p "${PWD}/.build/AppIcon.iconset"
-          cp "${PWD}/DropCat/Assets.xcassets/AppIcon.appiconset/"*.png "${PWD}/.build/AppIcon.iconset/"
-          iconutil -c icns "${PWD}/.build/AppIcon.iconset" -o "${APP_PATH}/Contents/Resources/AppIcon.icns"
 
           # 确保 en.lproj 与 zh_CN.lproj 本地化 InfoPlist.strings 以 binary1 形式存在于包内
           mkdir -p "${APP_PATH}/Contents/Resources/en.lproj" "${APP_PATH}/Contents/Resources/zh_CN.lproj"

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Network
 import UserNotifications
@@ -468,6 +469,17 @@ final class DiscoveryAndPairingModeTests: XCTestCase {
         XCTAssertTrue(usage?.contains("点对点直连") == true || usage?.contains("peer-to-peer") == true)
         let services = appBundle.object(forInfoDictionaryKey: "NSBonjourServices") as? [String]
         XCTAssertEqual(services, ["_dropcat._tcp", "_dropcat-awdl._tcp"])
+    }
+
+    @MainActor
+    func testBundleIncludesFullResolutionAppIcon() throws {
+        let appBundle = Bundle(for: CoreBridge.self)
+        XCTAssertEqual(appBundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String, "AppIcon.icns")
+        let icon = try XCTUnwrap(DropCatAppIcon.image)
+        XCTAssertEqual(Set(icon.representations.map(\.pixelsWide)), [16, 32, 64, 128, 256, 512, 1024])
+        let menuBarIcon = try XCTUnwrap(DropCatAppIcon.menuBarImage)
+        XCTAssertEqual(menuBarIcon.size, NSSize(width: 18, height: 18))
+        XCTAssertFalse(menuBarIcon.isTemplate)
     }
 
     @MainActor

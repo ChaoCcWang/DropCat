@@ -19,13 +19,6 @@ build: generate
 release: generate
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -configuration Release -derivedDataPath "$(DERIVED_DATA)" ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
 	@archs=$$(lipo -archs "$(DERIVED_DATA)/Build/Products/Release/DropCat.app/Contents/MacOS/DropCat"); echo "$$archs" | grep -qw arm64 && echo "$$archs" | grep -qw x86_64
-	# actool 生成的 AppIcon.icns 只包含到 256px；用完整 10 档 PNG 重新生成，保证程序退出后
-	# Finder/Launchpad/通知等仍能从包内读到完整尺寸图标。
-	rm -f "$(DERIVED_DATA)/Build/Products/Release/DropCat.app/Contents/Resources/Assets.car"
-	rm -rf "$(DERIVED_DATA)/AppIcon.iconset"
-	mkdir -p "$(DERIVED_DATA)/AppIcon.iconset"
-	cp "$(CURDIR)/DropCat/Assets.xcassets/AppIcon.appiconset/"*.png "$(DERIVED_DATA)/AppIcon.iconset/"
-	iconutil -c icns "$(DERIVED_DATA)/AppIcon.iconset" -o "$(DERIVED_DATA)/Build/Products/Release/DropCat.app/Contents/Resources/AppIcon.icns"
 
 package-zip: release
 	mkdir -p "$(DIST_DIR)"
