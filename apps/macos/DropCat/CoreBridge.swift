@@ -2065,7 +2065,6 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var relayTestOutcome: RelayTestOutcome?
     @Published private(set) var isTestingRelay: Bool = false
     @Published private(set) var loginItemStatus: SystemCapabilityStatus = .disabled
-    @Published private(set) var notificationStatus: SystemCapabilityStatus = .disabled
     @Published private(set) var downloadDirectoryNotice: String?
     @Published private(set) var awdlP2PEnabled: Bool
     @Published private(set) var awdlState: AwdlTransportState = .idle
@@ -2123,6 +2122,9 @@ final class CoreBridge: ObservableObject {
     private var historyWorker: Task<Void, Never>?
     private var chatGeneration: UInt64 = 0
     private var lastChatSequence: UInt64 = 0
+    private var isChatWindowActive = false
+    private var chatHasLoadedTimeline = false
+    private var chatNeedsReadReceipt = false
     private var lastReadIncomingCounts: [String: UInt64] = [:]
     private var lastNotifiedIncomingCounts: [String: UInt64] = [:]
     private var summariesInitialized = false
@@ -2134,7 +2136,10 @@ final class CoreBridge: ObservableObject {
     private var pairingTimerTask: Task<Void, Never>?
     private var runtimeGeneration: UInt64 = 0
     private var runtimePollTask: Task<Void, Never>?
+    private var startupSettingsTask: Task<Void, Never>?
     private var autoStartTask: Task<Void, Never>?
+    private var hasScheduledNetworkStartup = false
+    private let automaticNetworkStartOverride: (() async -> Void)?
     private var scanPlanGeneration: UInt64 = 0
     private var scanPlanWorker: Task<Void, Never>?
     private var started = false
@@ -2147,8 +2152,10 @@ final class CoreBridge: ObservableObject {
         awdlController: AwdlTransportControlling? = nil,
         pairingConnectOverride: ((ManualEndpoint) async -> Bool)? = nil,
         bonjourResolveOverride: ((DiscoveredCandidate) async -> Result<ResolvedBonjourService, BonjourResolveError>)? = nil,
-        databaseKeyStore: DatabaseKeyStore? = nil
+        databaseKeyStore: DatabaseKeyStore? = nil,
+        automaticNetworkStartOverride: (() async -> Void)? = nil
     ) {
+        self.automaticNetworkStartOverride = automaticNetworkStartOverride
         self.awdlPreferences = awdlPreferences
         let initialEnabled = awdlPreferences.isEnabled
         self.awdlP2PEnabled = initialEnabled
@@ -2481,7 +2488,7 @@ final class CoreBridge: ObservableObject {
         }
     }
 
-    func start() {
+    func start(deferNetworkStartup: Bool = false) {
         guard !started else { return }
         started = true
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
@@ -2505,16 +2512,39 @@ final class CoreBridge: ObservableObject {
             self.worker = nil
         }
 
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+           NSClassFromString("XCTestCase") == nil {
             refreshNetwork()
-            autoStartTask?.cancel()
-            autoStartTask = Task { [weak self] in
+            startupSettingsTask = Task { [weak self] in
                 guard let self, self.generation == currentGeneration, !Task.isCancelled else { return }
                 await self.refreshSettings()
-                _ = await self.startNetworkRuntime()
-                guard self.generation == currentGeneration else { return }
-                self.autoStartTask = nil
             }
+        }
+        if !deferNetworkStartup {
+            resumeAutomaticNetworkStartup()
+        }
+    }
+
+    /// 仅释放本次应用启动的网络步骤，不重启已经运行的网络。
+    func resumeAutomaticNetworkStartup() {
+        guard started, !hasScheduledNetworkStartup else { return }
+        let override = automaticNetworkStartOverride
+        guard override != nil || (ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            && NSClassFromString("XCTestCase") == nil) else { return }
+        hasScheduledNetworkStartup = true
+        let currentGeneration = generation
+        let settings = startupSettingsTask
+        autoStartTask = Task { [weak self] in
+            await settings?.value
+            guard let self, self.generation == currentGeneration, !Task.isCancelled else { return }
+            self.startupSettingsTask = nil
+            if let override {
+                await override()
+            } else {
+                _ = await self.startNetworkRuntime()
+            }
+            guard self.generation == currentGeneration else { return }
+            self.autoStartTask = nil
         }
     }
 
@@ -3718,7 +3748,6 @@ final class CoreBridge: ObservableObject {
 
     func requestOpenChatFromNotification(peerId: String?) {
         guard let peerId, !peerId.isEmpty else { return }
-        markConversationRead(peerId: peerId)
         notificationTargetPeerId = peerId
     }
 
@@ -3726,20 +3755,25 @@ final class CoreBridge: ObservableObject {
         notificationTargetPeerId = nil
     }
 
-    func markConversationRead(peerId: String) {
+    func setChatWindowActive(_ active: Bool) {
+        guard isChatWindowActive != active else { return }
+        isChatWindowActive = active
+        markActiveChatRead()
+    }
+
+    private func markActiveChatRead() {
+        guard isChatWindowActive, chatHasLoadedTimeline, let peerId = selectedChatPeerId else { return }
         if let summary = conversationSummaries[peerId] {
             lastReadIncomingCounts[peerId] = summary.incomingCount
-            lastNotifiedIncomingCounts[peerId] = summary.incomingCount
         }
         if unreadCounts[peerId] != nil {
             unreadCounts.removeValue(forKey: peerId)
+            updateDockBadge()
         }
-        updateDockBadge()
-        sendReadReceipt(peerId: peerId, databaseURL: activeDatabaseURL)
-    }
-
-    private func sendReadReceipt(peerId: String, databaseURL: URL?) {
+        guard chatNeedsReadReceipt else { return }
+        chatNeedsReadReceipt = false
         let handle = coreHandle
+        let databaseURL = activeDatabaseURL
         // The FFI uses a serialized DB queue and may wait on a write lock.
         Task.detached(priority: .utility) {
             if let path = try? Self.resolveDatabaseURL(databaseURL) {
@@ -3818,7 +3852,7 @@ final class CoreBridge: ObservableObject {
                 continue
             }
 
-            if selectedChatPeerId == peerId {
+            if isChatWindowActive && chatHasLoadedTimeline && selectedChatPeerId == peerId {
                 lastReadIncomingCounts[peerId] = item.incomingCount
                 nextUnread.removeValue(forKey: peerId)
             } else {
@@ -3893,13 +3927,16 @@ final class CoreBridge: ObservableObject {
         selectedChatPeerId = peerId
         chatErrorNotice = nil
         chatTransportNotice = nil
-        markConversationRead(peerId: peerId)
+        chatHasLoadedTimeline = false
+        chatNeedsReadReceipt = true
         await refreshActiveChatMessages(databaseURL: databaseURL)
     }
 
     func closeChat() {
         chatGeneration &+= 1
         selectedChatPeerId = nil
+        chatHasLoadedTimeline = false
+        chatNeedsReadReceipt = false
         applyChatTimeline([])
         chatHasMoreOlder = false
         chatIsLoadingOlder = false
@@ -4008,9 +4045,11 @@ final class CoreBridge: ObservableObject {
                 chatHasMoreOlder = hasMore
             }
             lastChatSequence = sequence
+            chatHasLoadedTimeline = true
             if chatTimeline.contains(where: { $0.isReadableIncoming && !previousReadableIds.contains($0.id) }) {
-                sendReadReceipt(peerId: peerId, databaseURL: targetURL)
+                chatNeedsReadReceipt = true
             }
+            markActiveChatRead()
         }
     }
 
@@ -4236,10 +4275,7 @@ final class CoreBridge: ObservableObject {
                 lastEventSequence = finalSeq
             }
             if selectedChatPeerId == deviceId {
-                selectedChatPeerId = nil
-                applyChatTimeline([])
-                chatHasMoreOlder = false
-                chatIsLoadingOlder = false
+                closeChat()
             }
             unreadCounts.removeValue(forKey: deviceId)
             lastReadIncomingCounts.removeValue(forKey: deviceId)
@@ -4402,11 +4438,6 @@ final class CoreBridge: ObservableObject {
             downloadDirectoryNotice = accessed ? "已恢复目录授权：\(restoredURL.path)" : "自定义目录授权已失效，请重新选择"
         }
         loginItemStatus = MacSystemIntegration.loginItemStatus()
-        notificationStatus = await MacSystemIntegration.notificationAuthorizationStatus()
-        if notificationStatus == .disabled,
-           appSettings.messageNotifications || appSettings.fileNotifications {
-            notificationStatus = await MacSystemIntegration.requestNotificationAuthorization()
-        }
     }
 
     @discardableResult
@@ -4494,10 +4525,6 @@ final class CoreBridge: ObservableObject {
         _ = await saveSettings(updated, databaseURL: databaseURL)
     }
 
-    func requestNotificationPermission() async {
-        notificationStatus = await MacSystemIntegration.requestNotificationAuthorization()
-    }
-
     func setCustomDownloadDirectory(_ url: URL?, databaseURL: URL? = nil) async {
         var updated = appSettings
         if let url {
@@ -4558,8 +4585,11 @@ final class CoreBridge: ObservableObject {
         runtimePollTask = nil
         connectWatchdogTask?.cancel()
         connectWatchdogTask = nil
+        startupSettingsTask?.cancel()
+        startupSettingsTask = nil
         autoStartTask?.cancel()
         autoStartTask = nil
+        hasScheduledNetworkStartup = false
         historyGeneration &+= 1
         historyWorker?.cancel()
         historyWorker = nil
@@ -4607,6 +4637,8 @@ final class CoreBridge: ObservableObject {
         runtimeNotice = nil
         chatGeneration &+= 1
         selectedChatPeerId = nil
+        chatHasLoadedTimeline = false
+        chatNeedsReadReceipt = false
         applyChatTimeline([])
         chatHasMoreOlder = false
         chatIsLoadingOlder = false
@@ -4632,6 +4664,7 @@ final class CoreBridge: ObservableObject {
         identityWorker?.cancel()
         pairingTimerTask?.cancel()
         runtimePollTask?.cancel()
+        startupSettingsTask?.cancel()
         autoStartTask?.cancel()
         scanPlanWorker?.cancel()
         worker?.cancel()

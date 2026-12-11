@@ -68,6 +68,7 @@ struct RootView: View {
     @State private var page: Page = .devices
     @ObservedObject var core: CoreBridge
     @ObservedObject var updater: AppUpdater
+    let openSystemPermissions: () -> Void
     @State private var toast: ChatToast?
     @State private var toastGeneration = 0
 
@@ -151,7 +152,6 @@ struct RootView: View {
                     openDiscovery: { page = .discovery },
                     openManualConnect: { page = .manualConnect },
                     openChat: { device in
-                        core.markConversationRead(peerId: device.id)
                         page = .chat(device)
                     },
                     status: core.status,
@@ -259,11 +259,13 @@ struct RootView: View {
                         await core.switchPeerTransport(deviceId: device.id, to: path)
                     }
                 )
+                .id(device.id)
             case .discovery:
                 DiscoveryView(
                     goBack: { page = .devices },
                     openManualConnect: { page = .manualConnect },
                     openSettings: { page = .settings },
+                    openSystemPermissions: openSystemPermissions,
                     pairingModeActive: core.pairingModeActive,
                     pairingRemainingSeconds: core.pairingRemainingSeconds,
                     discoveryStatus: core.discoveryStatus,
@@ -312,7 +314,7 @@ struct RootView: View {
                     downloadDirectoryNotice: core.downloadDirectoryNotice,
                     logFileURL: core.logFileURL,
                     loginItemStatus: core.loginItemStatus,
-                    notificationStatus: core.notificationStatus,
+                    openSystemPermissions: openSystemPermissions,
                     refreshNetwork: core.refreshNetwork,
                     refreshIdentity: { core.refreshIdentity() },
                     refreshSettings: { Task { await core.refreshSettings() } },
@@ -365,7 +367,6 @@ struct RootView: View {
                     .transition(.opacity)
             }
         }
-        .onAppear { core.start() }
         .onChange(of: core.activePairing.phase) { phase in
             // 双方确认完成后自动关闭配对确认面板并回到设备列表。
             guard phase == .completed else { return }
@@ -2720,6 +2721,7 @@ private struct DiscoveryView: View {
     let goBack: () -> Void
     let openManualConnect: () -> Void
     let openSettings: () -> Void
+    let openSystemPermissions: () -> Void
     let pairingModeActive: Bool
     let pairingRemainingSeconds: Int
     let discoveryStatus: LanDiscoveryStatus
@@ -2822,6 +2824,13 @@ private struct DiscoveryView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)
+                        }
+                        if #available(macOS 15, *) {
+                            Text("发现附近设备需要本地网络访问。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("查看系统权限", action: openSystemPermissions)
+                                .buttonStyle(.link)
                         }
                     }
                     .padding(16)
@@ -3527,7 +3536,7 @@ private struct SettingsView: View {
     let downloadDirectoryNotice: String?
     let logFileURL: URL
     let loginItemStatus: SystemCapabilityStatus
-    let notificationStatus: SystemCapabilityStatus
+    let openSystemPermissions: () -> Void
     let refreshNetwork: () -> Void
     let refreshIdentity: () -> Void
     let refreshSettings: () -> Void
@@ -3922,22 +3931,19 @@ private struct SettingsView: View {
 
                     SettingsSection(title: "系统") {
                         HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "bell")
+                            Image(systemName: "lock.shield")
                                 .frame(width: 20)
                                 .foregroundColor(.secondary)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("系统通知")
-                                Text("系统授权状态：\(notificationStatus.label)")
+                                Text("系统权限")
+                                Text("查看权限状态和授权方式")
                                     .font(.caption)
-                                    .foregroundColor(notificationStatus == .denied ? .orange : .secondary)
+                                    .foregroundColor(.secondary)
                             }
                             Spacer(minLength: 8)
-                            if notificationStatus == .denied {
-                                Button("打开系统设置") {
-                                    MacSystemIntegration.openNotificationSettings()
-                                }
+                            Button("查看", action: openSystemPermissions)
+                                .accessibilityLabel("查看系统权限")
                                 .controlSize(.small)
-                            }
                         }
                         .font(.callout)
                         .padding(.horizontal, 14)

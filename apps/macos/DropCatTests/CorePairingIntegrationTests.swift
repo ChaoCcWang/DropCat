@@ -286,6 +286,8 @@ final class CorePairingIntegrationTests: XCTestCase {
 
         await bridgeA.clearActivePairing()
         await bridgeB.clearActivePairing()
+        bridgeA.setChatWindowActive(true)
+        bridgeB.setChatWindowActive(true)
         await bridgeA.openChat(peerId: idB, databaseURL: dbA)
         await bridgeB.openChat(peerId: idA, databaseURL: dbB)
 
@@ -307,9 +309,26 @@ final class CorePairingIntegrationTests: XCTestCase {
             bridgeA.activeChatMessages.contains(where: { $0.messageId == msgAB && $0.readAtMs != nil })
                 && bridgeB.activeChatMessages.contains(where: { $0.messageId == msgBA && $0.readAtMs != nil })
         }
-        XCTAssertTrue(readBoth, "双方停留在同一个会话时，新消息应直接回执已读")
+        XCTAssertTrue(readBoth, "双方会话窗口活跃时，新消息应直接回执已读")
 
-        // B 退出后直接确认收到消息前的预览和未读提醒：先把 A 退回首页（未打开 B 聊天）再接收消息
+        bridgeA.setChatWindowActive(false)
+        let msgInBackground = await bridgeB.sendMessage(to: idA, text: "窗口失焦时收到的新消息", databaseURL: dbB)
+        XCTAssertNotNil(msgInBackground)
+        let receivedInBackground = try await waitUntil(timeout: 6.0) {
+            bridgeA.activeChatMessages.contains(where: { $0.messageId == msgInBackground })
+                && bridgeA.unreadCounts[idB] == 1
+                && bridgeB.activeChatMessages.contains(where: { $0.messageId == msgInBackground && $0.status == .acknowledged })
+        }
+        XCTAssertTrue(receivedInBackground, "失焦时会话仍更新，但消息应保留未读")
+        XCTAssertNil(bridgeB.activeChatMessages.first(where: { $0.messageId == msgInBackground })?.readAtMs)
+        bridgeA.setChatWindowActive(true)
+        XCTAssertNil(bridgeA.unreadCounts[idB])
+        let readOnFocus = try await waitUntil(timeout: 6.0) {
+            bridgeB.activeChatMessages.contains(where: { $0.messageId == msgInBackground && $0.readAtMs != nil })
+        }
+        XCTAssertTrue(readOnFocus, "重新聚焦窗口后应补发回执，无需等待下一条消息")
+
+        // A 退回设备列表后，收到消息仍应更新预览与未读提醒。
         await bridgeA.closeChat()
         let msgUnread = await bridgeB.sendMessage(to: idA, text: "设备列表未读红点与系统通知测试", databaseURL: dbB)
         XCTAssertNotNil(msgUnread)
@@ -336,7 +355,7 @@ final class CorePairingIntegrationTests: XCTestCase {
         let offlineSend = await bridgeA.sendMessage(to: idB, text: "离线应被拒绝", databaseURL: dbA)
         XCTAssertNil(offlineSend)
         XCTAssertNotNil(bridgeA.chatErrorNotice)
-        XCTAssertEqual(bridgeA.activeChatMessages.count, 3)
+        XCTAssertEqual(bridgeA.activeChatMessages.count, 4)
 
         let cleared = await bridgeA.clearHistory(peerId: idB, databaseURL: dbA)
         XCTAssertTrue(cleared)
@@ -402,6 +421,8 @@ final class CorePairingIntegrationTests: XCTestCase {
         XCTAssertTrue(bothOnline)
         await bridgeA.clearActivePairing()
         await bridgeB.clearActivePairing()
+        bridgeA.setChatWindowActive(true)
+        bridgeB.setChatWindowActive(true)
         await bridgeA.openChat(peerId: idB, databaseURL: dbA)
         await bridgeB.openChat(peerId: idA, databaseURL: dbB)
 

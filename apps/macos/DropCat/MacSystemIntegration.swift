@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Network
 import ServiceManagement
 import UserNotifications
 
@@ -23,6 +24,178 @@ enum SystemCapabilityStatus: Equatable {
         case .unavailable(let detail):
             return detail
         }
+    }
+}
+
+enum NotificationPermissionStatus: Equatable {
+    case checking
+    case notDetermined
+    case allowed
+    case denied
+    case unavailable(String)
+
+    init(_ status: UNAuthorizationStatus) {
+        switch status {
+        case .authorized, .provisional: self = .allowed
+        case .notDetermined: self = .notDetermined
+        case .denied: self = .denied
+        @unknown default: self = .unavailable("未知通知权限状态")
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .checking: return "正在检查…"
+        case .notDetermined: return "尚未授权"
+        case .allowed: return "已允许"
+        case .denied: return "已拒绝"
+        case .unavailable(let detail): return detail
+        }
+    }
+}
+
+@MainActor
+struct NotificationPermissionClient {
+    let status: () async -> NotificationPermissionStatus
+    let request: () async throws -> Void
+    let openSettings: () -> Bool
+
+    func deliverIfAuthorized(_ deliver: () -> Void) async {
+        guard await status() == .allowed else { return }
+        deliver()
+    }
+
+    func requestIfUndetermined() async -> NotificationPermissionStatus {
+        let current = await status()
+        guard current == .notDetermined, !Task.isCancelled else { return current }
+        do {
+            try await request()
+            return await status()
+        } catch {
+            CoreBridge.writeLog(level: 3, tag: "macos.notify", "请求系统通知权限失败：\(error.localizedDescription)")
+            return .unavailable("请求通知权限失败，请重试")
+        }
+    }
+}
+
+enum LocalNetworkPermissionStatus: Equatable {
+    case unchecked
+    case checking
+    case available
+    case restricted
+    case inconclusive
+
+    var label: String {
+        switch self {
+        case .unchecked: return "待检查"
+        case .checking: return "正在检查…"
+        case .available: return "访问可用"
+        case .restricted: return "访问受限"
+        case .inconclusive: return "暂无法确认"
+        }
+    }
+}
+
+@MainActor
+final class LocalNetworkPermissionProbe {
+    enum Event: Sendable {
+        case ready
+        case waiting(policyDenied: Bool)
+        case failed(policyDenied: Bool)
+    }
+
+    typealias StartBrowsing = (@escaping @MainActor (Event) -> Void) -> () -> Void
+    typealias ScheduleTimeout = (@escaping @MainActor () -> Void) -> () -> Void
+
+    private let startBrowsing: StartBrowsing
+    private let scheduleTimeout: ScheduleTimeout
+    private var generation = 0
+    private var cancelBrowser: (() -> Void)?
+    private var cancelTimeout: (() -> Void)?
+    private var policyDenied = false
+    let isSupported: Bool
+
+    init(
+        isSupported: Bool,
+        startBrowsing: @escaping StartBrowsing,
+        scheduleTimeout: @escaping ScheduleTimeout
+    ) {
+        self.isSupported = isSupported
+        self.startBrowsing = startBrowsing
+        self.scheduleTimeout = scheduleTimeout
+    }
+
+    convenience init() {
+        self.init(
+            isSupported: MacSystemIntegration.supportsLocalNetworkPermission,
+            startBrowsing: { onEvent in
+                let parameters = NWParameters()
+                parameters.includePeerToPeer = false
+                let browser = NWBrowser(
+                    for: .bonjour(type: LanDiscoveryBrowser.serviceType, domain: "local."),
+                    using: parameters
+                )
+                browser.stateUpdateHandler = { state in
+                    let event: Event
+                    switch state {
+                    case .ready: event = .ready
+                    case .waiting(let error): event = .waiting(policyDenied: Self.isPolicyDenied(error))
+                    case .failed(let error): event = .failed(policyDenied: Self.isPolicyDenied(error))
+                    default: return
+                    }
+                    DispatchQueue.main.async { onEvent(event) }
+                }
+                browser.start(queue: .main)
+                return { browser.cancel() }
+            },
+            scheduleTimeout: { onTimeout in
+                let task = Task { @MainActor in
+                    do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                    onTimeout()
+                }
+                return { task.cancel() }
+            }
+        )
+    }
+
+    func start(onCompletion: @escaping @MainActor (LocalNetworkPermissionStatus) -> Void) {
+        cancel()
+        guard isSupported else { return }
+        let id = generation
+        func finish(_ probe: LocalNetworkPermissionProbe, _ status: LocalNetworkPermissionStatus) {
+            probe.cancel()
+            onCompletion(status)
+        }
+        let stopBrowser = startBrowsing { [weak self] event in
+            guard let self, self.generation == id else { return }
+            switch event {
+            case .ready: finish(self, .available)
+            case .waiting(let denied): self.policyDenied = denied
+            case .failed(let denied): finish(self, denied ? .restricted : .inconclusive)
+            }
+        }
+        guard generation == id else { stopBrowser(); return }
+        cancelBrowser = stopBrowser
+        let stopTimeout = scheduleTimeout { [weak self] in
+            guard let self, self.generation == id else { return }
+            finish(self, self.policyDenied ? .restricted : .inconclusive)
+        }
+        guard generation == id else { stopTimeout(); return }
+        cancelTimeout = stopTimeout
+    }
+
+    func cancel() {
+        generation &+= 1
+        cancelBrowser?()
+        cancelBrowser = nil
+        cancelTimeout?()
+        cancelTimeout = nil
+        policyDenied = false
+    }
+
+    nonisolated private static func isPolicyDenied(_ error: NWError) -> Bool {
+        if case .dns(let code) = error { return code == kDNSServiceErr_PolicyDenied }
+        return false
     }
 }
 
@@ -104,41 +277,47 @@ final class MacSystemIntegration {
         }
     }
 
-    /// 查询系统通知授权真实状态（测试环境无应用包时安全降级为 unavailable）。
-    static func notificationAuthorizationStatus() async -> SystemCapabilityStatus {
-        guard Bundle.main.bundleIdentifier != nil,
-              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
-            return .unavailable("当前测试宿主无通知授权上下文")
-        }
-        let settings = await UNUserNotificationCenter.current().notificationSettings()
-        CoreBridge.writeLog(
-            level: 1,
-            tag: "macos.notify",
-            "通知授权原始状态：auth=\(settings.authorizationStatus.rawValue) alert=\(settings.alertSetting.rawValue) sound=\(settings.soundSetting.rawValue) bundle=\(Bundle.main.bundleURL.path)"
-        )
-        switch settings.authorizationStatus {
-        case .authorized, .provisional, .ephemeral:
-            return .enabled
-        case .denied:
-            return .denied
-        case .notDetermined:
-            return .disabled
-        @unknown default:
-            return .unavailable("未知通知权限状态")
-        }
+    static let notificationPermissions = NotificationPermissionClient(
+        status: {
+            guard hasNotificationContext else { return .unavailable("无法读取系统通知权限") }
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            return NotificationPermissionStatus(settings.authorizationStatus)
+        },
+        request: {
+            _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+        },
+        openSettings: { openNotificationSettings() }
+    )
+
+    private static var hasNotificationContext: Bool {
+        Bundle.main.bundleIdentifier != nil
+            && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            && NSClassFromString("XCTestCase") == nil
     }
 
     /// 打开系统设置中的通知面板，便于用户在系统拒绝后手动恢复授权。
-    static func openNotificationSettings() {
-        let candidates = [
+    @discardableResult
+    static func openNotificationSettings() -> Bool {
+        openSystemSettings([
             "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
             "x-apple.systempreferences:com.apple.preference.notifications",
-        ]
-        for candidate in candidates {
-            if let url = URL(string: candidate), NSWorkspace.shared.open(url) {
-                return
-            }
-        }
+        ])
+    }
+
+    static var supportsLocalNetworkPermission: Bool {
+        if #available(macOS 15.0, *) { return true }
+        return false
+    }
+
+    static func openLocalNetworkSettings() -> Bool {
+        guard supportsLocalNetworkPermission else { return false }
+        return openSystemSettings([
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocalNetwork",
+        ])
+    }
+
+    private static func openSystemSettings(_ candidates: [String]) -> Bool {
+        candidates.compactMap(URL.init(string:)).contains { NSWorkspace.shared.open($0) }
     }
 
     /// 通知中心代理（保留强引用），确保前台时也能展示系统通知横幅并支持点击跳转。
@@ -154,36 +333,10 @@ final class MacSystemIntegration {
         UNUserNotificationCenter.current().delegate = notificationDelegate
     }
 
-    /// 显式请求系统通知权限；系统拒绝时准确反映，不在 UI 伪装为可用。
-    static func requestNotificationAuthorization() async -> SystemCapabilityStatus {
-        guard Bundle.main.bundleIdentifier != nil,
-              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
-            return .unavailable("当前测试宿主不支持系统通知弹窗")
-        }
-        do {
-            let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
-            let status = granted ? .enabled : await notificationAuthorizationStatus()
-            CoreBridge.writeLog(
-                level: granted ? 1 : 2,
-                tag: "macos.notify",
-                "系统通知授权结果：granted=\(granted) status=\(status.label)"
-            )
-            return status
-        } catch {
-            CoreBridge.writeLog(level: 3, tag: "macos.notify", "请求系统通知权限失败：\(error.localizedDescription)")
-            return .unavailable("请求通知权限失败：\(error.localizedDescription)")
-        }
-    }
-
-    /// 投递一条本地系统通知（若尚未询问过权限则先自动请求；系统拒绝时不伪造成功）。
+    /// 仅在系统已允许时投递；进入聊天或收到事件均不会请求权限。
     static func postLocalNotificationIfAuthorized(title: String, body: String, peerId: String? = nil) {
-        guard Bundle.main.bundleIdentifier != nil,
-              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
-            return
-        }
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { settings in
-            let deliver: () -> Void = {
+        Task { @MainActor in
+            await notificationPermissions.deliverIfAuthorized {
                 let content = UNMutableNotificationContent()
                 content.title = title
                 content.body = body
@@ -192,34 +345,13 @@ final class MacSystemIntegration {
                     content.userInfo = ["peerId": peerId]
                 }
                 let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-                center.add(request) { error in
+                UNUserNotificationCenter.current().add(request) { error in
                     if let error {
                         CoreBridge.writeLog(level: 3, tag: "macos.notify", "投递系统通知失败：\(error.localizedDescription)")
                     } else {
                         CoreBridge.writeLog(level: 1, tag: "macos.notify", "已投递系统通知：\(title)")
                     }
                 }
-            }
-
-            switch settings.authorizationStatus {
-            case .authorized, .provisional, .ephemeral:
-                deliver()
-            case .notDetermined:
-                center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
-                    if let error {
-                        CoreBridge.writeLog(level: 3, tag: "macos.notify", "自动请求系统通知权限失败：\(error.localizedDescription)")
-                        return
-                    }
-                    if granted {
-                        deliver()
-                    } else {
-                        CoreBridge.writeLog(level: 2, tag: "macos.notify", "用户拒绝了系统通知权限，无法投递通知")
-                    }
-                }
-            case .denied:
-                CoreBridge.writeLog(level: 2, tag: "macos.notify", "系统通知权限处于拒绝状态，跳过投递")
-            @unknown default:
-                break
             }
         }
     }

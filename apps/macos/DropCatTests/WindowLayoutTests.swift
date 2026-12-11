@@ -106,6 +106,41 @@ final class CoreBridgeTests: XCTestCase {
         subscription.cancel()
     }
 
+    func testAutomaticNetworkStartupWaitsForReleaseAndOnlyRunsOnce() async {
+        let launched = expectation(description: "启动网络运行时")
+        launched.assertForOverFulfill = true
+        var launches = 0
+        let bridge = CoreBridge(automaticNetworkStartOverride: {
+            launches += 1
+            launched.fulfill()
+        })
+        defer { bridge.stop() }
+        bridge.start(deferNetworkStartup: true)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(launches, 0)
+        bridge.resumeAutomaticNetworkStartup()
+        bridge.resumeAutomaticNetworkStartup()
+        await fulfillment(of: [launched], timeout: 2)
+        bridge.resumeAutomaticNetworkStartup()
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(launches, 1)
+    }
+
+    func testAutomaticNetworkStartupWithoutDeferralAndLateReleaseAfterStop() async {
+        let launched = expectation(description: "无需引导，直接启动网络运行时")
+        let direct = CoreBridge(automaticNetworkStartOverride: { launched.fulfill() })
+        direct.start()
+        await fulfillment(of: [launched], timeout: 2)
+        direct.stop()
+
+        let stopped = CoreBridge(automaticNetworkStartOverride: { XCTFail("退出后不得启动网络") })
+        stopped.start(deferNetworkStartup: true)
+        stopped.resumeAutomaticNetworkStartup()
+        stopped.stop()
+        stopped.resumeAutomaticNetworkStartup()
+        for _ in 0..<10 { await Task.yield() }
+    }
+
     func testImmediateStopDoesNotDeliverStaleEvent() async {
         let bridge = CoreBridge()
         bridge.start()
@@ -295,6 +330,28 @@ final class CoreBridgeTests: XCTestCase {
 }
 
 final class WindowLayoutTests: XCTestCase {
+    @MainActor
+    func testPermissionPageKeepsHeaderAndActionsOutsideScrollingBody() throws {
+        let permissions = PermissionOnboarding()
+        for size in [WindowLayout.minimumContentSize, WindowLayout.defaultContentSize] {
+            let page = PermissionOnboardingView(permissions: permissions, presentation: .startup)
+            let host = NSHostingView(rootView: page.frame(width: size.width, height: size.height))
+            host.frame.size = size
+            host.layoutSubtreeIfNeeded()
+
+            func findScrollView(in view: NSView) -> NSScrollView? {
+                if let scrollView = view as? NSScrollView { return scrollView }
+                return view.subviews.lazy.compactMap { findScrollView(in: $0) }.first
+            }
+            let scroll = try XCTUnwrap(findScrollView(in: host))
+            let viewport = host.convert(scroll.bounds, from: scroll)
+            XCTAssertGreaterThan(viewport.height, 0, "正文需要可用的滚动区域")
+            XCTAssertGreaterThan(viewport.minY, 40, "滚动正文不可覆盖一端的固定操作或标题")
+            XCTAssertGreaterThan(size.height - viewport.maxY, 40, "滚动正文不可覆盖另一端的固定标题或操作")
+            XCTAssertEqual(viewport.width, size.width, accuracy: 1)
+        }
+    }
+
     @MainActor
     func testChatTextBubblesUseTheSameWrappingWidthOnBothSides() throws {
         for rowWidth: CGFloat in [220, 310, 480] {
