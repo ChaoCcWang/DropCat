@@ -1312,17 +1312,23 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  function sendReadReceipt(peerId) {
-    void call('mark_conversation_read', { peerId }).catch(() => {});
+  function isChatWindowActive() {
+    const doc = root.ownerDocument;
+    return !doc.hidden && doc.hasFocus();
   }
 
-  function markDeviceRead(peerId) {
+  function markActiveChatRead() {
+    const chat = state.chat;
+    if (closing || state.page !== 'chat' || !chat?.hasLoadedTimeline || !isChatWindowActive()) return;
+    const peerId = chat.peerId;
     const dev = state.devices?.find((item) => item.id === peerId);
     const count = Number(dev?.incoming_count ?? 0);
     readIncoming.set(peerId, count);
-    notifiedIncoming.set(peerId, count);
     state.unreadCounts.delete(peerId);
-    sendReadReceipt(peerId);
+    if (chat.needsReadReceipt) {
+      chat.needsReadReceipt = false;
+      void call('mark_conversation_read', { peerId }).catch(() => {});
+    }
   }
 
   function syncUnreadFromDevices(devices) {
@@ -1336,7 +1342,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       summariesInitialized = true;
       return;
     }
-    const activePeer = state.page === 'chat' ? state.chat?.peerId : null;
+    const activePeer = state.page === 'chat' && state.chat?.hasLoadedTimeline && isChatWindowActive()
+      ? state.chat.peerId : null;
     for (const dev of devices) {
       const count = Number(dev.incoming_count ?? 0);
       const prevNotified = notifiedIncoming.get(dev.id) ?? 0;
@@ -1414,18 +1421,20 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       const previousReadableKeys = new Set(chat.timeline.filter(isReadableIncoming).map(timelineItemKey));
       applyTimelineItems(chat, items, true);
       if (chat.timeline.some((item) => isReadableIncoming(item) && !previousReadableKeys.has(timelineItemKey(item)))) {
-        sendReadReceipt(peerId);
+        chat.needsReadReceipt = true;
       }
       if (previousKeys) {
         chat.hasNewMessages = chat.timeline.some((item) => item.data.direction === 'incoming'
           && !item.data.recalled_at_ms && !previousKeys.has(timelineItemKey(item)));
       }
+      chat.hasLoadedTimeline = true;
       if (!oldest) chat.hasMoreOlder = Boolean(page.has_more);
     } else if (!state.view.notice) {
       state.view.notice = { text: '无法读取聊天记录，请返回后重试。', error: true };
     }
     chat.loading = false;
     render();
+    if (page && Array.isArray(page.items)) markActiveChatRead();
   }
 
   async function loadOlderChat(chat = state.chat) {
@@ -1633,8 +1642,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       preserveScroll: null,
       revision: 0,
       loading: true,
+      hasLoadedTimeline: false,
+      needsReadReceipt: true,
     } : null;
-    if (page === 'chat' && device) markDeviceRead(device.id);
     state.note = null;
     state.unpairId = null;
     state.clearSessionId = null;
@@ -2297,6 +2307,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     root.removeEventListener('keydown', keydown);
     root.removeEventListener('contextmenu', contextMenu);
     hostWindow.removeEventListener('beforeunload', close);
+    hostWindow.removeEventListener('focus', markActiveChatRead);
+    root.ownerDocument.removeEventListener('visibilitychange', markActiveChatRead);
   }
 
   async function register(name, handler) {
@@ -2555,6 +2567,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   // 默认右键菜单已移除；文本消息气泡使用自定义“全选 / 复制”菜单。
   root.addEventListener('contextmenu', contextMenu);
   hostWindow.addEventListener('beforeunload', close, { once: true });
+  hostWindow.addEventListener('focus', markActiveChatRead);
+  root.ownerDocument.addEventListener('visibilitychange', markActiveChatRead);
   render();
 
   async function checkCore() {

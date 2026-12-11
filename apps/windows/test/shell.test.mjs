@@ -265,10 +265,13 @@ function parseHtml(html, parent, doc) {
 }
 
 function createHarness(overrides = {}) {
-  const doc = {
+  let windowFocused = true;
+  const doc = new FakeNode('#document', null);
+  Object.assign(doc, {
     activeElement: null,
+    hasFocus: () => windowFocused,
     createElement(tag) { return new FakeNode(tag, doc); },
-  };
+  });
   doc.body = new FakeNode('body', doc);
   const root = new FakeNode('div', doc);
   root.id = 'app';
@@ -297,6 +300,14 @@ function createHarness(overrides = {}) {
       windowListeners.get(type).add(fn);
     },
     removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); },
+    setFocused(focused) {
+      windowFocused = focused;
+      for (const fn of [...(windowListeners.get(focused ? 'focus' : 'blur') ?? [])]) fn();
+    },
+    setHidden(hidden) {
+      doc.hidden = hidden;
+      doc.dispatch('visibilitychange');
+    },
     triggerBeforeUnload() {
       for (const fn of [...(windowListeners.get('beforeunload') ?? [])]) fn();
     },
@@ -1000,6 +1011,50 @@ test('an open chat sends read receipts for new incoming messages and completed t
   h.emit('dropcat-state-changed');
   await flush();
   assert.equal(receipts().length, initial + 2, 'a closed chat does not send a receipt');
+});
+
+test('an open chat defers read receipts and keeps unread counts while the window is unfocused', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+  const receipts = () => h.calls.filter((c) => c.cmd === 'mark_conversation_read').map((c) => c.args.peerId);
+  const initial = receipts().length;
+
+  h.win.setFocused(false);
+  const incoming = { sender_id: 'dev-online', message_id: 'background', direction: 'incoming', text: '后台收到的新消息', status: 'received', created_at_ms: 6000 };
+  h.state.messages['dev-online'].push(incoming);
+  h.state.devices[0].incoming_count = 1;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /后台收到的新消息/);
+  assert.equal(receipts().length, initial);
+
+  // Leaving the chat before returning to the foreground must not send a receipt for it.
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  h.win.setFocused(true);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /unread-badge[^>]*>1</);
+  assert.equal(receipts().length, initial);
+
+  h.win.setHidden(true);
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+  assert.equal(receipts().length, initial, 'a hidden window does not mark an opened chat read');
+  h.win.setHidden(false);
+  h.win.setFocused(true);
+  assert.deepEqual(receipts().slice(initial), ['dev-online'], 'restoring the window sends the deferred receipt once');
+
+  h.win.setFocused(false);
+  h.state.messages['dev-online'].push({ ...incoming, message_id: 'same-chat', created_at_ms: 7000 });
+  h.state.devices[0].incoming_count = 2;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(receipts().length, initial + 1);
+  h.win.setFocused(true);
+  assert.deepEqual(receipts().slice(initial), ['dev-online', 'dev-online'], 'refocusing the same chat sends the deferred receipt');
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /unread-badge/);
 });
 
 test('GitHub release updater parses semver, validates URLs, shows banner and opens release download', async () => {
