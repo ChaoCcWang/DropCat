@@ -1255,7 +1255,11 @@ progress.pairing-progress::-moz-progress-bar {
 .msg-bubble {
   min-width: 0;
   padding: 9px 12px;
+  border: 1px solid #dde3ec;
   border-radius: 12px;
+  background: #eef1f5;
+  color: #182437;
+  font-family: "Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI", sans-serif;
   font-size: 13px;
   line-height: 1.5;
   white-space: pre-wrap;
@@ -1264,15 +1268,62 @@ progress.pairing-progress::-moz-progress-bar {
 }
 
 .timeline-row.outgoing .msg-bubble {
-  background: #2d6cdf;
-  color: #ffffff;
-  border: 1px solid #2d6cdf;
+  background: #dbe7df;
+  border-color: #c9d8ce;
 }
 
-.timeline-row.incoming .msg-bubble {
-  background: #eef1f5;
-  color: #182437;
-  border: 1px solid #dde3ec;
+.markdown-bubble {
+  white-space: normal;
+  /* Allow emphasis when a fallback font has no bold or italic face. */
+  font-synthesis: weight style;
+}
+
+.markdown-bubble :is(p, h1, h2, h3, h4, h5, h6, pre, blockquote, ol, ul) {
+  margin: 0 0 0.45em;
+}
+
+.markdown-bubble :last-child {
+  margin-bottom: 0;
+}
+
+.markdown-bubble :is(h1, h2) { font-size: 1.2em; }
+.markdown-bubble :is(h3, h4, h5, h6) { font-size: 1.06em; }
+.markdown-bubble :is(ol, ul) { padding-inline-start: 1.6em; }
+
+.markdown-bubble blockquote {
+  border-inline-start: 2px solid currentColor;
+  padding-inline-start: 0.55em;
+}
+
+.markdown-bubble code {
+  font-family: inherit;
+  background: rgba(127, 127, 127, 0.2);
+}
+
+.markdown-bubble pre {
+  max-width: 100%;
+  padding: 0.3em;
+  background: rgba(127, 127, 127, 0.2);
+}
+
+.markdown-bubble pre code {
+  background: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.markdown-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: pointer;
 }
 
 .timeline-time {
@@ -1477,6 +1528,25 @@ progress.file-progress::-moz-progress-bar {
   color: #8a97a8;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-format-btn {
+  flex: none;
+  margin-inline-start: auto;
+  padding: 3px 6px;
+  border: 1px solid #d9e1ec;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chat-format-btn[aria-pressed="true"] {
+  border-color: #2d6cdf;
+  color: #235bc4;
+  background: #eaf1ff;
 }
 
 .chat-send-btn {

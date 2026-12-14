@@ -253,7 +253,8 @@ int32_t dropcat_core_online_devices_ex(
         const char *address,
         uint8_t transport_kind,
         uint8_t manual_override,
-        uint8_t has_active_file_transfer
+        uint8_t has_active_file_transfer,
+        uint8_t markdown_supported
     ),
     void *context
 );
@@ -332,6 +333,16 @@ int32_t dropcat_core_send_message(
     size_t out_message_id_cap
 );
 
+// format: 0=纯文本，1=Markdown。
+int32_t dropcat_core_send_message_with_format(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *text,
+    uint8_t format,
+    char *out_message_id_buf,
+    size_t out_message_id_cap
+);
+
 // 对 Failed 或 Unknown 状态的出站消息沿用原 message_id 发起幂等重试。
 int32_t dropcat_core_retry_message(
     const DropCatCoreHandle *handle,
@@ -366,7 +377,9 @@ int32_t dropcat_core_messages(
         uint8_t status,
         int64_t created_at_ms,
         int64_t recalled_at_ms,
-        int64_t read_at_ms
+        int64_t read_at_ms,
+        uint8_t format,
+        const char *markdown_json
     ),
     void *context,
     uint64_t *out_sequence
@@ -477,7 +490,9 @@ int32_t dropcat_core_timeline_page(
         uint8_t status,
         int64_t created_at_ms,
         int64_t recalled_at_ms,
-        int64_t read_at_ms
+        int64_t read_at_ms,
+        uint8_t format,
+        const char *markdown_json
     ),
     void (*file_callback)(
         void *context,

@@ -458,6 +458,29 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Open a validated chat URL without interpreting it as command-line syntax.
+pub fn open_chat_url(raw: &str) -> Result<(), String> {
+    let url = dropcat_core::markdown::chat_link(raw).ok_or("仅支持打开有效的 HTTP(S) 聊天链接。")?;
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let operation: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        let target: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+        let result = unsafe {
+            ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), target.as_ptr(),
+                std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
+        };
+        if result as isize <= 32 { return Err("无法打开浏览器。".into()); }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let launcher = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Command::new(launcher).arg(url.as_str()).spawn().map_err(|e| format!("无法打开浏览器：{e}"))?;
+    }
+    Ok(())
+}
+
 /// 弹出原生多文件选择器（只允许普通文件，不支持文件夹）。
 pub fn pick_regular_files() -> Vec<String> {
     rfd::FileDialog::new()
@@ -769,6 +792,13 @@ unsafe fn create_notification_shortcut() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_url_rejects_non_web_schemes_before_launch() {
+        for url in ["file:///tmp/a", "mailto:a@example.org", "https:example.org", "//example.org"] {
+            assert_eq!(open_chat_url(url).unwrap_err(), "仅支持打开有效的 HTTP(S) 聊天链接。");
+        }
+    }
 
     #[test]
     fn dib_to_png_bytes_converts_valid_24bit_dib() {

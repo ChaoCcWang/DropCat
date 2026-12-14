@@ -252,6 +252,7 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
     let transportKind: TransportKindModel
     let manualOverride: Bool
     let hasActiveFileTransfer: Bool
+    let markdownSupported: Bool
 
     init(
         deviceId: String,
@@ -259,7 +260,8 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
         address: String,
         transportKind: TransportKindModel = .lan,
         manualOverride: Bool = false,
-        hasActiveFileTransfer: Bool = false
+        hasActiveFileTransfer: Bool = false,
+        markdownSupported: Bool = false
     ) {
         self.deviceId = deviceId
         self.displayName = displayName
@@ -267,6 +269,7 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
         self.transportKind = transportKind
         self.manualOverride = manualOverride
         self.hasActiveFileTransfer = hasActiveFileTransfer
+        self.markdownSupported = markdownSupported
     }
 
     var transportBadgeLabel: String {
@@ -315,6 +318,37 @@ enum ChatMessageStatus: UInt8, Equatable, Sendable {
     }
 }
 
+enum ChatMessageFormat: UInt8, Equatable, Sendable {
+    case plain = 0
+    case markdown = 1
+
+    func outgoingBody(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return self == .markdown ? text.replacingOccurrences(of: "\0", with: "�") : trimmed
+    }
+}
+
+struct ChatMarkdownNode: Decodable, Equatable, Sendable {
+    enum Kind: String, Decodable, Sendable {
+        case paragraph, heading, quote, list, item, emphasis, strong, link, group, text, code
+        case codeBlock = "code_block"
+        case lineBreak = "break"
+    }
+
+    let kind: Kind
+    let children: [ChatMarkdownNode]?
+    let text: String?
+    let url: String?
+    let level: Int?
+    let start: Int?
+
+    fileprivate static func decode(_ json: UnsafePointer<CChar>?) -> [Self]? {
+        guard let json else { return nil }
+        return try? JSONDecoder().decode([Self].self, from: Data(String(cString: json).utf8))
+    }
+}
+
 struct ChatMessage: Equatable, Identifiable, Sendable {
     let senderId: String
     let messageId: String
@@ -324,6 +358,8 @@ struct ChatMessage: Equatable, Identifiable, Sendable {
     let createdAtMs: Int64
     let recalledAtMs: Int64?
     let readAtMs: Int64?
+    var format: ChatMessageFormat = .plain
+    var markdown: [ChatMarkdownNode]? = nil
 
     var id: String { "\(senderId):\(messageId)" }
 }
@@ -610,8 +646,9 @@ private let receiveOnlinePeerEx: @convention(c) (
     UnsafePointer<CChar>?,
     UInt8,
     UInt8,
+    UInt8,
     UInt8
-) -> Void = { context, deviceId, displayName, address, transportCode, manualOverride, hasActiveTransfer in
+) -> Void = { context, deviceId, displayName, address, transportCode, manualOverride, hasActiveTransfer, markdownSupported in
     guard let context, let deviceId, let displayName, let address else { return }
     Unmanaged<OnlinePeersReceiver>.fromOpaque(context).takeUnretainedValue().peers.append(
         OnlinePeerInfo(
@@ -620,7 +657,8 @@ private let receiveOnlinePeerEx: @convention(c) (
             address: String(cString: address),
             transportKind: TransportKindModel(rawValue: transportCode) ?? .lan,
             manualOverride: manualOverride != 0,
-            hasActiveFileTransfer: hasActiveTransfer != 0
+            hasActiveFileTransfer: hasActiveTransfer != 0,
+            markdownSupported: markdownSupported != 0
         )
     )
 }
@@ -662,8 +700,10 @@ private let receiveChatMessage: @convention(c) (
     UInt8,
     Int64,
     Int64,
-    Int64
-) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs, recalledAtMs, readAtMs in
+    Int64,
+    UInt8,
+    UnsafePointer<CChar>?
+) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs, recalledAtMs, readAtMs, format, markdownJSON in
     guard let context, let senderId, let messageId, let text else { return }
     Unmanaged<ChatMessagesReceiver>.fromOpaque(context).takeUnretainedValue().messages.append(
         ChatMessage(
@@ -674,7 +714,9 @@ private let receiveChatMessage: @convention(c) (
             status: ChatMessageStatus(rawValue: status) ?? .received,
             createdAtMs: createdAtMs,
             recalledAtMs: recalledAtMs > 0 ? recalledAtMs : nil,
-            readAtMs: readAtMs > 0 ? readAtMs : nil
+            readAtMs: readAtMs > 0 ? readAtMs : nil,
+            format: ChatMessageFormat(rawValue: format) ?? .plain,
+            markdown: ChatMarkdownNode.decode(markdownJSON)
         )
     )
 }
@@ -771,8 +813,10 @@ private let receiveTimelineMessage: @convention(c) (
     UInt8,
     Int64,
     Int64,
-    Int64
-) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs, recalledAtMs, readAtMs in
+    Int64,
+    UInt8,
+    UnsafePointer<CChar>?
+) -> Void = { context, senderId, messageId, direction, text, status, createdAtMs, recalledAtMs, readAtMs, format, markdownJSON in
     guard let context, let senderId, let messageId, let text else { return }
     Unmanaged<TimelinePageReceiver>.fromOpaque(context).takeUnretainedValue().items.append(
         .message(ChatMessage(
@@ -783,7 +827,9 @@ private let receiveTimelineMessage: @convention(c) (
             status: ChatMessageStatus(rawValue: status) ?? .received,
             createdAtMs: createdAtMs,
             recalledAtMs: recalledAtMs > 0 ? recalledAtMs : nil,
-            readAtMs: readAtMs > 0 ? readAtMs : nil
+            readAtMs: readAtMs > 0 ? readAtMs : nil,
+            format: ChatMessageFormat(rawValue: format) ?? .plain,
+            markdown: ChatMarkdownNode.decode(markdownJSON)
         ))
     )
 }
@@ -1428,7 +1474,7 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
-    func sendMessage(path: String, peerId: String, text: String) -> String? {
+    func sendMessage(path: String, peerId: String, text: String, format: ChatMessageFormat) -> String? {
         queue.sync {
             guard let active = ensureOpenLocked(path: path) else {
                 return nil
@@ -1437,7 +1483,7 @@ private final class SerialCoreHandle: @unchecked Sendable {
             let code: Int32 = peerId.withCString { peerPtr in
                 text.withCString { textPtr in
                     buffer.withUnsafeMutableBufferPointer { bufPtr in
-                        dropcat_core_send_message(active, peerPtr, textPtr, bufPtr.baseAddress, bufPtr.count)
+                        dropcat_core_send_message_with_format(active, peerPtr, textPtr, format.rawValue, bufPtr.baseAddress, bufPtr.count)
                     }
                 }
             }
@@ -2732,7 +2778,8 @@ final class CoreBridge: ObservableObject {
                 address: peer.transportKind == .awdl ? "AWDL 点对点" : awdlController.rewriteAddressIfBridged(peer.address),
                 transportKind: peer.transportKind,
                 manualOverride: peer.manualOverride,
-                hasActiveFileTransfer: peer.hasActiveFileTransfer
+                hasActiveFileTransfer: peer.hasActiveFileTransfer,
+                markdownSupported: peer.markdownSupported
             )
         }
         if activePairing != rewrittenPairing {
@@ -4095,9 +4142,12 @@ final class CoreBridge: ObservableObject {
     }
 
     @discardableResult
-    func sendMessage(to peerId: String, text: String, databaseURL: URL? = nil) async -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+    func sendMessage(to peerId: String, text: String, format: ChatMessageFormat = .plain, databaseURL: URL? = nil) async -> String? {
+        guard let body = format.outgoingBody(text) else { return nil }
+        guard body.utf8.count <= 32 * 1024 else {
+            chatErrorNotice = "消息不能超过 32 KiB。"
+            return nil
+        }
         guard onlineDeviceIDs.contains(peerId) else {
             chatErrorNotice = "对方当前离线，无法发送消息（不提供离线队列）。"
             return nil
@@ -4110,7 +4160,7 @@ final class CoreBridge: ObservableObject {
         let messageId = await Task.detached(priority: .userInitiated) { () -> String? in
             do {
                 let path = try Self.resolveDatabaseURL(targetURL)
-                return handle.sendMessage(path: path.path, peerId: peerId, text: trimmed)
+                return handle.sendMessage(path: path.path, peerId: peerId, text: body, format: format)
             } catch {
                 return nil
             }

@@ -100,7 +100,7 @@ final class CoreBridgeTests: XCTestCase {
         }
         bridge.start()
         await fulfillment(of: [delivered], timeout: 5)
-        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 2, available: false))
+        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 3, available: false))
         bridge.stop()
         XCTAssertNil(bridge.status)
         subscription.cancel()
@@ -353,6 +353,41 @@ final class WindowLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testMarkdownDraftPreservesSourceAndResetsOnlyUnchangedSuccessfulDraft() throws {
+        var draft = ChatComposerDraft()
+        XCTAssertEqual(draft.format, .plain)
+        draft.text = "    code\n\n**bold**  \n"
+        draft.format = .markdown
+        let original = try XCTUnwrap(draft.begin())
+        XCTAssertEqual(original.text, draft.text)
+        XCTAssertEqual(original.format, .markdown)
+        XCTAssertNil(draft.begin())
+        draft.finish(original, succeeded: false)
+        XCTAssertEqual(draft.text, original.text)
+        XCTAssertEqual(draft.format, .markdown)
+        let pending = try XCTUnwrap(draft.begin())
+        draft.text = "new draft"
+        draft.finish(pending, succeeded: true)
+        XCTAssertEqual(draft.text, "new draft")
+        XCTAssertEqual(draft.format, .markdown)
+        let next = try XCTUnwrap(draft.begin())
+        draft.finish(next, succeeded: true)
+        XCTAssertEqual(draft.text, "")
+        XCTAssertEqual(draft.format, .plain)
+    }
+
+    func testMarkdownReeditRequiresConfirmationForDifferentDraftFormat() {
+        var draft = ChatComposerDraft()
+        draft.text = "existing"
+        XCTAssertFalse(draft.reedit(text: "**original**", format: .markdown))
+        XCTAssertEqual(draft.text, "existing")
+        XCTAssertTrue(draft.reedit(text: "**original**", format: .markdown, replacing: true))
+        XCTAssertEqual(draft.format, .markdown)
+        XCTAssertTrue(draft.reedit(text: "    code", format: .markdown))
+        XCTAssertEqual(draft.text, "**original**\n    code")
+    }
+
+    @MainActor
     func testChatTextBubblesUseTheSameWrappingWidthOnBothSides() throws {
         for rowWidth: CGFloat in [220, 310, 480] {
             for text in ["收到", String(repeating: "1", count: 50), "第一行\n第二行"] {
@@ -377,8 +412,55 @@ final class WindowLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func measureChatTextBubble(_ text: String, rowWidth: CGFloat, isOutgoing: Bool) throws -> CGSize {
-        let row = ChatTextBubbleLine(text: text, isOutgoing: isOutgoing, onHover: { _ in }) {
+    func testMarkdownBubbleRendersSelectableTextAndKeepsResourcesInert() throws {
+        let raw = "**bold** <b>raw</b> ![alt](https://example.org/a.png)"
+        let leaf: (String) -> ChatMarkdownNode = { ChatMarkdownNode(kind: .text, children: nil, text: $0, url: nil, level: nil, start: nil) }
+        let strong = ChatMarkdownNode(kind: .strong, children: [leaf("bold")], text: nil, url: nil, level: nil, start: nil)
+        let invalidLink = ChatMarkdownNode(kind: .link, children: [leaf("alt")], text: nil, url: "file:///tmp/a", level: nil, start: nil)
+        let nodes = [strong, leaf(" <b>raw</b> "), invalidLink]
+        let emphasis = ChatMarkdownNode(kind: .emphasis, children: [leaf("斜体")], text: nil, url: nil, level: nil, start: nil)
+        let italic = ChatBubbleMarkdown.attributed(source: "*斜体*", nodes: [emphasis], isOutgoing: true)
+        XCTAssertEqual((italic.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName, "PingFangSC-Regular")
+        XCTAssertEqual(italic.attribute(.obliqueness, at: 0, effectiveRange: nil) as? Double, 0.18)
+        let rich = ChatBubbleMarkdown.attributed(source: raw, nodes: nodes, isOutgoing: false)
+        XCTAssertEqual(rich.string, "bold <b>raw</b> alt")
+        XCTAssertNil(rich.attribute(.attachment, at: 0, effectiveRange: nil))
+        XCTAssertNil(rich.attribute(.link, at: rich.length - 1, effectiveRange: nil))
+        let plain = ChatBubbleMarkdown.attributed(source: raw, nodes: nil, isOutgoing: false)
+        XCTAssertEqual(plain.string, raw)
+        XCTAssertEqual((plain.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName, "PingFangSC-Regular")
+        XCTAssertEqual((rich.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName, "PingFangSC-Semibold")
+        XCTAssertEqual(rich.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, .labelColor)
+        XCTAssertEqual(plain.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, .labelColor)
+        for message in [plain, rich] {
+            let paragraph = message.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+            XCTAssertEqual(paragraph?.lineSpacing, 4)
+            XCTAssertEqual(paragraph?.paragraphSpacing, 4)
+        }
+        XCTAssertNil(ChatBubbleMarkdown.webURL("file:///tmp/a"))
+        XCTAssertNotNil(ChatBubbleMarkdown.webURL("https://example.org/"))
+        let view = CopyableNSTextView(frame: .zero)
+        view.isSelectable = true
+        view.textStorage?.setAttributedString(rich)
+        view.setSelectedRange(NSRange(location: 0, length: 4))
+        XCTAssertEqual(view.visibleCopyText(), "bold")
+
+        let longCode = String(repeating: "x", count: 200)
+        let block = ChatMarkdownNode(kind: .codeBlock, children: [leaf(longCode)], text: nil, url: nil, level: nil, start: nil)
+        let code = ChatBubbleMarkdown.attributed(source: longCode, nodes: [block], isOutgoing: false)
+        XCTAssertEqual((code.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName, "PingFangSC-Regular")
+        let codeParagraph = code.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(codeParagraph?.lineSpacing, 4)
+        XCTAssertEqual(codeParagraph?.lineBreakMode, .byCharWrapping)
+        let narrow = try measureChatTextBubble(longCode, rowWidth: 220, isOutgoing: false, markdown: [block])
+        let wide = try measureChatTextBubble(longCode, rowWidth: 480, isOutgoing: false, markdown: [block])
+        XCTAssertGreaterThan(narrow.height, wide.height)
+        XCTAssertLessThanOrEqual(narrow.width, 220 - 48 - 20 - 6 - 24 + 1)
+    }
+
+    @MainActor
+    private func measureChatTextBubble(_ text: String, rowWidth: CGFloat, isOutgoing: Bool, markdown: [ChatMarkdownNode]? = nil) throws -> CGSize {
+        let row = ChatTextBubbleLine(text: text, markdown: markdown, isMarkdown: markdown != nil, isOutgoing: isOutgoing, onHover: { _ in }) {
             Color.clear.frame(width: 20, height: 20)
         }
         let host = NSHostingView(rootView: row.frame(width: rowWidth))

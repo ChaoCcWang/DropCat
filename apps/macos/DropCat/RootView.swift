@@ -224,8 +224,8 @@ struct RootView: View {
                     onCloseChat: {
                         core.closeChat()
                     },
-                    sendMessage: { text in
-                        await core.sendMessage(to: device.id, text: text)
+                    sendMessage: { text, format in
+                        await core.sendMessage(to: device.id, text: text, format: format)
                     },
                     sendFiles: { urls in
                         _ = await core.sendFiles(to: device.id, fileURLs: urls)
@@ -988,18 +988,140 @@ private struct DevicesView: View {
     }
 }
 
+enum ChatBubbleMarkdown {
+    static func webURL(_ value: String) -> URL? {
+        guard value.utf8.count <= 2048,
+              !value.unicodeScalars.contains(where: {
+                  CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) || $0.value == 92
+              }),
+              let components = URLComponents(string: value),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              value.lowercased().hasPrefix(scheme + "://"),
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else { return nil }
+        return components.url
+    }
+
+    private static func paragraphStyle() -> NSMutableParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 4
+        style.paragraphSpacing = 4
+        return style
+    }
+
+    static func font(size: CGFloat = NSFont.systemFontSize, emphasized: Bool = false) -> NSFont {
+        NSFont(name: emphasized ? "PingFangSC-Semibold" : "PingFangSC-Regular", size: size)
+            ?? NSFont.systemFont(ofSize: size, weight: emphasized ? .semibold : .regular)
+    }
+
+    static func attributed(source: String, nodes: [ChatMarkdownNode]?, isOutgoing: Bool) -> NSAttributedString {
+        let size = NSFont.systemFontSize
+        let bodyFont = font(size: size)
+        let textColor: NSColor = isOutgoing
+            ? NSColor(srgbRed: 24 / 255, green: 36 / 255, blue: 55 / 255, alpha: 1)
+            : .labelColor
+        let base: [NSAttributedString.Key: Any] = [
+            .font: bodyFont,
+            .foregroundColor: textColor,
+            .paragraphStyle: paragraphStyle()
+        ]
+        guard let nodes, !nodes.isEmpty else { return NSAttributedString(string: source, attributes: base) }
+        let result = NSMutableAttributedString(string: "")
+        func append(_ text: String, _ attributes: [NSAttributedString.Key: Any]) {
+            result.append(NSAttributedString(string: text, attributes: attributes))
+        }
+        func newline(_ attributes: [NSAttributedString.Key: Any]) {
+            if result.length != 0, (result.string as NSString).character(at: result.length - 1) != 10 {
+                append("\n", attributes)
+            }
+        }
+        func render(_ nodes: [ChatMarkdownNode], _ attributes: [NSAttributedString.Key: Any], depth: Int = 0) {
+            for node in nodes {
+                let children = node.children ?? []
+                var style = attributes
+                switch node.kind {
+                case .text: append(node.text ?? "", style)
+                case .lineBreak: append("\n", style)
+                case .code, .codeBlock:
+                    style[.backgroundColor] = textColor.withAlphaComponent(isOutgoing ? 0.08 : 0.10)
+                    if node.kind == .code {
+                        append(node.text ?? "", style)
+                    } else {
+                        newline(attributes)
+                        let paragraph = paragraphStyle()
+                        paragraph.lineBreakMode = .byCharWrapping
+                        style[.paragraphStyle] = paragraph
+                        render(children, style, depth: depth)
+                        newline(attributes)
+                    }
+                case .emphasis, .strong:
+                    let currentFont = style[.font] as? NSFont ?? bodyFont
+                    if node.kind == .strong {
+                        style[.font] = font(size: currentFont.pointSize, emphasized: true)
+                    } else {
+                        // PingFang SC has no italic face; keep the family and slant the glyphs.
+                        style[.obliqueness] = 0.18
+                    }
+                    render(children, style, depth: depth)
+                case .link:
+                    if let url = node.url.flatMap(webURL) {
+                        style[.link] = url
+                        style[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                    render(children, style, depth: depth)
+                case .heading, .paragraph, .quote:
+                    if node.kind != .paragraph { newline(attributes) }
+                    if node.kind == .heading {
+                        style[.font] = font(size: size + CGFloat(max(1, 6 - (node.level ?? 1))), emphasized: true)
+                    } else if node.kind == .quote {
+                        let paragraph = paragraphStyle()
+                        paragraph.firstLineHeadIndent = CGFloat(depth + 1) * 10
+                        paragraph.headIndent = paragraph.firstLineHeadIndent
+                        style[.paragraphStyle] = paragraph
+                        append("│ ", style)
+                    }
+                    render(children, style, depth: depth)
+                    newline(attributes)
+                case .list:
+                    newline(attributes)
+                    for (index, item) in children.enumerated() {
+                        let marker = node.start.map { "\($0 + index). " } ?? "• "
+                        let paragraph = paragraphStyle()
+                        paragraph.firstLineHeadIndent = CGFloat(depth) * 12
+                        paragraph.headIndent = CGFloat(depth + 1) * 12
+                        style[.paragraphStyle] = paragraph
+                        append(marker, style)
+                        render(item.children ?? [], style, depth: depth + 1)
+                        newline(style)
+                    }
+                case .item, .group: render(children, style, depth: depth)
+                }
+            }
+        }
+        render(nodes, base)
+        // Drop the layout-only separator after the last block, not source whitespace.
+        if result.string.hasSuffix("\n") { result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1)) }
+        return result.length == 0 ? NSAttributedString(string: source, attributes: base) : result
+    }
+}
+
 /// 消息气泡文本：支持选中，并用中文“全选 / 复制”替换系统默认右键菜单。
 private struct SelectableMessageText: NSViewRepresentable {
     let text: String
     let isOutgoing: Bool
+    let markdown: [ChatMarkdownNode]?
+    let isMarkdown: Bool
 
     func makeNSView(context: Context) -> CopyableNSTextView {
         let view = CopyableNSTextView(frame: .zero)
         view.isEditable = false
         view.isSelectable = true
         view.isRichText = false
+        view.delegate = view
+        view.isAutomaticLinkDetectionEnabled = false
+        view.linkTextAttributes = [.underlineStyle: NSUnderlineStyle.single.rawValue]
         view.drawsBackground = false
-        view.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        view.font = ChatBubbleMarkdown.font()
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
         view.textContainer?.widthTracksTextView = false
@@ -1011,19 +1133,15 @@ private struct SelectableMessageText: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: CopyableNSTextView, context: Context) {
-        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        let color: NSColor = isOutgoing ? .white : .labelColor
-        let attributed = NSAttributedString(
-            string: text,
-            attributes: [.font: font, .foregroundColor: color]
-        )
-        if nsView.string != text || nsView.textStorage?.length != attributed.length {
-            nsView.textStorage?.setAttributedString(attributed)
-        } else if let storage = nsView.textStorage {
-            storage.addAttributes(
-                [.font: font, .foregroundColor: color],
-                range: NSRange(location: 0, length: storage.length)
-            )
+        nsView.markdownSource = isMarkdown ? text : nil
+        let attributed = ChatBubbleMarkdown.attributed(source: text, nodes: isMarkdown ? markdown : nil, isOutgoing: isOutgoing)
+        if let storage = nsView.textStorage, !storage.isEqual(to: attributed) {
+            let selection = nsView.selectedRange()
+            let preservesSelection = storage.string == attributed.string
+            storage.setAttributedString(attributed)
+            if preservesSelection, NSMaxRange(selection) <= storage.length {
+                nsView.setSelectedRange(selection)
+            }
         }
         nsView.invalidateIntrinsicContentSize()
     }
@@ -1068,20 +1186,30 @@ private struct ChatTextBubbleLayout: Layout {
 
 struct ChatTextBubbleLine<MenuContent: View>: View {
     let text: String
+    var markdown: [ChatMarkdownNode]? = nil
+    var isMarkdown = false
     let isOutgoing: Bool
     let onHover: (Bool) -> Void
     @ViewBuilder let menu: () -> MenuContent
 
     var body: some View {
+        let background = isOutgoing
+            ? Color(.sRGB, red: 219 / 255, green: 231 / 255, blue: 223 / 255)
+            : Color(nsColor: .separatorColor).opacity(0.30)
+        let border = isOutgoing
+            ? Color(.sRGB, red: 201 / 255, green: 216 / 255, blue: 206 / 255)
+            : Color(nsColor: .separatorColor)
         ChatTextBubbleLayout(isOutgoing: isOutgoing) {
-            SelectableMessageText(text: text, isOutgoing: isOutgoing)
+            SelectableMessageText(text: text, isOutgoing: isOutgoing, markdown: markdown, isMarkdown: isMarkdown)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(isOutgoing ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.30))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay {
+                .background {
                     RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(isOutgoing ? Color.clear : Color(nsColor: .separatorColor), lineWidth: 1)
+                        .fill(background)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(border, lineWidth: 1)
+                        }
                 }
             menu()
         }
@@ -1091,7 +1219,29 @@ struct ChatTextBubbleLine<MenuContent: View>: View {
     }
 }
 
-private final class CopyableNSTextView: NSTextView {
+final class CopyableNSTextView: NSTextView, NSTextViewDelegate {
+    var markdownSource: String?
+
+    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        let raw = (link as? URL)?.absoluteString ?? (link as? String)
+        if let url = raw.flatMap(ChatBubbleMarkdown.webURL) { NSWorkspace.shared.open(url) }
+        return true // Do not fall through to NSTextView's default URL handling.
+    }
+
+    func visibleCopyText() -> String {
+        let range = selectedRange()
+        return range.length > 0 ? (string as NSString).substring(with: range) : string
+    }
+
+    @objc private func copyMarkdownSource() {
+        guard let markdownSource else { return }
+        writeTextToPasteboard(markdownSource)
+    }
+
+    private func writeTextToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
     func measure(maxWidth: CGFloat) -> CGSize {
         guard let container = textContainer, let layout = layoutManager else {
             return .zero
@@ -1118,6 +1268,11 @@ private final class CopyableNSTextView: NSTextView {
         let copyItem = NSMenuItem(title: "复制", action: #selector(copySelectedOrAll), keyEquivalent: "")
         copyItem.target = self
         menu.addItem(copyItem)
+        if markdownSource != nil {
+            let source = NSMenuItem(title: "复制 Markdown 源文", action: #selector(copyMarkdownSource), keyEquivalent: "")
+            source.target = self
+            menu.addItem(source)
+        }
         return menu
     }
 
@@ -1127,10 +1282,8 @@ private final class CopyableNSTextView: NSTextView {
     }
 
     @objc private func copySelectedOrAll() {
-        if selectedRange().length == 0 {
-            selectAllText()
-        }
-        copy(nil)
+        if selectedRange().length == 0 { selectAllText() }
+        writeTextToPasteboard(visibleCopyText())
     }
 }
 
@@ -1513,6 +1666,41 @@ private enum ChatScrollAnchor: Hashable {
     case viewport, bottom
 }
 
+struct ChatComposerDraft {
+    struct Submission {
+        let text: String
+        let format: ChatMessageFormat
+        fileprivate let revision: UInt64
+    }
+
+    var text = "" { didSet { if !text.utf8.elementsEqual(oldValue.utf8) { revision &+= 1 } } }
+    var format: ChatMessageFormat = .plain { didSet { if format != oldValue { revision &+= 1 } } }
+    private(set) var isSending = false
+    private var revision: UInt64 = 0
+
+    var canSend: Bool { !isSending && format.outgoingBody(text) != nil }
+
+    mutating func begin() -> Submission? {
+        guard canSend else { return nil }
+        isSending = true
+        return Submission(text: text, format: format, revision: revision)
+    }
+
+    mutating func finish(_ submission: Submission, succeeded: Bool) {
+        isSending = false
+        guard succeeded, revision == submission.revision else { return }
+        text = ""
+        format = .plain
+    }
+
+    mutating func reedit(text source: String, format sourceFormat: ChatMessageFormat, replacing: Bool = false) -> Bool {
+        if !text.isEmpty, format != sourceFormat, !replacing { return false }
+        text = text.isEmpty || replacing ? source : text + "\n" + source
+        format = sourceFormat
+        return true
+    }
+}
+
 private struct ChatView: View {
     let device: HistoricalDevice
     let isOnline: Bool
@@ -1530,7 +1718,7 @@ private struct ChatView: View {
     let goBack: () -> Void
     let onOpenChat: () -> Void
     let onCloseChat: () -> Void
-    let sendMessage: (String) async -> String?
+    let sendMessage: (String, ChatMessageFormat) async -> String?
     let sendFiles: ([URL]) async -> Void
     let sendImages: ([URL]) async -> Void
     let retryMessage: (String) -> Void
@@ -1541,7 +1729,9 @@ private struct ChatView: View {
     let connectPaired: () -> Void
     let switchTransport: (PeerTransportPath) async -> Bool
 
-    @State private var draftText = ""
+    @State private var draft = ChatComposerDraft()
+    @State private var pendingReedit: ChatMessage?
+    @State private var showReeditAlert = false
     @State private var showClearAlert = false
     @State private var showClearSessionAlert = false
     @State private var showTransportPopover = false
@@ -1565,7 +1755,7 @@ private struct ChatView: View {
     }
 
     private var canSend: Bool {
-        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        draft.canSend
     }
 
     private var timelineItems: [ChatTimelineItem] {
@@ -1599,7 +1789,7 @@ private struct ChatView: View {
     @ViewBuilder
     private func messageHoverMenu(_ msg: ChatMessage) -> some View {
         Menu {
-            Button("复制") {
+            Button(msg.format == .markdown ? "复制 Markdown 源文" : "复制") {
                 copyTextToPasteboard(msg.text)
             }
             if msg.direction == .outgoing, isOnline, msg.status == .acknowledged {
@@ -1679,7 +1869,10 @@ private struct ChatView: View {
                     .foregroundColor(.secondary)
                 if msg.direction == .outgoing, !msg.text.isEmpty {
                     Button("重新编辑") {
-                        draftText = msg.text
+                        if !draft.reedit(text: msg.text, format: msg.format) {
+                            pendingReedit = msg
+                            showReeditAlert = true
+                        }
                     }
                     .buttonStyle(.link)
                     .font(.caption2)
@@ -1694,7 +1887,7 @@ private struct ChatView: View {
                     .font(.caption2)
                     .foregroundColor(.secondary)
 
-                ChatTextBubbleLine(text: msg.text, isOutgoing: isOutgoing, onHover: { hovering in
+                ChatTextBubbleLine(text: msg.text, markdown: msg.markdown, isMarkdown: msg.format == .markdown, isOutgoing: isOutgoing, onHover: { hovering in
                     if hovering {
                         hoveredTimelineId = msg.id
                     } else if hoveredTimelineId == msg.id {
@@ -2169,7 +2362,7 @@ private struct ChatView: View {
             if isOnline {
                 VStack(spacing: 6) {
                     ChatInputField(
-                        text: $draftText,
+                        text: $draft.text,
                         onSubmit: submitMessage,
                         onFilesReceived: { urls in
                             Task { await sendFiles(urls) }
@@ -2186,6 +2379,13 @@ private struct ChatView: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
+                        Toggle("Markdown", isOn: Binding(
+                            get: { draft.format == .markdown },
+                            set: { draft.format = $0 ? .markdown : .plain }
+                        ))
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                        .help("仅将当前消息以 Markdown 发送")
                         Button {
                             submitMessage()
                         } label: {
@@ -2204,6 +2404,12 @@ private struct ChatView: View {
                         .disabled(!canSend)
                         .help("发送")
                         .accessibilityLabel("发送")
+                    }
+                    if draft.format == .markdown, onlineInfo?.markdownSupported != true {
+                        Text("当前连接不支持 Markdown，对方将看到源文。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .padding(.horizontal, 6)
@@ -2233,6 +2439,15 @@ private struct ChatView: View {
         .background(Color(nsColor: .textBackgroundColor))
         .onAppear { onOpenChat() }
         .onDisappear { onCloseChat() }
+        .alert("替换当前草稿？", isPresented: $showReeditAlert, presenting: pendingReedit) { message in
+            Button("取消", role: .cancel) { pendingReedit = nil }
+            Button("替换草稿", role: .destructive) {
+                _ = draft.reedit(text: message.text, format: message.format, replacing: true)
+                pendingReedit = nil
+            }
+        } message: { _ in
+            Text("撤回的消息与当前草稿格式不同。替换会丢弃当前草稿。")
+        }
         .alert("清空本地聊天记录", isPresented: $showClearAlert) {
             Button("取消", role: .cancel) {}
             Button("清空记录", role: .destructive, action: clearHistory)
@@ -2330,14 +2545,10 @@ private struct ChatView: View {
     }
 
     private func submitMessage() {
-        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draftText = ""
+        guard isOnline, let submission = draft.begin() else { return }
         Task {
-            let sentId = await sendMessage(text)
-            if sentId == nil && draftText.isEmpty {
-                draftText = text
-            }
+            let sentId = await sendMessage(submission.text, submission.format)
+            draft.finish(submission, succeeded: sentId != nil)
         }
     }
 

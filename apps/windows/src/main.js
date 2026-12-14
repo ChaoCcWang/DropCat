@@ -447,6 +447,46 @@ const canResendFile = (file) => file.local_path && isOutgoing(file) && (file.sta
 
 const bubbleMenuButton = (id, kind) => `<button type="button" class="bubble-menu-btn" data-action="bubble-menu" data-id="${e(id)}" data-kind="${kind}" aria-label="消息菜单" title="更多">${icon('more')}</button>`;
 
+function chatWebUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048
+    || !/^https?:\/\/[^/]/i.test(value) || /[\s\p{Cc}\\]/u.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.hostname && !url.username && !url.password && url.href.length <= 2048 ? url.href : null;
+  } catch { return null; }
+}
+
+function renderMarkdown(nodes) {
+  const children = (items) => (items ?? []).map(node).join('');
+  function node(item) {
+    switch (item.kind) {
+      case 'text': return e(item.text);
+      case 'code': return `<code>${e(item.text)}</code>`;
+      case 'break': return '<br>';
+      case 'group': return children(item.children);
+      case 'paragraph': return `<p>${children(item.children)}</p>`;
+      case 'heading': {
+        const level = Number.isInteger(item.level) && item.level >= 1 && item.level <= 6 ? item.level : 1;
+        return `<h${level}>${children(item.children)}</h${level}>`;
+      }
+      case 'quote': return `<blockquote>${children(item.children)}</blockquote>`;
+      case 'code_block': return `<pre><code>${children(item.children)}</code></pre>`;
+      case 'list': return Number.isSafeInteger(item.start) && item.start >= 0
+        ? `<ol start="${item.start}">${children(item.children)}</ol>` : `<ul>${children(item.children)}</ul>`;
+      case 'item': return `<li>${children(item.children)}</li>`;
+      case 'emphasis': return `<em>${children(item.children)}</em>`;
+      case 'strong': return `<strong>${children(item.children)}</strong>`;
+      case 'link': {
+        const label = children(item.children);
+        const url = chatWebUrl(item.url);
+        return url ? `<button type="button" class="markdown-link" role="link" data-action="open-chat-link" data-url="${e(url)}" title="${e(url)}">${label || e(url)}</button>` : label;
+      }
+      default: throw new Error('Unsupported Markdown node');
+    }
+  }
+  try { return children(nodes); } catch { return ''; }
+}
+
 function renderTextBubble(msg, online, busy) {
   const outgoing = isOutgoing(msg);
   const retry = retryMessageStatus(msg.status);
@@ -459,11 +499,12 @@ function renderTextBubble(msg, online, busy) {
       </div>
     </article>`;
   }
+  const rich = msg.format === 'markdown' && Array.isArray(msg.markdown) ? renderMarkdown(msg.markdown) : '';
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
     <div class="timeline-time"><time>${e(formatMessageTime(msg.created_at_ms))}</time></div>
     <div class="bubble-line text-bubble-line">
       ${outgoing ? bubbleMenuButton(msg.message_id, 'message') : ''}
-      <div class="msg-bubble">${e(msg.text)}</div>
+      <div class="msg-bubble${rich ? ' markdown-bubble' : ''}" data-message-key="${e(JSON.stringify([msg.sender_id, msg.message_id]))}">${rich || e(msg.text)}</div>
       ${outgoing ? '' : bubbleMenuButton(msg.message_id, 'message')}
     </div>
     ${outgoing ? `<div class="timeline-meta">
@@ -938,13 +979,19 @@ function renderChatComposer(state) {
     ? '<div class="chat-relay-banner" role="status">当前通过公网中继（仅支持单文件小于 200 MB；大文件请改用直连或有线）</div>'
     : '';
   const blocked = chat.busy || !chat.draft.trim();
-  return online ? `${relayBanner}<form class="chat-composer" data-form="message">
+  const markdownFallback = chat.draftFormat === 'markdown' && online?.markdown_supported !== true
+    ? '<span class="chat-composer-hint" role="status">当前连接不支持 Markdown，对方将看到源文。</span>'
+    : '';
+  const replacement = chat.reedit ? `<div class="chat-clear-bar" role="status"><span>撤回消息与当前草稿格式不同。替换会丢弃当前草稿。</span><div class="section-actions">${cancellation('cancel-reedit')}${button('替换草稿', 'confirm-reedit', { css: 'btn-sm btn-danger' })}</div></div>` : '';
+  return online ? `${relayBanner}${replacement}<form class="chat-composer" data-form="message">
     <div class="chat-composer-box">
       <textarea id="chat-text" rows="2" aria-label="消息" placeholder="输入要加密发送的消息…" autocomplete="off">${e(chat.draft)}</textarea>
       <div class="chat-composer-actions">
         <span class="chat-composer-hint">Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件</span>
+        <button type="button" class="chat-format-btn" data-action="toggle-markdown" aria-pressed="${chat.draftFormat === 'markdown'}" title="仅将当前消息以 Markdown 发送">Markdown</button>
         <button type="submit" class="chat-send-btn" id="send-message-button" aria-label="发送" title="发送"${disabled(blocked)}>${icon('sendUp')}</button>
       </div>
+      ${markdownFallback}
     </div>
   </form>` : '<div class="chat-offline-banner" role="status">设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。</div>';
 }
@@ -1022,7 +1069,7 @@ function renderSettings(state) {
 
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.14';
+  const appVersion = state.core?.app_version || '0.1.15';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -1112,6 +1159,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const selection = focused && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
     region.innerHTML = markup;
     rendered.set(region, markup);
+    if (region === footer && state.chat) {
+      // Parsing textarea markup can strip the first newline and normalize line endings.
+      const composer = region.querySelector('#chat-text');
+      if (composer) composer.value = state.chat.draft;
+    }
     if (!focused) return;
     const replacement = Array.from(region.querySelectorAll('input, textarea, button')).find((node) => id ? node.id === id
       : action ? node.dataset.action === action && node.dataset.id === actionId : setting && node.dataset.setting === setting);
@@ -1632,6 +1684,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       peerId: device.id,
       title: formatDeviceTitle(device),
       draft: '',
+      draftFormat: 'plain',
+      draftRevision: 0,
       messages: [],
       files: [],
       timeline: [],
@@ -1887,7 +1941,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.14';
+    const currentVersion = state.core?.app_version || '0.1.15';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -2053,10 +2107,48 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         if (file) void runChat('撤回文件失败。', (chat) => requireSuccess('recall_file', { peerId: chat.peerId, fileId: file.file_id }, '撤回文件失败。'));
         break;
       }
+      case 'open-chat-link': {
+        const url = chatWebUrl(control?.dataset.url);
+        if (url) void (async () => {
+          try { await requireSuccess('open_chat_url', { url }, '无法打开聊天链接。'); }
+          catch (error) { if (!closing) showToast(errorText(error, '无法打开聊天链接。'), true); }
+        })();
+        break;
+      }
+      case 'toggle-markdown': {
+        const chat = state.chat;
+        if (chat) {
+          updateChatDraft(chat, chat.draft, chat.draftFormat === 'markdown' ? 'plain' : 'markdown');
+          render();
+        }
+        break;
+      }
       case 'reedit-message': {
-        const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && item.recalled_at_ms);
-        if (message && state.chat) {
-          state.chat.draft = state.chat.draft ? `${state.chat.draft}\n${message.text}` : message.text;
+        const chat = state.chat;
+        const message = chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && item.recalled_at_ms);
+        if (message) {
+          const format = message.format === 'markdown' ? 'markdown' : 'plain';
+          if (chat.draft && chat.draftFormat !== format) {
+            chat.reedit = { text: message.text, format, revision: chat.draftRevision };
+            render();
+            root.querySelector('button[data-action="cancel-reedit"]')?.focus();
+          } else {
+            chat.reedit = null;
+            updateChatDraft(chat, chat.draft ? `${chat.draft}\n${message.text}` : message.text, format);
+            render();
+            root.querySelector('#chat-text')?.focus();
+          }
+        }
+        break;
+      }
+      case 'cancel-reedit': case 'confirm-reedit': {
+        const chat = state.chat;
+        const pending = chat?.reedit;
+        if (pending) {
+          if (action === 'confirm-reedit' && pending.revision === chat.draftRevision) {
+            updateChatDraft(chat, pending.text, pending.format);
+          }
+          chat.reedit = null;
           render();
           root.querySelector('#chat-text')?.focus();
         }
@@ -2199,6 +2291,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
+  function updateChatDraft(chat, text, format = chat.draftFormat) {
+    if (text === chat.draft && format === chat.draftFormat) return;
+    chat.draft = text;
+    chat.draftFormat = format;
+    chat.draftRevision += 1;
+  }
+
   function input(event) {
     if (closing) return;
     const { id, value } = event.target;
@@ -2208,7 +2307,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (id === 'manual-host') state.manual.host = value;
     if (id === 'manual-port') state.manual.port = value;
     if (id === 'chat-text' && state.chat) {
-      state.chat.draft = value;
+      updateChatDraft(state.chat, value);
       const send = root.querySelector('#send-message-button');
       if (send) send.disabled = state.chat.busy || !value.trim();
     }
@@ -2245,11 +2344,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         render();
       } else connectPairing(endpoint.host, endpoint.port);
     } else if (form === 'message') {
-      const text = state.chat?.draft.trim();
-      if (text) void runChat('消息发送失败，请重试。', async (chat) => {
-        const draft = chat.draft;
-        await sendToChat(chat, 'send_message', { text }, '消息发送失败，请重试。');
-        if (!closing && state.chat === chat && chat.draft === draft) chat.draft = '';
+      if (state.chat?.draft.trim()) void runChat('消息发送失败，请重试。', async (chat) => {
+        const { draft, draftFormat: format, draftRevision } = chat;
+        const text = format === 'markdown' ? draft : draft.trim();
+        await sendToChat(chat, 'send_message', { text, format }, '消息发送失败，请重试。');
+        if (!closing && state.chat === chat && chat.draftRevision === draftRevision) {
+          updateChatDraft(chat, '', 'plain');
+        }
       });
     } else if (form === 'name' && state.settings && !state.settingsLoading) {
       const draft = state.nameDraft ?? state.settings.device_name ?? '';
@@ -2369,6 +2470,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const menu = doc.createElement('div');
     menu.className = 'context-menu';
     menu.setAttribute('role', 'menu');
+    const selection = hostWindow?.getSelection?.() ?? doc.getSelection?.();
+    const selectionText = selection?.rangeCount > 0 && !selection.isCollapsed
+      && bubble.contains(selection.anchorNode) && bubble.contains(selection.focusNode) ? selection.toString() : '';
+    const message = state.chat?.messages.find((item) =>
+      JSON.stringify([item.sender_id, item.message_id]) === bubble.dataset.messageKey && !item.recalled_at_ms);
     const addItem = (label, action) => {
       const item = doc.createElement('button');
       item.setAttribute('type', 'button');
@@ -2379,13 +2485,15 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         menuEvent.preventDefault?.();
         menuEvent.stopPropagation?.();
         if (action === 'select-all') selectBubbleText(bubble);
-        else copyText(bubble.textContent ?? '');
+        else if (action === 'copy-source') copyText(message?.text);
+        else copyText(selectionText || bubble.innerText || bubble.textContent || '');
         closeContextMenu();
       });
       menu.appendChild(item);
     };
     addItem('全选', 'select-all');
     addItem('复制', 'copy');
+    if (message?.format === 'markdown') addItem('复制 Markdown 源文', 'copy-source');
     menu.style.position = 'fixed';
     menu.style.left = `${Number(event.clientX) || 0}px`;
     menu.style.top = `${Number(event.clientY) || 0}px`;
@@ -2418,7 +2526,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (kind === 'message') {
       const message = state.chat?.messages.find((item) => String(item.message_id) === id);
       if (!message) return;
-      addItem('复制', () => copyText(message.text));
+      addItem(message.format === 'markdown' ? '复制 Markdown 源文' : '复制', () => copyText(message.text));
       if (isOutgoing(message) && message.status === 'acknowledged' && !message.recalled_at_ms) {
         addItem('撤回', () => {
           void runChat('撤回消息失败。', (chat) => requireSuccess('recall_message', { peerId: chat.peerId, messageId: message.message_id }, '撤回消息失败。'));
@@ -2481,7 +2589,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
     const next = `${value.slice(0, start)}${text}${value.slice(end)}`;
     target.value = next;
-    state.chat.draft = next;
+    updateChatDraft(state.chat, next);
     try { target.setSelectionRange?.(start + text.length, start + text.length); } catch { /* ignore */ }
     const send = root.querySelector('#send-message-button');
     if (send) send.disabled = state.chat.busy || !next.trim();

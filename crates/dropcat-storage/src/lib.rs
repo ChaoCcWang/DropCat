@@ -15,7 +15,9 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Schema version of the device store and the legacy plaintext store.
 pub const SCHEMA_VERSION: i64 = 7;
+pub const HISTORY_SCHEMA_VERSION: i64 = 8;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 /// SQLCipher raw-key length. Keys are stored as `PRAGMA key = "x'<hex>'"`.
 pub const DATABASE_KEY_LEN: usize = 32;
@@ -174,6 +176,7 @@ macro_rules! db_enum {
 }
 
 db_enum!(Direction { Incoming => "incoming", Outgoing => "outgoing" });
+db_enum!(MessageFormat { Plain => "plain", Markdown => "markdown" });
 db_enum!(MessageStatus { Pending => "pending", Acknowledged => "acknowledged", Failed => "failed", Unknown => "unknown", Received => "received" });
 db_enum!(TransferStatus { Pending => "pending", Accepted => "accepted", Transferring => "transferring", Completed => "completed", Failed => "failed", Rejected => "rejected" });
 // Persistence for pairing progress. `available` records what the caller stored;
@@ -218,6 +221,7 @@ pub struct Message {
     pub conversation_id: String,
     pub direction: Direction,
     pub text: String,
+    pub format: MessageFormat,
     pub status: MessageStatus,
     pub created_at: i64,
     pub recalled_at: Option<i64>,
@@ -588,7 +592,8 @@ impl Storage {
     }
 
     // A replay is idempotent only when its immutable content matches. A duplicate
-    // never overwrites status, including an already acknowledged outgoing message.
+    // never overwrites status or the first format: a retry may switch between
+    // formatted and legacy frames when the peer changes versions.
     pub fn insert_message(&mut self, message: &Message) -> Result<InsertMessage> {
         // Conversation metadata lives in the plaintext device store; keep chat
         // history free of orphaned conversation ids.
@@ -603,7 +608,7 @@ impl Storage {
         let tx = self
             .history
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = tx.query_row("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at FROM messages WHERE sender_id=?1 AND id=?2", params![message.sender_id, message.id], message_row).optional()?;
+        let existing = tx.query_row("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format FROM messages WHERE sender_id=?1 AND id=?2", params![message.sender_id, message.id], message_row).optional()?;
         if let Some(old) = existing {
             if old.conversation_id != message.conversation_id
                 || old.direction != message.direction
@@ -615,17 +620,29 @@ impl Storage {
             tx.commit()?;
             return Ok(InsertMessage::Duplicate);
         }
-        tx.execute("INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![message.sender_id, message.id, message.conversation_id, message.direction.as_str(), message.text, message.status.as_str(), message.created_at, message.recalled_at, message.read_at])?;
+        tx.execute("INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", params![message.sender_id, message.id, message.conversation_id, message.direction.as_str(), message.text, message.status.as_str(), message.created_at, message.recalled_at, message.read_at, message.format.as_str()])?;
         tx.commit()?;
         Ok(InsertMessage::Inserted)
     }
     pub fn messages(&self, conversation_id: &str) -> Result<Vec<Message>> {
-        let mut stmt = self.history.prepare_cached("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
+        let mut stmt = self.history.prepare_cached("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
         let messages = stmt
             .query_map([conversation_id], message_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(messages)
     }
+    pub fn message(&self, sender_id: &str, id: &str) -> Result<Option<Message>> {
+        self.history
+            .query_row(
+                "SELECT sender_id, id, conversation_id, direction, text, status, created_at,
+                        recalled_at, read_at, format FROM messages WHERE sender_id=?1 AND id=?2",
+                params![sender_id, id],
+                message_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
     // This only updates outgoing messages. The caller must update to Acknowledged
     // only after receiving a valid peer acknowledgement.
     pub fn set_message_status(
@@ -848,18 +865,18 @@ impl Storage {
         }
         const BASE: &str = "
             SELECT item_kind, id, conversation_id, direction, created_at, recalled_at, read_at,
-                   text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id
+                   text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id, format
             FROM (
                 SELECT 'message' AS item_kind, id, conversation_id, direction, created_at,
                        recalled_at, read_at, text, status AS message_status,
                        NULL AS file_kind, NULL AS name, NULL AS size, NULL AS digest, NULL AS local_path,
-                       sender_id, NULL AS request_id
+                       sender_id, NULL AS request_id, format
                 FROM messages WHERE conversation_id=?1
                 UNION ALL
                 SELECT 'file' AS item_kind, id, conversation_id, direction, created_at,
                        recalled_at, read_at, NULL AS text, NULL AS message_status,
                        kind AS file_kind, name, size, digest, local_path,
-                       NULL AS sender_id, request_id
+                       NULL AS sender_id, request_id, NULL
                 FROM files WHERE conversation_id=?1
             )";
         let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
@@ -900,18 +917,18 @@ impl Storage {
     ) -> Result<Option<TimelineEntry>> {
         let mut stmt = self.history.prepare_cached(
             "SELECT item_kind, id, conversation_id, direction, created_at, recalled_at, read_at,
-                    text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id
+                    text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id, format
              FROM (
                  SELECT 'message' AS item_kind, id, conversation_id, direction, created_at,
                         recalled_at, read_at, text, status AS message_status,
                         NULL AS file_kind, NULL AS name, NULL AS size, NULL AS digest, NULL AS local_path,
-                        sender_id, NULL AS request_id
+                        sender_id, NULL AS request_id, format
                  FROM messages WHERE conversation_id=?1
                  UNION ALL
                  SELECT 'file' AS item_kind, id, conversation_id, direction, created_at,
                         recalled_at, read_at, NULL AS text, NULL AS message_status,
                         kind AS file_kind, name, size, digest, local_path,
-                        NULL AS sender_id, request_id
+                        NULL AS sender_id, request_id, NULL
                  FROM files WHERE conversation_id=?1
                    AND (SELECT status FROM transfers t
                         WHERE t.file_id=files.id ORDER BY t.updated_at DESC, t.id DESC LIMIT 1) = 'completed'
@@ -1263,20 +1280,24 @@ fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
     // Check inside the write transaction: concurrent openers must not migrate twice.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if !(0..=SCHEMA_VERSION).contains(&version) {
+    if !(0..=HISTORY_SCHEMA_VERSION).contains(&version) {
         return Err(Error::UnsupportedVersion {
             found: version,
-            supported: SCHEMA_VERSION,
+            supported: HISTORY_SCHEMA_VERSION,
         });
     }
     if version == 0 {
         tx.execute_batch(HISTORY_SCHEMA)?;
+    } else {
+        if version < 7 {
+            tx.execute_batch(MIGRATION_V7)?;
+        }
+        if version < 8 {
+            tx.execute_batch(MIGRATION_HISTORY_V8)?;
+        }
     }
-    if version > 0 && version < 7 {
-        tx.execute_batch(MIGRATION_V7)?;
-    }
-    if version < SCHEMA_VERSION {
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if version < HISTORY_SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", HISTORY_SCHEMA_VERSION)?;
     }
     tx.commit()?;
     Ok(())
@@ -1474,7 +1495,7 @@ fn create_history_from_legacy(
     let conn = open_encrypted_connection(history_temp, key)?;
     conn.pragma_update(None, "foreign_keys", false)?;
     conn.execute_batch(HISTORY_SCHEMA)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    conn.pragma_update(None, "user_version", HISTORY_SCHEMA_VERSION)?;
     // `KEY ''` tells SQLCipher the attached legacy database is plaintext.
     conn.execute_batch(&format!(
         "ATTACH DATABASE '{}' AS legacy KEY '';",
@@ -1780,6 +1801,7 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         conversation_id: r.get(2)?,
         direction: Direction::from_db(r.get(3)?, 3)?,
         text: r.get(4)?,
+        format: MessageFormat::from_db(r.get(9)?, 9)?,
         status: MessageStatus::from_db(r.get(5)?, 5)?,
         created_at: r.get(6)?,
         recalled_at: r.get(7)?,
@@ -1813,6 +1835,7 @@ fn timeline_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineEn
             conversation_id: r.get(2)?,
             direction: Direction::from_db(r.get(3)?, 3)?,
             text: r.get(7)?,
+            format: MessageFormat::from_db(r.get(16)?, 16)?,
             status: MessageStatus::from_db(r.get(8)?, 8)?,
             created_at: r.get(4)?,
             recalled_at: r.get(5)?,
@@ -1869,6 +1892,8 @@ CREATE TABLE device_endpoints (
 CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_verified_ms DESC, updated_ms DESC);
 "#;
 
+const MIGRATION_HISTORY_V8: &str = "ALTER TABLE messages ADD COLUMN format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown'));";
+
 // Encrypted chat history. Conversation metadata lives in the plaintext device
 // store, so messages/files intentionally carry only a conversation id.
 const HISTORY_SCHEMA: &str = r#"
@@ -1882,6 +1907,7 @@ CREATE TABLE messages (
     created_at INTEGER NOT NULL,
     recalled_at INTEGER,
     read_at INTEGER,
+    format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown')),
     PRIMARY KEY(sender_id, id),
     CHECK((direction='incoming' AND status='received') OR
           (direction='outgoing' AND status IN ('pending', 'acknowledged', 'failed', 'unknown')))

@@ -311,6 +311,22 @@ final class CorePairingIntegrationTests: XCTestCase {
         }
         XCTAssertTrue(readBoth, "双方会话窗口活跃时，新消息应直接回执已读")
 
+        let markdown = "    中文 code\n\n**bold**\0  \n"
+        let markdownID = await bridgeA.sendMessage(to: idB, text: markdown, format: .markdown, databaseURL: dbA)
+        XCTAssertNotNil(markdownID)
+        let receivedMarkdown = try await waitUntil(timeout: 6.0) {
+            bridgeB.activeChatMessages.contains {
+                $0.messageId == markdownID && $0.format == .markdown
+                    && $0.text == "    中文 code\n\n**bold**�  \n"
+                    && $0.markdown?.map(\.kind) == [.codeBlock, .paragraph]
+                    && $0.markdown?.last?.children?.first?.kind == .strong
+            }
+        }
+        XCTAssertTrue(receivedMarkdown)
+        let oversized = await bridgeA.sendMessage(to: idB, text: String(repeating: "字", count: 11_000), format: .markdown, databaseURL: dbA)
+        XCTAssertNil(oversized)
+        XCTAssertEqual(bridgeA.chatErrorNotice, "消息不能超过 32 KiB。")
+
         bridgeA.setChatWindowActive(false)
         let msgInBackground = await bridgeB.sendMessage(to: idA, text: "窗口失焦时收到的新消息", databaseURL: dbB)
         XCTAssertNotNil(msgInBackground)
@@ -355,7 +371,7 @@ final class CorePairingIntegrationTests: XCTestCase {
         let offlineSend = await bridgeA.sendMessage(to: idB, text: "离线应被拒绝", databaseURL: dbA)
         XCTAssertNil(offlineSend)
         XCTAssertNotNil(bridgeA.chatErrorNotice)
-        XCTAssertEqual(bridgeA.activeChatMessages.count, 4)
+        XCTAssertEqual(bridgeA.activeChatMessages.count, 5)
 
         let cleared = await bridgeA.clearHistory(peerId: idB, databaseURL: dbA)
         XCTAssertTrue(cleared)

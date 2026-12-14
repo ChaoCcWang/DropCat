@@ -10,14 +10,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dropcat_storage::{
     Direction as StoredDirection, EndpointTransport, FileKind as StoredFileKind,
-    MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState,
+    MessageFormat, MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState,
     TimelineKind as StoredTimelineKind, TransferStatus as StoredTransferStatus,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ConnectionCommon, ServerConnection};
 use sha2::{Digest, Sha256};
 
-use crate::crypto_session::{EncryptedMessageFrame, MessageCryptoSession, SessionRole};
+use crate::crypto_session::{EncryptedMessageFrame, MessageAad, MessageCryptoSession, SessionRole};
 use crate::diag_log::{log_info, log_warn, short_id};
 use crate::file_transfer::{
     available_disk_space, canonicalize_save_dir, is_supported_image_name, sanitize_file_name,
@@ -41,9 +41,9 @@ use crate::tls_identity::{
 };
 use crate::transport::{ConnectIntent, TransportKind, TransportRegistry, MAX_RELAY_FILE_BYTES};
 use crate::wire::{
-    encode_frame, file_chunk_prefix, try_decode_buffered_with_limit, EndpointAddr, FileOfferEntry,
+    decode_formatted_plaintext, encode_formatted_plaintext, encode_frame, file_chunk_prefix, try_decode_buffered_with_limit, EndpointAddr, FileOfferEntry,
     WireFrame, LARGE_FILE_CHUNK_BYTES, LARGE_FILE_CHUNK_MINOR, MAX_FILES_PER_OFFER,
-    MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
+    normalize_markdown_source, FORMATTED_MESSAGE_MINOR, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
 };
 use crate::{CoreError, DeviceId, MessageId, CRYPTO_PROTOCOL_VERSION};
 
@@ -141,6 +141,7 @@ pub struct OnlinePeerSnapshot {
     pub transport_kind: TransportKind,
     pub manual_override: bool,
     pub has_active_file_transfer: bool,
+    pub markdown_supported: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1199,6 +1200,7 @@ impl LanRuntime {
                     entry.remote_addr.clone(),
                     entry.transport_kind,
                     entry.manual_override,
+                    entry.peer_minor >= FORMATTED_MESSAGE_MINOR,
                 )
             })
             .collect();
@@ -1206,7 +1208,7 @@ impl LanRuntime {
         let mut items: Vec<_> = entries
             .into_iter()
             .map(
-                |(device_id, display_name, address, transport_kind, manual_override)| {
+                |(device_id, display_name, address, transport_kind, manual_override, markdown_supported)| {
                     let has_active_file_transfer = self.has_active_file_transfer(&device_id);
                     OnlinePeerSnapshot {
                         device_id,
@@ -1215,6 +1217,7 @@ impl LanRuntime {
                         transport_kind,
                         manual_override,
                         has_active_file_transfer,
+                        markdown_supported,
                     }
                 },
             )
@@ -1408,13 +1411,31 @@ impl LanRuntime {
     /// 向已认证在线设备发送经每连接 AEAD 二次加密的文字消息；离线设备直接拒绝（不提供离线队列）。
     /// 返回生成的 32 位十六进制 `message_id`。
     pub fn send_text_message(&self, peer_id: &str, text: &str) -> Result<String, CoreError> {
+        self.send_message_with_format(peer_id, text, MessageFormat::Plain)
+    }
+
+    pub fn send_message_with_format(
+        &self,
+        peer_id: &str,
+        text: &str,
+        format: MessageFormat,
+    ) -> Result<String, CoreError> {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(CoreError::Unavailable);
         }
-        if text.is_empty() || text.len() > MAX_MESSAGE_TEXT_BYTES {
+        let normalized;
+        let text = if format == MessageFormat::Markdown {
+            normalized = normalize_markdown_source(text);
+            normalized.as_ref()
+        } else {
+            text
+        };
+        if text.is_empty() || text.len() > MAX_MESSAGE_TEXT_BYTES
+            || (format == MessageFormat::Markdown && text.trim().is_empty())
+        {
             return Err(CoreError::InvalidInput);
         }
-        let (outgoing, crypto, pending_acks) = {
+        let (outgoing, crypto, pending_acks, peer_minor) = {
             let guard = self
                 .online_peers
                 .lock()
@@ -1426,6 +1447,7 @@ impl LanRuntime {
                 entry.outgoing.clone(),
                 Arc::clone(&entry.crypto),
                 Arc::clone(&entry.pending_acks),
+                entry.peer_minor,
             )
         };
 
@@ -1434,34 +1456,24 @@ impl LanRuntime {
         let created_at_ms = current_unix_millis();
         let sender_hex = self.local_id.to_string();
 
-        self.service.prepare_outgoing_message(
+        self.service.prepare_outgoing_message_with_format(
             &sender_hex,
             peer_id,
             &msg_id_hex,
             text,
             created_at_ms,
+            format,
         )?;
 
         if let Ok(mut pending) = pending_acks.lock() {
             pending.push((msg_id_hex.clone(), Instant::now()));
         }
 
-        let plain = encode_message_plaintext(created_at_ms, text)?;
-        let send_result = {
+        let send_result = (|| {
             let mut session = crypto.lock().map_err(|_| CoreError::Unavailable)?;
-            session
-                .encrypt(MessageId(msg_id_bytes), &plain)
-                .map_err(|_| CoreError::Unavailable)
-                .and_then(|enc| {
-                    outgoing
-                        .send(WireFrame::MessageEncrypted {
-                            seq: enc.seq,
-                            message_id: enc.message_id.0,
-                            ciphertext: enc.ciphertext,
-                        })
-                        .map_err(|_| CoreError::Unavailable)
-                })
-        };
+            let frame = encrypt_chat_message(&mut session, msg_id_bytes, created_at_ms, text, format, peer_minor)?;
+            outgoing.send(frame).map_err(|_| CoreError::Unavailable)
+        })();
 
         if let Err(err) = send_result {
             if let Ok(mut pending) = pending_acks.lock() {
@@ -1484,7 +1496,7 @@ impl LanRuntime {
             return Err(CoreError::Unavailable);
         }
         let msg_id_bytes = parse_message_id_hex(message_id_hex)?;
-        let (outgoing, crypto, pending_acks) = {
+        let (outgoing, crypto, pending_acks, peer_minor) = {
             let guard = self
                 .online_peers
                 .lock()
@@ -1496,6 +1508,7 @@ impl LanRuntime {
                 entry.outgoing.clone(),
                 Arc::clone(&entry.crypto),
                 Arc::clone(&entry.pending_acks),
+                entry.peer_minor,
             )
         };
 
@@ -1509,22 +1522,11 @@ impl LanRuntime {
             pending.push((message_id_hex.to_owned(), Instant::now()));
         }
 
-        let plain = encode_message_plaintext(msg.created_at, &msg.text)?;
-        let send_result = {
+        let send_result = (|| {
             let mut session = crypto.lock().map_err(|_| CoreError::Unavailable)?;
-            session
-                .encrypt(MessageId(msg_id_bytes), &plain)
-                .map_err(|_| CoreError::Unavailable)
-                .and_then(|enc| {
-                    outgoing
-                        .send(WireFrame::MessageEncrypted {
-                            seq: enc.seq,
-                            message_id: enc.message_id.0,
-                            ciphertext: enc.ciphertext,
-                        })
-                        .map_err(|_| CoreError::Unavailable)
-                })
-        };
+            let frame = encrypt_chat_message(&mut session, msg_id_bytes, msg.created_at, &msg.text, msg.format, peer_minor)?;
+            outgoing.send(frame).map_err(|_| CoreError::Unavailable)
+        })();
 
         if let Err(err) = send_result {
             if let Ok(mut pending) = pending_acks.lock() {
@@ -4244,6 +4246,7 @@ fn run_authenticated_session_loop(
             ) {
                 continue;
             }
+            let formatted = matches!(&frame, WireFrame::FormattedMessageEncrypted { .. });
             match frame {
                 WireFrame::Ping { nonce } => {
                     let _ = tx.send(WireFrame::Pong { nonce });
@@ -4293,36 +4296,52 @@ fn run_authenticated_session_loop(
                         let _ = rt.service.notify_change();
                     }
                 }
-                WireFrame::MessageEncrypted {
-                    seq,
-                    message_id,
-                    ciphertext,
-                } => {
+                WireFrame::MessageEncrypted { seq, message_id, ciphertext }
+                | WireFrame::FormattedMessageEncrypted { seq, message_id, ciphertext } => {
+                    let aad = if formatted { MessageAad::Formatted } else { MessageAad::Legacy };
                     let decrypted = {
                         let Ok(mut session) = shared_crypto.lock() else {
                             protocol_error = true;
                             break;
                         };
-                        session.decrypt(&EncryptedMessageFrame {
+                        session.decrypt_with_aad(&EncryptedMessageFrame {
                             seq,
                             message_id: MessageId(message_id),
                             ciphertext,
-                        })
+                        }, aad)
                     };
                     let Ok(plain) = decrypted else {
                         // AEAD 验签失败或重放包：立即拒绝并断开该连接。
                         protocol_error = true;
                         break;
                     };
-                    let Ok((created_at_ms, text)) = decode_message_plaintext(&plain) else {
+                    let decoded = if formatted {
+                        decode_formatted_plaintext(&plain)
+                            .map(|(timestamp, text)| (timestamp, text, MessageFormat::Markdown))
+                    } else {
+                        decode_message_plaintext(&plain)
+                            .map(|(timestamp, text)| (timestamp, text, MessageFormat::Plain))
+                    };
+                    let Ok((created_at_ms, text, format)) = decoded else {
                         protocol_error = true;
                         break;
+                    };
+                    let normalized;
+                    let text = if formatted {
+                        normalized = normalize_markdown_source(text);
+                        if normalized.len() > MAX_MESSAGE_TEXT_BYTES {
+                            protocol_error = true;
+                            break;
+                        }
+                        normalized.as_ref()
+                    } else {
+                        text
                     };
                     let msg_id_hex = hex_encode_16(&message_id);
                     // 先持久化到 SQLite，成功（新增或幂等重复）后才回传 MessageAck。
                     if rt
                         .service
-                        .record_incoming_message(&peer_key, &msg_id_hex, &text, created_at_ms)
+                        .record_incoming_message_with_format(&peer_key, &msg_id_hex, text, created_at_ms, format)
                         .is_ok()
                     {
                         let _ = tx.send(WireFrame::MessageAck { message_id });
@@ -5896,6 +5915,31 @@ fn parse_message_id_hex(hex: &str) -> Result<[u8; 16], CoreError> {
     Ok(bytes)
 }
 
+fn encrypt_chat_message(
+    session: &mut MessageCryptoSession,
+    message_id: [u8; 16],
+    timestamp: i64,
+    text: &str,
+    format: MessageFormat,
+    peer_minor: u16,
+) -> Result<WireFrame, CoreError> {
+    if format == MessageFormat::Markdown && peer_minor >= FORMATTED_MESSAGE_MINOR {
+        let payload = encode_formatted_plaintext(timestamp, text)?;
+        let encrypted = session.encrypt_with_aad(MessageId(message_id), &payload, MessageAad::Formatted)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(WireFrame::FormattedMessageEncrypted {
+            seq: encrypted.seq, message_id, ciphertext: encrypted.ciphertext,
+        })
+    } else {
+        let payload = encode_message_plaintext(timestamp, text)?;
+        let encrypted = session.encrypt(MessageId(message_id), &payload)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(WireFrame::MessageEncrypted {
+            seq: encrypted.seq, message_id, ciphertext: encrypted.ciphertext,
+        })
+    }
+}
+
 fn encode_message_plaintext(created_at_ms: i64, text: &str) -> Result<Vec<u8>, CoreError> {
     let text_bytes = text.as_bytes();
     if text_bytes.is_empty() || text_bytes.len() > MAX_MESSAGE_TEXT_BYTES {
@@ -5907,7 +5951,7 @@ fn encode_message_plaintext(created_at_ms: i64, text: &str) -> Result<Vec<u8>, C
     Ok(out)
 }
 
-fn decode_message_plaintext(plain: &[u8]) -> Result<(i64, String), CoreError> {
+fn decode_message_plaintext(plain: &[u8]) -> Result<(i64, &str), CoreError> {
     if plain.len() < 9 || plain.len() - 8 > MAX_MESSAGE_TEXT_BYTES {
         return Err(CoreError::InvalidInput);
     }
@@ -5916,9 +5960,7 @@ fn decode_message_plaintext(plain: &[u8]) -> Result<(i64, String), CoreError> {
             .try_into()
             .map_err(|_| CoreError::InvalidInput)?,
     );
-    let text = std::str::from_utf8(&plain[8..])
-        .map_err(|_| CoreError::InvalidInput)?
-        .to_owned();
+    let text = std::str::from_utf8(&plain[8..]).map_err(|_| CoreError::InvalidInput)?;
     if text.is_empty() {
         return Err(CoreError::InvalidInput);
     }
@@ -6160,6 +6202,47 @@ mod tests {
     }
 
     #[test]
+    fn wire_2_2_chat_fixture_reads_downgrade_and_writes_original_legacy_frame() {
+        // The 2.2 peer knows only tag 0x20 and an eight-byte timestamp
+        // preceding the UTF-8 text. Keep its codec independent of the new one.
+        let key = [0x42; 32];
+        let salt = [0x17; 16];
+        let client = DeviceId::from_fingerprint([1; 32]);
+        let server = DeviceId::from_fingerprint([2; 32]);
+        let session = |role| MessageCryptoSession::from_exporter_secret(
+            &key, &salt, role, CRYPTO_PROTOCOL_VERSION, &client, &server,
+        ).unwrap();
+        let (mut modern, mut legacy) = (session(SessionRole::Client), session(SessionRole::Server));
+        let text = "    code\n\n**literal**  \n";
+        let downgraded = encrypt_chat_message(&mut modern, [3; 16], 99, text, MessageFormat::Markdown, 2).unwrap();
+        let bytes = encode_frame(&downgraded).unwrap();
+        assert_eq!(&bytes[..4], b"DC\0\x02");
+        assert_eq!(bytes[6], 0x20);
+        assert_eq!(u32::from_be_bytes(bytes[7..11].try_into().unwrap()) as usize, bytes.len() - 11);
+        let decrypted = legacy.decrypt(&EncryptedMessageFrame {
+            seq: u64::from_be_bytes(bytes[11..19].try_into().unwrap()),
+            message_id: MessageId(bytes[19..35].try_into().unwrap()),
+            ciphertext: bytes[35..].to_vec(),
+        }).unwrap();
+        assert_eq!(&decrypted[..8], &99i64.to_be_bytes());
+        assert_eq!(std::str::from_utf8(&decrypted[8..]).unwrap(), text);
+
+        let mut payload = 100i64.to_be_bytes().to_vec();
+        payload.extend_from_slice(text.as_bytes());
+        let reply = legacy.encrypt(MessageId([4; 16]), &payload).unwrap();
+        let mut bytes = b"DC\0\x02\0\x02\x20".to_vec();
+        bytes.extend_from_slice(&((24 + reply.ciphertext.len()) as u32).to_be_bytes());
+        bytes.extend_from_slice(&reply.seq.to_be_bytes());
+        bytes.extend_from_slice(&reply.message_id.0);
+        bytes.extend_from_slice(&reply.ciphertext);
+        let (version, frame) = crate::wire::read_frame(&mut bytes.as_slice()).unwrap();
+        assert_eq!((version.major, version.minor), (2, 2));
+        let WireFrame::MessageEncrypted { seq, message_id, ciphertext } = frame else { panic!("expected a legacy frame") };
+        let payload = modern.decrypt(&EncryptedMessageFrame { seq, message_id: MessageId(message_id), ciphertext }).unwrap();
+        assert_eq!(decode_message_plaintext(&payload).unwrap(), (100, text));
+    }
+
+    #[test]
     fn real_tcp_encrypted_messages_ack_offline_reject_unknown_and_idempotent_retry() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
@@ -6225,15 +6308,36 @@ mod tests {
                     .any(|m| m.id == msg_ab && m.status == StoredMessageStatus::Received)
         }));
 
-        // 2. 模拟一条未确认 Pending 消息在断线时自动变为 Unknown；同时验证离线绝不允许发送新消息。
+        let markdown = "    中文 code\n\n**bold**  \n";
+        let current = rt_a.send_message_with_format(&id_b, markdown, MessageFormat::Markdown).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            svc_b.messages_for_peer(&id_a).unwrap().0.iter().any(|m|
+                m.id == current && m.text == markdown && m.format == MessageFormat::Markdown)
+            && svc_a.messages_for_peer(&id_b).unwrap().0.iter().any(|m|
+                m.id == current && m.status == StoredMessageStatus::Acknowledged)
+        }));
+
+        // Exercise both legacy directions over the same authenticated connection.
+        rt_a.online_peers.lock().unwrap().get_mut(&id_b).unwrap().peer_minor = 2;
+        assert!(!rt_a.online_peers()[0].markdown_supported);
+        let downgraded = rt_a.send_message_with_format(&id_b, markdown, MessageFormat::Markdown).unwrap();
+        let legacy_reply = rt_b.send_text_message(&id_a, markdown).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            let messages_a = svc_a.messages_for_peer(&id_b).unwrap().0;
+            let messages_b = svc_b.messages_for_peer(&id_a).unwrap().0;
+            messages_a.iter().any(|m| m.id == downgraded && m.status == StoredMessageStatus::Acknowledged
+                && m.text == markdown && m.format == MessageFormat::Markdown)
+                && messages_b.iter().any(|m| m.id == downgraded && m.text == markdown && m.format == MessageFormat::Plain)
+                && messages_b.iter().any(|m| m.id == legacy_reply && m.status == StoredMessageStatus::Acknowledged)
+                && messages_a.iter().any(|m| m.id == legacy_reply && m.text == markdown
+                    && m.format == MessageFormat::Plain && svc_a.message_markdown(m).is_none())
+        }));
+        // Arrange another message as if its legacy delivery succeeded but its ACK was lost.
         let pending_id = hex_encode_16(&[0x42; 16]);
-        svc_a
-            .prepare_outgoing_message(&id_a, &id_b, &pending_id, "断线重发测试", 1_700_000_000_000)
-            .unwrap();
-        // 先让 B 已经收到同一条消息（模拟 ACK 丢失），随后断线，验证重发幂等去重不产生重复记录！
-        svc_b
-            .record_incoming_message(&id_a, &pending_id, "断线重发测试", 1_700_000_000_000)
-            .unwrap();
+        svc_a.prepare_outgoing_message_with_format(
+            &id_a, &id_b, &pending_id, markdown, 1_700_000_000_000, MessageFormat::Markdown,
+        ).unwrap();
+        svc_b.record_incoming_message(&id_a, &pending_id, markdown, 1_700_000_000_000).unwrap();
 
         rt_b.stop();
         assert!(wait_until(Duration::from_secs(4), || {
@@ -6280,6 +6384,10 @@ mod tests {
             .filter(|m| m.id == pending_id)
             .count();
         assert_eq!(count_on_b, 1);
+        assert!(svc_b.messages_for_peer(&id_a).unwrap().0.iter().any(|m|
+            m.id == pending_id && m.text == markdown && m.format == MessageFormat::Plain));
+        assert!(svc_a.messages_for_peer(&id_b).unwrap().0.iter().any(|m|
+            m.id == pending_id && m.text == markdown && m.format == MessageFormat::Markdown));
 
         // 4. 篡改密文注入会触发 AEAD 验签失败并立即断开恶意连接。
         let original_conn_b = rt_b2.online_peers.lock().unwrap()[&id_a].conn_id;

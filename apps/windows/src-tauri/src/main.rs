@@ -23,7 +23,7 @@ use crate::platform::{
     pick_save_directory, LoginItemStatusDto,
 };
 use crate::state::{
-    AppSnapshotDto, AppState, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
+    AppSnapshotDto, AppState, ChatFormat, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
     PairingModeDto, RelayTestResultDto, SettingsDto, TimelineCursorDto, TimelinePageDto,
 };
 
@@ -317,9 +317,10 @@ async fn send_message(
     state: State<'_, Arc<AppState>>,
     peer_id: String,
     text: String,
+    format: Option<ChatFormat>,
 ) -> Result<String, String> {
     let st = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || st.send_message(&peer_id, &text))
+    tauri::async_runtime::spawn_blocking(move || st.send_message(&peer_id, &text, format.unwrap_or_default()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -510,6 +511,16 @@ async fn open_in_explorer(path: String) -> Result<bool, String> {
 async fn open_release_url(url: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         open_release_link(&url)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_chat_url(url: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::open_chat_url(&url)?;
         Ok(true)
     })
     .await
@@ -843,6 +854,7 @@ fn main() {
             reject_file_offer,
             open_in_explorer,
             open_release_url,
+            open_chat_url,
             fetch_update_resource,
             get_settings,
             save_settings,

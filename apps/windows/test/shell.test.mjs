@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import {
   compareSemver,
   escapeHtml,
@@ -690,6 +691,82 @@ test('sending a message returns to the bottom from history without showing a new
   assert.match(body.innerHTML, /从历史记录发送/);
   assert.ok(body.scrollTop >= body.scrollHeight - body.clientHeight, 'sending should scroll to the bottom');
   assert.doesNotMatch(body.innerHTML, /有新消息/);
+});
+
+test('Markdown draft sends raw text and resets only after an unchanged successful send', async (t) => {
+  let finish;
+  const h = createHarness({ handlers: {
+    send_message: () => new Promise((resolve, reject) => { finish = { resolve, reject }; }),
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const toggle = () => h.root.querySelector('button[data-action="toggle-markdown"]');
+  const input = () => h.root.querySelector('#chat-text');
+  const edit = (value) => { input().value = value; input().dispatch('input'); };
+  const submit = () => h.root.querySelector('form[data-form="message"]').dispatch('submit');
+  const sent = () => h.calls.filter(({ cmd }) => cmd === 'send_message').at(-1).args;
+  const raw = '\n    code\n\n**bold**  \n';
+  assert.equal(toggle().getAttribute('aria-pressed'), 'false');
+  toggle().dispatch('click');
+  assert.match(h.root.querySelector('.page-footer').innerHTML, /对方将看到源文/);
+  edit(raw);
+  submit();
+  await flush();
+  assert.deepEqual(sent(), { peerId: 'dev-online', text: raw, format: 'markdown' });
+  finish.reject(new Error('发送失败'));
+  await flush();
+  assert.equal(toggle().getAttribute('aria-pressed'), 'true');
+  assert.equal(input().value, raw);
+  assert.match(h.root.querySelector('.page-footer').innerHTML, /    code\n\n\*\*bold\*\*  \n/);
+  submit();
+  await flush();
+  edit('new draft');
+  toggle().dispatch('click');
+  finish.resolve('ok');
+  await flush();
+  assert.equal(toggle().getAttribute('aria-pressed'), 'false');
+  assert.match(h.root.querySelector('.page-footer').innerHTML, />new draft<\/textarea>/);
+  toggle().dispatch('click');
+  submit();
+  await flush();
+  finish.resolve('ok');
+  await flush();
+  assert.equal(toggle().getAttribute('aria-pressed'), 'false');
+  assert.match(h.root.querySelector('.page-footer').innerHTML, /autocomplete="off"><\/textarea>/);
+});
+
+test('Markdown composer only warns when the active peer cannot render Markdown', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  h.state.snapshot.online_devices[0].markdown_supported = true;
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="toggle-markdown"]').dispatch('click');
+  assert.doesNotMatch(h.root.querySelector('.page-footer').innerHTML, /对方将看到源文/);
+});
+
+test('re-editing recalled Markdown requires confirmation to replace a plain draft', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  h.state.messages['dev-online'].push({ sender_id: 'self', message_id: 'recalled-md', direction: 'outgoing', status: 'acknowledged', text: '**original**', format: 'markdown', recalled_at_ms: 8000, created_at_ms: 7000 });
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const input = h.root.querySelector('#chat-text');
+  input.value = 'existing';
+  input.dispatch('input');
+  const action = (name) => h.root.querySelector(`button[data-action="${name}"]`);
+  action('reedit-message').dispatch('click');
+  action('cancel-reedit').dispatch('click');
+  assert.match(h.root.querySelector('.page-footer').innerHTML, />existing<\/textarea>/);
+  action('reedit-message').dispatch('click');
+  action('confirm-reedit').dispatch('click');
+  assert.match(h.root.querySelector('.page-footer').innerHTML, />\*\*original\*\*<\/textarea>/);
+  assert.equal(action('toggle-markdown').getAttribute('aria-pressed'), 'true');
+  assert.ok(!h.calls.some(({ cmd }) => cmd === 'send_message'));
 });
 
 test('timeline refresh follows layout changes at the bottom and only flags new incoming items in history', async (t) => {
@@ -1504,6 +1581,58 @@ test('right-click on a text bubble opens a custom select-all/copy menu', async (
   assert.equal(blankEvt.defaultPrevented, true);
   assert.equal(h.root.ownerDocument.body.querySelector('.context-menu'), null);
   h.win.triggerBeforeUnload();
+});
+
+test('Markdown bubbles escape inert content, wrap long code, and copy source separately', async (t) => {
+  const h = createHarness({ handlers: { open_chat_url: () => true } });
+  t.after(() => h.win.triggerBeforeUnload());
+  const raw = '**bold** <b>literal</b> ![picture](https://example.org/image.png)';
+  const longCode = 'x'.repeat(400);
+  const text = (value) => ({ kind: 'text', text: value });
+  const nodes = [{ kind: 'paragraph', children: [
+    { kind: 'strong', children: [text('bold')] }, text(' <b>literal</b> '),
+    { kind: 'group', children: [text('picture')] },
+    { kind: 'link', url: 'file:///tmp/a', children: [text(' blocked ')] },
+    { kind: 'link', url: 'https://example.org/path', children: [text('browser')] },
+  ] }, { kind: 'code_block', children: [text(longCode)] }];
+  const message = { sender_id: 'dev-online', message_id: 'md', direction: 'incoming', status: 'received', text: raw, format: 'markdown', markdown: nodes, created_at_ms: 8000 };
+  h.state.messages['dev-online'].push(message, { ...message, message_id: 'plain', text: '**plain**', format: 'plain', created_at_ms: 8001 },
+    { ...message, message_id: 'fallback', text: '**fallback**', markdown: null, created_at_ms: 8002 });
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const html = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(html, /<strong>bold<\/strong>/);
+  assert.match(html, /&lt;b&gt;literal&lt;\/b&gt;/);
+  assert.match(html, /<pre><code>x{400}<\/code><\/pre>/);
+  assert.match(html, />\*\*plain\*\*<\/div>/);
+  assert.match(html, />\*\*fallback\*\*<\/div>/);
+  assert.doesNotMatch(html, /image\.png|file:\/\/|<img[^>]*example\.org|href="https:\/\/example\.org/);
+  assert.ok(!h.calls.some(({ cmd }) => cmd === 'open_chat_url'));
+  const link = h.root.querySelector('button[data-action="open-chat-link"]');
+  link.dispatch('click');
+  await flush();
+  assert.deepEqual(h.calls.filter(({ cmd }) => cmd === 'open_chat_url').map(({ args }) => args.url), ['https://example.org/path']);
+
+  const bubble = h.root.querySelector('.markdown-bubble');
+  const bold = bubble.querySelector('strong');
+  h.win.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: bold, focusNode: bold, toString: () => 'bold' });
+  const menuItem = (name) => h.root.ownerDocument.body.querySelectorAll('.context-menu-item').find((item) => item.textContent === name);
+  bubble.dispatch('contextmenu');
+  menuItem('复制').dispatch('click');
+  await flush();
+  assert.equal(h.win.clipboardWrites.at(-1), 'bold');
+  bubble.dispatch('contextmenu');
+  menuItem('复制 Markdown 源文').dispatch('click');
+  await flush();
+  assert.equal(h.win.clipboardWrites.at(-1), raw);
+  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  assert.match(css, /(?:^|\n)\.msg-bubble\s*\{[^}]*background:\s*#eef1f5;/);
+  assert.match(css, /(?:^|\n)\.msg-bubble\s*\{[^}]*font-family:\s*"Microsoft YaHei"/);
+  assert.match(css, /\.timeline-row\.outgoing \.msg-bubble\s*\{[^}]*background:\s*#dbe7df;/);
+  assert.match(css, /\.markdown-bubble\s*\{[^}]*font-synthesis:\s*weight style;/);
+  assert.match(css, /\.markdown-bubble code\s*\{[^}]*font-family:\s*inherit;/);
+  assert.match(css, /\.markdown-bubble pre code\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/);
 });
 
 test('composer uses one input box, keeps send at bottom-right, and pastes files or text', async () => {

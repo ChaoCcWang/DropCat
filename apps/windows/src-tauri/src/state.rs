@@ -18,7 +18,7 @@ use dropcat_core::transport::TransportKind;
 use dropcat_core::{DeviceId, PROTOCOL_VERSION};
 use dropcat_storage::{
     DatabaseKey, DatabaseStatus, Direction as StoredDirection, FileKind as StoredFileKind,
-    Message as StoredMessage, MessageStatus as StoredMessageStatus, PairingState,
+    Message as StoredMessage, MessageFormat as StoredMessageFormat, MessageStatus as StoredMessageStatus, PairingState,
     Settings as StoredSettings, TransferStatus as StoredTransferStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,7 @@ pub struct OnlinePeerDto {
     pub transport_kind: String,
     pub manual_override: bool,
     pub has_active_file_transfer: bool,
+    pub markdown_supported: bool,
     pub paths: Vec<PeerPathDto>,
 }
 
@@ -105,6 +106,7 @@ impl OnlinePeerDto {
             transport_kind: p.transport_kind.as_str().to_owned(),
             manual_override: p.manual_override,
             has_active_file_transfer: p.has_active_file_transfer,
+            markdown_supported: p.markdown_supported,
             paths: paths.into_iter().map(PeerPathDto::from).collect(),
         }
     }
@@ -233,10 +235,21 @@ pub struct ChatMessageDto {
     pub message_id: String,
     pub direction: String,
     pub text: String,
+    pub format: ChatFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<Arc<[dropcat_core::markdown::Node]>>,
     pub status: String,
     pub created_at_ms: i64,
     pub recalled_at_ms: Option<i64>,
     pub read_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatFormat {
+    #[default]
+    Plain,
+    Markdown,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1039,7 +1052,7 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         Ok(msgs
             .into_iter()
-            .map(chat_message_dto)
+            .map(|message| chat_message_dto(&self.service, message))
             .collect())
     }
 
@@ -1083,7 +1096,7 @@ impl AppState {
             .into_iter()
             .map(|item| match item {
                 TimelineItem::Message(message) => {
-                    TimelineItemDto::Message(chat_message_dto(message))
+                    TimelineItemDto::Message(chat_message_dto(&self.service, message))
                 }
                 TimelineItem::File(file) => TimelineItemDto::File(file_transfer_dto(file)),
             })
@@ -1111,15 +1124,22 @@ impl AppState {
         Ok(true)
     }
 
-    pub fn send_message(&self, peer_id: &str, text: &str) -> Result<String, String> {
+    pub fn send_message(&self, peer_id: &str, text: &str, format: ChatFormat) -> Result<String, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err("消息内容不能为空。".into());
         }
+        let (body, format) = match format {
+            ChatFormat::Plain => (std::borrow::Cow::Borrowed(trimmed), StoredMessageFormat::Plain),
+            ChatFormat::Markdown => (dropcat_core::wire::normalize_markdown_source(text), StoredMessageFormat::Markdown),
+        };
+        if body.len() > dropcat_core::wire::MAX_MESSAGE_TEXT_BYTES {
+            return Err("消息不能超过 32 KiB。".into());
+        }
         let rt = self
             .current_runtime()
             .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
-        rt.send_text_message(peer_id, trimmed)
+        rt.send_message_with_format(peer_id, &body, format)
             .map_err(|_| "对方当前离线或未完成认证，无法发送消息（不提供离线队列）。".to_owned())
     }
 
@@ -1457,12 +1477,17 @@ fn direction_str(direction: StoredDirection) -> &'static str {
     }
 }
 
-fn chat_message_dto(m: StoredMessage) -> ChatMessageDto {
+fn chat_message_dto(service: &CoreService, m: StoredMessage) -> ChatMessageDto {
     ChatMessageDto {
+        markdown: service.message_markdown(&m),
         sender_id: m.sender_id,
         message_id: m.id,
         direction: direction_str(m.direction).to_owned(),
         text: m.text,
+        format: match m.format {
+            StoredMessageFormat::Plain => ChatFormat::Plain,
+            StoredMessageFormat::Markdown => ChatFormat::Markdown,
+        },
         status: message_status_str(m.status).to_owned(),
         created_at_ms: m.created_at,
         recalled_at_ms: m.recalled_at,
@@ -1590,7 +1615,7 @@ mod tests {
         }));
 
         // 3. 加密消息收发与确认
-        let msg_id = state_a.send_message(&id_b, "你好，抛猫 Windows！").unwrap();
+        let msg_id = state_a.send_message(&id_b, "你好，抛猫 Windows！", ChatFormat::Plain).unwrap();
         assert!(wait_until(Duration::from_secs(4), || {
             state_a
                 .messages_list(&id_b)
@@ -1603,6 +1628,24 @@ mod tests {
                     .iter()
                     .any(|m| m.message_id == msg_id && m.status == "received")
         }));
+
+        let markdown = state_a.send_message(&id_b, "    中文 code\n\n**bold**\0  \n", ChatFormat::Markdown).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            state_b.timeline_page(&id_a, "latest", None, 20).unwrap().items.iter().any(|item| {
+                matches!(item, TimelineItemDto::Message(m) if m.message_id == markdown
+                    && m.format == ChatFormat::Markdown && m.text == "    中文 code\n\n**bold**�  \n"
+                    && matches!(m.markdown.as_deref(), Some([dropcat_core::markdown::Node::CodeBlock { .. }, dropcat_core::markdown::Node::Paragraph { children }])
+                        if matches!(children.first(), Some(dropcat_core::markdown::Node::Strong { .. }))))
+            })
+        }));
+        assert_eq!(state_a.send_message(&id_b, &"字".repeat(11_000), ChatFormat::Markdown).unwrap_err(), "消息不能超过 32 KiB。");
+
+        // Assert the serialized contract that WebView2 receives, not just the Rust DTO.
+        use tauri::ipc::{InvokeResponseBody, IpcResponse};
+        let page = state_b.timeline_page(&id_a, "latest", None, 20).unwrap();
+        let InvokeResponseBody::Json(json) = page.body().unwrap() else { panic!("expected JSON timeline") };
+        assert!(json.contains("\"format\":\"markdown\",\"markdown\":[{\"kind\":\"code_block\""));
+        assert!(json.contains("\"direction\":\"incoming\""));
 
         // 4. 多文件传输（拒绝目录、统一确认、同名不覆盖自动重命名）
         assert!(state_a

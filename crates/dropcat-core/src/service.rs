@@ -8,7 +8,7 @@ use dropcat_storage::{
     Conversation as StoredConversation, DatabaseKey, Device as StoredDevice, DeviceEndpoint,
     Direction as StoredDirection, EndpointTransport, Error as StorageError, FileKind as StoredFileKind,
     FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
-    MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState, Storage,
+    MessageFormat as StoredMessageFormat, MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState, Storage,
     TimelineCursor as StoredTimelineCursor, TimelineEntry as StoredTimelineEntry,
     TimelineKind as StoredTimelineKind, Transfer as StoredTransfer,
     TransferStatus as StoredTransferStatus,
@@ -254,6 +254,7 @@ impl ServiceState {
 /// 应用级核心服务：串行管理唯一的 SQLite 存储连接并维护单调事件序号。
 pub struct CoreService {
     state: Mutex<ServiceState>,
+    markdown: Mutex<crate::markdown::Cache>,
 }
 
 impl CoreService {
@@ -285,8 +286,13 @@ impl CoreService {
         Ok(Self::from_storage(storage))
     }
 
+    pub fn message_markdown(&self, message: &StoredMessage) -> Option<Arc<[crate::markdown::Node]>> {
+        self.markdown.lock().ok()?.get(message)
+    }
+
     fn from_storage(storage: Storage) -> Self {
         Self {
+            markdown: Mutex::default(),
             state: Mutex::new(ServiceState {
                 storage,
                 sequence: 0,
@@ -690,7 +696,21 @@ impl CoreService {
         text: &str,
         created_at_ms: i64,
     ) -> Result<(StoredMessage, EventSequence), CoreError> {
-        if text.is_empty() || text.len() > crate::wire::MAX_MESSAGE_TEXT_BYTES {
+        self.prepare_outgoing_message_with_format(sender_id, peer_id, message_id, text, created_at_ms, StoredMessageFormat::Plain)
+    }
+
+    pub(crate) fn prepare_outgoing_message_with_format(
+        &self,
+        sender_id: &str,
+        peer_id: &str,
+        message_id: &str,
+        text: &str,
+        created_at_ms: i64,
+        format: StoredMessageFormat,
+    ) -> Result<(StoredMessage, EventSequence), CoreError> {
+        if text.is_empty() || text.len() > crate::wire::MAX_MESSAGE_TEXT_BYTES
+            || (format == StoredMessageFormat::Markdown && text.trim().is_empty())
+        {
             return Err(CoreError::InvalidInput);
         }
         let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
@@ -701,6 +721,7 @@ impl CoreService {
             conversation_id: conv_id,
             direction: StoredDirection::Outgoing,
             text: text.to_owned(),
+            format,
             status: StoredMessageStatus::Pending,
             created_at: created_at_ms,
             recalled_at: None,
@@ -729,15 +750,12 @@ impl CoreService {
         else {
             return Err(CoreError::InvalidInput);
         };
-        let messages = guard
+        let Some(mut msg) = guard
             .storage
-            .messages(&conv.id)
-            .map_err(|_| CoreError::Unavailable)?;
-        let Some(mut msg) = messages.into_iter().find(|m| {
-            m.sender_id == sender_id
-                && m.id == message_id
-                && m.direction == StoredDirection::Outgoing
-        }) else {
+            .message(sender_id, message_id)
+            .map_err(|_| CoreError::Unavailable)?
+            .filter(|m| m.conversation_id == conv.id && m.direction == StoredDirection::Outgoing)
+        else {
             return Err(CoreError::InvalidInput);
         };
         if !matches!(
@@ -764,7 +782,20 @@ impl CoreService {
         text: &str,
         created_at_ms: i64,
     ) -> Result<(InsertMessage, EventSequence), CoreError> {
-        if text.is_empty() || text.len() > crate::wire::MAX_MESSAGE_TEXT_BYTES {
+        self.record_incoming_message_with_format(peer_id, message_id, text, created_at_ms, StoredMessageFormat::Plain)
+    }
+
+    pub(crate) fn record_incoming_message_with_format(
+        &self,
+        peer_id: &str,
+        message_id: &str,
+        text: &str,
+        created_at_ms: i64,
+        format: StoredMessageFormat,
+    ) -> Result<(InsertMessage, EventSequence), CoreError> {
+        if text.is_empty() || text.len() > crate::wire::MAX_MESSAGE_TEXT_BYTES
+            || (format == StoredMessageFormat::Markdown && text.trim().is_empty())
+        {
             return Err(CoreError::InvalidInput);
         }
         let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
@@ -775,6 +806,7 @@ impl CoreService {
             conversation_id: conv_id,
             direction: StoredDirection::Incoming,
             text: text.to_owned(),
+            format,
             status: StoredMessageStatus::Received,
             created_at: created_at_ms,
             recalled_at: None,
@@ -2387,7 +2419,7 @@ pub unsafe extern "C" fn dropcat_core_online_devices(
 pub unsafe extern "C" fn dropcat_core_online_devices_ex(
     handle: *const DropCatCoreHandle,
     callback: Option<
-        extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, u8, u8, u8),
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, u8, u8, u8, u8),
     >,
     context: *mut c_void,
 ) -> i32 {
@@ -2410,13 +2442,14 @@ pub unsafe extern "C" fn dropcat_core_online_devices_ex(
                 p.transport_kind.to_code(),
                 u8::from(p.manual_override),
                 u8::from(p.has_active_file_transfer),
+                u8::from(p.markdown_supported),
             ))
         })
         .collect::<Result<_, std::ffi::NulError>>();
     let Ok(rows) = rows else {
         return -3;
     };
-    for (id, name, addr, kind, manual, active_transfer) in rows {
+    for (id, name, addr, kind, manual, active_transfer, markdown_supported) in rows {
         callback(
             context,
             id.as_ptr(),
@@ -2425,6 +2458,7 @@ pub unsafe extern "C" fn dropcat_core_online_devices_ex(
             kind,
             manual,
             active_transfer,
+            markdown_supported,
         );
     }
     0
@@ -2693,6 +2727,27 @@ pub unsafe extern "C" fn dropcat_core_send_message(
     out_message_id_buf: *mut c_char,
     out_message_id_cap: usize,
 ) -> i32 {
+    dropcat_core_send_message_with_format(handle, peer_id, text, 0, out_message_id_buf, out_message_id_cap)
+}
+
+/// Sends text with an explicit format (0 = plain, 1 = Markdown).
+///
+/// # Safety
+/// The handle and C strings must be valid; the optional output buffer must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_send_message_with_format(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    text: *const c_char,
+    format: u8,
+    out_message_id_buf: *mut c_char,
+    out_message_id_cap: usize,
+) -> i32 {
+    let format = match format {
+        0 => StoredMessageFormat::Plain,
+        1 => StoredMessageFormat::Markdown,
+        _ => return -1,
+    };
     let Some(handle) = handle.as_ref() else {
         return -1;
     };
@@ -2708,7 +2763,7 @@ pub unsafe extern "C" fn dropcat_core_send_message(
     let Some(rt) = current_runtime(handle) else {
         return -2;
     };
-    match rt.send_text_message(peer_str, text_str) {
+    match rt.send_message_with_format(peer_str, text_str, format) {
         Ok(msg_id) => {
             if !out_message_id_buf.is_null() && out_message_id_cap > msg_id.len() {
                 let bytes = msg_id.as_bytes();
@@ -2822,6 +2877,11 @@ pub unsafe extern "C" fn dropcat_core_recall_file(
     }
 }
 
+fn markdown_json(service: &CoreService, message: &StoredMessage) -> Option<CString> {
+    let nodes = service.message_markdown(message)?;
+    CString::new(serde_json::to_vec(nodes.as_ref()).ok()?).ok()
+}
+
 /// 同步读取指定设备的历史文字消息列表（离线状态下同样可只读展示）。
 /// 字符串指针仅在同步回调期间有效。
 ///
@@ -2832,7 +2892,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
     handle: *const DropCatCoreHandle,
     peer_id: *const c_char,
     callback: Option<
-        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64, i64, i64),
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64, i64, i64, u8, *const c_char),
     >,
     context: *mut c_void,
     out_sequence: *mut u64,
@@ -2855,6 +2915,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
     let rows: Result<Vec<_>, _> = messages
         .into_iter()
         .map(|m| {
+            let markdown = markdown_json(&handle.service, &m);
             Ok((
                 CString::new(m.sender_id)?,
                 CString::new(m.id)?,
@@ -2864,6 +2925,8 @@ pub unsafe extern "C" fn dropcat_core_messages(
                 m.created_at,
                 m.recalled_at.unwrap_or(0),
                 m.read_at.unwrap_or(0),
+                u8::from(m.format == StoredMessageFormat::Markdown),
+                markdown,
             ))
         })
         .collect::<Result<_, std::ffi::NulError>>();
@@ -2873,7 +2936,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
     if !out_sequence.is_null() {
         *out_sequence = seq.0;
     }
-    for (sender_id, id, direction, text, status, created_at, recalled_at, read_at) in rows {
+    for (sender_id, id, direction, text, status, created_at, recalled_at, read_at, format, markdown) in rows {
         callback(
             context,
             sender_id.as_ptr(),
@@ -2884,6 +2947,8 @@ pub unsafe extern "C" fn dropcat_core_messages(
             created_at,
             recalled_at,
             read_at,
+            format,
+            markdown.as_ref().map_or(std::ptr::null(), |json| json.as_ptr()),
         );
     }
     0
@@ -2906,7 +2971,7 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
     before_id: *const c_char,
     limit: usize,
     message_callback: Option<
-        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64, i64, i64),
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, u8, *const c_char, u8, i64, i64, i64, u8, *const c_char),
     >,
     file_callback: Option<
         extern "C" fn(
@@ -2990,6 +3055,7 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
     for item in page.items {
         match item {
             TimelineItem::Message(message) => {
+                let markdown = markdown_json(&handle.service, &message);
                 let Ok(sender_id) = CString::new(message.sender_id) else {
                     return -3;
                 };
@@ -3009,6 +3075,8 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
                     message.created_at,
                     message.recalled_at.unwrap_or(0),
                     message.read_at.unwrap_or(0),
+                    u8::from(message.format == StoredMessageFormat::Markdown),
+                    markdown.as_ref().map_or(std::ptr::null(), |json| json.as_ptr()),
                 );
             }
             TimelineItem::File(file) => {
@@ -4258,6 +4326,7 @@ mod tests {
                         conversation_id: "chat-1".into(),
                         direction: StoredDirection::Incoming,
                         text: "hello".into(),
+                        format: StoredMessageFormat::Plain,
                         status: StoredMessageStatus::Received,
                         created_at: 2,
                         recalled_at: None,
@@ -5090,13 +5159,14 @@ mod tests {
             kind: u8,
             manual: u8,
             active_ft: u8,
+            markdown_supported: u8,
         ) {
-            let out = unsafe { &mut *(ctx as *mut Vec<(String, String, u8, u8, u8)>) };
+            let out = unsafe { &mut *(ctx as *mut Vec<(String, String, u8, u8, u8, u8)>) };
             let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
             let addr = unsafe { CStr::from_ptr(addr) }
                 .to_string_lossy()
                 .into_owned();
-            out.push((id, addr, kind, manual, active_ft));
+            out.push((id, addr, kind, manual, active_ft, markdown_supported));
         }
 
         extern "C" fn collect_paths(
@@ -5282,7 +5352,7 @@ mod tests {
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut online_rows: Vec<(String, String, u8, u8, u8)> = Vec::new();
+        let mut online_rows: Vec<(String, String, u8, u8, u8, u8)> = Vec::new();
         while Instant::now() < deadline {
             online_rows.clear();
             unsafe {
@@ -5290,7 +5360,7 @@ mod tests {
                     dropcat_core_online_devices_ex(
                         ha,
                         Some(collect_online_ex),
-                        (&mut online_rows as *mut Vec<(String, String, u8, u8, u8)>).cast(),
+                        (&mut online_rows as *mut Vec<(String, String, u8, u8, u8, u8)>).cast(),
                     ),
                     0
                 );
@@ -5305,7 +5375,7 @@ mod tests {
         }
         assert!(online_rows
             .iter()
-            .any(|r| r.0 == peer_b_id && r.2 == TransportKind::Awdl.to_code() && r.3 == 1));
+            .any(|r| r.0 == peer_b_id && r.2 == TransportKind::Awdl.to_code() && r.3 == 1 && r.5 == 1));
 
         // 导出路径快照：应包含活跃的 AWDL 路径。
         let mut paths: Vec<(u8, String, u8, i32, u8)> = Vec::new();

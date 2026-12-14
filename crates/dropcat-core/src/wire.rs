@@ -11,6 +11,46 @@ const FILE_CHUNK_IDS_LEN: usize = 32;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// 单条文本消息明文 UTF-8 上限（32 KiB）。
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 32 * 1024;
+pub const FORMATTED_MESSAGE_MINOR: u16 = 3;
+const FORMATTED_HEADER_BYTES: usize = 9; // Timestamp and authenticated format code.
+const FORMATTED_MARKDOWN: u8 = 1;
+const MIN_FORMATTED_PAYLOAD: usize = 24 + 16 + FORMATTED_HEADER_BYTES + 1;
+const MAX_FORMATTED_PAYLOAD: usize = MIN_FORMATTED_PAYLOAD - 1 + MAX_MESSAGE_TEXT_BYTES;
+
+/// Preserve Markdown whitespace but keep the source compatible with legacy C-string clients.
+pub fn normalize_markdown_source(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', "�"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+pub(crate) fn encode_formatted_plaintext(timestamp: i64, text: &str) -> Result<Vec<u8>, crate::CoreError> {
+    if text.trim().is_empty() || text.len() > MAX_MESSAGE_TEXT_BYTES {
+        return Err(crate::CoreError::InvalidInput);
+    }
+    let mut payload = Vec::with_capacity(FORMATTED_HEADER_BYTES + text.len());
+    payload.extend_from_slice(&timestamp.to_be_bytes());
+    payload.push(FORMATTED_MARKDOWN);
+    payload.extend_from_slice(text.as_bytes());
+    Ok(payload)
+}
+
+pub(crate) fn decode_formatted_plaintext(payload: &[u8]) -> Result<(i64, &str), crate::CoreError> {
+    use crate::CoreError::InvalidInput;
+    if !(FORMATTED_HEADER_BYTES + 1..=FORMATTED_HEADER_BYTES + MAX_MESSAGE_TEXT_BYTES).contains(&payload.len())
+        || payload[8] != FORMATTED_MARKDOWN
+    {
+        return Err(InvalidInput);
+    }
+    let timestamp = i64::from_be_bytes(payload[..8].try_into().map_err(|_| InvalidInput)?);
+    let text = std::str::from_utf8(&payload[FORMATTED_HEADER_BYTES..]).map_err(|_| InvalidInput)?;
+    if text.trim().is_empty() {
+        return Err(InvalidInput);
+    }
+    Ok((timestamp, text))
+}
 /// 旧版或尚未协商时的文件分块数据上限（48 KiB，不含两个 ID）。
 pub const MAX_FILE_CHUNK_BYTES: usize = 48 * 1024;
 /// 大分块协商后的文件分块数据硬上限（1 MiB，不含两个 ID）。
@@ -83,6 +123,7 @@ enum FrameTag {
     ReadReceipt = 0x22,
     Recall = 0x23,
     RecallResult = 0x24,
+    FormattedMessageEncrypted = 0x25,
     FileOffer = 0x30,
     FileOfferResponse = 0x31,
     FileChunk = 0x32,
@@ -119,6 +160,7 @@ impl TryFrom<u8> for FrameTag {
             0x22 => Ok(Self::ReadReceipt),
             0x23 => Ok(Self::Recall),
             0x24 => Ok(Self::RecallResult),
+            0x25 => Ok(Self::FormattedMessageEncrypted),
             0x30 => Ok(Self::FileOffer),
             0x31 => Ok(Self::FileOfferResponse),
             0x32 => Ok(Self::FileChunk),
@@ -187,6 +229,12 @@ pub enum WireFrame {
     },
     /// 经每连接 MessageCryptoSession 二次加密（ChaCha20-Poly1305 AEAD）的文字消息帧。
     MessageEncrypted {
+        seq: u64,
+        message_id: [u8; 16],
+        ciphertext: Vec<u8>,
+    },
+    /// Formatted text uses a distinct authenticated encryption domain.
+    FormattedMessageEncrypted {
         seq: u64,
         message_id: [u8; 16],
         ciphertext: Vec<u8>,
@@ -279,6 +327,7 @@ impl WireFrame {
             Self::PathProbe { .. } => FrameTag::PathProbe,
             Self::PathProbeAck { .. } => FrameTag::PathProbeAck,
             Self::MessageEncrypted { .. } => FrameTag::MessageEncrypted,
+            Self::FormattedMessageEncrypted { .. } => FrameTag::FormattedMessageEncrypted,
             Self::MessageAck { .. } => FrameTag::MessageAck,
             Self::ReadReceipt { .. } => FrameTag::ReadReceipt,
             Self::Recall { .. } => FrameTag::Recall,
@@ -376,14 +425,14 @@ impl WireFrame {
                 seq,
                 message_id,
                 ciphertext,
-            } => {
-                if ciphertext.len() < 16 || 24 + ciphertext.len() > MAX_CONTROL_FRAME_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "加密消息载荷长度无效",
-                    ));
+            }
+            | Self::FormattedMessageEncrypted { seq, message_id, ciphertext } => {
+                if ciphertext.len() < 16 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "加密消息载荷长度不足"));
                 }
-                let mut buf = Vec::with_capacity(24 + ciphertext.len());
+                let len = 24usize.saturating_add(ciphertext.len());
+                validate_payload_len(self.tag(), len, MAX_FILE_CHUNK_BYTES, io::ErrorKind::InvalidInput)?;
+                let mut buf = Vec::with_capacity(len);
                 buf.extend_from_slice(&seq.to_be_bytes());
                 buf.extend_from_slice(message_id);
                 buf.extend_from_slice(ciphertext);
@@ -683,7 +732,7 @@ impl WireFrame {
                 );
                 Ok(Self::Pong { nonce })
             }
-            FrameTag::MessageEncrypted => {
+            FrameTag::MessageEncrypted | FrameTag::FormattedMessageEncrypted => {
                 if payload.len() < 24 + 16 {
                     return Err(invalid("加密消息帧长度不足"));
                 }
@@ -696,11 +745,11 @@ impl WireFrame {
                     .try_into()
                     .map_err(|_| invalid("消息 ID 无效"))?;
                 let ciphertext = payload[24..].to_vec();
-                Ok(Self::MessageEncrypted {
-                    seq,
-                    message_id,
-                    ciphertext,
-                })
+                if tag == FrameTag::FormattedMessageEncrypted {
+                    Ok(Self::FormattedMessageEncrypted { seq, message_id, ciphertext })
+                } else {
+                    Ok(Self::MessageEncrypted { seq, message_id, ciphertext })
+                }
             }
             FrameTag::MessageAck => {
                 let message_id: [u8; 16] = payload
@@ -980,6 +1029,10 @@ fn validate_payload_len(
         if payload_len <= FILE_CHUNK_IDS_LEN || payload_len > max_payload_len {
             return Err(io::Error::new(error_kind, "文件分块长度无效"));
         }
+    } else if tag == FrameTag::FormattedMessageEncrypted {
+        if !(MIN_FORMATTED_PAYLOAD..=MAX_FORMATTED_PAYLOAD).contains(&payload_len) {
+            return Err(io::Error::new(error_kind, "格式化消息帧长度无效"));
+        }
     } else if payload_len > MAX_CONTROL_FRAME_BYTES {
         return Err(io::Error::new(error_kind, "控制帧长度超过安全上限"));
     }
@@ -1014,6 +1067,9 @@ fn parse_header(
         ));
     }
     let tag = FrameTag::try_from(header[6])?;
+    if tag == FrameTag::FormattedMessageEncrypted && version.minor < FORMATTED_MESSAGE_MINOR {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "格式化消息帧版本无效"));
+    }
     let payload_len = u32::from_be_bytes([header[7], header[8], header[9], header[10]]) as usize;
     validate_payload_len(tag, payload_len, max_file_chunk, io::ErrorKind::InvalidData)?;
     Ok((version, tag, payload_len))
@@ -1300,7 +1356,9 @@ mod tests {
         let data = vec![0x5a; LARGE_FILE_CHUNK_BYTES];
         let prefix =
             file_chunk_prefix(&request_id, &file_id, data.len(), LARGE_FILE_CHUNK_BYTES).unwrap();
-        assert_eq!(&prefix[..7], b"DC\x00\x02\x00\x02\x32");
+        assert_eq!(&prefix[..4], b"DC\x00\x02");
+        assert_eq!(&prefix[4..6], &PROTOCOL_VERSION.minor.to_be_bytes());
+        assert_eq!(prefix[6], 0x32);
         assert_eq!(&prefix[7..11], &0x0010_0020u32.to_be_bytes());
         assert_eq!(&prefix[11..27], &request_id);
         assert_eq!(&prefix[27..], &file_id);
@@ -1370,6 +1428,34 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidInput
             );
+        }
+    }
+
+    #[test]
+    fn formatted_frames_bound_wire_and_original_text() {
+        let source = format!("    {}\n", "a".repeat(MAX_MESSAGE_TEXT_BYTES - 5));
+        let mut plaintext = encode_formatted_plaintext(42, &source).unwrap();
+        assert_eq!(decode_formatted_plaintext(&plaintext).unwrap(), (42, source.as_str()));
+        assert!(encode_formatted_plaintext(42, &(source + "a")).is_err());
+        assert!(encode_formatted_plaintext(42, " \n ").is_err());
+        plaintext[8] = 0;
+        assert!(decode_formatted_plaintext(&plaintext).is_err());
+        plaintext[8] = FORMATTED_MARKDOWN;
+        plaintext[9] = 0xff;
+        assert!(decode_formatted_plaintext(&plaintext).is_err());
+
+        let frame = WireFrame::FormattedMessageEncrypted {
+            seq: 1,
+            message_id: [7; 16],
+            ciphertext: vec![0; MAX_FORMATTED_PAYLOAD - 24],
+        };
+        let mut bytes = encode_frame(&frame).unwrap();
+        assert_eq!(read_frame(&mut bytes.as_slice()).unwrap().1, frame);
+        bytes[4..6].copy_from_slice(&2u16.to_be_bytes());
+        assert!(read_frame(&mut bytes.as_slice()).is_err());
+        for len in [MIN_FORMATTED_PAYLOAD - 1, MAX_FORMATTED_PAYLOAD + 1] {
+            let header = frame_header(FrameTag::FormattedMessageEncrypted, len);
+            assert_eq!(read_frame(&mut header.as_slice()).unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
     }
 

@@ -33,6 +33,7 @@ fn message() -> Message {
         conversation_id: "chat".into(),
         direction: Direction::Incoming,
         text: "hello".into(),
+        format: MessageFormat::Plain,
         status: MessageStatus::Received,
         created_at: 2,
         recalled_at: None,
@@ -120,6 +121,70 @@ fn persistence_and_unpair_keep_history() {
 }
 
 #[test]
+fn markdown_round_trips_without_replacing_first_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let mut store = Storage::open(&db, &test_key()).unwrap();
+    setup(&store);
+    let markdown = Message {
+        text: "    中文 code\n\n**bold**  \n".into(),
+        format: MessageFormat::Markdown,
+        ..message()
+    };
+    assert_eq!(store.insert_message(&markdown).unwrap(), InsertMessage::Inserted);
+    let plain_retry = Message { format: MessageFormat::Plain, ..markdown.clone() };
+    assert_eq!(store.insert_message(&plain_retry).unwrap(), InsertMessage::Duplicate);
+    let different_body = Message { text: "different".into(), ..plain_retry };
+    assert!(matches!(store.insert_message(&different_body), Err(Error::MessageConflict)));
+    drop(store);
+
+    let store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(store.message("peer", "m1").unwrap(), Some(markdown.clone()));
+    assert_eq!(store.messages("chat").unwrap(), vec![markdown.clone()]);
+    assert_eq!(store.timeline_latest("chat", 20).unwrap().entries,
+        vec![TimelineEntry::Message(markdown.clone())]);
+    assert_eq!(store.latest_incoming_timeline_entry("chat").unwrap(),
+        Some(TimelineEntry::Message(markdown)));
+}
+
+#[test]
+fn history_v8_migration_preserves_existing_messages_and_device_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let mut store = Storage::open(&db, &test_key()).unwrap();
+    setup(&store);
+    let original = message_with_text("  **literal**\n");
+    store.insert_message(&original).unwrap();
+    assert_eq!(db_version(&store.history), HISTORY_SCHEMA_VERSION);
+    assert_eq!(db_version(&store.devices), SCHEMA_VERSION);
+    drop(store);
+    let devices_path = devices_path_for(&db);
+    let devices_before = fs::read(&devices_path).unwrap();
+
+    // Recreate the exact v7 history layout by removing the only v8 column.
+    let conn = open_encrypted_file(&db);
+    conn.execute_batch("ALTER TABLE messages DROP COLUMN format; PRAGMA user_version=7;")
+        .unwrap();
+    drop(conn);
+
+    let store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(db_version(&store.history), HISTORY_SCHEMA_VERSION);
+    assert_eq!(db_version(&store.devices), SCHEMA_VERSION);
+    assert_eq!(store.messages("chat").unwrap(), vec![original]);
+    let format = store.history.query_row("SELECT format FROM messages", [], |r| {
+        MessageFormat::from_db(r.get(0)?, 0)
+    }).unwrap();
+    assert_eq!(format, MessageFormat::Plain);
+    assert!(store.history.execute("UPDATE messages SET format='unknown'", []).is_err());
+    drop(store);
+    assert_eq!(fs::read(devices_path).unwrap(), devices_before);
+}
+
+fn db_version(conn: &Connection) -> i64 {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
+}
+
+#[test]
 fn migration_reopens_current_version_and_rejects_future_without_changes() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dropcat.db");
@@ -130,9 +195,9 @@ fn migration_reopens_current_version_and_rejects_future_without_changes() {
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        SCHEMA_VERSION
+        HISTORY_SCHEMA_VERSION
     );
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+    conn.pragma_update(None, "user_version", HISTORY_SCHEMA_VERSION + 1)
         .unwrap();
     drop(conn);
     assert!(matches!(
@@ -140,13 +205,13 @@ fn migration_reopens_current_version_and_rejects_future_without_changes() {
         Err(Error::UnsupportedVersion {
             found,
             supported
-        }) if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION
+        }) if found == HISTORY_SCHEMA_VERSION + 1 && supported == HISTORY_SCHEMA_VERSION
     ));
     let conn = open_encrypted_file(&db);
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        SCHEMA_VERSION + 1
+        HISTORY_SCHEMA_VERSION + 1
     );
     // Pairing records live in the plaintext device store and are independent of
     // the history schema version.
@@ -159,7 +224,7 @@ fn migration_reopens_current_version_and_rejects_future_without_changes() {
         "Laptop"
     );
     drop(devices);
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+    conn.pragma_update(None, "user_version", HISTORY_SCHEMA_VERSION)
         .unwrap();
     drop(conn);
     assert_eq!(
@@ -208,7 +273,7 @@ fn migrate_v1_preserves_data_and_notification_preference() {
             .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        SCHEMA_VERSION
+        HISTORY_SCHEMA_VERSION
     );
 }
 
@@ -638,7 +703,7 @@ fn v3_migration_maps_legacy_paired_and_keeps_pending_recovery() {
             .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        SCHEMA_VERSION
+        HISTORY_SCHEMA_VERSION
     );
     // 迁移后的可用状态仍可解除；upsert 不改变既有信任状态。
     store.unpair_device("legacy").unwrap();
@@ -691,7 +756,7 @@ fn v4_migration_seeds_non_loopback_endpoints_and_skips_loopback() {
             .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        SCHEMA_VERSION
+        HISTORY_SCHEMA_VERSION
     );
     let lan_eps = store.list_device_endpoints("lan-peer").unwrap();
     assert_eq!(lan_eps.len(), 1);
@@ -1043,6 +1108,9 @@ fn plaintext_database_migrates_records_version_and_hides_markers() {
     let store = Storage::open(&db, &test_key()).unwrap();
     assert_eq!(store.device("peer").unwrap().unwrap().name, "SecretLaptopMarker");
     assert_eq!(store.messages("chat").unwrap(), vec![message_with_text("SecretMessageMarker")]);
+    assert_eq!(db_version(&store.devices), SCHEMA_VERSION);
+    let format: String = store.history.query_row("SELECT format FROM messages", [], |r| r.get(0)).unwrap();
+    assert_eq!(format, MessageFormat::Plain.as_str());
     let files = store.files("chat").unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, "SecretFileNameMarker.txt");
@@ -1062,7 +1130,7 @@ fn plaintext_database_migrates_records_version_and_hides_markers() {
             .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        SCHEMA_VERSION
+        HISTORY_SCHEMA_VERSION
     );
     drop(store);
 
@@ -1364,7 +1432,7 @@ fn real_legacy_fixture_rehearsal() {
             .history
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        SCHEMA_VERSION
+        HISTORY_SCHEMA_VERSION
     );
     drop(store);
 
@@ -1410,6 +1478,7 @@ fn v7_recall_read_state_and_media_cache_round_trip() {
         conversation_id: "chat".into(),
         direction: Direction::Outgoing,
         text: "outgoing".into(),
+        format: MessageFormat::Plain,
         status: MessageStatus::Acknowledged,
         created_at: 5,
         recalled_at: None,

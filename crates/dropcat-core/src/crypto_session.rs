@@ -17,6 +17,13 @@ pub const TLS_MESSAGE_EXPORTER_LABEL: &[u8] = b"EXPORTER-dropcat-msg-v1";
 
 const KDF_DOMAIN_PREFIX: &[u8] = b"dropcat-msg-v1";
 const AAD_DOMAIN_PREFIX: &[u8] = b"dropcat-aad-v1";
+const FORMATTED_AAD_DOMAIN_PREFIX: &[u8] = b"dropcat-aad-v2";
+
+#[derive(Clone, Copy)]
+pub(crate) enum MessageAad {
+    Legacy,
+    Formatted,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionRole {
@@ -270,6 +277,15 @@ impl MessageCryptoSession {
         message_id: MessageId,
         plaintext: &[u8],
     ) -> Result<EncryptedMessageFrame, CryptoSessionError> {
+        self.encrypt_with_aad(message_id, plaintext, MessageAad::Legacy)
+    }
+
+    pub(crate) fn encrypt_with_aad(
+        &mut self,
+        message_id: MessageId,
+        plaintext: &[u8],
+        domain: MessageAad,
+    ) -> Result<EncryptedMessageFrame, CryptoSessionError> {
         if self.next_send_seq >= self.max_messages {
             return Err(CryptoSessionError::RekeyRequired);
         }
@@ -283,7 +299,7 @@ impl MessageCryptoSession {
 
         let seq = self.next_send_seq;
         let nonce_bytes = self.send_key.nonce(seq);
-        let aad = self.build_aad(self.send_direction, seq, &message_id);
+        let aad = self.build_aad(self.send_direction, seq, &message_id, domain);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.send_key.key));
         let ciphertext = cipher
             .encrypt(
@@ -308,6 +324,14 @@ impl MessageCryptoSession {
         &mut self,
         frame: &EncryptedMessageFrame,
     ) -> Result<Vec<u8>, CryptoSessionError> {
+        self.decrypt_with_aad(frame, MessageAad::Legacy)
+    }
+
+    pub(crate) fn decrypt_with_aad(
+        &mut self,
+        frame: &EncryptedMessageFrame,
+        domain: MessageAad,
+    ) -> Result<Vec<u8>, CryptoSessionError> {
         if frame.seq >= self.max_messages {
             return Err(CryptoSessionError::RekeyRequired);
         }
@@ -315,7 +339,7 @@ impl MessageCryptoSession {
             return Err(CryptoSessionError::ReplayDetected);
         }
         let nonce_bytes = self.recv_key.nonce(frame.seq);
-        let aad = self.build_aad(self.recv_direction, frame.seq, &frame.message_id);
+        let aad = self.build_aad(self.recv_direction, frame.seq, &frame.message_id, domain);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.recv_key.key));
         let plaintext = cipher
             .decrypt(
@@ -341,9 +365,12 @@ impl MessageCryptoSession {
         Ok(plaintext)
     }
 
-    fn build_aad(&self, direction: DirectionTag, seq: u64, message_id: &MessageId) -> [u8; 51] {
+    fn build_aad(&self, direction: DirectionTag, seq: u64, message_id: &MessageId, domain: MessageAad) -> [u8; 51] {
         let mut aad = [0u8; 51];
-        aad[0..14].copy_from_slice(AAD_DOMAIN_PREFIX);
+        aad[0..14].copy_from_slice(match domain {
+            MessageAad::Legacy => AAD_DOMAIN_PREFIX,
+            MessageAad::Formatted => FORMATTED_AAD_DOMAIN_PREFIX,
+        });
         aad[14..16].copy_from_slice(&self.version.major.to_be_bytes());
         aad[16..18].copy_from_slice(&self.version.minor.to_be_bytes());
         aad[18] = direction as u8;
@@ -576,6 +603,25 @@ mod tests {
             .err(),
             Some(CryptoSessionError::KeyDerivationFailed)
         );
+    }
+
+    #[test]
+    fn formatted_message_domain_is_isolated_but_shares_sequence_and_replay() {
+        let (secret, salt, client_id, server_id) = fixture();
+        let session = |role| MessageCryptoSession::from_exporter_secret(
+            &secret, &salt, role, CRYPTO_PROTOCOL_VERSION, &client_id, &server_id,
+        ).unwrap();
+        let (mut sender, mut receiver) = (session(SessionRole::Client), session(SessionRole::Server));
+        let id = MessageId([0x55; 16]);
+        let legacy = sender.encrypt(id, b"plain").unwrap();
+        let formatted = sender.encrypt_with_aad(id, b"formatted", MessageAad::Formatted).unwrap();
+        assert_eq!((legacy.seq, formatted.seq), (0, 1));
+        assert_eq!(receiver.decrypt(&formatted), Err(CryptoSessionError::AuthenticationFailed));
+        assert_eq!(receiver.decrypt_with_aad(&legacy, MessageAad::Formatted), Err(CryptoSessionError::AuthenticationFailed));
+        assert_eq!(receiver.decrypt_with_aad(&formatted, MessageAad::Formatted).unwrap(), b"formatted");
+        assert_eq!(receiver.decrypt(&legacy).unwrap(), b"plain");
+        assert_eq!(receiver.decrypt(&formatted), Err(CryptoSessionError::ReplayDetected));
+        assert_eq!(receiver.decrypt_with_aad(&legacy, MessageAad::Formatted), Err(CryptoSessionError::ReplayDetected));
     }
 
     #[test]
