@@ -907,7 +907,7 @@ final class AwdlPeerToPeerTests: XCTestCase {
         )
     }
 
-    // 端到端集成测试：两个真实 Rust CoreBridge 经由 AwdlBridgeManager（出站回环 -> 入站回环）完成双向 TLS 1.3 + SAS 配对与在线地址改写
+    // 端到端集成测试：两个真实 Rust CoreBridge 经由 AwdlBridgeManager（出站回环 -> 入站回环）完成双向 TLS 1.3 + SAS 配对、在线地址改写与文件传输
     @MainActor
     func testEndToEndRustMutualTlsPairingAndMessagingThroughAwdlBridge() async throws {
         final class TestKeychain: KeychainIdentityBackend, @unchecked Sendable {
@@ -1051,7 +1051,9 @@ final class AwdlPeerToPeerTests: XCTestCase {
         XCTAssertEqual(bridgeB.activePairing.phase, .completed)
 
         let peerBId = bridgeA.activePairing.peerId
+        let peerAId = bridgeB.activePairing.peerId
         XCTAssertFalse(peerBId.isEmpty)
+        XCTAssertFalse(peerAId.isEmpty)
 
         // 模拟跨机 AWDL 重连：A 通过 AWDL 出站桥接向已配对设备 B 发起固定 SPKI 双向 TLS 1.3 重连
         let bridgePrep = ctrlA.prepareOutboundBridge(to: epB.endpoint, peerKey: "e2e-reconnect-b")
@@ -1083,6 +1085,43 @@ final class AwdlPeerToPeerTests: XCTestCase {
         // 经由 AWDL 桥接通道发送 AEAD 端到端加密文本消息
         let msgId = await bridgeA.sendMessage(to: peerBId, text: "经由 AWDL 透明桥接发送的加密消息", databaseURL: dbA)
         XCTAssertNotNil(msgId)
+
+        // 在切换到 LAN 前，经 AWDL 桥接发送超过 1 MiB 的文件，验证双方状态和接收内容。
+        await bridgeA.openChat(peerId: peerBId, databaseURL: dbA)
+        await bridgeB.openChat(peerId: peerAId, databaseURL: dbB)
+        let source = dir.appendingPathComponent("awdl-payload.bin")
+        let downloadDir = dir.appendingPathComponent("downloads-b", isDirectory: true)
+        let payload = Data((0..<(1024 * 1024 + 17)).map { UInt8($0 % 251) })
+        try payload.write(to: source)
+
+        let sentRequestId = await bridgeA.sendFiles(to: peerBId, fileURLs: [source], databaseURL: dbA)
+        let requestId = try XCTUnwrap(sentRequestId, bridgeA.chatErrorNotice ?? "未发出文件邀约")
+        let offerDeadline = Date().addingTimeInterval(6.0)
+        while Date() < offerDeadline && !bridgeB.pendingFileOffers.contains(where: { $0.requestId == requestId }) {
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        let offer = try XCTUnwrap(bridgeB.pendingFileOffers.first(where: { $0.requestId == requestId }), "未收到 AWDL 文件邀约")
+        XCTAssertEqual(offer.peerId, peerAId)
+        XCTAssertEqual(offer.totalBytes, UInt64(payload.count))
+        guard await bridgeB.acceptFileOffer(requestId: requestId, saveDirectory: downloadDir, databaseURL: dbB) else {
+            return XCTFail(bridgeB.runtimeNotice ?? "无法接受 AWDL 文件邀约")
+        }
+
+        let transferDeadline = Date().addingTimeInterval(10.0)
+        while Date() < transferDeadline {
+            if bridgeA.activeChatFiles.contains(where: { $0.requestId == requestId && $0.status == .completed })
+                && bridgeB.activeChatFiles.contains(where: { $0.requestId == requestId && $0.status == .completed }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        let outgoing = bridgeA.activeChatFiles.first(where: { $0.requestId == requestId })
+        let incoming = bridgeB.activeChatFiles.first(where: { $0.requestId == requestId })
+        XCTAssertEqual(outgoing?.status, .completed, outgoing?.error ?? "发送端未完成 AWDL 文件传输")
+        XCTAssertEqual(incoming?.status, .completed, incoming?.error ?? "接收端未完成 AWDL 文件传输")
+        XCTAssertEqual(try Data(contentsOf: downloadDir.appendingPathComponent(source.lastPathComponent)), payload)
+        XCTAssertEqual(bridgeA.onlinePeerInfo(for: peerBId)?.transportKind, .awdl)
+        XCTAssertEqual(bridgeB.onlinePeerInfo(for: peerAId)?.transportKind, .awdl)
 
         // Task 4.2：当前会话手动切换 AWDL -> LAN，验证 manualOverride 生效且展示徽标带「手动」。
         let lanTarget = PeerTransportPath(

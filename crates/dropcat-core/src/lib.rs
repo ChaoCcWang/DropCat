@@ -112,7 +112,7 @@ pub struct ProtocolVersion {
 
 /// Wire version advertised in every frame header. Old clients ignore the minor
 /// field, while new clients use it for feature gating.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 2, minor: 1 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 2, minor: 2 };
 
 /// Frozen version used by message key derivation, AEAD AAD, SAS transcripts and
 /// TLS exporter contexts. It must not follow [`PROTOCOL_VERSION`], otherwise a

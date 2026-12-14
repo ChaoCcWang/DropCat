@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,8 +41,9 @@ use crate::tls_identity::{
 };
 use crate::transport::{ConnectIntent, TransportKind, TransportRegistry, MAX_RELAY_FILE_BYTES};
 use crate::wire::{
-    encode_frame, try_decode_buffered, EndpointAddr, FileOfferEntry, WireFrame,
-    MAX_FILES_PER_OFFER, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
+    encode_frame, file_chunk_prefix, try_decode_buffered_with_limit, EndpointAddr, FileOfferEntry,
+    WireFrame, LARGE_FILE_CHUNK_BYTES, LARGE_FILE_CHUNK_MINOR, MAX_FILES_PER_OFFER,
+    MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
 };
 use crate::{CoreError, DeviceId, MessageId, CRYPTO_PROTOCOL_VERSION};
 
@@ -57,8 +58,11 @@ const MESSAGE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// 旧连接被新连接替换且仍有未确认文本消息时的最长排空等待时间。
 const REPLACED_CONN_PENDING_DRAIN: Duration = Duration::from_millis(1500);
 const PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 128 * 1024;
-/// 单个会话内允许排在 `FramedTlsTransport` 之前的未写出 `FileChunk` 上限（防止慢中继链路无界堆积与进度卡死）。
-const MAX_QUEUED_FILE_CHUNKS: usize = 16;
+/// 单会话共享：读文件、排队、写入套接字的块合计最多 8 个。
+const MAX_QUEUED_FILE_CHUNKS: usize = 8;
+const SESSION_WRITE_STALL: Duration = Duration::from_secs(20);
+const SESSION_IO_STEPS: usize = 8;
+const SESSION_WRITE_SLICE: usize = 64 * 1024;
 const AUTO_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// 连续重连失败的退避上限；对端长期离线或已解除配对时避免每 5 秒无限重试。
 const AUTO_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -208,7 +212,101 @@ pub struct PendingFileOfferSnapshot {
     pub files: Vec<PendingFileOfferItem>,
 }
 
+#[derive(Default)]
+struct FileChunkBudget {
+    state: Mutex<FileChunkBudgetState>,
+    available: Condvar,
+}
+
+#[derive(Default)]
+struct FileChunkBudgetState {
+    used: usize,
+    closed: bool,
+}
+
+impl FileChunkBudget {
+    fn acquire(self: &Arc<Self>, item: &OutgoingFileItem) -> Option<FileChunkPermit> {
+        let mut state = self.state.lock().ok()?;
+        while !state.closed && !item.is_cancelled() {
+            if state.used < MAX_QUEUED_FILE_CHUNKS {
+                state.used += 1;
+                return Some(FileChunkPermit(Arc::clone(self)));
+            }
+            // 取消标志不受这个锁保护；有界等待也覆盖取消与入睡交叉的情况。
+            state = self.available.wait_timeout(state, IO_POLL_SLICE).ok()?.0;
+        }
+        None
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().map_or(true, |state| state.closed)
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            self.available.notify_all();
+        }
+    }
+}
+
+struct FileChunkPermit(Arc<FileChunkBudget>);
+
+impl Drop for FileChunkPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.used -= 1;
+            self.0.available.notify_one();
+        }
+    }
+}
+
+struct QueuedFrame {
+    frame: WireFrame,
+    file: Option<QueuedFile>,
+}
+
+struct QueuedFile {
+    request_cancel: Arc<AtomicBool>,
+    file_cancel: Arc<AtomicBool>,
+    permit: FileChunkPermit,
+}
+
+impl QueuedFile {
+    fn cancelled(&self) -> bool {
+        self.request_cancel.load(Ordering::Acquire)
+            || self.file_cancel.load(Ordering::Acquire)
+            || self.permit.0.is_closed()
+    }
+}
+
+#[derive(Clone)]
+struct SessionSender {
+    tx: mpsc::Sender<QueuedFrame>,
+    wake: Option<Arc<mio::Waker>>,
+}
+
+impl SessionSender {
+    fn channel(wake: Option<Arc<mio::Waker>>) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { tx, wake }, rx)
+    }
+
+    fn send(&self, frame: WireFrame) -> Result<(), mpsc::SendError<QueuedFrame>> {
+        self.enqueue(QueuedFrame { frame, file: None })
+    }
+
+    fn enqueue(&self, frame: QueuedFrame) -> Result<(), mpsc::SendError<QueuedFrame>> {
+        self.tx.send(frame)?;
+        if let Some(wake) = &self.wake {
+            let _ = wake.wake();
+        }
+        Ok(())
+    }
+}
+
 struct PendingIncomingOffer {
+    conn_id: u64,
     request_id_bytes: [u8; 16],
     peer_id: String,
     peer_name: String,
@@ -217,6 +315,7 @@ struct PendingIncomingOffer {
 }
 
 struct ActiveIncomingFile {
+    conn_id: u64,
     peer_id: String,
     save_dir: PathBuf,
     safe_name: String,
@@ -225,15 +324,25 @@ struct ActiveIncomingFile {
     last_persisted_bytes: u64,
 }
 
+#[derive(Clone)]
 struct OutgoingFileItem {
     file_id: [u8; 16],
     file_id_hex: String,
     path: PathBuf,
     size: u64,
-    cancel: Arc<AtomicBool>,
+    request_cancel: Arc<AtomicBool>,
+    file_cancel: Arc<AtomicBool>,
+    confirmed_bytes: u64,
+}
+
+impl OutgoingFileItem {
+    fn is_cancelled(&self) -> bool {
+        self.request_cancel.load(Ordering::Acquire) || self.file_cancel.load(Ordering::Acquire)
+    }
 }
 
 struct OutgoingFileRequest {
+    conn_id: u64,
     peer_id: String,
     files: Vec<OutgoingFileItem>,
     started: bool,
@@ -256,7 +365,7 @@ struct OnlinePeerEntry {
     manual_override: bool,
     /// Wire minor advertised by the peer; new frames are gated on this value.
     peer_minor: u16,
-    outgoing: mpsc::Sender<WireFrame>,
+    outgoing: SessionSender,
     crypto: Arc<Mutex<MessageCryptoSession>>,
     /// Outgoing text messages sent on this connection awaiting MessageAck.
     pending_acks: Arc<Mutex<Vec<(String, Instant)>>>,
@@ -525,11 +634,6 @@ impl LanRuntime {
         }
         if let Ok(mut peers) = self.online_peers.lock() {
             peers.clear();
-        }
-        if let Ok(mut ft) = self.file_transfers.lock() {
-            ft.pending_offers.clear();
-            ft.active_incoming.clear();
-            ft.outgoing_requests.clear();
         }
         if let Ok(mut guard) = self.listener_thread.lock() {
             if let Some(handle) = guard.take() {
@@ -1534,51 +1638,45 @@ impl LanRuntime {
             return self.send_recall_frame(peer_id, 2, file_id_hex);
         }
 
-        // Cancel unfinished files in the same request. Completed siblings stay visible.
-        let mut targets = vec![file_id_hex.to_owned()];
-        let siblings = {
+        // Capture the original connection and do not send cancellation on a replacement.
+        let (conn_id, outgoing) = self
+            .online_peers
+            .lock()
+            .map_err(|_| CoreError::Unavailable)?
+            .get(peer_id)
+            .map(|entry| (entry.conn_id, entry.outgoing.clone()))
+            .ok_or(CoreError::Unavailable)?;
+        let targets = {
             let mut ft = self
                 .file_transfers
                 .lock()
                 .map_err(|_| CoreError::Unavailable)?;
-            if let Some(request) = ft.outgoing_requests.get_mut(&file.request_id) {
-                request.cancel.store(true, Ordering::SeqCst);
-                request.files.iter().map(|item| item.file_id_hex.clone()).collect::<Vec<_>>()
-            } else {
-                Vec::new()
+            let Some(request) = ft.outgoing_requests.get_mut(&file.request_id) else {
+                return Err(CoreError::InvalidInput);
+            };
+            if request.peer_id != peer_id || request.conn_id != conn_id
+                || !request.files.iter().any(|item| item.file_id_hex == file_id_hex)
+            {
+                return Err(CoreError::InvalidInput);
             }
+            request.cancel.store(true, Ordering::Release);
+            // Serialize with FileResult so cancellation cannot overwrite completed siblings.
+            for item in &request.files {
+                let _ = self.service.recall_file(peer_id, &item.file_id_hex, now_ms);
+                let _ = self.service.update_file_transfer(
+                    &item.file_id_hex,
+                    StoredTransferStatus::Failed,
+                    item.confirmed_bytes,
+                    Some("已取消发送".into()),
+                    now_ms,
+                );
+            }
+            request.files.iter().map(|item| item.file_id).collect::<Vec<_>>()
         };
-        for sibling in siblings {
-            if sibling == file_id_hex {
-                continue;
-            }
-            if self
-                .service
-                .file_for_peer(peer_id, &sibling)
-                .map(|f| f.status != StoredTransferStatus::Completed)
-                .unwrap_or(false)
-            {
-                targets.push(sibling);
-            }
-        }
-        for target in targets {
-            if self
-                .service
-                .file_for_peer(peer_id, &target)
-                .map(|f| f.status == StoredTransferStatus::Completed)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let _ = self.service.recall_file(peer_id, &target, now_ms);
-            let _ = self.service.update_file_transfer(
-                &target,
-                StoredTransferStatus::Failed,
-                0,
-                Some("已取消发送".into()),
-                now_ms,
-            );
-            self.send_recall_frame(peer_id, 2, &target)?;
+        for target_id in targets {
+            outgoing
+                .send(WireFrame::Recall { target_kind: 2, target_id })
+                .map_err(|_| CoreError::Unavailable)?;
         }
         Ok(())
     }
@@ -1634,7 +1732,7 @@ impl LanRuntime {
         if paths.is_empty() || paths.len() > MAX_FILES_PER_OFFER {
             return Err(CoreError::InvalidInput);
         }
-        let (outgoing, transport_kind) = {
+        let (outgoing, transport_kind, conn_id) = {
             let guard = self
                 .online_peers
                 .lock()
@@ -1642,7 +1740,7 @@ impl LanRuntime {
             let Some(entry) = guard.get(peer_id) else {
                 return Err(CoreError::Unavailable);
             };
-            (entry.outgoing.clone(), entry.transport_kind)
+            (entry.outgoing.clone(), entry.transport_kind, entry.conn_id)
         };
 
         let request_id_bytes = generate_message_id_bytes()?;
@@ -1681,7 +1779,9 @@ impl LanRuntime {
                 file_id_hex,
                 path,
                 size,
-                cancel: Arc::clone(&cancel),
+                request_cancel: Arc::clone(&cancel),
+                file_cancel: Arc::new(AtomicBool::new(false)),
+                confirmed_bytes: 0,
             });
         }
 
@@ -1708,6 +1808,7 @@ impl LanRuntime {
             ft.outgoing_requests.insert(
                 request_id_hex.clone(),
                 OutgoingFileRequest {
+                    conn_id,
                     peer_id: peer_id.to_owned(),
                     files: req_items,
                     started: false,
@@ -1797,7 +1898,7 @@ impl LanRuntime {
                 .online_peers
                 .lock()
                 .map_err(|_| CoreError::Unavailable)?;
-            peers.get(&offer.peer_id).map(|e| e.outgoing.clone())
+            peers.get(&offer.peer_id).filter(|e| e.conn_id == offer.conn_id).map(|e| e.outgoing.clone())
         };
         let Some(outgoing) = outgoing else {
             let now = current_unix_millis();
@@ -1856,6 +1957,7 @@ impl LanRuntime {
                 ft.active_incoming.insert(
                     (request_id_hex.to_owned(), fid_hex),
                     ActiveIncomingFile {
+                        conn_id: offer.conn_id,
                         peer_id: offer.peer_id.clone(),
                         save_dir: canonical_dir.clone(),
                         safe_name: f.name.clone(),
@@ -1867,11 +1969,14 @@ impl LanRuntime {
             }
         }
 
-        let _ = outgoing.send(WireFrame::FileOfferResponse {
+        if outgoing.send(WireFrame::FileOfferResponse {
             request_id: offer.request_id_bytes,
             accepted: true,
             reason_code: 0,
-        });
+        }).is_err() {
+            cleanup_session_file_transfers(self, &offer.peer_id, offer.conn_id);
+            return Err(CoreError::Unavailable);
+        }
         let _ = self.service.notify_change();
         Ok(())
     }
@@ -1898,7 +2003,7 @@ impl LanRuntime {
             );
         }
         if let Ok(peers) = self.online_peers.lock() {
-            if let Some(entry) = peers.get(&offer.peer_id) {
+            if let Some(entry) = peers.get(&offer.peer_id).filter(|e| e.conn_id == offer.conn_id) {
                 let _ = entry.outgoing.send(WireFrame::FileOfferResponse {
                     request_id: offer.request_id_bytes,
                     accepted: false,
@@ -2549,11 +2654,79 @@ fn complete_tls_handshake<C>(
     Ok(())
 }
 
+fn session_file_chunk_limit(kind: TransportKind, peer_minor: u16) -> usize {
+    if kind != TransportKind::Relay && peer_minor >= LARGE_FILE_CHUNK_MINOR {
+        LARGE_FILE_CHUNK_BYTES
+    } else {
+        MAX_FILE_CHUNK_BYTES
+    }
+}
+
+struct DirectSessionIo {
+    stream: mio::net::TcpStream,
+    poll: mio::Poll,
+    events: mio::Events,
+    pending: Option<PendingWrite>,
+    write_progress_at: Option<Instant>,
+}
+
+impl DirectSessionIo {
+    fn new(stream: &TcpStream) -> io::Result<(Self, Arc<mio::Waker>)> {
+        let poll = mio::Poll::new()?;
+        let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1))?);
+        let socket = stream.try_clone()?;
+        socket.set_nonblocking(true)?;
+        let mut stream = mio::net::TcpStream::from_std(socket);
+        poll.registry().register(
+            &mut stream,
+            mio::Token(0),
+            mio::Interest::READABLE | mio::Interest::WRITABLE,
+        )?;
+        Ok((Self {
+            stream,
+            poll,
+            events: mio::Events::with_capacity(4),
+            pending: None,
+            write_progress_at: None,
+        }, waker))
+    }
+}
+
+struct PendingWrite {
+    queued: QueuedFrame,
+    header: Vec<u8>,
+    offset: usize,
+}
+
+impl PendingWrite {
+    fn new(queued: QueuedFrame, chunk_limit: usize) -> io::Result<Self> {
+        let header = match &queued.frame {
+            WireFrame::FileChunk { request_id, file_id, data } => {
+                file_chunk_prefix(request_id, file_id, data.len(), chunk_limit)?.to_vec()
+            }
+            frame => encode_frame(frame)?,
+        };
+        Ok(Self { queued, header, offset: 0 })
+    }
+
+    fn remaining(&self) -> &[u8] {
+        if self.offset < self.header.len() {
+            &self.header[self.offset..]
+        } else if let WireFrame::FileChunk { data, .. } = &self.queued.frame {
+            &data[self.offset - self.header.len()..]
+        } else {
+            &[]
+        }
+    }
+}
+
 struct FramedTlsTransport {
     stream: TcpStream,
     conn: Connection,
     plain_buf: Vec<u8>,
     peer_minor: Option<u16>,
+    chunk_limit: usize,
+    direct: Option<DirectSessionIo>,
 }
 
 impl FramedTlsTransport {
@@ -2563,6 +2736,8 @@ impl FramedTlsTransport {
             conn,
             plain_buf: Vec::new(),
             peer_minor: None,
+            chunk_limit: MAX_FILE_CHUNK_BYTES,
+            direct: None,
         }
     }
 
@@ -2571,7 +2746,6 @@ impl FramedTlsTransport {
     }
 
     fn write_encoded_flushing(&mut self, mut data: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         let deadline = Instant::now() + Duration::from_secs(30);
         while !data.is_empty() {
             let written = self.conn.writer().write(data)?;
@@ -2614,7 +2788,7 @@ impl FramedTlsTransport {
     fn recv_until(&mut self, timeout: Duration, shutdown: &AtomicBool) -> io::Result<WireFrame> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some((version, frame)) = try_decode_buffered(&mut self.plain_buf)? {
+            if let Some((version, frame)) = try_decode_buffered_with_limit(&mut self.plain_buf, self.chunk_limit)? {
                 self.peer_minor = Some(version.minor);
                 return Ok(frame);
             }
@@ -2633,21 +2807,22 @@ impl FramedTlsTransport {
     fn poll_once(
         &mut self,
         incoming: &mut Vec<WireFrame>,
-        outgoing_rx: Option<&mpsc::Receiver<WireFrame>>,
-        chunk_inflight: Option<&AtomicUsize>,
+        outgoing_rx: Option<&mpsc::Receiver<QueuedFrame>>,
     ) -> io::Result<bool> {
+        if let (Some(direct), Some(rx)) = (&mut self.direct, outgoing_rx) {
+            return Self::poll_direct(
+                direct, &mut self.conn, &mut self.plain_buf, self.chunk_limit, incoming, rx,
+            );
+        }
         if let Some(rx) = outgoing_rx {
-            // 每次轮询最多刷出 8 帧，避免大文件连续发送饿死入站读取与取消控制帧。
-            for _ in 0..8 {
-                let Ok(frame) = rx.try_recv() else {
-                    break;
-                };
-                if matches!(frame, WireFrame::FileChunk { .. }) {
-                    if let Some(counter) = chunk_inflight {
-                        counter.fetch_sub(1, Ordering::Relaxed);
-                    }
+            for _ in 0..SESSION_IO_STEPS {
+                let Ok(queued) = rx.try_recv() else { break };
+                if queued.file.as_ref().is_some_and(QueuedFile::cancelled) {
+                    continue;
                 }
-                let encoded = encode_frame(&frame)?;
+                // Keep legacy/Relay TLS record grouping unchanged. Only the large-block
+                // path writes the prefix and data separately to avoid a 1 MiB copy.
+                let encoded = encode_frame(&queued.frame)?;
                 self.write_encoded_flushing(&encoded)?;
             }
         }
@@ -2655,37 +2830,133 @@ impl FramedTlsTransport {
             self.conn.write_tls(&mut self.stream)?;
         }
         let open = self.step_read()?;
-        while let Some((version, frame)) = try_decode_buffered(&mut self.plain_buf)? {
-            self.peer_minor = Some(version.minor);
+        while let Some((_, frame)) = try_decode_buffered_with_limit(&mut self.plain_buf, self.chunk_limit)? {
             incoming.push(frame);
         }
-        Ok(open)
+        Ok(open || !incoming.is_empty())
+    }
+
+    fn poll_direct(
+        direct: &mut DirectSessionIo,
+        conn: &mut Connection,
+        plain_buf: &mut Vec<u8>,
+        chunk_limit: usize,
+        incoming: &mut Vec<WireFrame>,
+        rx: &mpsc::Receiver<QueuedFrame>,
+    ) -> io::Result<bool> {
+        let mut advanced = false;
+        for _ in 0..SESSION_IO_STEPS {
+            if direct.pending.is_none() {
+                if let Ok(queued) = rx.try_recv() {
+                    advanced = true;
+                    if !queued.file.as_ref().is_some_and(QueuedFile::cancelled) {
+                        direct.pending = Some(PendingWrite::new(queued, chunk_limit)?);
+                    }
+                }
+            }
+            if !conn.wants_write() {
+                let Some(pending) = &mut direct.pending else {
+                    direct.write_progress_at = None;
+                    break;
+                };
+                if (pending.offset == 0 && pending.queued.file.as_ref().is_some_and(QueuedFile::cancelled))
+                    || pending.remaining().is_empty()
+                {
+                    // The permit remains live until all ciphertext for the frame is written.
+                    direct.pending = None;
+                    direct.write_progress_at = None;
+                    advanced = true;
+                    continue;
+                }
+                let remaining = pending.remaining();
+                let n = conn.writer().write(&remaining[..remaining.len().min(SESSION_WRITE_SLICE)])?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                pending.offset += n;
+                advanced = true;
+            }
+            if conn.wants_write() {
+                let last_progress = direct.write_progress_at.get_or_insert_with(Instant::now);
+                match conn.write_tls(&mut direct.stream) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(_) => {
+                        *last_progress = Instant::now();
+                        advanced = true;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if last_progress.elapsed() >= SESSION_WRITE_STALL {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS 写入停滞"));
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Hand off at most one decoded frame before reading more ciphertext. The buffer
+        // holds at most one incomplete application frame plus a bounded TLS read's tail.
+        for _ in 0..SESSION_IO_STEPS {
+            if let Some((_, frame)) = try_decode_buffered_with_limit(plain_buf, chunk_limit)? {
+                incoming.push(frame);
+                return Ok(true);
+            }
+            match conn.read_tls(&mut direct.stream) {
+                Ok(0) => return Ok(false),
+                Ok(_) => {
+                    Self::process_tls_packets(conn)?;
+                    Self::drain_tls_plaintext(conn, plain_buf)?;
+                    advanced = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some((_, frame)) = try_decode_buffered_with_limit(plain_buf, chunk_limit)? {
+            incoming.push(frame);
+        } else if !advanced {
+            match direct.poll.poll(&mut direct.events, Some(IO_POLL_SLICE)) {
+                Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(true)
     }
 
     fn step_read(&mut self) -> io::Result<bool> {
         match self.conn.read_tls(&mut self.stream) {
             Ok(0) => return Ok(false),
-            Ok(_) => {
-                self.conn
-                    .process_new_packets()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
-            }
+            Ok(_) => Self::process_tls_packets(&mut self.conn)?,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
             Err(e) => return Err(e),
         }
+        // The final handshake read can already contain application data.
+        Self::drain_tls_plaintext(&mut self.conn, &mut self.plain_buf)?;
+        Ok(true)
+    }
+
+    fn process_tls_packets(conn: &mut Connection) -> io::Result<()> {
+        conn.process_new_packets()
+            .map(|_| ())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    fn drain_tls_plaintext(conn: &mut Connection, plain_buf: &mut Vec<u8>) -> io::Result<()> {
         let mut tmp = [0u8; 4096];
+        let mut reader = conn.reader();
         loop {
-            match self.conn.reader().read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => self.plain_buf.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            match reader.read(&mut tmp) {
+                Ok(0) => return Ok(()),
+                Ok(n) => plain_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
-        Ok(true)
     }
+
 }
 
 fn set_pairing_failed(rt: &LanRuntime, conn_id: u64, detail: impl Into<String>) {
@@ -3295,7 +3566,7 @@ fn drive_pairing_confirmation_loop(
         }
 
         incoming.clear();
-        match transport.poll_once(&mut incoming, None, None) {
+        match transport.poll_once(&mut incoming, None) {
             Ok(false) => {
                 if completed {
                     break;
@@ -3712,9 +3983,24 @@ fn run_authenticated_session_loop(
             let _ = rt.service.clear_loopback_last_known_address(&peer_key);
         }
     }
-    let (tx, rx) = mpsc::channel::<WireFrame>();
-    let chunk_inflight = Arc::new(AtomicUsize::new(0));
-    let session_alive = Arc::new(AtomicBool::new(true));
+    let chunk_limit = session_file_chunk_limit(transport_kind, transport.peer_minor());
+    let wake = if chunk_limit == LARGE_FILE_CHUNK_BYTES {
+        match DirectSessionIo::new(&transport.stream) {
+            Ok((io, wake)) => {
+                transport.direct = Some(io);
+                Some(wake)
+            }
+            Err(err) => {
+                log_warn("lan", format!("无法初始化直连会话 I/O：{err}"));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    transport.chunk_limit = chunk_limit;
+    let (tx, rx) = SessionSender::channel(wake);
+    let chunk_budget = Arc::new(FileChunkBudget::default());
     let shared_crypto = Arc::new(Mutex::new(crypto));
     let pending_acks: Arc<Mutex<Vec<(String, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
     {
@@ -3866,6 +4152,7 @@ fn run_authenticated_session_loop(
         match session_state {
             Some(Some(true)) => {}
             Some(Some(false)) => {
+                chunk_budget.close();
                 let has_pending = pending_acks
                     .lock()
                     .map(|p| !p.is_empty())
@@ -3935,16 +4222,28 @@ fn run_authenticated_session_loop(
         if replaced_drain_deadline.is_none() {
             maybe_execute_pending_upgrade(rt, peer_id, &peer_key);
         }
-        expire_stale_file_offers(rt, &peer_key, &tx);
+        expire_stale_file_offers(rt, &peer_key, conn_id, &tx);
 
         incoming.clear();
-        match transport.poll_once(&mut incoming, Some(&rx), Some(&chunk_inflight)) {
+        match transport.poll_once(&mut incoming, Some(&rx)) {
             Ok(true) => {}
-            Ok(false) | Err(_) => break,
+            Ok(false) => break,
+            Err(err) => {
+                log_warn("lan", format!("会话 I/O 中断：conn={conn_id}, transport={transport_kind:?}, {err}"));
+                break;
+            }
         }
 
         let mut protocol_error = false;
         for frame in incoming.drain(..) {
+            if replaced_drain_deadline.is_some() && matches!(frame,
+                WireFrame::FileOffer { .. } | WireFrame::ImageOffer { .. }
+                | WireFrame::FileOfferResponse { .. } | WireFrame::FileChunk { .. }
+                | WireFrame::FileComplete { .. } | WireFrame::FileProgress { .. }
+                | WireFrame::FileResult { .. } | WireFrame::FileCancel { .. }
+            ) {
+                continue;
+            }
             match frame {
                 WireFrame::Ping { nonce } => {
                     let _ = tx.send(WireFrame::Pong { nonce });
@@ -4079,7 +4378,7 @@ fn run_authenticated_session_loop(
                                 .apply_incoming_file_recall(&peer_key, &target_hex, now_ms)
                                 .unwrap_or(RECALL_OUTCOME_REJECTED);
                             if outcome == RECALL_OUTCOME_APPLIED {
-                                remove_incoming_file_for_recall(rt, &peer_key, &target_hex);
+                                remove_incoming_file_for_recall(rt, &peer_key, conn_id, &target_hex);
                             }
                             outcome
                         }
@@ -4096,18 +4395,31 @@ fn run_authenticated_session_loop(
                     target_id,
                     outcome,
                 } => {
-                    if target_kind == 2
-                        && (outcome == RECALL_OUTCOME_ALREADY_COMPLETED
-                            || outcome == RECALL_OUTCOME_REJECTED)
-                    {
+                    if target_kind == 2 {
                         let target_hex = hex_encode_16(&target_id);
-                        let _ = rt.service.revert_file_recall(&peer_key, &target_hex);
+                        if outcome == RECALL_OUTCOME_ALREADY_COMPLETED
+                            || outcome == RECALL_OUTCOME_REJECTED
+                        {
+                            let _ = rt.service.revert_file_recall(&peer_key, &target_hex);
+                        }
+                        if let Ok(mut ft) = rt.file_transfers.lock() {
+                            ft.outgoing_requests.retain(|_, request| {
+                                if request.peer_id != peer_key || request.conn_id != conn_id
+                                    || !request.cancel.load(Ordering::Acquire)
+                                {
+                                    return true;
+                                }
+                                request.files.retain(|item| item.file_id != target_id);
+                                !request.files.is_empty()
+                            });
+                        }
                     }
                 }
                 WireFrame::ImageOffer { request_id, files } => {
                     handle_incoming_image_offer(
                         rt,
                         &peer_key,
+                        conn_id,
                         &peer_name,
                         request_id,
                         files,
@@ -4118,6 +4430,7 @@ fn run_authenticated_session_loop(
                     handle_incoming_file_offer(
                         rt,
                         &peer_key,
+                        conn_id,
                         &peer_name,
                         transport_kind,
                         request_id,
@@ -4133,12 +4446,13 @@ fn run_authenticated_session_loop(
                     handle_file_offer_response(
                         rt,
                         &peer_key,
+                        conn_id,
                         request_id,
                         accepted,
                         reason_code,
                         &tx,
-                        Arc::clone(&chunk_inflight),
-                        Arc::clone(&session_alive),
+                        &chunk_budget,
+                        chunk_limit,
                     );
                 }
                 WireFrame::FileChunk {
@@ -4146,14 +4460,14 @@ fn run_authenticated_session_loop(
                     file_id,
                     data,
                 } => {
-                    handle_incoming_file_chunk(rt, &peer_key, request_id, file_id, &data, &tx);
+                    handle_incoming_file_chunk(rt, &peer_key, conn_id, request_id, file_id, &data, &tx);
                 }
                 WireFrame::FileComplete {
                     request_id,
                     file_id,
                     sha256,
                 } => {
-                    handle_incoming_file_complete(rt, &peer_key, request_id, file_id, sha256, &tx);
+                    handle_incoming_file_complete(rt, &peer_key, conn_id, request_id, file_id, sha256, &tx);
                 }
                 WireFrame::FileResult {
                     request_id,
@@ -4161,17 +4475,17 @@ fn run_authenticated_session_loop(
                     ok,
                     error,
                 } => {
-                    handle_outgoing_file_result(rt, &peer_key, request_id, file_id, ok, error);
+                    handle_outgoing_file_result(rt, &peer_key, conn_id, request_id, file_id, ok, error);
                 }
                 WireFrame::FileProgress {
                     request_id,
                     file_id,
                     transferred,
                 } => {
-                    handle_outgoing_file_progress(rt, &peer_key, request_id, file_id, transferred);
+                    handle_outgoing_file_progress(rt, &peer_key, conn_id, request_id, file_id, transferred);
                 }
                 WireFrame::FileCancel { request_id, reason } => {
-                    handle_file_cancel(rt, &peer_key, request_id, reason);
+                    handle_file_cancel(rt, &peer_key, conn_id, request_id, reason);
                 }
                 WireFrame::PairingRevoked { .. } => {
                     // 对端主动解除配对：立即在本地同步解除（保留历史），随后断开当前会话。
@@ -4196,7 +4510,9 @@ fn run_authenticated_session_loop(
         }
     }
 
-    session_alive.store(false, Ordering::SeqCst);
+    chunk_budget.close();
+    drop(rx);
+    transport.direct.take();
     let end_reason = if peer_revoked {
         "对端已解除配对"
     } else if replaced_drain_deadline.is_some() {
@@ -4252,8 +4568,8 @@ fn run_authenticated_session_loop(
         let _ = rt
             .service
             .mark_pending_messages_unknown(&local_key, &peer_key);
-        cleanup_peer_file_transfers_on_disconnect(rt, &peer_key);
     }
+    cleanup_session_file_transfers(rt, &peer_key, conn_id);
     let _ = rt.service.notify_change();
 }
 
@@ -4701,7 +5017,7 @@ fn complete_tls_handshake_with_timeout<C>(
     Ok(())
 }
 
-fn expire_stale_file_offers(rt: &LanRuntime, peer_key: &str, tx: &mpsc::Sender<WireFrame>) {
+fn expire_stale_file_offers(rt: &LanRuntime, peer_key: &str, conn_id: u64, tx: &SessionSender) {
     let now_instant = Instant::now();
     let expired: Vec<PendingIncomingOffer> = {
         let Ok(mut ft) = rt.file_transfers.lock() else {
@@ -4710,7 +5026,7 @@ fn expire_stale_file_offers(rt: &LanRuntime, peer_key: &str, tx: &mpsc::Sender<W
         let keys: Vec<String> = ft
             .pending_offers
             .iter()
-            .filter(|(_, o)| o.peer_id == peer_key && now_instant >= o.expires_at)
+            .filter(|(_, o)| o.peer_id == peer_key && o.conn_id == conn_id && now_instant >= o.expires_at)
             .map(|(k, _)| k.clone())
             .collect();
         keys.into_iter()
@@ -4743,10 +5059,11 @@ fn expire_stale_file_offers(rt: &LanRuntime, peer_key: &str, tx: &mpsc::Sender<W
 fn handle_incoming_image_offer(
     rt: &LanRuntime,
     peer_key: &str,
+    conn_id: u64,
     peer_name: &str,
     request_id: [u8; 16],
     files: Vec<FileOfferEntry>,
-    tx: &mpsc::Sender<WireFrame>,
+    tx: &SessionSender,
 ) {
     let reject = |reason_code: u8| {
         let _ = tx.send(WireFrame::FileOfferResponse {
@@ -4814,6 +5131,7 @@ fn handle_incoming_image_offer(
         ft.pending_offers.insert(
             req_hex.clone(),
             PendingIncomingOffer {
+                conn_id,
                 request_id_bytes: request_id,
                 peer_id: peer_key.to_owned(),
                 peer_name: peer_name.to_owned(),
@@ -4839,11 +5157,12 @@ fn handle_incoming_image_offer(
 fn handle_incoming_file_offer(
     rt: &LanRuntime,
     peer_key: &str,
+    conn_id: u64,
     peer_name: &str,
     transport_kind: TransportKind,
     request_id: [u8; 16],
     files: Vec<FileOfferEntry>,
-    tx: &mpsc::Sender<WireFrame>,
+    tx: &SessionSender,
 ) {
     if files.is_empty() || files.len() > MAX_FILES_PER_OFFER {
         let _ = tx.send(WireFrame::FileOfferResponse {
@@ -4911,6 +5230,7 @@ fn handle_incoming_file_offer(
         ft.pending_offers.insert(
             req_hex,
             PendingIncomingOffer {
+                conn_id,
                 request_id_bytes: request_id,
                 peer_id: peer_key.to_owned(),
                 peer_name: peer_name.to_owned(),
@@ -4925,12 +5245,13 @@ fn handle_incoming_file_offer(
 fn handle_file_offer_response(
     rt: &Arc<LanRuntime>,
     peer_key: &str,
+    conn_id: u64,
     request_id: [u8; 16],
     accepted: bool,
     reason_code: u8,
-    tx: &mpsc::Sender<WireFrame>,
-    chunk_inflight: Arc<AtomicUsize>,
-    session_alive: Arc<AtomicBool>,
+    tx: &SessionSender,
+    budget: &Arc<FileChunkBudget>,
+    chunk_limit: usize,
 ) {
     let req_hex = hex_encode_16(&request_id);
     if !accepted {
@@ -4938,7 +5259,7 @@ fn handle_file_offer_response(
             if ft
                 .outgoing_requests
                 .get(&req_hex)
-                .is_some_and(|r| r.peer_id == peer_key)
+                .is_some_and(|r| r.peer_id == peer_key && r.conn_id == conn_id && !r.started)
             {
                 ft.outgoing_requests.remove(&req_hex)
             } else {
@@ -4982,195 +5303,131 @@ fn handle_file_offer_response(
         let Some(req) = ft.outgoing_requests.get_mut(&req_hex) else {
             return;
         };
-        if req.peer_id != peer_key || req.started {
+        if req.peer_id != peer_key || req.conn_id != conn_id || req.started || req.cancel.load(Ordering::Acquire) {
             return;
         }
         req.started = true;
-        Some(
-            req.files
-                .iter()
-                .map(|f| OutgoingFileItem {
-                    file_id: f.file_id,
-                    file_id_hex: f.file_id_hex.clone(),
-                    path: f.path.clone(),
-                    size: f.size,
-                    cancel: Arc::clone(&req.cancel),
-                })
-                .collect(),
-        )
+        let now = current_unix_millis();
+        for item in &req.files {
+            let _ = rt.service.update_file_transfer(&item.file_id_hex, StoredTransferStatus::Accepted, 0, None, now);
+        }
+        Some(req.files.clone())
     };
     let Some(items) = items_to_send else {
         return;
     };
-    let now_ms = current_unix_millis();
-    for item in &items {
-        let _ = rt.service.update_file_transfer(
-            &item.file_id_hex,
-            StoredTransferStatus::Accepted,
-            0,
-            None,
-            now_ms,
-        );
-    }
-
     let rt_send = Arc::clone(rt);
     let tx_send = tx.clone();
-    let _ = rt.spawn_worker("dropcat-file-send", move || {
-        stream_outgoing_files(
-            &rt_send,
-            request_id,
-            items,
-            tx_send,
-            chunk_inflight,
-            session_alive,
-        );
-    });
+    let budget = Arc::clone(budget);
+    if rt.spawn_worker("dropcat-file-send", move || {
+        stream_outgoing_files(&rt_send, request_id, items, &tx_send, &budget, chunk_limit);
+    }).is_err() {
+        fail_outgoing_request(rt, &req_hex, "无法启动文件发送");
+        let _ = tx.send(WireFrame::FileCancel { request_id, reason: "无法启动文件发送".into() });
+    }
+}
+
+fn fail_outgoing_request(rt: &LanRuntime, request_id: &str, reason: &str) {
+    if let Ok(mut ft) = rt.file_transfers.lock() {
+        if let Some(req) = ft.outgoing_requests.remove(request_id) {
+            req.cancel.store(true, Ordering::Release);
+            for item in req.files {
+                let _ = rt.service.update_file_transfer(
+                    &item.file_id_hex, StoredTransferStatus::Failed, item.confirmed_bytes,
+                    Some(reason.into()), current_unix_millis(),
+                );
+            }
+        }
+    }
 }
 
 fn stream_outgoing_files(
     rt: &LanRuntime,
     request_id: [u8; 16],
     items: Vec<OutgoingFileItem>,
-    tx: mpsc::Sender<WireFrame>,
-    chunk_inflight: Arc<AtomicUsize>,
-    session_alive: Arc<AtomicBool>,
+    tx: &SessionSender,
+    budget: &Arc<FileChunkBudget>,
+    chunk_limit: usize,
 ) {
-    let mut buf = vec![0u8; MAX_FILE_CHUNK_BYTES];
     for item in items {
-        if rt.shutdown.load(Ordering::SeqCst) {
-            break;
+        if item.is_cancelled() {
+            continue;
         }
-        if item.cancel.load(Ordering::SeqCst) {
-            let _ = rt.service.update_file_transfer(
-                &item.file_id_hex,
-                StoredTransferStatus::Failed,
-                0,
-                Some("已取消发送".into()),
-                current_unix_millis(),
-            );
+        if rt.shutdown.load(Ordering::Acquire) || budget.is_closed() {
             return;
         }
-        let Ok(mut file) = File::open(&item.path) else {
-            let _ = rt.service.update_file_transfer(
-                &item.file_id_hex,
-                StoredTransferStatus::Failed,
-                0,
-                Some("无法读取源文件".into()),
-                current_unix_millis(),
-            );
-            let _ = tx.send(WireFrame::FileCancel {
-                request_id,
-                reason: "发送方无法读取源文件".into(),
-            });
-            return;
-        };
-
-        let _ = rt.service.update_file_transfer(
-            &item.file_id_hex,
-            StoredTransferStatus::Transferring,
-            0,
-            None,
-            current_unix_millis(),
-        );
-        let mut hasher = Sha256::new();
-        let mut sent = 0u64;
-        loop {
-            if rt.shutdown.load(Ordering::SeqCst) {
-                return;
+        if let Err(err) = stream_file(request_id, &item, tx, budget, chunk_limit) {
+            if !budget.is_closed() && !item.request_cancel.load(Ordering::Acquire) {
+                fail_outgoing_request(rt, &hex_encode_16(&request_id), &err.to_string());
+                let _ = tx.send(WireFrame::FileCancel {
+                    request_id, reason: "发送方读取文件中断".into(),
+                });
             }
-            if item.cancel.load(Ordering::SeqCst) {
-                let _ = rt.service.update_file_transfer(
-                    &item.file_id_hex,
-                    StoredTransferStatus::Failed,
-                    sent,
-                    Some("已取消发送".into()),
-                    current_unix_millis(),
-                );
-                return;
-            }
-            let n = match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => {
-                    let _ = rt.service.update_file_transfer(
-                        &item.file_id_hex,
-                        StoredTransferStatus::Failed,
-                        sent,
-                        Some("读取源文件失败".into()),
-                        current_unix_millis(),
-                    );
-                    let _ = tx.send(WireFrame::FileCancel {
-                        request_id,
-                        reason: "发送方读取文件中断".into(),
-                    });
-                    return;
-                }
-            };
-            hasher.update(&buf[..n]);
-            while chunk_inflight.load(Ordering::Relaxed) >= MAX_QUEUED_FILE_CHUNKS {
-                if rt.shutdown.load(Ordering::SeqCst) || !session_alive.load(Ordering::SeqCst) {
-                    let _ = rt.service.update_file_transfer(
-                        &item.file_id_hex,
-                        StoredTransferStatus::Failed,
-                        sent,
-                        Some("传输连接已断开".into()),
-                        current_unix_millis(),
-                    );
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            chunk_inflight.fetch_add(1, Ordering::Relaxed);
-            if tx
-                .send(WireFrame::FileChunk {
-                    request_id,
-                    file_id: item.file_id,
-                    data: buf[..n].to_vec(),
-                })
-                .is_err()
-            {
-                chunk_inflight.fetch_sub(1, Ordering::Relaxed);
-                let _ = rt.service.update_file_transfer(
-                    &item.file_id_hex,
-                    StoredTransferStatus::Failed,
-                    sent,
-                    Some("传输连接已断开".into()),
-                    current_unix_millis(),
-                );
-                return;
-            }
-            sent = sent.saturating_add(n as u64);
-            // 发送端不按“已写入本地队列”更新进度：真实进度以接收端 FileProgress 回报为准。
-        }
-
-        let digest: [u8; 32] = hasher.finalize().into();
-        if tx
-            .send(WireFrame::FileComplete {
-                request_id,
-                file_id: item.file_id,
-                sha256: digest,
-            })
-            .is_err()
-        {
-            let _ = rt.service.update_file_transfer(
-                &item.file_id_hex,
-                StoredTransferStatus::Failed,
-                sent,
-                Some("传输连接已断开".into()),
-                current_unix_millis(),
-            );
             return;
         }
     }
 }
 
+fn stream_file(
+    request_id: [u8; 16],
+    item: &OutgoingFileItem,
+    tx: &SessionSender,
+    budget: &Arc<FileChunkBudget>,
+    chunk_limit: usize,
+) -> io::Result<()> {
+    let mut file = File::open(&item.path)
+        .map_err(|e| io::Error::new(e.kind(), "无法读取源文件"))?;
+    let mut hasher = Sha256::new();
+    let mut remaining = item.size;
+    while let Some(permit) = budget.acquire(item) {
+        let frame = if remaining == 0 {
+            let mut extra = [0];
+            let n = loop {
+                match file.read(&mut extra) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => break result,
+                }
+            }.map_err(|e| io::Error::new(e.kind(), "读取源文件失败"))?;
+            if n != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "发送过程中源文件大小发生变化"));
+            }
+            WireFrame::FileComplete { request_id, file_id: item.file_id, sha256: hasher.clone().finalize().into() }
+        } else {
+            let len = remaining.min(chunk_limit as u64) as usize;
+            let mut data = vec![0; len];
+            file.read_exact(&mut data)
+                .map_err(|e| io::Error::new(e.kind(), "读取源文件失败或文件大小发生变化"))?;
+            hasher.update(&data);
+            remaining -= len as u64;
+            WireFrame::FileChunk { request_id, file_id: item.file_id, data }
+        };
+        let done = matches!(frame, WireFrame::FileComplete { .. });
+        if item.is_cancelled() || budget.is_closed() {
+            return Ok(());
+        }
+        tx.enqueue(QueuedFrame {
+            frame,
+            file: Some(QueuedFile {
+                request_cancel: Arc::clone(&item.request_cancel),
+                file_cancel: Arc::clone(&item.file_cancel),
+                permit,
+            }),
+        }).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "传输连接已断开"))?;
+        if done {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 fn handle_incoming_file_chunk(
     rt: &LanRuntime,
     peer_key: &str,
+    conn_id: u64,
     request_id: [u8; 16],
     file_id: [u8; 16],
     data: &[u8],
-    tx: &mpsc::Sender<WireFrame>,
+    tx: &SessionSender,
 ) {
     let key = (hex_encode_16(&request_id), hex_encode_16(&file_id));
     let mut failed_error: Option<String> = None;
@@ -5187,7 +5444,7 @@ fn handle_incoming_file_chunk(
             });
             return;
         };
-        if active.peer_id != peer_key {
+        if active.peer_id != peer_key || active.conn_id != conn_id {
             return;
         }
         if active.receiver.is_none() {
@@ -5261,17 +5518,18 @@ fn handle_incoming_file_chunk(
 fn handle_incoming_file_complete(
     rt: &LanRuntime,
     peer_key: &str,
+    conn_id: u64,
     request_id: [u8; 16],
     file_id: [u8; 16],
     sha256: [u8; 32],
-    tx: &mpsc::Sender<WireFrame>,
+    tx: &SessionSender,
 ) {
     let key = (hex_encode_16(&request_id), hex_encode_16(&file_id));
     let active = rt.file_transfers.lock().ok().and_then(|mut ft| {
         if ft
             .active_incoming
             .get(&key)
-            .is_some_and(|a| a.peer_id == peer_key)
+            .is_some_and(|a| a.peer_id == peer_key && a.conn_id == conn_id)
         {
             ft.active_incoming.remove(&key)
         } else {
@@ -5379,39 +5637,33 @@ fn handle_incoming_file_complete(
 fn handle_outgoing_file_progress(
     rt: &LanRuntime,
     peer_key: &str,
+    conn_id: u64,
     request_id: [u8; 16],
     file_id: [u8; 16],
     transferred: u64,
 ) {
     let req_hex = hex_encode_16(&request_id);
     let fid_hex = hex_encode_16(&file_id);
-    let mut file_size = 0u64;
-    let mut matched = false;
-    if let Ok(ft) = rt.file_transfers.lock() {
-        if let Some(req) = ft.outgoing_requests.get(&req_hex) {
-            if req.peer_id == peer_key {
-                if let Some(item) = req.files.iter().find(|f| f.file_id_hex == fid_hex) {
-                    file_size = item.size;
-                    matched = true;
-                }
-            }
-        }
-    }
-    if !matched {
+    let Ok(mut ft) = rt.file_transfers.lock() else { return };
+    let Some(req) = ft.outgoing_requests.get_mut(&req_hex) else { return };
+    if req.peer_id != peer_key || req.conn_id != conn_id || !req.started {
         return;
     }
-    let _ = rt.service.update_file_transfer(
-        &fid_hex,
-        StoredTransferStatus::Transferring,
-        transferred.min(file_size),
-        None,
-        current_unix_millis(),
-    );
+    let Some(item) = req.files.iter_mut().find(|f| f.file_id_hex == fid_hex) else { return };
+    if item.is_cancelled() || transferred <= item.confirmed_bytes || transferred > item.size {
+        return;
+    }
+    if rt.service.update_file_transfer(
+        &fid_hex, StoredTransferStatus::Transferring, transferred, None, current_unix_millis(),
+    ).is_ok() {
+        item.confirmed_bytes = transferred;
+    }
 }
 
 fn handle_outgoing_file_result(
     rt: &LanRuntime,
     peer_key: &str,
+    conn_id: u64,
     request_id: [u8; 16],
     file_id: [u8; 16],
     ok: bool,
@@ -5419,54 +5671,37 @@ fn handle_outgoing_file_result(
 ) {
     let req_hex = hex_encode_16(&request_id);
     let fid_hex = hex_encode_16(&file_id);
-    let mut file_size = 0u64;
-    let mut matched = false;
-    if let Ok(mut ft) = rt.file_transfers.lock() {
-        if let Some(req) = ft.outgoing_requests.get_mut(&req_hex) {
-            if req.peer_id == peer_key {
-                if let Some(pos) = req.files.iter().position(|f| f.file_id_hex == fid_hex) {
-                    file_size = req.files[pos].size;
-                    req.files.remove(pos);
-                    matched = true;
-                }
-                if req.files.is_empty() {
-                    ft.outgoing_requests.remove(&req_hex);
-                }
-            }
-        }
-    }
-    if !matched {
+    let Ok(mut ft) = rt.file_transfers.lock() else { return };
+    let Some(req) = ft.outgoing_requests.get_mut(&req_hex) else { return };
+    if req.peer_id != peer_key || req.conn_id != conn_id || !req.started {
         return;
+    }
+    let Some(pos) = req.files.iter().position(|f| f.file_id_hex == fid_hex) else { return };
+    let item = req.files.remove(pos);
+    item.file_cancel.store(true, Ordering::Release);
+    if req.files.is_empty() {
+        ft.outgoing_requests.remove(&req_hex);
     }
     let now_ms = current_unix_millis();
     if ok {
-        let _ = rt
-            .service
-            .complete_file_transfer(&fid_hex, None, None, file_size, now_ms);
+        let _ = rt.service.complete_file_transfer(&fid_hex, None, None, item.size, now_ms);
     } else {
         let _ = rt.service.update_file_transfer(
-            &fid_hex,
-            StoredTransferStatus::Failed,
-            0,
-            Some(if error.is_empty() {
-                "对方校验或写入失败".into()
-            } else {
-                error
-            }),
-            now_ms,
+            &fid_hex, StoredTransferStatus::Failed, item.confirmed_bytes,
+            Some(if error.is_empty() { "对方校验或写入失败".into() } else { error }), now_ms,
         );
     }
 }
 
 /// Removes a recalled file from pending offers and active incoming transfers.
 /// Returns true when an unfinished transfer was actually removed.
-fn remove_incoming_file_for_recall(rt: &LanRuntime, peer_key: &str, file_id_hex: &str) -> bool {
+fn remove_incoming_file_for_recall(rt: &LanRuntime, peer_key: &str, conn_id: u64, file_id_hex: &str) -> bool {
     let mut removed = false;
     if let Ok(mut ft) = rt.file_transfers.lock() {
         let request_ids: Vec<String> = ft
             .pending_offers
             .iter()
-            .filter(|(_, offer)| offer.peer_id == peer_key)
+            .filter(|(_, offer)| offer.peer_id == peer_key && offer.conn_id == conn_id)
             .map(|(id, _)| id.clone())
             .collect();
         for request_id in request_ids {
@@ -5483,9 +5718,11 @@ fn remove_incoming_file_for_recall(rt: &LanRuntime, peer_key: &str, file_id_hex:
         }
         let active_keys: Vec<(String, String)> = ft
             .active_incoming
-            .keys()
-            .filter(|(_, file_id)| file_id == file_id_hex)
-            .cloned()
+            .iter()
+            .filter(|((_, file_id), active)| {
+                file_id == file_id_hex && active.peer_id == peer_key && active.conn_id == conn_id
+            })
+            .map(|(key, _)| key.clone())
             .collect();
         for key in active_keys {
             ft.active_incoming.remove(&key);
@@ -5504,7 +5741,7 @@ fn remove_incoming_file_for_recall(rt: &LanRuntime, peer_key: &str, file_id_hex:
     removed
 }
 
-fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, request_id: [u8; 16], reason: String) {    let req_hex = hex_encode_16(&request_id);
+fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, conn_id: u64, request_id: [u8; 16], reason: String) {    let req_hex = hex_encode_16(&request_id);
     let now_ms = current_unix_millis();
     let err_text = if reason.is_empty() {
         "对方取消了文件传输".into()
@@ -5515,7 +5752,7 @@ fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, request_id: [u8; 16], rea
         if ft
             .pending_offers
             .get(&req_hex)
-            .is_some_and(|o| o.peer_id == peer_key)
+            .is_some_and(|o| o.peer_id == peer_key && o.conn_id == conn_id)
         {
             if let Some(offer) = ft.pending_offers.remove(&req_hex) {
                 for f in offer.files {
@@ -5532,7 +5769,7 @@ fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, request_id: [u8; 16], rea
         let keys: Vec<(String, String)> = ft
             .active_incoming
             .iter()
-            .filter(|((r, _), a)| r == &req_hex && a.peer_id == peer_key)
+            .filter(|((r, _), a)| r == &req_hex && a.peer_id == peer_key && a.conn_id == conn_id)
             .map(|(k, _)| k.clone())
             .collect();
         for k in keys {
@@ -5549,7 +5786,7 @@ fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, request_id: [u8; 16], rea
     }
 }
 
-fn cleanup_peer_file_transfers_on_disconnect(rt: &LanRuntime, peer_key: &str) {
+fn cleanup_session_file_transfers(rt: &LanRuntime, peer_key: &str, conn_id: u64) {
     let now_ms = current_unix_millis();
     let Ok(mut ft) = rt.file_transfers.lock() else {
         return;
@@ -5557,7 +5794,7 @@ fn cleanup_peer_file_transfers_on_disconnect(rt: &LanRuntime, peer_key: &str) {
     let offer_keys: Vec<String> = ft
         .pending_offers
         .iter()
-        .filter(|(_, o)| o.peer_id == peer_key)
+        .filter(|(_, o)| o.peer_id == peer_key && o.conn_id == conn_id)
         .map(|(k, _)| k.clone())
         .collect();
     for k in offer_keys {
@@ -5577,7 +5814,7 @@ fn cleanup_peer_file_transfers_on_disconnect(rt: &LanRuntime, peer_key: &str) {
     let in_keys: Vec<(String, String)> = ft
         .active_incoming
         .iter()
-        .filter(|(_, a)| a.peer_id == peer_key)
+        .filter(|(_, a)| a.peer_id == peer_key && a.conn_id == conn_id)
         .map(|(k, _)| k.clone())
         .collect();
     for k in in_keys {
@@ -5594,16 +5831,17 @@ fn cleanup_peer_file_transfers_on_disconnect(rt: &LanRuntime, peer_key: &str) {
     let out_keys: Vec<String> = ft
         .outgoing_requests
         .iter()
-        .filter(|(_, r)| r.peer_id == peer_key)
+        .filter(|(_, r)| r.peer_id == peer_key && r.conn_id == conn_id)
         .map(|(k, _)| k.clone())
         .collect();
     for k in out_keys {
         if let Some(req) = ft.outgoing_requests.remove(&k) {
+            req.cancel.store(true, Ordering::Release);
             for item in req.files {
                 let _ = rt.service.update_file_transfer(
                     &item.file_id_hex,
                     StoredTransferStatus::Failed,
-                    0,
+                    item.confirmed_bytes,
                     Some("连接已断开".into()),
                     now_ms,
                 );
@@ -6044,6 +6282,7 @@ mod tests {
         assert_eq!(count_on_b, 1);
 
         // 4. 篡改密文注入会触发 AEAD 验签失败并立即断开恶意连接。
+        let original_conn_b = rt_b2.online_peers.lock().unwrap()[&id_a].conn_id;
         {
             let guard = rt_a.online_peers.lock().unwrap();
             let entry = guard.get(&id_b).unwrap();
@@ -6054,7 +6293,9 @@ mod tests {
             });
         }
         assert!(wait_until(Duration::from_secs(4), || {
-            rt_b2.online_peers().is_empty()
+            // 快速自动重连可能在下一次采样前已经替换断开的旧连接。
+            !rt_b2.online_peers.lock().unwrap().get(&id_a)
+                .is_some_and(|entry| entry.conn_id == original_conn_b)
         }));
 
         // 5. 清除历史后本地消息为空。
@@ -6063,6 +6304,57 @@ mod tests {
 
         rt_a.stop();
         rt_b2.stop();
+    }
+
+    #[test]
+    fn file_chunk_limits_follow_authenticated_minor_and_transport() {
+        for kind in [TransportKind::Lan, TransportKind::Awdl, TransportKind::Relay] {
+            for minor in [0, 1, LARGE_FILE_CHUNK_MINOR] {
+                let expected = if kind == TransportKind::Relay || minor < LARGE_FILE_CHUNK_MINOR {
+                    MAX_FILE_CHUNK_BYTES
+                } else {
+                    LARGE_FILE_CHUNK_BYTES
+                };
+                assert_eq!(session_file_chunk_limit(kind, minor), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_file_budget_holds_eight_chunks_until_writer_releases_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bin");
+        let file = File::create(&path).unwrap();
+        file.set_len((9 * LARGE_FILE_CHUNK_BYTES + 17) as u64).unwrap();
+        let item = OutgoingFileItem {
+            file_id: [2; 16],
+            file_id_hex: hex_encode_16(&[2; 16]),
+            path,
+            size: (9 * LARGE_FILE_CHUNK_BYTES + 17) as u64,
+            request_cancel: Arc::new(AtomicBool::new(false)),
+            file_cancel: Arc::new(AtomicBool::new(false)),
+            confirmed_bytes: 0,
+        };
+        let budget = Arc::new(FileChunkBudget::default());
+        let (tx, rx) = SessionSender::channel(None);
+        thread::scope(|scope| {
+            let producer = scope.spawn(|| stream_file([1; 16], &item, &tx, &budget, LARGE_FILE_CHUNK_BYTES));
+            let mut held = Vec::new();
+            for _ in 0..MAX_QUEUED_FILE_CHUNKS {
+                let queued = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(matches!(&queued.frame, WireFrame::FileChunk { data, .. } if data.len() == LARGE_FILE_CHUNK_BYTES));
+                held.push(queued);
+            }
+            let competing = scope.spawn(|| budget.acquire(&item).is_none());
+            assert_eq!(budget.state.lock().unwrap().used, 8);
+            assert!(matches!(rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)));
+            budget.close();
+            assert!(competing.join().unwrap());
+            producer.join().unwrap().unwrap();
+            drop(held);
+            assert_eq!(budget.state.lock().unwrap().used, 0);
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        });
     }
 
     #[test]
@@ -6106,9 +6398,11 @@ mod tests {
             .send_files(&id_b, vec![dir_a.path().to_path_buf()])
             .is_err());
 
-        // 2. 准备 2 个普通文件（包含一个 > 100 KiB 分块流式文件 + 一个 0 字节空文件），且目标目录已存在同名文件。
+        // 2. 准备 2 个普通文件（包含一个超过八块且带尾块的文件 + 一个 0 字节空文件），且目标目录已存在同名文件。
         let file1 = dir_a.path().join("report.pdf");
-        let payload1: Vec<u8> = (0..(130 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload1: Vec<u8> = (0..(9 * LARGE_FILE_CHUNK_BYTES + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
         std::fs::write(&file1, &payload1).unwrap();
         let file2 = dir_a.path().join("empty.txt");
         std::fs::write(&file2, b"").unwrap();
@@ -6130,15 +6424,24 @@ mod tests {
         assert!(!save_dir_b.join("report (1).pdf").exists());
         assert!(!save_dir_b.join("empty.txt").exists());
 
-        // 接收方同意整个列表并指定保存目录。
+        // 同一连接上反向发送大文件，验证双向数据不会互相卡住。
+        let reverse_file = dir_b.path().join("reverse.bin");
+        fs::write(&reverse_file, &payload1).unwrap();
+        let reverse_req = rt_b.send_files(&id_a, vec![reverse_file]).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            rt_a.pending_file_offers().iter().any(|offer| offer.request_id == reverse_req)
+        }));
+        let save_dir_a = dir_a.path().join("downloads");
+        fs::create_dir(&save_dir_a).unwrap();
+        rt_a.accept_file_offer(&reverse_req, &save_dir_a).unwrap();
         rt_b.accept_file_offer(&req_id, &save_dir_b).unwrap();
 
         assert!(
-            wait_until(Duration::from_secs(6), || {
+            wait_until(Duration::from_secs(10), || {
                 let a_files = svc_a.files_for_peer(&id_b).unwrap().0;
                 let b_files = svc_b.files_for_peer(&id_a).unwrap().0;
-                a_files.len() == 2
-                    && b_files.len() == 2
+                a_files.len() == 3
+                    && b_files.len() == 3
                     && a_files
                         .iter()
                         .all(|f| f.status == StoredTransferStatus::Completed)
@@ -6161,6 +6464,7 @@ mod tests {
             payload1
         );
         assert_eq!(std::fs::read(save_dir_b.join("empty.txt")).unwrap(), b"");
+        assert_eq!(fs::read(save_dir_a.join("reverse.bin")).unwrap(), payload1);
 
         // 3. 接收方拒绝请求：双方均变为 Rejected 且不写入任何文件。
         let file3 = dir_a.path().join("reject-me.txt");
@@ -7913,7 +8217,7 @@ mod tests {
             &peer,
         )
         .unwrap();
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = SessionSender::channel(None);
         {
             let mut peers = rt.online_peers.lock().unwrap();
             peers.insert(
@@ -7988,7 +8292,7 @@ mod tests {
             &peer,
         )
         .unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = SessionSender::channel(None);
         {
             let mut peers = rt.online_peers.lock().unwrap();
             peers.insert(
@@ -8008,7 +8312,7 @@ mod tests {
         }
         let state = rt.mark_conversation_read("peer").unwrap().unwrap();
         assert_eq!(state.last_read_id, "00112233445566778899aabbccddeeff");
-        match rx.try_recv() {
+        match rx.try_recv().map(|entry| entry.frame) {
             Ok(WireFrame::ReadReceipt {
                 created_at_ms,
                 kind,
@@ -8026,7 +8330,7 @@ mod tests {
             peers.get_mut("peer").unwrap().peer_minor = 0;
         }
         rt.mark_conversation_read("peer").unwrap();
-        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(rx.try_recv().map(|entry| entry.frame), Err(mpsc::TryRecvError::Empty)));
         rt.stop();
     }
 
@@ -8071,7 +8375,7 @@ mod tests {
             &peer,
         )
         .unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = SessionSender::channel(None);
         {
             let mut peers = rt.online_peers.lock().unwrap();
             peers.insert(
@@ -8092,13 +8396,13 @@ mod tests {
         let image = dir.path().join("photo.png");
         fs::write(&image, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
         rt.send_images("peer", vec![image.clone()]).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(WireFrame::FileOffer { .. })));
+        assert!(matches!(rx.try_recv().map(|entry| entry.frame), Ok(WireFrame::FileOffer { .. })));
 
         if let Ok(mut peers) = rt.online_peers.lock() {
             peers.get_mut("peer").unwrap().peer_minor = 1;
         }
         rt.send_images("peer", vec![image]).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(WireFrame::ImageOffer { .. })));
+        assert!(matches!(rx.try_recv().map(|entry| entry.frame), Ok(WireFrame::ImageOffer { .. })));
         rt.stop();
     }
 
@@ -8143,7 +8447,7 @@ mod tests {
             &peer,
         )
         .unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = SessionSender::channel(None);
         {
             let mut peers = rt.online_peers.lock().unwrap();
             peers.insert(
@@ -8162,10 +8466,11 @@ mod tests {
             );
         }
         let request_id = [0x55; 16];
-        let (reject_tx, _reject_rx) = mpsc::channel();
+        let (reject_tx, _reject_rx) = SessionSender::channel(None);
         handle_incoming_image_offer(
             &rt,
             "peer",
+            1,
             "Peer",
             request_id,
             vec![FileOfferEntry {
@@ -8177,7 +8482,7 @@ mod tests {
         );
         // The handler uses its own tx for responses only when rejecting; the
         // accepted response is sent through the fake peer's outgoing channel.
-        match rx.try_recv() {
+        match rx.try_recv().map(|entry| entry.frame) {
             Ok(WireFrame::FileOfferResponse { accepted, .. }) => assert!(accepted),
             other => panic!("expected accepted image offer, got {other:?}"),
         }

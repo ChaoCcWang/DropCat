@@ -100,7 +100,7 @@ final class CoreBridgeTests: XCTestCase {
         }
         bridge.start()
         await fulfillment(of: [delivered], timeout: 5)
-        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 1, available: false))
+        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 2, available: false))
         bridge.stop()
         XCTAssertNil(bridge.status)
         subscription.cancel()

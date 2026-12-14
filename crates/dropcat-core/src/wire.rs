@@ -6,12 +6,17 @@ use crate::{ProtocolVersion, PROTOCOL_VERSION};
 
 const FRAME_MAGIC: [u8; 2] = *b"DC";
 const HEADER_LEN: usize = 11;
-/// 单条控制帧载荷硬上限（64 KiB），防止恶意对端触发大内存分配。
+const FILE_CHUNK_IDS_LEN: usize = 32;
+/// 除 FileChunk 外的帧载荷硬上限（64 KiB）。
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// 单条文本消息明文 UTF-8 上限（32 KiB）。
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 32 * 1024;
-/// 单个文件传输数据块上限（48 KiB），确保连同帧头远低于 64 KiB 硬上限。
+/// 旧版或尚未协商时的文件分块数据上限（48 KiB，不含两个 ID）。
 pub const MAX_FILE_CHUNK_BYTES: usize = 48 * 1024;
+/// 大分块协商后的文件分块数据硬上限（1 MiB，不含两个 ID）。
+pub const LARGE_FILE_CHUNK_BYTES: usize = 1024 * 1024;
+/// 支持大分块的最低协议次版本。
+pub const LARGE_FILE_CHUNK_MINOR: u16 = 2;
 /// 单次文件请求允许包含的最大普通文件数量。
 pub const MAX_FILES_PER_OFFER: usize = 64;
 /// 单条 PeerEndpoints 帧允许交换的最大网口地址数量。
@@ -437,13 +442,14 @@ impl WireFrame {
                 file_id,
                 data,
             } => {
-                if data.is_empty() || data.len() > MAX_FILE_CHUNK_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "文件分块大小无效",
-                    ));
-                }
-                let mut buf = Vec::with_capacity(32 + data.len());
+                let payload_len = FILE_CHUNK_IDS_LEN.saturating_add(data.len());
+                validate_payload_len(
+                    FrameTag::FileChunk,
+                    payload_len,
+                    LARGE_FILE_CHUNK_BYTES,
+                    io::ErrorKind::InvalidInput,
+                )?;
+                let mut buf = Vec::with_capacity(payload_len);
                 buf.extend_from_slice(request_id);
                 buf.extend_from_slice(file_id);
                 buf.extend_from_slice(data);
@@ -776,19 +782,19 @@ impl WireFrame {
                 })
             }
             FrameTag::FileChunk => {
-                if payload.len() <= 32 || payload.len() - 32 > MAX_FILE_CHUNK_BYTES {
+                if payload.len() <= FILE_CHUNK_IDS_LEN {
                     return Err(invalid("文件分块长度无效"));
                 }
                 let request_id: [u8; 16] = payload[0..16]
                     .try_into()
                     .map_err(|_| invalid("请求 ID 无效"))?;
-                let file_id: [u8; 16] = payload[16..32]
+                let file_id: [u8; 16] = payload[16..FILE_CHUNK_IDS_LEN]
                     .try_into()
                     .map_err(|_| invalid("文件 ID 无效"))?;
                 Ok(Self::FileChunk {
                     request_id,
                     file_id,
-                    data: payload[32..].to_vec(),
+                    data: payload[FILE_CHUNK_IDS_LEN..].to_vec(),
                 })
             }
             FrameTag::FileComplete => {
@@ -963,40 +969,43 @@ fn decode_file_entries(payload: &[u8]) -> io::Result<([u8; 16], Vec<FileOfferEnt
     Ok((request_id, files))
 }
 
-pub fn encode_frame(frame: &WireFrame) -> io::Result<Vec<u8>> {
-    let payload = frame.encode_payload()?;
-    if payload.len() > MAX_CONTROL_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "控制帧超过最大允许长度",
-        ));
+fn validate_payload_len(
+    tag: FrameTag,
+    payload_len: usize,
+    max_file_chunk: usize,
+    error_kind: io::ErrorKind,
+) -> io::Result<()> {
+    if tag == FrameTag::FileChunk {
+        let max_payload_len = FILE_CHUNK_IDS_LEN + max_file_chunk.min(LARGE_FILE_CHUNK_BYTES);
+        if payload_len <= FILE_CHUNK_IDS_LEN || payload_len > max_payload_len {
+            return Err(io::Error::new(error_kind, "文件分块长度无效"));
+        }
+    } else if payload_len > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(error_kind, "控制帧长度超过安全上限"));
     }
-    let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
-    buf.extend_from_slice(&FRAME_MAGIC);
-    buf.extend_from_slice(&PROTOCOL_VERSION.major.to_be_bytes());
-    buf.extend_from_slice(&PROTOCOL_VERSION.minor.to_be_bytes());
-    buf.push(frame.tag() as u8);
-    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    buf.extend_from_slice(&payload);
-    Ok(buf)
+    Ok(())
 }
 
-/// 从增量缓冲区尝试解析一条完整控制帧；数据不足时返回 `Ok(None)` 且不消耗任何字节。
-pub fn try_decode_buffered(
-    buffer: &mut Vec<u8>,
-) -> io::Result<Option<(ProtocolVersion, WireFrame)>> {
-    if buffer.len() < HEADER_LEN {
-        return Ok(None);
-    }
-    if buffer[0..2] != FRAME_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "控制帧魔数无效",
-        ));
+fn frame_header(tag: FrameTag, payload_len: usize) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
+    header[0..2].copy_from_slice(&FRAME_MAGIC);
+    header[2..4].copy_from_slice(&PROTOCOL_VERSION.major.to_be_bytes());
+    header[4..6].copy_from_slice(&PROTOCOL_VERSION.minor.to_be_bytes());
+    header[6] = tag as u8;
+    header[7..11].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    header
+}
+
+fn parse_header(
+    header: &[u8; HEADER_LEN],
+    max_file_chunk: usize,
+) -> io::Result<(ProtocolVersion, FrameTag, usize)> {
+    if header[0..2] != FRAME_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "控制帧魔数无效"));
     }
     let version = ProtocolVersion {
-        major: u16::from_be_bytes([buffer[2], buffer[3]]),
-        minor: u16::from_be_bytes([buffer[4], buffer[5]]),
+        major: u16::from_be_bytes([header[2], header[3]]),
+        minor: u16::from_be_bytes([header[4], header[5]]),
     };
     if version.major != PROTOCOL_VERSION.major {
         return Err(io::Error::new(
@@ -1004,14 +1013,66 @@ pub fn try_decode_buffered(
             "不兼容的协议主版本",
         ));
     }
-    let tag = FrameTag::try_from(buffer[6])?;
-    let payload_len = u32::from_be_bytes([buffer[7], buffer[8], buffer[9], buffer[10]]) as usize;
-    if payload_len > MAX_CONTROL_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "控制帧长度超过安全上限",
-        ));
-    }
+    let tag = FrameTag::try_from(header[6])?;
+    let payload_len = u32::from_be_bytes([header[7], header[8], header[9], header[10]]) as usize;
+    validate_payload_len(tag, payload_len, max_file_chunk, io::ErrorKind::InvalidData)?;
+    Ok((version, tag, payload_len))
+}
+
+/// 生成 FileChunk 的帧头和两个 ID；调用方在同一帧内紧接着写入 `data_len` 字节。
+pub(crate) fn file_chunk_prefix(
+    request_id: &[u8; 16],
+    file_id: &[u8; 16],
+    data_len: usize,
+    max_file_chunk: usize,
+) -> io::Result<[u8; 43]> {
+    let payload_len = FILE_CHUNK_IDS_LEN.saturating_add(data_len);
+    validate_payload_len(
+        FrameTag::FileChunk,
+        payload_len,
+        max_file_chunk,
+        io::ErrorKind::InvalidInput,
+    )?;
+    let mut prefix = [0; HEADER_LEN + FILE_CHUNK_IDS_LEN];
+    prefix[..HEADER_LEN].copy_from_slice(&frame_header(FrameTag::FileChunk, payload_len));
+    prefix[HEADER_LEN..HEADER_LEN + 16].copy_from_slice(request_id);
+    prefix[HEADER_LEN + 16..].copy_from_slice(file_id);
+    Ok(prefix)
+}
+
+/// 按帧类型的绝对硬上限编码；发送方需另行遵守协商的文件分块上限。
+pub fn encode_frame(frame: &WireFrame) -> io::Result<Vec<u8>> {
+    let tag = frame.tag();
+    let payload = frame.encode_payload()?;
+    validate_payload_len(
+        tag,
+        payload.len(),
+        LARGE_FILE_CHUNK_BYTES,
+        io::ErrorKind::InvalidInput,
+    )?;
+    let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+    buf.extend_from_slice(&frame_header(tag, payload.len()));
+    buf.extend_from_slice(&payload);
+    Ok(buf)
+}
+
+/// 按帧类型的绝对硬上限尝试从增量缓冲区解析一帧。
+pub fn try_decode_buffered(
+    buffer: &mut Vec<u8>,
+) -> io::Result<Option<(ProtocolVersion, WireFrame)>> {
+    try_decode_buffered_with_limit(buffer, LARGE_FILE_CHUNK_BYTES)
+}
+
+/// 按调用方提供的协商分块数据上限解析一帧，不从帧头次版本推断协商结果。
+/// 数据不足时返回 `Ok(None)`，无效帧返回错误，两种情况都不消耗缓冲区字节。
+pub fn try_decode_buffered_with_limit(
+    buffer: &mut Vec<u8>,
+    max_file_chunk: usize,
+) -> io::Result<Option<(ProtocolVersion, WireFrame)>> {
+    let Some(header) = buffer.first_chunk::<HEADER_LEN>() else {
+        return Ok(None);
+    };
+    let (version, tag, payload_len) = parse_header(header, max_file_chunk)?;
     let total_len = HEADER_LEN + payload_len;
     if buffer.len() < total_len {
         return Ok(None);
@@ -1027,33 +1088,11 @@ pub fn write_frame<W: Write>(writer: &mut W, frame: &WireFrame) -> io::Result<()
     writer.flush()
 }
 
+/// 按帧类型的绝对硬上限读取一帧。
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(ProtocolVersion, WireFrame)> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header)?;
-    if header[0..2] != FRAME_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "控制帧魔数无效",
-        ));
-    }
-    let version = ProtocolVersion {
-        major: u16::from_be_bytes([header[2], header[3]]),
-        minor: u16::from_be_bytes([header[4], header[5]]),
-    };
-    if version.major != PROTOCOL_VERSION.major {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "不兼容的协议主版本",
-        ));
-    }
-    let tag = FrameTag::try_from(header[6])?;
-    let payload_len = u32::from_be_bytes([header[7], header[8], header[9], header[10]]) as usize;
-    if payload_len > MAX_CONTROL_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "控制帧长度超过安全上限",
-        ));
-    }
+    let (version, tag, payload_len) = parse_header(&header, LARGE_FILE_CHUNK_BYTES)?;
     let mut payload = vec![0u8; payload_len];
     reader.read_exact(&mut payload)?;
     let frame = WireFrame::decode_payload(tag, &payload)?;
@@ -1210,6 +1249,164 @@ mod tests {
         oversized[6] = FrameTag::PairingHello as u8;
         oversized[7..11].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES as u32) + 1).to_be_bytes());
         assert!(read_frame(&mut io::Cursor::new(oversized)).is_err());
+    }
+
+    #[test]
+    fn negotiated_file_chunk_limit_is_checked_from_the_header() {
+        for data_len in [MAX_FILE_CHUNK_BYTES, MAX_FILE_CHUNK_BYTES + 1] {
+            let frame = WireFrame::FileChunk {
+                request_id: [0x71; 16],
+                file_id: [0x72; 16],
+                data: vec![0x5a; data_len],
+            };
+            let encoded = encode_frame(&frame).unwrap();
+            let mut buffer = encoded[..HEADER_LEN - 1].to_vec();
+            assert!(
+                try_decode_buffered_with_limit(&mut buffer, MAX_FILE_CHUNK_BYTES)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(buffer, encoded[..HEADER_LEN - 1]);
+            buffer.push(encoded[HEADER_LEN - 1]);
+            if data_len == MAX_FILE_CHUNK_BYTES {
+                assert!(
+                    try_decode_buffered_with_limit(&mut buffer, MAX_FILE_CHUNK_BYTES)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(buffer, encoded[..HEADER_LEN]);
+                buffer.extend_from_slice(&encoded[HEADER_LEN..]);
+                assert_eq!(
+                    try_decode_buffered_with_limit(&mut buffer, MAX_FILE_CHUNK_BYTES).unwrap(),
+                    Some((PROTOCOL_VERSION, frame))
+                );
+                assert!(buffer.is_empty());
+            } else {
+                assert_eq!(
+                    try_decode_buffered_with_limit(&mut buffer, MAX_FILE_CHUNK_BYTES)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(buffer, encoded[..HEADER_LEN]);
+            }
+        }
+    }
+
+    #[test]
+    fn large_file_chunk_prefix_and_absolute_wrappers_agree() {
+        let request_id = [0x71; 16];
+        let file_id = [0x72; 16];
+        let data = vec![0x5a; LARGE_FILE_CHUNK_BYTES];
+        let prefix =
+            file_chunk_prefix(&request_id, &file_id, data.len(), LARGE_FILE_CHUNK_BYTES).unwrap();
+        assert_eq!(&prefix[..7], b"DC\x00\x02\x00\x02\x32");
+        assert_eq!(&prefix[7..11], &0x0010_0020u32.to_be_bytes());
+        assert_eq!(&prefix[11..27], &request_id);
+        assert_eq!(&prefix[27..], &file_id);
+        let frame = WireFrame::FileChunk {
+            request_id,
+            file_id,
+            data,
+        };
+        let encoded = encode_frame(&frame).unwrap();
+        assert_eq!(&encoded[..43], &prefix);
+        assert_eq!(
+            read_frame(&mut encoded.as_slice()).unwrap(),
+            (PROTOCOL_VERSION, frame.clone())
+        );
+
+        let ping = WireFrame::Ping { nonce: 42 };
+        let trailing = encode_frame(&ping).unwrap();
+        let mut buffer = encoded;
+        buffer.extend_from_slice(&trailing);
+        assert_eq!(
+            try_decode_buffered(&mut buffer).unwrap(),
+            Some((PROTOCOL_VERSION, frame))
+        );
+        assert_eq!(buffer, trailing);
+        assert_eq!(
+            try_decode_buffered_with_limit(&mut buffer, MAX_FILE_CHUNK_BYTES).unwrap(),
+            Some((PROTOCOL_VERSION, ping))
+        );
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_file_chunks() {
+        for data_len in [0, LARGE_FILE_CHUNK_BYTES + 1] {
+            let frame = WireFrame::FileChunk {
+                request_id: [0x71; 16],
+                file_id: [0x72; 16],
+                data: vec![0x5a; data_len],
+            };
+            assert_eq!(
+                encode_frame(&frame).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            let header = frame_header(FrameTag::FileChunk, FILE_CHUNK_IDS_LEN + data_len);
+            assert_eq!(
+                read_frame(&mut header.as_slice()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut buffer = header.to_vec();
+            assert_eq!(
+                try_decode_buffered_with_limit(&mut buffer, usize::MAX)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(buffer, header);
+        }
+        for (data_len, limit) in [
+            (0, LARGE_FILE_CHUNK_BYTES),
+            (MAX_FILE_CHUNK_BYTES + 1, MAX_FILE_CHUNK_BYTES),
+            (LARGE_FILE_CHUNK_BYTES + 1, usize::MAX),
+            (usize::MAX, usize::MAX),
+        ] {
+            assert_eq!(
+                file_chunk_prefix(&[0; 16], &[0; 16], data_len, limit)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn non_chunk_payload_limit_remains_64_kib() {
+        let ciphertext_len = MAX_CONTROL_FRAME_BYTES - 24;
+        let mut frame = WireFrame::MessageEncrypted {
+            seq: 7,
+            message_id: [0x66; 16],
+            ciphertext: vec![0xaa; ciphertext_len],
+        };
+        let mut encoded = encode_frame(&frame).unwrap();
+        assert_eq!(encoded.len(), HEADER_LEN + MAX_CONTROL_FRAME_BYTES);
+        assert_eq!(
+            try_decode_buffered_with_limit(&mut encoded, MAX_FILE_CHUNK_BYTES).unwrap(),
+            Some((PROTOCOL_VERSION, frame.clone()))
+        );
+        if let WireFrame::MessageEncrypted { ciphertext, .. } = &mut frame {
+            ciphertext.push(0xaa);
+        }
+        assert_eq!(
+            encode_frame(&frame).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let header = frame_header(FrameTag::MessageEncrypted, MAX_CONTROL_FRAME_BYTES + 1);
+        assert_eq!(
+            read_frame(&mut header.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut buffer = header.to_vec();
+        assert_eq!(
+            try_decode_buffered_with_limit(&mut buffer, LARGE_FILE_CHUNK_BYTES)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(buffer, header);
     }
 
     #[test]
