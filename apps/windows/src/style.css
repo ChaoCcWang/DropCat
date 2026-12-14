@@ -1298,7 +1298,7 @@ progress.pairing-progress::-moz-progress-bar {
 
 /* File message bubble */
 .file-bubble {
-  width: min(296px, 88%);
+  width: 336px;
   background: #ffffff;
   border: 1px solid #d9e1ec;
   border-radius: 12px;
