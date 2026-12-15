@@ -2283,31 +2283,27 @@ fn spawn_relay_data_bridge_reconnect(
             fallback: None,
             released: false,
         };
-        // 自动重连时仅由设备 ID 较小的一端主动发起中继数据会话；
-        // 较大一端先观察对端是否已经建链，避免两端同时发起交叉会话后互相拆除。
+        let already_online = || {
+            worker_rt
+                .online_peers
+                .lock()
+                .map(|peers| peers.contains_key(&peer_id_str))
+                .unwrap_or(false)
+        };
+        // 自动重连优先由设备 ID 较小的一端发起；较大一端等待后仍可兜底。
         if intent == ConnectIntent::Normal && local_id_str > peer_id_str {
             let deadline = Instant::now() + RELAY_INITIATOR_GRACE;
             while Instant::now() < deadline {
-                if worker_rt.shutdown.load(Ordering::SeqCst) {
-                    return;
-                }
-                let peer_online = worker_rt
-                    .online_peers
-                    .lock()
-                    .map(|g| g.contains_key(&peer_id_str))
-                    .unwrap_or(false);
-                if peer_online {
-                    log_info(
-                        "lan",
-                        format!(
-                            "对端已先发起中继数据会话，本端放弃重复建链：peer={}",
-                            short_id(&peer_id_str)
-                        ),
-                    );
+                if worker_rt.shutdown.load(Ordering::SeqCst) || already_online() {
                     return;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
+        }
+        if worker_rt.shutdown.load(Ordering::SeqCst)
+            || (intent == ConnectIntent::Normal && already_online())
+        {
+            return;
         }
         let source = worker_rt
             .relay_candidate_source
@@ -2320,23 +2316,11 @@ fn spawn_relay_data_bridge_reconnect(
         let Ok(bridge_addr) = source.open_data_bridge(&peer_id_str) else {
             return;
         };
-        // 打开桥接期间对端可能已经完成建链：仅设备 ID 较大的一端让位，
-        // 较小的一端始终保留自己的会话，避免双端同时放弃造成“双双离线”。
-        if intent == ConnectIntent::Normal
-            && local_id_str > peer_id_str
-            && worker_rt
-                .online_peers
-                .lock()
-                .map(|g| g.contains_key(&peer_id_str))
-                .unwrap_or(false)
+        // 信令往返期间若双方同时建链，只让较大 ID 的一端关闭自己的桥接，避免双方都放弃。
+        if worker_rt.shutdown.load(Ordering::SeqCst)
+            || (intent == ConnectIntent::Normal && local_id_str > peer_id_str && already_online())
         {
-            log_info(
-                "lan",
-                format!(
-                    "中继数据会话桥接就绪但对端已在线，放弃重复连接：peer={}",
-                    short_id(&peer_id_str)
-                ),
-            );
+            source.close_data_bridge(bridge_addr);
             return;
         }
         run_outbound_paired(
@@ -8204,6 +8188,23 @@ mod tests {
         rt_a0.stop();
         rt_b0.stop();
 
+        // 回环配对会持久化直连地址，即使端点交换已关闭。重启前清掉这些地址，
+        // 否则监听端口被复用时，自动重连仍可能走 LAN。
+        for (service, peer_id) in [(&svc_a, &id_b_str), (&svc_b, &id_a_str)] {
+            service
+                .with_storage(
+                    |storage| {
+                        storage.clear_device_endpoints(peer_id)?;
+                        let mut peer = storage.device(peer_id)?.unwrap();
+                        peer.last_known_address = None;
+                        storage.save_device(&peer)?;
+                        Ok(())
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+
         // 两端重启后局域网均不可用，同时回退到 Relay 数据会话；确定性发起方应避免交叉会话互相拆除。
         let rt_a = LanRuntime::start(
             Arc::clone(&svc_a),
@@ -8234,6 +8235,9 @@ mod tests {
             rt_b.listen_port(),
             rt_b.transport_registry(),
         );
+        // 禁止中继注册发布直连候选，确保测试的是纯 Relay 回退而非自动升级到 LAN。
+        relay_a.set_local_candidates_override_for_test(Some(Vec::new()));
+        relay_b.set_local_candidates_override_for_test(Some(Vec::new()));
         rt_a.set_relay_candidate_source(Some(relay_a.clone()));
         rt_b.set_relay_candidate_source(Some(relay_b.clone()));
         relay_a.configure(true, Some(ws_url.clone()));
@@ -8264,7 +8268,7 @@ mod tests {
             });
         });
 
-        assert!(wait_until(Duration::from_secs(10), || {
+        let both_on_relay = || {
             rt_a.online_peers()
                 .iter()
                 .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Relay)
@@ -8272,25 +8276,21 @@ mod tests {
                     .online_peers()
                     .iter()
                     .any(|p| p.device_id == id_a_str && p.transport_kind == TransportKind::Relay)
-        }));
+        };
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                both_on_relay() && relay_state.active_session_count() == 1
+            }),
+            "未收敛到一条 Relay 会话：A={:?}, B={:?}, sessions={}",
+            rt_a.online_peers(),
+            rt_b.online_peers(),
+            relay_state.active_session_count(),
+        );
 
-        // 观察窗内连接应保持稳定，且中继服务端最终最多只保留一条数据会话。
+        // 观察窗之后仍应有且仅有一条 Relay 数据会话，且双方均继续使用它。
         thread::sleep(Duration::from_secs(3));
-        let transport_a = rt_a
-            .online_peers()
-            .into_iter()
-            .find(|p| p.device_id == id_b_str)
-            .map(|p| p.transport_kind);
-        let transport_b = rt_b
-            .online_peers()
-            .into_iter()
-            .find(|p| p.device_id == id_a_str)
-            .map(|p| p.transport_kind);
-        assert!(transport_a.is_some());
-        assert_eq!(transport_a, transport_b);
-        assert!(wait_until(Duration::from_secs(10), || {
-            relay_state.active_session_count() == 0 || transport_a == Some(TransportKind::Relay)
-        }));
+        assert!(both_on_relay());
+        assert_eq!(relay_state.active_session_count(), 1);
 
         relay_a.stop();
         relay_b.stop();

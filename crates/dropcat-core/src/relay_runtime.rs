@@ -157,6 +157,8 @@ pub trait RelayCandidateSource: Send + Sync {
     fn open_data_bridge(&self, _device_id_hex: &str) -> Result<SocketAddr, CoreError> {
         Err(CoreError::Unavailable)
     }
+    /// 主动关闭未使用的中继数据桥接，释放本地和服务端会话。
+    fn close_data_bridge(&self, _bridge_addr: SocketAddr) {}
     /// 为配对模式下发现的中继候选（16 位前缀）建立首次配对握手桥接。
     fn open_pairing_bridge(&self, _target_prefix: &str) -> Result<SocketAddr, CoreError> {
         Err(CoreError::Unavailable)
@@ -726,6 +728,10 @@ impl RelayRuntime {
 
     /// 配对终态后关闭指定回环地址对应的中继配对会话。
     pub fn close_pairing_bridge(&self, bridge_addr: SocketAddr) {
+        self.close_bridge(bridge_addr, "pairing finished");
+    }
+
+    fn close_bridge(&self, bridge_addr: SocketAddr, reason: &str) {
         let session_id = self.shared.sessions.lock().ok().and_then(|guard| {
             guard
                 .iter()
@@ -735,8 +741,7 @@ impl RelayRuntime {
         let Some(session_id) = session_id else {
             return;
         };
-        self.shared
-            .close_session_entry(&session_id, Some("pairing finished"));
+        self.shared.close_session_entry(&session_id, Some(reason));
         if let Some(tx) = self.commands.lock().ok().and_then(|g| g.clone()) {
             let _ = tx.send(Command::CloseSession {
                 session_id,
@@ -1007,6 +1012,10 @@ impl RelayCandidateSource for RelayRuntime {
 
     fn open_data_bridge(&self, device_id_hex: &str) -> Result<SocketAddr, CoreError> {
         RelayRuntime::open_data_bridge(self, device_id_hex)
+    }
+
+    fn close_data_bridge(&self, bridge_addr: SocketAddr) {
+        self.close_bridge(bridge_addr, "unused data bridge");
     }
 
     fn open_pairing_bridge(&self, target_prefix: &str) -> Result<SocketAddr, CoreError> {
@@ -2795,10 +2804,10 @@ mod tests {
                 match listener_b.accept() {
                     Ok((mut s, peer)) => {
                         let _ = s.set_nonblocking(false);
-                        let classified = reg_b_echo.classify_peer_addr(peer);
-                        assert_eq!(classified, TransportKind::Relay);
                         let mut buf = [0u8; 10];
                         if s.read_exact(&mut buf).is_ok() {
+                            // 已取消的桥接可能仍在 accept 队列里，但不会收到数据。
+                            assert_eq!(reg_b_echo.classify_peer_addr(peer), TransportKind::Relay);
                             let _ = s.write_all(&buf);
                             let _ = s.flush();
                             let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
@@ -2840,6 +2849,23 @@ mod tests {
                 && relay_b.status_snapshot().online
                 && (relay_a.status_snapshot().matched_peers == 1
                     || relay_b.status_snapshot().matched_peers == 1)
+        }));
+
+        // 普通重连可能在真正拨入回环端口前被别的连接抢先。主动关闭应释放双方的会话。
+        let unused_bridge = relay_a.open_data_bridge(id_b).unwrap();
+        let unused_session = relay_a
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, entry)| (entry.bridge_port == unused_bridge.port()).then_some(*id))
+            .unwrap();
+        relay_a.close_data_bridge(unused_bridge);
+        assert!(!relay_a.shared.sessions.lock().unwrap().contains_key(&unused_session));
+        assert!(reg_a.is_empty());
+        assert!(wait_until(Duration::from_secs(3), || {
+            !relay_b.shared.sessions.lock().unwrap().contains_key(&unused_session)
         }));
 
         // 发起一次双向桥接通信，验证端口映射登记为 TransportKind::Relay，并在关闭后自动清理
