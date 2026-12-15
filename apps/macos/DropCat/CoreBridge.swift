@@ -2839,8 +2839,7 @@ final class CoreBridge: ObservableObject {
                 // 关闭“接收前确认”后：直接接收新请求到默认保存目录，不再弹确认面板。
                 autoAcceptPendingOffersIfConfigured(newOffers)
             } else if let newOffer = newOffers.first, appSettings.fileNotifications {
-                playIncomingAlertSoundIfAllowed()
-                MacSystemIntegration.postLocalNotificationIfAuthorized(
+                MacSystemIntegration.postLocalNotification(
                     title: "收到文件传输请求",
                     body: "\(newOffer.peerName) 请求向你发送 \(newOffer.files.count) 个文件",
                     peerId: newOffer.peerId
@@ -3931,25 +3930,14 @@ final class CoreBridge: ObservableObject {
             || NSClassFromString("XCTestCase") != nil
         guard !isRunningTests, let app = NSApp else { return }
         if appSettings.messageNotifications {
-            playIncomingAlertSoundIfAllowed()
             if !app.isActive {
                 app.requestUserAttention(.informationalRequest)
             }
-            MacSystemIntegration.postLocalNotificationIfAuthorized(
+            MacSystemIntegration.postLocalNotification(
                 title: "来自 \(peerName) 的新消息",
                 body: preview,
                 peerId: peerId
             )
-        }
-    }
-
-    private func playIncomingAlertSoundIfAllowed() {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-              NSClassFromString("XCTestCase") == nil else { return }
-        if let sound = NSSound(named: NSSound.Name("Glass")) {
-            sound.play()
-        } else {
-            NSSound.beep()
         }
     }
 

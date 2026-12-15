@@ -91,6 +91,7 @@ class FakeNode {
   set innerHTML(html) {
     this._html = String(html);
     this._text = '';
+    for (const child of this.children) child.parentNode = null;
     this.children = parseHtml(this._html, this, this.ownerDocument);
   }
 
@@ -107,6 +108,13 @@ class FakeNode {
   }
 
   getAttribute(name) { return this.attrs.get(name) ?? null; }
+  get childElementCount() { return this.children.filter((child) => child.tagName !== '#TEXT').length; }
+
+  getBoundingClientRect() {
+    return this.className === 'context-menu'
+      ? { width: 132, height: 10 + 29 * this.childElementCount }
+      : { left: 50, right: 72, top: 60, bottom: 82 };
+  }
 
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
@@ -274,6 +282,7 @@ function createHarness(overrides = {}) {
     createElement(tag) { return new FakeNode(tag, doc); },
   });
   doc.body = new FakeNode('body', doc);
+  doc.appendChild(doc.body);
   const root = new FakeNode('div', doc);
   root.id = 'app';
   doc.body.appendChild(root);
@@ -301,6 +310,11 @@ function createHarness(overrides = {}) {
       windowListeners.get(type).add(fn);
     },
     removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); },
+    resize(width, height) {
+      this.innerWidth = width;
+      this.innerHeight = height;
+      for (const fn of [...(windowListeners.get('resize') ?? [])]) fn();
+    },
     setFocused(focused) {
       windowFocused = focused;
       for (const fn of [...(windowListeners.get(focused ? 'focus' : 'blur') ?? [])]) fn();
@@ -340,7 +354,7 @@ function createHarness(overrides = {}) {
   };
   win.notifications = [];
   win.Notification = class {
-    constructor(title, options) { win.notifications.push({ title, body: options?.body }); }
+    constructor(title, { body, sound, extra }) { win.notifications.push({ title, body, sound, extra }); }
   };
   win.Notification.permission = 'granted';
 
@@ -709,6 +723,9 @@ test('Markdown draft sends raw text and resets only after an unchanged successfu
   const sent = () => h.calls.filter(({ cmd }) => cmd === 'send_message').at(-1).args;
   const raw = '\n    code\n\n**bold**  \n';
   assert.equal(toggle().getAttribute('aria-pressed'), 'false');
+  assert.equal(toggle().getAttribute('aria-label'), 'Markdown');
+  assert.ok(toggle().querySelector('svg'));
+  assert.equal(toggle().textContent, '');
   toggle().dispatch('click');
   assert.match(h.root.querySelector('.page-footer').innerHTML, /对方将看到源文/);
   edit(raw);
@@ -1052,6 +1069,40 @@ test('device list displays latest preview, unread red dot, system notification, 
   assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /unread-badge/);
 
   h.win.triggerBeforeUnload();
+});
+
+test('Windows message notifications use the default Toast sound without local audio', async (t) => {
+  const h = createHarness();
+  const previousWindow = globalThis.window;
+  h.win.__TAURI_INTERNALS__ = {};
+  globalThis.window = h.win;
+  t.after(() => {
+    h.win.triggerBeforeUnload();
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  });
+  let localSounds = 0;
+  h.win.AudioContext = class { constructor() { localSounds += 1; } };
+  h.state.settings.message_notifications = true;
+  h.state.devices[0].incoming_count = 1;
+  await h.app.ready;
+  await flush();
+  h.state.devices[0].latest_preview = '收到新消息';
+  h.state.devices[0].incoming_count = 2;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(h.win.notifications.length, 1);
+  assert.equal(h.win.notifications[0].sound, 'Default');
+  assert.deepEqual(h.win.notifications[0].extra, { peerId: 'dev-online' });
+  assert.equal(localSounds, 0);
+
+  h.win.Notification.permission = 'denied';
+  h.win.Notification.requestPermission = async () => 'denied';
+  h.state.devices[0].incoming_count = 3;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(h.win.notifications.length, 1);
+  assert.equal(localSounds, 0);
 });
 
 test('an open chat sends read receipts for new incoming messages and completed transfers only', async (t) => {
@@ -1583,6 +1634,78 @@ test('right-click on a text bubble opens a custom select-all/copy menu', async (
   h.win.triggerBeforeUnload();
 });
 
+test('bubble menus stay inside the window and anchor on the button rather than its icon', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const doc = h.root.ownerDocument;
+  const menu = () => doc.body.querySelector('.context-menu');
+  const control = h.root.querySelector('button[data-kind="file"][data-id="f2"]');
+  control.getBoundingClientRect = () => ({ left: 410, right: 432, top: 650, bottom: 672 });
+  const glyph = control.querySelector('svg');
+  glyph.getBoundingClientRect = () => ({ left: 417, right: 425, top: 657, bottom: 665 });
+  glyph.dispatch('click');
+  assert.equal(menu().style.left, '272px');
+  assert.ok(parseFloat(menu().style.top) + menu().getBoundingClientRect().height <= h.win.innerHeight - 8);
+  h.win.resize(340, 420);
+  assert.equal(menu().style.left, '200px');
+  assert.ok(parseFloat(menu().style.top) + menu().getBoundingClientRect().height <= h.win.innerHeight - 8);
+  menu().querySelector('.context-menu-item').dispatch('click');
+  await flush();
+  assert.equal(h.calls.filter((call) => call.cmd === 'open_in_explorer').length, 1);
+
+  h.root.querySelector('.msg-bubble').dispatch('contextmenu', { clientX: 438, clientY: 678 });
+  const bounds = menu().getBoundingClientRect();
+  assert.ok(parseFloat(menu().style.left) + bounds.width <= h.win.innerWidth - 8);
+  assert.ok(parseFloat(menu().style.top) + bounds.height <= h.win.innerHeight - 8);
+  menu().querySelector('.context-menu-item').dispatch('keydown', { key: 'Escape' });
+  assert.equal(menu(), null);
+});
+
+test('text message menu stays clickable across a timeline redraw and dismisses when the message disappears', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const doc = h.root.ownerDocument;
+  const menu = () => doc.body.querySelector('.context-menu');
+  const more = () => h.root.querySelectorAll('button[data-kind="message"]')
+    .find((button) => button.dataset.id === JSON.stringify(['self', 'm2']));
+  more().dispatch('click');
+  const opened = menu();
+  const copy = opened.querySelector('.context-menu-item');
+  copy.dispatch('pointerdown');
+  h.state.messages['dev-online'][1].status = 'acknowledged';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(menu(), opened);
+  assert.equal(menu().querySelector('.context-menu-item'), copy);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /已送达/);
+  copy.dispatch('click');
+  assert.equal(h.win.clipboardWrites.at(-1), 'Reply');
+  assert.equal(menu(), null);
+
+  const pressed = more();
+  pressed.dispatch('pointerdown', { button: 0, pointerId: 1 });
+  h.state.messages['dev-online'][1].status = 'pending';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.notEqual(more(), pressed);
+  assert.equal(h.root.contains(pressed), false);
+  more().dispatch('pointerup', { button: 0, pointerId: 1 });
+  assert.ok(menu());
+  h.root.dispatch('pointerdown', { button: 0, pointerId: 1 });
+  assert.equal(menu(), null);
+  more().dispatch('click');
+  h.state.messages['dev-online'][1].recalled_at_ms = 9000;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(menu(), null);
+});
+
 test('Markdown bubbles escape inert content, wrap long code, and copy source separately', async (t) => {
   const h = createHarness({ handlers: { open_chat_url: () => true } });
   t.after(() => h.win.triggerBeforeUnload());
@@ -1635,6 +1758,40 @@ test('Markdown bubbles escape inert content, wrap long code, and copy source sep
   assert.match(css, /\.markdown-bubble pre code\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/);
 });
 
+test('Markdown display mode toggles from both menus and stays local to one message', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  const markdown = [{ kind: 'strong', children: [{ kind: 'text', text: '加粗' }] }];
+  const shared = { message_id: 'same-id', text: '**加粗**', format: 'markdown', markdown, created_at_ms: 8000 };
+  h.state.messages['dev-online'].push(
+    { ...shared, sender_id: 'dev-online', direction: 'incoming', status: 'received' },
+    { ...shared, sender_id: 'self', direction: 'outgoing', status: 'acknowledged', created_at_ms: 8001 },
+    { ...shared, sender_id: 'dev-online', message_id: 'no-preview', markdown: null, created_at_ms: 8002 },
+  );
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const bubble = (sender, id = 'same-id') => h.root.querySelectorAll('.msg-bubble')
+    .find((item) => item.dataset.messageKey === JSON.stringify([sender, id]));
+  const menuItems = () => h.root.ownerDocument.body.querySelectorAll('.context-menu-item');
+  const menuItem = (title) => menuItems().find((item) => item.textContent === title);
+
+  assert.equal(bubble('dev-online').textContent, '加粗');
+  bubble('dev-online').closest('.bubble-line').querySelector('.bubble-menu-btn').dispatch('click');
+  menuItem('展示原文').dispatch('click');
+  assert.equal(bubble('dev-online').textContent, '**加粗**');
+  assert.equal(bubble('self').textContent, '加粗');
+
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(bubble('dev-online').textContent, '**加粗**');
+  bubble('dev-online').dispatch('contextmenu');
+  menuItem('展示预览').dispatch('click');
+  assert.equal(bubble('dev-online').textContent, '加粗');
+  bubble('dev-online', 'no-preview').dispatch('contextmenu');
+  assert.deepEqual(menuItems().map((item) => item.textContent), ['全选', '复制', '复制 Markdown 源文']);
+});
+
 test('composer uses one input box, keeps send at bottom-right, and pastes files or text', async () => {
   let paths = ['C:\\Users\\Alice\\Paste\\note.txt'];
   const h = createHarness({
@@ -1650,7 +1807,15 @@ test('composer uses one input box, keeps send at bottom-right, and pastes files 
 
   assert.ok(h.root.querySelector('.chat-composer-box'));
   assert.equal(h.root.querySelector('button[data-action="pick-files"]'), null);
-  assert.ok(h.root.querySelector('#send-message-button'));
+  const send = h.root.querySelector('#send-message-button');
+  assert.equal(send.disabled, true);
+  assert.equal(h.root.querySelector('.chat-format-btn').disabled, false);
+  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.chat-format-btn,\s*\.chat-send-btn\s*\{[^}]*width:\s*26px;[^}]*height:\s*26px;[^}]*border-radius:\s*6px;/);
+  assert.match(css, /\.chat-format-btn\[aria-pressed="true"\],\s*\.chat-send-btn:not\(:disabled\)\s*\{[^}]*background:\s*#2d6cdf;/);
+  const disabledStyle = css.match(/\.chat-send-btn:disabled\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(disabledStyle, /opacity:\s*1;/);
+  assert.doesNotMatch(disabledStyle, /(?:color|background):/);
 
   const textarea = h.root.querySelector('#chat-text');
   textarea.dispatch('paste', { clipboardData: { getData: () => '' } });
@@ -1665,6 +1830,7 @@ test('composer uses one input box, keeps send at bottom-right, and pastes files 
   });
   await flush();
   assert.equal(textareaAfter.value, '粘贴文本');
+  assert.equal(h.root.querySelector('#send-message-button').disabled, false);
   h.win.triggerBeforeUnload();
 });
 

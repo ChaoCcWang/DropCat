@@ -459,6 +459,57 @@ final class WindowLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testMessageSelectionMenuOmitsServicesAndKeepsCopy() {
+        let view = CopyableNSTextView(frame: .zero)
+        view.string = "选中的消息"
+        view.setSelectedRange(NSRange(location: 0, length: 2))
+
+        XCTAssertNil(view.validRequestor(forSendType: .string, returnType: nil))
+        XCTAssertEqual(view.messageMenu().items.map(\.title), ["全选", "复制"])
+        XCTAssertEqual(view.visibleCopyText(), "选中")
+    }
+
+    @MainActor
+    func testMarkdownRightClickTogglesSourceAndPreview() throws {
+        let raw = "**加粗**"
+        let leaf = ChatMarkdownNode(kind: .text, children: nil, text: "加粗", url: nil, level: nil, start: nil)
+        let strong = ChatMarkdownNode(kind: .strong, children: [leaf], text: nil, url: nil, level: nil, start: nil)
+        let makeRow = { (mode: ChatMarkdownDisplayMode, toggle: @escaping () -> Void) in
+            ChatTextBubbleLine(text: raw, markdown: [strong], isMarkdown: true, displayMode: mode,
+                               onToggleDisplay: toggle, isOutgoing: false, onHover: { _ in }) {
+                Color.clear.frame(width: 20, height: 20)
+            }.frame(width: 310)
+        }
+        var mode = ChatMarkdownDisplayMode.preview
+        let toggle = { mode = mode == .preview ? .source : .preview }
+        let host = NSHostingView(rootView: makeRow(mode, toggle))
+        func layoutView() throws -> CopyableNSTextView {
+            host.frame.size = host.fittingSize
+            host.layoutSubtreeIfNeeded()
+            return try XCTUnwrap(findMessageTextView(in: host))
+        }
+
+        let preview = try layoutView()
+        XCTAssertEqual(preview.string, "加粗")
+        preview.setSelectedRange(NSRange(location: 0, length: 2))
+        let previewMenu = preview.messageMenu()
+        XCTAssertEqual(previewMenu.items.map(\.title), ["全选", "复制", "复制 Markdown 源文", "展示原文"])
+        previewMenu.performActionForItem(at: 3)
+        XCTAssertEqual(mode, .source)
+
+        host.rootView = makeRow(mode, toggle)
+        let source = try layoutView()
+        XCTAssertEqual(source.string, raw)
+        XCTAssertEqual(source.markdownSource, raw)
+        let sourceMenu = source.messageMenu()
+        XCTAssertEqual(sourceMenu.items.last?.title, "展示预览")
+        sourceMenu.performActionForItem(at: 3)
+        XCTAssertEqual(mode, .preview)
+        host.rootView = makeRow(mode, toggle)
+        XCTAssertEqual(try layoutView().string, "加粗")
+    }
+
+    @MainActor
     private func measureChatTextBubble(_ text: String, rowWidth: CGFloat, isOutgoing: Bool, markdown: [ChatMarkdownNode]? = nil) throws -> CGSize {
         let row = ChatTextBubbleLine(text: text, markdown: markdown, isMarkdown: markdown != nil, isOutgoing: isOutgoing, onHover: { _ in }) {
             Color.clear.frame(width: 20, height: 20)
@@ -466,14 +517,16 @@ final class WindowLayoutTests: XCTestCase {
         let host = NSHostingView(rootView: row.frame(width: rowWidth))
         host.frame.size = host.fittingSize
         host.layoutSubtreeIfNeeded()
-        func findTextView(in view: NSView) -> NSTextView? {
-            if let textView = view as? NSTextView { return textView }
-            for child in view.subviews {
-                if let textView = findTextView(in: child) { return textView }
-            }
-            return nil
+        return try XCTUnwrap(findMessageTextView(in: host)).frame.size
+    }
+
+    @MainActor
+    private func findMessageTextView(in view: NSView) -> CopyableNSTextView? {
+        if let textView = view as? CopyableNSTextView { return textView }
+        for child in view.subviews {
+            if let textView = findMessageTextView(in: child) { return textView }
         }
-        return try XCTUnwrap(findTextView(in: host)).frame.size
+        return nil
     }
 
     func testChatScrollFollowsConsecutiveSendsEvenWhenLastBubbleIsNotAtBottom() {

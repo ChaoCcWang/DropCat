@@ -971,9 +971,14 @@ button:disabled {
 }
 
 .context-menu {
+  position: fixed;
+  z-index: 1000;
   display: flex;
   flex-direction: column;
-  min-width: 112px;
+  min-width: min(112px, max(0px, calc(100vw - 16px)));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
   padding: 4px;
   background: #ffffff;
   border: 1px solid #d9e1ec;
@@ -1530,52 +1535,47 @@ progress.file-progress::-moz-progress-bar {
   white-space: nowrap;
 }
 
-.chat-format-btn {
-  flex: none;
-  margin-inline-start: auto;
-  padding: 3px 6px;
-  border: 1px solid #d9e1ec;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.chat-format-btn[aria-pressed="true"] {
-  border-color: #2d6cdf;
-  color: #235bc4;
-  background: #eaf1ff;
-}
-
+.chat-format-btn,
 .chat-send-btn {
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: inline-grid;
+  place-items: center;
   width: 26px;
   height: 26px;
   padding: 0;
   border: 0;
-  border-radius: 50%;
-  background: #2d6cdf;
-  color: #ffffff;
+  border-radius: 6px;
+  background: #eef1f5;
+  color: #334155;
   cursor: pointer;
 }
 
+.chat-format-btn { margin-inline-start: auto; }
+
+.chat-format-btn svg,
+.chat-send-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.chat-format-btn:hover:not([aria-pressed="true"]) {
+  background: #e2e8f0;
+}
+
+.chat-format-btn[aria-pressed="true"],
+.chat-send-btn:not(:disabled) {
+  background: #2d6cdf;
+  color: #ffffff;
+}
+
+.chat-format-btn[aria-pressed="true"]:hover,
 .chat-send-btn:hover:not(:disabled) {
   background: #235bc4;
 }
 
 .chat-send-btn:disabled {
-  background: #cbd6e5;
+  opacity: 1;
   cursor: not-allowed;
-}
-
-.chat-send-btn svg {
-  width: 15px;
-  height: 15px;
 }
 
 .chat-offline-banner {
@@ -2132,13 +2132,18 @@ progress.file-progress::-moz-progress-bar {
   color: #9aa0a6;
   cursor: pointer;
   opacity: 0;
-  pointer-events: none;
   transition: opacity 0.12s ease;
 }
 
-.bubble-line:hover .bubble-menu-btn {
+.bubble-line:hover .bubble-menu-btn,
+.bubble-menu-btn:focus-visible {
   opacity: 1;
-  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .bubble-menu-btn {
+    opacity: 1;
+  }
 }
 
 .bubble-menu-btn:hover {

@@ -58,6 +58,28 @@ final class NotificationPermissionTests: XCTestCase {
         XCTAssertEqual(requests, 0)
     }
 
+    func testNotificationSoundFallsBackOnlyWithoutSystemAuthorization() async {
+        var state = NotificationPermissionStatus.denied
+        var delivered = 0
+        var localSounds = 0
+        let client = NotificationPermissionClient(
+            status: { state },
+            request: { XCTFail("Incoming alerts must not request notification permission") },
+            openSettings: { false }
+        )
+        for unauthorized: NotificationPermissionStatus in [.denied, .notDetermined, .unavailable("无法查询")] {
+            state = unauthorized
+            await client.deliverIfAuthorized(orElse: { localSounds += 1 }) { delivered += 1 }
+        }
+        XCTAssertEqual(delivered, 0)
+        XCTAssertEqual(localSounds, 3)
+
+        state = .allowed
+        await client.deliverIfAuthorized(orElse: { localSounds += 1 }) { delivered += 1 }
+        XCTAssertEqual(delivered, 1)
+        XCTAssertEqual(localSounds, 3)
+    }
+
     func testRequestErrorDoesNotClaimPermissionDenied() async {
         let client = NotificationPermissionClient(
             status: { .notDetermined },

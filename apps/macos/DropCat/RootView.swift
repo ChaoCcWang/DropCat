@@ -1105,12 +1105,20 @@ enum ChatBubbleMarkdown {
     }
 }
 
-/// 消息气泡文本：支持选中，并用中文“全选 / 复制”替换系统默认右键菜单。
+enum ChatMarkdownDisplayMode {
+    case preview, source
+
+    var toggleTitle: String { self == .preview ? "展示原文" : "展示预览" }
+}
+
+/// 消息气泡文本：支持选中，并用自定义菜单替换系统默认右键菜单。
 private struct SelectableMessageText: NSViewRepresentable {
     let text: String
     let isOutgoing: Bool
     let markdown: [ChatMarkdownNode]?
     let isMarkdown: Bool
+    let displayMode: ChatMarkdownDisplayMode
+    let onToggleDisplay: (() -> Void)?
 
     func makeNSView(context: Context) -> CopyableNSTextView {
         let view = CopyableNSTextView(frame: .zero)
@@ -1134,7 +1142,10 @@ private struct SelectableMessageText: NSViewRepresentable {
 
     func updateNSView(_ nsView: CopyableNSTextView, context: Context) {
         nsView.markdownSource = isMarkdown ? text : nil
-        let attributed = ChatBubbleMarkdown.attributed(source: text, nodes: isMarkdown ? markdown : nil, isOutgoing: isOutgoing)
+        nsView.toggleDisplayTitle = onToggleDisplay == nil ? nil : displayMode.toggleTitle
+        nsView.onToggleDisplay = onToggleDisplay
+        let nodes = isMarkdown && displayMode == .preview ? markdown : nil
+        let attributed = ChatBubbleMarkdown.attributed(source: text, nodes: nodes, isOutgoing: isOutgoing)
         if let storage = nsView.textStorage, !storage.isEqual(to: attributed) {
             let selection = nsView.selectedRange()
             let preservesSelection = storage.string == attributed.string
@@ -1188,6 +1199,8 @@ struct ChatTextBubbleLine<MenuContent: View>: View {
     let text: String
     var markdown: [ChatMarkdownNode]? = nil
     var isMarkdown = false
+    var displayMode: ChatMarkdownDisplayMode = .preview
+    var onToggleDisplay: (() -> Void)? = nil
     let isOutgoing: Bool
     let onHover: (Bool) -> Void
     @ViewBuilder let menu: () -> MenuContent
@@ -1200,7 +1213,10 @@ struct ChatTextBubbleLine<MenuContent: View>: View {
             ? Color(.sRGB, red: 201 / 255, green: 216 / 255, blue: 206 / 255)
             : Color(nsColor: .separatorColor)
         ChatTextBubbleLayout(isOutgoing: isOutgoing) {
-            SelectableMessageText(text: text, isOutgoing: isOutgoing, markdown: markdown, isMarkdown: isMarkdown)
+            SelectableMessageText(
+                text: text, isOutgoing: isOutgoing, markdown: markdown, isMarkdown: isMarkdown,
+                displayMode: displayMode, onToggleDisplay: isMarkdown ? onToggleDisplay : nil
+            )
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background {
@@ -1221,6 +1237,39 @@ struct ChatTextBubbleLine<MenuContent: View>: View {
 
 final class CopyableNSTextView: NSTextView, NSTextViewDelegate {
     var markdownSource: String?
+    var toggleDisplayTitle: String?
+    var onToggleDisplay: (() -> Void)?
+
+    override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? {
+        // Do not offer chat selections to macOS Services. Copy remains local to the view.
+        nil
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        // Present an ordinary menu so AppKit does not inject contextual Services.
+        showMessageMenu(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            rightMouseDown(with: event)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    @available(macOS 15.0, *)
+    override func showContextMenuForSelection(_ sender: Any?) {
+        let range = selectedRange()
+        let location = range.location == NSNotFound ? nil : window.map {
+            convert($0.convertFromScreen(firstRect(forCharacterRange: range, actualRange: nil)).origin, from: nil)
+        }
+        showMessageMenu(at: location ?? CGPoint(x: bounds.midX, y: bounds.midY))
+    }
+
+    private func showMessageMenu(at location: CGPoint) {
+        messageMenu().popUp(positioning: nil, at: location, in: self)
+    }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         let raw = (link as? URL)?.absoluteString ?? (link as? String)
@@ -1261,6 +1310,10 @@ final class CopyableNSTextView: NSTextView, NSTextViewDelegate {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        messageMenu()
+    }
+
+    func messageMenu() -> NSMenu {
         let menu = NSMenu()
         let selectAllItem = NSMenuItem(title: "全选", action: #selector(selectAllText), keyEquivalent: "")
         selectAllItem.target = self
@@ -1272,8 +1325,17 @@ final class CopyableNSTextView: NSTextView, NSTextViewDelegate {
             let source = NSMenuItem(title: "复制 Markdown 源文", action: #selector(copyMarkdownSource), keyEquivalent: "")
             source.target = self
             menu.addItem(source)
+            if let toggleDisplayTitle, onToggleDisplay != nil {
+                let toggle = NSMenuItem(title: toggleDisplayTitle, action: #selector(toggleDisplay), keyEquivalent: "")
+                toggle.target = self
+                menu.addItem(toggle)
+            }
         }
         return menu
+    }
+
+    @objc private func toggleDisplay() {
+        onToggleDisplay?()
     }
 
     @objc private func selectAllText() {
@@ -1284,6 +1346,67 @@ final class CopyableNSTextView: NSTextView, NSTextViewDelegate {
     @objc private func copySelectedOrAll() {
         if selectedRange().length == 0 { selectAllText() }
         writeTextToPasteboard(visibleCopyText())
+    }
+}
+
+private struct ChatComposerIconStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    var highlighted = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let active = isEnabled && highlighted
+        return configuration.label
+            .foregroundStyle(active ? Color.white : Color.primary.opacity(0.8))
+            .frame(width: 26, height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(active ? Color.accentColor : Color.primary.opacity(configuration.isPressed ? 0.16 : 0.08))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+            .opacity(configuration.isPressed ? 0.85 : 1)
+    }
+}
+
+private enum ChatComposerGlyph: Shape {
+    case markdown, send
+
+    func path(in rect: CGRect) -> Path {
+        let path = Path { path in
+            if self == .send {
+                path.move(to: CGPoint(x: 12, y: 20))
+                path.addLine(to: CGPoint(x: 12, y: 4))
+                path.move(to: CGPoint(x: 5, y: 11))
+                path.addLine(to: CGPoint(x: 12, y: 4))
+                path.addLine(to: CGPoint(x: 19, y: 11))
+                return
+            }
+            path.move(to: CGPoint(x: 6, y: 2))
+            path.addLine(to: CGPoint(x: 14, y: 2))
+            path.addLine(to: CGPoint(x: 20, y: 8))
+            path.addLine(to: CGPoint(x: 20, y: 20))
+            path.addQuadCurve(to: CGPoint(x: 18, y: 22), control: CGPoint(x: 20, y: 22))
+            path.addLine(to: CGPoint(x: 6, y: 22))
+            path.addQuadCurve(to: CGPoint(x: 4, y: 20), control: CGPoint(x: 4, y: 22))
+            path.addLine(to: CGPoint(x: 4, y: 4))
+            path.addQuadCurve(to: CGPoint(x: 6, y: 2), control: CGPoint(x: 4, y: 2))
+            path.closeSubpath()
+            path.move(to: CGPoint(x: 14, y: 2))
+            path.addLine(to: CGPoint(x: 14, y: 8))
+            path.addLine(to: CGPoint(x: 20, y: 8))
+            path.move(to: CGPoint(x: 8, y: 18))
+            path.addLine(to: CGPoint(x: 8, y: 11))
+            path.addLine(to: CGPoint(x: 12, y: 15))
+            path.addLine(to: CGPoint(x: 16, y: 11))
+            path.addLine(to: CGPoint(x: 16, y: 18))
+        }
+        let scale = min(rect.width, rect.height) / 24
+        return path.applying(CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                                              tx: rect.midX - 12 * scale, ty: rect.midY - 12 * scale))
+    }
+    var icon: some View {
+        stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            .frame(width: 18, height: 18)
+            .accessibilityHidden(true)
     }
 }
 
@@ -1745,6 +1868,7 @@ private struct ChatView: View {
     @State private var hasNewMessages = false
     @State private var pendingOlderAnchor: String?
     @State private var hoveredTimelineId: String?
+    @State private var markdownSourceIDs: Set<String> = []
     @State private var lastOlderLoadAt = Date.distantPast
 
     private var deviceTitle: String {
@@ -1786,9 +1910,18 @@ private struct ChatView: View {
             .allowsHitTesting(isVisible)
     }
 
+    private func toggleMarkdownDisplay(for messageID: String) {
+        if markdownSourceIDs.remove(messageID) == nil {
+            markdownSourceIDs.insert(messageID)
+        }
+    }
+
     @ViewBuilder
-    private func messageHoverMenu(_ msg: ChatMessage) -> some View {
+    private func messageHoverMenu(_ msg: ChatMessage, displayMode: ChatMarkdownDisplayMode) -> some View {
         Menu {
+            if msg.format == .markdown, let nodes = msg.markdown, !nodes.isEmpty {
+                Button(displayMode.toggleTitle) { toggleMarkdownDisplay(for: msg.id) }
+            }
             Button(msg.format == .markdown ? "复制 Markdown 源文" : "复制") {
                 copyTextToPasteboard(msg.text)
             }
@@ -1882,19 +2015,27 @@ private struct ChatView: View {
             .padding(.vertical, 4)
         } else {
             let isOutgoing = msg.direction == .outgoing
+            let canPreview = msg.format == .markdown && msg.markdown?.isEmpty == false
+            let displayMode: ChatMarkdownDisplayMode = markdownSourceIDs.contains(msg.id) ? .source : .preview
             VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
                 Text(formatTimestamp(msg.createdAtMs))
                     .font(.caption2)
                     .foregroundColor(.secondary)
 
-                ChatTextBubbleLine(text: msg.text, markdown: msg.markdown, isMarkdown: msg.format == .markdown, isOutgoing: isOutgoing, onHover: { hovering in
-                    if hovering {
-                        hoveredTimelineId = msg.id
-                    } else if hoveredTimelineId == msg.id {
-                        hoveredTimelineId = nil
+                ChatTextBubbleLine(
+                    text: msg.text, markdown: msg.markdown, isMarkdown: msg.format == .markdown,
+                    displayMode: displayMode,
+                    onToggleDisplay: canPreview ? { toggleMarkdownDisplay(for: msg.id) } : nil,
+                    isOutgoing: isOutgoing,
+                    onHover: { hovering in
+                        if hovering {
+                            hoveredTimelineId = msg.id
+                        } else if hoveredTimelineId == msg.id {
+                            hoveredTimelineId = nil
+                        }
                     }
-                }) {
-                    messageHoverMenu(msg)
+                ) {
+                    messageHoverMenu(msg, displayMode: displayMode)
                 }
 
                 if isOutgoing {
@@ -2379,28 +2520,21 @@ private struct ChatView: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        Toggle("Markdown", isOn: Binding(
-                            get: { draft.format == .markdown },
-                            set: { draft.format = $0 ? .markdown : .plain }
-                        ))
-                        .toggleStyle(.button)
-                        .controlSize(.small)
+                        Button {
+                            draft.format = draft.format == .markdown ? .plain : .markdown
+                        } label: {
+                            ChatComposerGlyph.markdown.icon
+                        }
+                        .buttonStyle(ChatComposerIconStyle(highlighted: draft.format == .markdown))
+                        .accessibilityLabel("Markdown")
+                        .accessibilityAddTraits(draft.format == .markdown ? .isSelected : [])
                         .help("仅将当前消息以 Markdown 发送")
                         Button {
                             submitMessage()
                         } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 26, height: 26)
-                                .background(
-                                    Circle().fill(
-                                        canSend ? Color.accentColor : Color.secondary.opacity(0.35)
-                                    )
-                                )
-                                .contentShape(Circle())
+                            ChatComposerGlyph.send.icon
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ChatComposerIconStyle(highlighted: canSend))
                         .disabled(!canSend)
                         .help("发送")
                         .accessibilityLabel("发送")

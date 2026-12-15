@@ -60,9 +60,12 @@ struct NotificationPermissionClient {
     let request: () async throws -> Void
     let openSettings: () -> Bool
 
-    func deliverIfAuthorized(_ deliver: () -> Void) async {
-        guard await status() == .allowed else { return }
-        deliver()
+    func deliverIfAuthorized(orElse fallback: () -> Void = {}, _ deliver: () -> Void) async {
+        if await status() == .allowed {
+            deliver()
+        } else {
+            fallback()
+        }
     }
 
     func requestIfUndetermined() async -> NotificationPermissionStatus {
@@ -333,10 +336,11 @@ final class MacSystemIntegration {
         UNUserNotificationCenter.current().delegate = notificationDelegate
     }
 
-    /// 仅在系统已允许时投递；进入聊天或收到事件均不会请求权限。
-    static func postLocalNotificationIfAuthorized(title: String, body: String, peerId: String? = nil) {
+    /// 仅在系统已允许时投递，否则走本地提示音；两条路径互斥，不请求权限。
+    static func postLocalNotification(title: String, body: String, peerId: String? = nil) {
+        guard hasNotificationContext else { return }
         Task { @MainActor in
-            await notificationPermissions.deliverIfAuthorized {
+            await notificationPermissions.deliverIfAuthorized(orElse: playFallbackNotificationSound) {
                 let content = UNMutableNotificationContent()
                 content.title = title
                 content.body = body
@@ -353,6 +357,14 @@ final class MacSystemIntegration {
                     }
                 }
             }
+        }
+    }
+
+    private static func playFallbackNotificationSound() {
+        if let sound = NSSound(named: NSSound.Name("Glass")) {
+            sound.play()
+        } else {
+            NSSound.beep()
         }
     }
 }

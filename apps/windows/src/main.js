@@ -395,7 +395,8 @@ const iconPaths = {
   clip: '<path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8m-5 9 6-6"/>',
   radio: '<circle cx="12" cy="12" r="2"/><path d="M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/>',
   trash: '<path d="M4 7h16M10 7V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2M6 7l1 13h10l1-13M10 11v5m4-5v5"/>',
-  sendUp: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
+  markdown: '<path d="M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm8 0v6h6M8 18v-7l4 4 4-4v7"/>',
+  sendUp: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
 };
 
 const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
@@ -446,6 +447,9 @@ const canOpenFile = (file) => file.local_path && (isOutgoing(file) || file.statu
 const canResendFile = (file) => file.local_path && isOutgoing(file) && (file.status === 'failed' || file.status === 'rejected');
 
 const bubbleMenuButton = (id, kind) => `<button type="button" class="bubble-menu-btn" data-action="bubble-menu" data-id="${e(id)}" data-kind="${kind}" aria-label="消息菜单" title="更多">${icon('more')}</button>`;
+const messageKey = (message) => JSON.stringify([message.sender_id, message.message_id]);
+const canPreviewMarkdown = (message) => message.format === 'markdown'
+  && Array.isArray(message.markdown) && message.markdown.length > 0;
 
 function chatWebUrl(value) {
   if (typeof value !== 'string' || value.length > 2048
@@ -487,7 +491,7 @@ function renderMarkdown(nodes) {
   try { return children(nodes); } catch { return ''; }
 }
 
-function renderTextBubble(msg, online, busy) {
+function renderTextBubble(msg, online, busy, sourceMessageKeys) {
   const outgoing = isOutgoing(msg);
   const retry = retryMessageStatus(msg.status);
   const read = outgoing && msg.status === 'acknowledged' && msg.read_at_ms;
@@ -499,13 +503,14 @@ function renderTextBubble(msg, online, busy) {
       </div>
     </article>`;
   }
-  const rich = msg.format === 'markdown' && Array.isArray(msg.markdown) ? renderMarkdown(msg.markdown) : '';
+  const key = messageKey(msg);
+  const rich = !sourceMessageKeys.has(key) && canPreviewMarkdown(msg) ? renderMarkdown(msg.markdown) : '';
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
     <div class="timeline-time"><time>${e(formatMessageTime(msg.created_at_ms))}</time></div>
     <div class="bubble-line text-bubble-line">
-      ${outgoing ? bubbleMenuButton(msg.message_id, 'message') : ''}
-      <div class="msg-bubble${rich ? ' markdown-bubble' : ''}" data-message-key="${e(JSON.stringify([msg.sender_id, msg.message_id]))}">${rich || e(msg.text)}</div>
-      ${outgoing ? '' : bubbleMenuButton(msg.message_id, 'message')}
+      ${outgoing ? bubbleMenuButton(key, 'message') : ''}
+      <div class="msg-bubble${rich ? ' markdown-bubble' : ''}" data-message-key="${e(key)}">${rich || e(msg.text)}</div>
+      ${outgoing ? '' : bubbleMenuButton(key, 'message')}
     </div>
     ${outgoing ? `<div class="timeline-meta">
       <span class="${retry ? 'meta-warn' : read ? 'meta-read' : ''}">${e(statusLabel)}</span>
@@ -966,7 +971,9 @@ function renderChatTimeline(state) {
   const online = Boolean(onlineInfo(state, chatDevice(state)));
   const items = chat.timeline;
   const loadingOlder = chat.loadingOlder ? '<div class="chat-loading-older" role="status">正在加载更早消息…</div>' : '';
-  const body = items.length ? items.map(({ type, data }) => type === 'file' ? renderFileBubble(data, online, chat.busy) : renderTextBubble(data, online, chat.busy)).join('')
+  const body = items.length ? items.map(({ type, data }) => type === 'file'
+    ? renderFileBubble(data, online, chat.busy)
+    : renderTextBubble(data, online, chat.busy, chat.markdownSourceKeys)).join('')
     : `<p class="chat-empty">${chat.loading ? '正在读取聊天和文件记录…' : `暂无消息或文件记录。${online ? '可将普通文件拖入窗口发送。' : ''}`}</p>`;
   const newMessages = chat.hasNewMessages ? '<button type="button" class="new-messages-pill" data-action="scroll-latest">有新消息</button>' : '';
   return `${loadingOlder}${body}${newMessages}`;
@@ -988,7 +995,7 @@ function renderChatComposer(state) {
       <textarea id="chat-text" rows="2" aria-label="消息" placeholder="输入要加密发送的消息…" autocomplete="off">${e(chat.draft)}</textarea>
       <div class="chat-composer-actions">
         <span class="chat-composer-hint">Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件</span>
-        <button type="button" class="chat-format-btn" data-action="toggle-markdown" aria-pressed="${chat.draftFormat === 'markdown'}" title="仅将当前消息以 Markdown 发送">Markdown</button>
+        <button type="button" class="chat-format-btn" data-action="toggle-markdown" aria-pressed="${chat.draftFormat === 'markdown'}" aria-label="Markdown" title="仅将当前消息以 Markdown 发送">${icon('markdown')}</button>
         <button type="submit" class="chat-send-btn" id="send-message-button" aria-label="发送" title="发送"${disabled(blocked)}>${icon('sendUp')}</button>
       </div>
       ${markdownFallback}
@@ -1146,7 +1153,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const rendered = new Map();
   let displayedView;
   let toastTimer;
-  let contextMenuEl = null;
+  let activeContextMenu = null;
+  let bubbleMenuPress = null;
 
   function patch(region, markup, preserveFocus = true) {
     if (rendered.get(region) === markup) return;
@@ -1200,7 +1208,6 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     // Read the old viewport before notices, banners or the composer change its height.
     const scrollTop = body.scrollTop;
     const atEnd = atChatBottom();
-    closeContextMenu();
     const changed = displayedView !== state.view;
     const provideFocus = changed && displayedView !== undefined;
     displayedView = state.view;
@@ -1247,6 +1254,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         chat.preserveScroll = null;
       } else body.scrollTop = scrollTop;
     } else body.scrollTop = changed ? 0 : scrollTop;
+    if (activeContextMenu) {
+      const { isStillValid } = activeContextMenu;
+      if (changed || historyError || !isStillValid()) closeContextMenu();
+      else positionContextMenu();
+    }
     if (provideFocus) header.querySelector('h1')?.focus({ preventScroll: true });
     if (chatPage) hydrateChatImages();
   }
@@ -1339,28 +1351,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         granted = (await requestPermission()) === 'granted';
       }
       if (!granted) return;
-      sendNotification(peerId ? { title, body, extra: { peerId } } : { title, body });
+      // The Windows Toast backend treats an omitted sound as silent.
+      const options = { title, body, sound: 'Default' };
+      if (peerId) options.extra = { peerId };
+      sendNotification(options);
     } catch {
       // Notifications are best-effort; never block chat updates on them.
-    }
-  }
-
-  function playAlertTone() {
-    try {
-      const Ctx = hostWindow.AudioContext || hostWindow.webkitAudioContext;
-      if (!Ctx) return;
-      const ctx = new Ctx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = 880;
-      gain.gain.value = 0.06;
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.12);
-    } catch {
-      // 音频上下文在无头测试或受限环境下忽略
     }
   }
 
@@ -1430,7 +1426,6 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         const peerName = formatDeviceTitle(dev);
         const preview = dev.latest_preview || '收到新消息';
         if (state.settings?.message_notifications !== false) {
-          playAlertTone();
           void sendSystemNotification(`来自 ${peerName} 的新消息`, preview, dev.id);
         }
       }
@@ -1686,6 +1681,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       draft: '',
       draftFormat: 'plain',
       draftRevision: 0,
+      markdownSourceKeys: new Set(),
       messages: [],
       files: [],
       timeline: [],
@@ -1979,9 +1975,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function click(event) {
     if (closing) return;
-    closeContextMenu();
     const control = event.target.closest('button[data-action]');
     const action = control?.dataset.action;
+    if (action) closeContextMenu();
     const id = control?.dataset.id;
     if (control?.disabled) return;
     if (!action) {
@@ -2095,7 +2091,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         break;
       }
       case 'bubble-menu':
-        openBubbleMenu(event, id, control.dataset.kind);
+        openBubbleMenu(control.getBoundingClientRect(), id, control.dataset.kind);
         break;
       case 'recall-message': {
         const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && item.status === 'acknowledged' && !item.recalled_at_ms);
@@ -2405,8 +2401,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     root.removeEventListener('change', change);
     root.removeEventListener('submit', submitForm);
     root.removeEventListener('paste', paste);
-    root.removeEventListener('keydown', keydown);
     root.removeEventListener('contextmenu', contextMenu);
+    root.ownerDocument.removeEventListener('keydown', keydown);
+    bubbleMenuPress = null;
+    root.ownerDocument.removeEventListener('pointerdown', beginBubbleMenuPress);
+    root.ownerDocument.removeEventListener('pointerup', finishBubbleMenuPress);
+    root.ownerDocument.removeEventListener('pointercancel', finishBubbleMenuPress);
+    hostWindow.removeEventListener('resize', positionContextMenu);
     hostWindow.removeEventListener('beforeunload', close);
     hostWindow.removeEventListener('focus', markActiveChatRead);
     root.ownerDocument.removeEventListener('visibilitychange', markActiveChatRead);
@@ -2426,9 +2427,67 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   }
 
   function closeContextMenu() {
-    if (!contextMenuEl) return;
-    contextMenuEl.remove();
-    contextMenuEl = null;
+    activeContextMenu?.element.remove();
+    activeContextMenu = null;
+  }
+
+  function dismissContextMenuOutside(event) {
+    if (activeContextMenu && !activeContextMenu.element.contains(event.target)) closeContextMenu();
+  }
+
+  function beginBubbleMenuPress(event) {
+    dismissContextMenuOutside(event);
+    const control = event.target.closest?.('.bubble-menu-btn');
+    if (event.button === 0) {
+      bubbleMenuPress = control && root.contains(control) ? {
+        pointerId: event.pointerId, chat: state.chat, control,
+        id: control.dataset.id, kind: control.dataset.kind,
+      } : null;
+    }
+  }
+
+  function finishBubbleMenuPress(event) {
+    const press = bubbleMenuPress;
+    if (!press || event.pointerId !== press.pointerId) return;
+    bubbleMenuPress = null;
+    // A timeline redraw can replace the button between pointer down and up,
+    // suppressing its native click. Accept the release only on its replacement.
+    if (event.type !== 'pointerup' || state.chat !== press.chat || root.contains(press.control)) return;
+    const control = event.target.closest?.('.bubble-menu-btn');
+    if (control?.dataset.id === press.id && control.dataset.kind === press.kind) {
+      openBubbleMenu(control.getBoundingClientRect(), press.id, press.kind);
+    }
+  }
+
+  function positionContextMenu() {
+    if (!activeContextMenu) return;
+    const { element, anchor } = activeContextMenu;
+    const width = hostWindow.innerWidth;
+    const height = hostWindow.innerHeight;
+    const inset = 8;
+    const gap = 6;
+    const { width: menuWidth, height: menuHeight } = element.getBoundingClientRect();
+    const right = anchor.right + (anchor.button ? gap : 0);
+    const left = right + menuWidth <= width - inset ? right : anchor.left - menuWidth - (anchor.button ? gap : 0);
+    const top = anchor.top + menuHeight <= height - inset ? anchor.top : anchor.top - menuHeight;
+    const clamp = (value, extent, size) => Math.max(inset, Math.min(value, extent - size - inset));
+    element.style.left = `${clamp(left, width, menuWidth)}px`;
+    element.style.top = `${clamp(top, height, menuHeight)}px`;
+  }
+
+  function showContextMenu(element, anchor, isStillValid) {
+    if (!element.childElementCount) return;
+    root.ownerDocument.body.appendChild(element);
+    activeContextMenu = { element, anchor, isStillValid };
+    positionContextMenu();
+  }
+
+  function contextMessage(chat, key) {
+    return chat?.messages.find((item) => messageKey(item) === key && !item.recalled_at_ms);
+  }
+
+  function contextFile(chat, id) {
+    return chat?.files.find((item) => String(item.file_id) === id && !item.recalled_at_ms);
   }
 
   function copyText(value) {
@@ -2462,19 +2521,36 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     selection.addRange(range);
   }
 
+  function markdownDisplayAction(message) {
+    if (!message || message.recalled_at_ms || !canPreviewMarkdown(message)) return null;
+    const chat = state.chat;
+    const key = messageKey(message);
+    const showingSource = chat.markdownSourceKeys.has(key);
+    return {
+      title: showingSource ? '展示预览' : '展示原文',
+      run() {
+        if (state.chat !== chat) return;
+        if (showingSource) chat.markdownSourceKeys.delete(key);
+        else chat.markdownSourceKeys.add(key);
+        render();
+      },
+    };
+  }
+
   function openContextMenu(event, bubble) {
     closeContextMenu();
     const doc = root.ownerDocument;
-    const body = doc?.body;
-    if (!doc || !body) return;
+    const chat = state.chat;
+    const key = bubble.dataset.messageKey;
     const menu = doc.createElement('div');
     menu.className = 'context-menu';
     menu.setAttribute('role', 'menu');
     const selection = hostWindow?.getSelection?.() ?? doc.getSelection?.();
     const selectionText = selection?.rangeCount > 0 && !selection.isCollapsed
       && bubble.contains(selection.anchorNode) && bubble.contains(selection.focusNode) ? selection.toString() : '';
-    const message = state.chat?.messages.find((item) =>
-      JSON.stringify([item.sender_id, item.message_id]) === bubble.dataset.messageKey && !item.recalled_at_ms);
+    const message = contextMessage(chat, key);
+    const visibleText = bubble.innerText || bubble.textContent || '';
+    const display = markdownDisplayAction(message);
     const addItem = (label, action) => {
       const item = doc.createElement('button');
       item.setAttribute('type', 'button');
@@ -2484,29 +2560,34 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       item.addEventListener('click', (menuEvent) => {
         menuEvent.preventDefault?.();
         menuEvent.stopPropagation?.();
-        if (action === 'select-all') selectBubbleText(bubble);
-        else if (action === 'copy-source') copyText(message?.text);
-        else copyText(selectionText || bubble.innerText || bubble.textContent || '');
         closeContextMenu();
+        if (action === 'select-all') {
+          const currentBubble = Array.from(body.querySelectorAll('.msg-bubble'))
+            .find((item) => item.dataset.messageKey === key);
+          if (currentBubble) selectBubbleText(currentBubble);
+        } else if (action === 'copy-source') copyText(message?.text);
+        else if (action === 'toggle-display') display?.run();
+        else copyText(selectionText || visibleText);
       });
       menu.appendChild(item);
     };
     addItem('全选', 'select-all');
     addItem('复制', 'copy');
     if (message?.format === 'markdown') addItem('复制 Markdown 源文', 'copy-source');
-    menu.style.position = 'fixed';
-    menu.style.left = `${Number(event.clientX) || 0}px`;
-    menu.style.top = `${Number(event.clientY) || 0}px`;
-    menu.style.zIndex = '1000';
-    body.appendChild(menu);
-    contextMenuEl = menu;
+    if (display) addItem(display.title, 'toggle-display');
+    const x = Number(event.clientX) || 0;
+    const y = Number(event.clientY) || 0;
+    showContextMenu(menu, { left: x, right: x, top: y },
+      () => state.chat === chat && Boolean(contextMessage(chat, key)));
   }
 
-  function openBubbleMenu(event, id, kind) {
+  function openBubbleMenu(rect, id, kind) {
     closeContextMenu();
     const doc = root.ownerDocument;
-    const body = doc?.body;
-    if (!doc || !body) return;
+    const chat = state.chat;
+    const message = kind === 'message' ? contextMessage(chat, id) : null;
+    const file = kind === 'file' ? contextFile(chat, id) : null;
+    if (!message && !file) return;
     const menu = doc.createElement('div');
     menu.className = 'context-menu';
     menu.setAttribute('role', 'menu');
@@ -2523,51 +2604,44 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       });
       menu.appendChild(item);
     };
-    if (kind === 'message') {
-      const message = state.chat?.messages.find((item) => String(item.message_id) === id);
-      if (!message) return;
+    if (message) {
+      const display = markdownDisplayAction(message);
+      if (display) addItem(display.title, display.run);
       addItem(message.format === 'markdown' ? '复制 Markdown 源文' : '复制', () => copyText(message.text));
-      if (isOutgoing(message) && message.status === 'acknowledged' && !message.recalled_at_ms) {
+      if (isOutgoing(message) && message.status === 'acknowledged' && chatAvailable(chat)) {
         addItem('撤回', () => {
+          if (contextMessage(chat, id)?.status !== 'acknowledged') return;
           void runChat('撤回消息失败。', (chat) => requireSuccess('recall_message', { peerId: chat.peerId, messageId: message.message_id }, '撤回消息失败。'));
         }, true);
       }
-    } else {
-      const file = state.chat?.files.find((item) => String(item.file_id) === id);
-      if (!file) return;
+    } else if (file) {
       if (file.local_path) {
         addItem('打开目录', () => {
           void runChat('无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: file.local_path }, '无法打开文件目录。'), false);
         });
         addItem('复制路径', () => copyText(file.local_path));
       }
-      if (isOutgoing(file) && !file.recalled_at_ms) {
-        const unfinished = file.status === 'pending' || file.status === 'accepted' || file.status === 'transferring';
-        if (unfinished || (file.status === 'completed' && file.kind === 'image')) {
+      if (isOutgoing(file) && chatAvailable(chat)) {
+        const canRecall = (item) => item && (['pending', 'accepted', 'transferring'].includes(item.status)
+          || (item.status === 'completed' && item.kind === 'image'));
+        if (canRecall(file)) {
+          const unfinished = file.status !== 'completed';
           addItem(unfinished ? '取消发送' : '撤回', () => {
+            const current = contextFile(chat, id);
+            if (!canRecall(current) || (current.status !== 'completed') !== unfinished) return;
             void runChat('撤回文件失败。', (chat) => requireSuccess('recall_file', { peerId: chat.peerId, fileId: file.file_id }, '撤回文件失败。'));
           }, true);
-        } else if ((file.status === 'failed' || file.status === 'rejected') && file.local_path) {
+        } else if (canResendFile(file)) {
           addItem('重新发送', () => {
-            void runChat('无法重新发送文件。', (chat) => sendPaths(chat, [file.local_path]));
+            const current = contextFile(chat, id);
+            if (!current || !canResendFile(current)) return;
+            void runChat('无法重新发送文件。', (chat) => sendPaths(chat, [current.local_path]));
           });
         }
       }
     }
-    if (!menu.childElementCount) return;
-    const rect = event?.target?.getBoundingClientRect?.();
-    const left = rect ? rect.right + 6 : (Number(event?.clientX) || 0);
-    const top = rect ? rect.top : (Number(event?.clientY) || 0);
-    menu.style.position = 'fixed';
-    menu.style.left = `${left}px`;
-    menu.style.top = `${top}px`;
-    menu.style.zIndex = '1000';
-    body.appendChild(menu);
-    contextMenuEl = menu;
-    const outside = (outsideEvent) => {
-      if (!menu.contains(outsideEvent.target)) closeContextMenu();
-    };
-    hostWindow.setTimeout(() => doc.addEventListener('click', outside, { once: true }), 0);
+    showContextMenu(menu, { left: rect.left, right: rect.right, top: rect.top, button: true },
+      () => state.chat === chat && Boolean(kind === 'message' ? contextMessage(chat, id) : contextFile(chat, id)));
   }
 
   function contextMenu(event) {
@@ -2671,8 +2745,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       void loadOlderChat(chat);
     }
   }, { passive: true });
-  root.addEventListener('keydown', keydown);
-  // 默认右键菜单已移除；文本消息气泡使用自定义“全选 / 复制”菜单。
+  root.ownerDocument.addEventListener('keydown', keydown);
+  root.ownerDocument.addEventListener('pointerdown', beginBubbleMenuPress);
+  root.ownerDocument.addEventListener('pointerup', finishBubbleMenuPress);
+  root.ownerDocument.addEventListener('pointercancel', finishBubbleMenuPress);
+  hostWindow.addEventListener('resize', positionContextMenu);
+  // 默认右键菜单已移除；文本消息气泡使用自定义菜单。
   root.addEventListener('contextmenu', contextMenu);
   hostWindow.addEventListener('beforeunload', close, { once: true });
   hostWindow.addEventListener('focus', markActiveChatRead);
