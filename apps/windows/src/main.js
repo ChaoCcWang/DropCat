@@ -586,12 +586,8 @@ export function renderFileBubble(file, online, busy = false) {
     ['transferring', [`传输中 ${percentage}%`, 'transferring']], ['completed', ['完成', 'success']],
     ['failed', ['失败', 'danger']], ['rejected', ['拒绝', 'warning']],
   ]).get(file.status) ?? ['状态未知', 'neutral'];
-  const completedFileHint = outgoing && file.status === 'completed' && file.kind !== 'image'
-    ? '<span class="file-hint" title="文件已被对方接收并保存，无法撤回">已接收，无法撤回</span>'
-    : '';
   const actions = (canOpenFile(file) ? button('打开目录', 'open-file', { id: file.file_id, css: small, glyph: 'folder', blocked: busy }) : '')
-    + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '')
-    + completedFileHint;
+    + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '');
   const { stem, ext } = splitDisplayFileName(file.name);
   const fileIcon = file.kind === 'image' ? 'incoming' : (outgoing ? 'outgoing' : 'incoming');
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
@@ -1076,7 +1072,7 @@ function renderSettings(state) {
 
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.15';
+  const appVersion = state.core?.app_version || '0.1.16';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -1937,7 +1933,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.15';
+    const currentVersion = state.core?.app_version || '0.1.16';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -2588,6 +2584,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const message = kind === 'message' ? contextMessage(chat, id) : null;
     const file = kind === 'file' ? contextFile(chat, id) : null;
     if (!message && !file) return;
+    const isCompletedOutgoingFile = (item) => item?.status === 'completed' && item.kind !== 'image' && isOutgoing(item);
+    const recallBlocked = isCompletedOutgoingFile(file);
     const menu = doc.createElement('div');
     menu.className = 'context-menu';
     menu.setAttribute('role', 'menu');
@@ -2596,7 +2594,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       item.setAttribute('type', 'button');
       item.className = `context-menu-item${danger ? ' danger' : ''}`;
       item.textContent = label;
-      item.addEventListener('click', (menuEvent) => {
+      item.disabled = !handler;
+      if (handler) item.addEventListener('click', (menuEvent) => {
         menuEvent.preventDefault?.();
         menuEvent.stopPropagation?.();
         closeContextMenu();
@@ -2621,7 +2620,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         });
         addItem('复制路径', () => copyText(file.local_path));
       }
-      if (isOutgoing(file) && chatAvailable(chat)) {
+      if (recallBlocked) {
+        addItem('撤回', null);
+      } else if (isOutgoing(file) && chatAvailable(chat)) {
         const canRecall = (item) => item && (['pending', 'accepted', 'transferring'].includes(item.status)
           || (item.status === 'completed' && item.kind === 'image'));
         if (canRecall(file)) {
@@ -2640,8 +2641,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         }
       }
     }
-    showContextMenu(menu, { left: rect.left, right: rect.right, top: rect.top, button: true },
-      () => state.chat === chat && Boolean(kind === 'message' ? contextMessage(chat, id) : contextFile(chat, id)));
+    showContextMenu(menu, { left: rect.left, right: rect.right, top: rect.top, button: true }, () => {
+      if (state.chat !== chat) return false;
+      if (kind === 'message') return Boolean(contextMessage(chat, id));
+      const current = contextFile(chat, id);
+      return Boolean(current) && isCompletedOutgoingFile(current) === recallBlocked;
+    });
   }
 
   function contextMenu(event) {

@@ -26,11 +26,11 @@ targets:
         CFBundleDisplayName: DropCat
         CFBundleName: DropCat
         CFBundleIconFile: AppIcon.icns
-        CFBundleShortVersionString: "0.1.15"
+        CFBundleShortVersionString: "0.1.16"
         CFBundleSignature: "????"
         CFBundleSupportedPlatforms:
           - MacOSX
-        CFBundleVersion: "15"
+        CFBundleVersion: "16"
         LSApplicationCategoryType: public.app-category.productivity
         LSHasLocalizedDisplayName: true
         LSMinimumSystemVersion: "13.0"

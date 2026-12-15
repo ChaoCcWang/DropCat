@@ -1824,7 +1824,7 @@ struct ChatComposerDraft {
     }
 }
 
-private struct ChatView: View {
+struct ChatView: View {
     let device: HistoricalDevice
     let isOnline: Bool
     let onlineInfo: OnlinePeerInfo?
@@ -1964,7 +1964,10 @@ private struct ChatView: View {
                     copyImageToPasteboard(path)
                 }
             }
-            if isOnline, file.direction == .outgoing {
+            if file.direction == .outgoing, file.status == .completed, file.kind == .file {
+                Button("撤回") {}
+                    .disabled(true)
+            } else if isOnline, file.direction == .outgoing {
                 if unfinished {
                     Button("取消发送", role: .destructive) {
                         recallFile(file.fileId)
@@ -2252,8 +2255,7 @@ private struct ChatView: View {
                 }
             }
         }
-        // Use the chat surface behind the scroll view instead of mixing its
-        // AppKit background with the surrounding SwiftUI window background.
+        // Let the root window surface show through the timeline's AppKit scroll view.
         .scrollContentBackground(.hidden)
         .clipped()
         .coordinateSpace(name: ChatScrollAnchor.viewport)
@@ -2548,10 +2550,6 @@ private struct ChatView: View {
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color(nsColor: .textBackgroundColor))
-                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
                         .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
@@ -2569,8 +2567,6 @@ private struct ChatView: View {
                     .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
             }
         }
-        // Paint one opaque, appearance-aware surface behind the timeline and editor.
-        .background(Color(nsColor: .textBackgroundColor))
         .onAppear { onOpenChat() }
         .onDisappear { onCloseChat() }
         .alert("替换当前草稿？", isPresented: $showReeditAlert, presenting: pendingReedit) { message in
@@ -2930,13 +2926,6 @@ private struct FileMessageBubble: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
-                        }
-
-                        if isOutgoing && file.status == .completed && file.kind == .file {
-                            Image(systemName: "info.circle")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .help("文件已被对方接收并保存，无法撤回")
                         }
 
                         Spacer(minLength: 0)

@@ -529,6 +529,74 @@ final class WindowLayoutTests: XCTestCase {
         return nil
     }
 
+    @MainActor
+    func testChatBackgroundStaysUniformAfterSendingAndReadReceipt() async throws {
+        let device = HistoricalDevice(id: "peer", name: "设备", note: nil, address: nil, pairingState: .available)
+        func chat(_ timeline: [ChatTimelineItem]?, background: Color) -> some View {
+            ZStack {
+                background
+                if let timeline {
+                    ChatView(
+                        device: device, isOnline: true, onlineInfo: nil, availablePaths: [],
+                        messages: [], files: [], timeline: timeline, hasMoreOlder: false, isLoadingOlder: false,
+                        loadOlder: {}, errorNotice: nil, isSwitchingTransport: false, transportNotice: nil,
+                        goBack: {}, onOpenChat: {}, onCloseChat: {}, sendMessage: { _, _ in nil },
+                        sendFiles: { _ in }, sendImages: { _ in }, retryMessage: { _ in }, recallMessage: { _ in },
+                        recallFile: { _ in }, clearHistory: {}, clearSession: {}, connectPaired: {}, switchTransport: { _ in false }
+                    )
+                }
+            }
+        }
+
+        let size = WindowLayout.defaultContentSize
+        let sent = chatMessage("hello", direction: .outgoing)
+        let read = chatMessage("hello", direction: .outgoing, readAtMs: 100)
+        let stages = [("空会话", []), ("已发送", [sent]), ("已读", [read])]
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            // Use a distinct root color so this also detects a white overlay on systems
+            // where the default window and text backgrounds happen to match.
+            let gray = name == .aqua ? 0.85 : 0.30
+            let background = Color(.sRGB, red: gray, green: gray, blue: gray)
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: name)
+            let host = NSHostingView(rootView: chat(nil, background: background))
+            window.contentView = host
+
+            func snapshot() throws -> NSBitmapImageRep {
+                host.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                return bitmap
+            }
+
+            func pixel(in bitmap: NSBitmapImageRep, x: Double, y: Double) throws -> NSColor {
+                let color = bitmap.colorAt(x: Int(x * Double(bitmap.pixelsWide)), y: Int(y * Double(bitmap.pixelsHigh)))
+                return try XCTUnwrap(color?.usingColorSpace(.sRGB))
+            }
+
+            // Render the plain surface through the same color pipeline as the chat.
+            let expected = try pixel(in: snapshot(), x: 0.5, y: 0.5)
+            for (stage, timeline) in stages {
+                host.rootView = chat(timeline, background: background)
+                host.layoutSubtreeIfNeeded()
+                // The timeline schedules bottom scrolling on the main queue.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+                let bitmap = try snapshot()
+                XCTAssertEqual(findMessageTextView(in: host)?.string, timeline.isEmpty ? nil : "hello")
+                // Sample the margin, blank timeline, and the right side of the editor.
+                for (x, y) in [(0.02, 0.5), (0.30, 0.36), (0.50, 0.50), (0.75, 0.64), (0.85, 0.88)] {
+                    let color = try pixel(in: bitmap, x: x, y: y)
+                    let context = "\(name.rawValue) / \(stage) / (\(x), \(y))"
+                    XCTAssertEqual(color.redComponent, expected.redComponent, accuracy: 0.02, context)
+                    XCTAssertEqual(color.greenComponent, expected.greenComponent, accuracy: 0.02, context)
+                    XCTAssertEqual(color.blueComponent, expected.blueComponent, accuracy: 0.02, context)
+                }
+            }
+        }
+    }
+
     func testChatScrollFollowsConsecutiveSendsEvenWhenLastBubbleIsNotAtBottom() {
         let first = chatMessage("one", direction: .outgoing)
         let second = chatMessage("two", direction: .outgoing)

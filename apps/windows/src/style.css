@@ -997,8 +997,13 @@ button:disabled {
   cursor: pointer;
 }
 
-.context-menu-item:hover {
+.context-menu-item:hover:not(:disabled) {
   background: #eef1f5;
+}
+
+.context-menu-item:disabled {
+  color: #9aa0a6;
+  cursor: default;
 }
 
 .empty-card {
@@ -1996,12 +2001,6 @@ progress.file-progress::-moz-progress-bar {
 
 .recalled-bubble .link-button {
   font-size: 11px;
-}
-
-.file-hint {
-  font-size: 11px;
-  color: var(--muted-foreground, #6b7280);
-  align-self: center;
 }
 
 .chat-image-wrap {

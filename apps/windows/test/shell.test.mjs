@@ -1664,6 +1664,49 @@ test('bubble menus stay inside the window and anchor on the button rather than i
   assert.equal(menu(), null);
 });
 
+test('completed outgoing files show a disabled recall action instead of a bubble hint', async (t) => {
+  const h = createHarness({ handlers: { recall_file: () => true } });
+  t.after(() => h.win.triggerBeforeUnload());
+  const [incoming, outgoing] = h.state.files['dev-online'];
+  Object.assign(outgoing, { kind: 'file', status: 'transferring' });
+  const image = { ...outgoing, file_id: 'image', kind: 'image', status: 'completed', created_at_ms: 5000 };
+  h.state.files['dev-online'].push(image);
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+
+  const menu = () => h.root.ownerDocument.body.querySelector('.context-menu');
+  const menuItem = (title) => menu().querySelectorAll('.context-menu-item').find((item) => item.textContent === title);
+  const openMenu = (id) => h.root.querySelector(`button[data-kind="file"][data-id="${id}"]`).dispatch('click');
+  openMenu(outgoing.file_id);
+  const cancel = menuItem('取消发送');
+  assert.equal(cancel.disabled, false);
+
+  outgoing.status = 'completed';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(menu(), null, 'completion closes the stale cancel menu');
+  cancel.dispatch('click');
+  assert.ok(!h.calls.some(({ cmd }) => cmd === 'recall_file'));
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /已接收，无法撤回|file-hint/);
+
+  openMenu(outgoing.file_id);
+  const disabledRecall = menuItem('撤回');
+  assert.equal(disabledRecall.disabled, true);
+  disabledRecall.dispatch('click');
+  assert.ok(!h.calls.some(({ cmd }) => cmd === 'recall_file'));
+  assert.equal(menuItem('打开目录').disabled, false);
+
+  openMenu(incoming.file_id);
+  assert.equal(menuItem('撤回'), undefined);
+  openMenu(image.file_id);
+  const imageRecall = menuItem('撤回');
+  assert.equal(imageRecall.disabled, false);
+  imageRecall.dispatch('click');
+  await flush();
+  assert.deepEqual(h.calls.filter(({ cmd }) => cmd === 'recall_file').map(({ args }) => args.fileId), [image.file_id]);
+});
+
 test('text message menu stays clickable across a timeline redraw and dismisses when the message disappears', async (t) => {
   const h = createHarness();
   t.after(() => h.win.triggerBeforeUnload());
