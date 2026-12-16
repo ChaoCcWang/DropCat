@@ -530,24 +530,66 @@ final class WindowLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testChatBackgroundStaysUniformAfterSendingAndReadReceipt() async throws {
-        let device = HistoricalDevice(id: "peer", name: "设备", note: nil, address: nil, pairingState: .available)
-        func chat(_ timeline: [ChatTimelineItem]?, background: Color) -> some View {
-            ZStack {
-                background
-                if let timeline {
-                    ChatView(
-                        device: device, isOnline: true, onlineInfo: nil, availablePaths: [],
-                        messages: [], files: [], timeline: timeline, hasMoreOlder: false, isLoadingOlder: false,
-                        loadOlder: {}, errorNotice: nil, isSwitchingTransport: false, transportNotice: nil,
-                        goBack: {}, onOpenChat: {}, onCloseChat: {}, sendMessage: { _, _ in nil },
-                        sendFiles: { _ in }, sendImages: { _ in }, retryMessage: { _ in }, recallMessage: { _ in },
-                        recallFile: { _ in }, clearHistory: {}, clearSession: {}, connectPaired: {}, switchTransport: { _ in false }
-                    )
-                }
+    private func hostedChat(_ timeline: [ChatTimelineItem]?, background: Color = .clear) -> some View {
+        ZStack {
+            background
+            if let timeline {
+                ChatView(
+                    device: HistoricalDevice(id: "peer", name: "设备", note: nil, address: nil, pairingState: .available),
+                    isOnline: true, onlineInfo: nil, availablePaths: [],
+                    messages: [], files: [], timeline: timeline, hasMoreOlder: false, isLoadingOlder: false,
+                    loadOlder: {}, errorNotice: nil, isSwitchingTransport: false, transportNotice: nil,
+                    goBack: {}, onOpenChat: {}, onCloseChat: {}, sendMessage: { _, _ in nil },
+                    sendFiles: { _ in }, sendImages: { _ in }, retryMessage: { _ in }, recallMessage: { _ in },
+                    recallFile: { _ in }, clearHistory: {}, clearSession: {}, connectPaired: {}, switchTransport: { _ in false }
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testChatShowsLatestHistoryWithoutScrollingWhenOpened() async throws {
+        let size = WindowLayout.defaultContentSize
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: hostedChat(nil))
+        window.contentView = host
+        let latest = "最新消息"
+        let timeline = (0..<19).map { index in
+            let text = "历史消息 \(index)\n" + String(repeating: "较长的历史消息\n", count: index % 6 == 0 ? 24 : 0)
+            return chatMessage(text, direction: .incoming)
+        } + [chatMessage(latest, direction: .incoming)]
+
+        func afterLayout() async {
+            host.layoutSubtreeIfNeeded()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
             }
         }
 
+        func isLatestVisible(in view: NSView, viewport: NSClipView? = nil) -> Bool {
+            let viewport = (view as? NSScrollView)?.contentView ?? viewport
+            if let text = view as? CopyableNSTextView, text.string == latest, let viewport {
+                return viewport.bounds.intersects(viewport.convert(text.bounds, from: text))
+            }
+            return view.subviews.contains { isLatestVisible(in: $0, viewport: viewport) }
+        }
+
+        for opensWithHistory in [false, true] {
+            host.rootView = hostedChat(opensWithHistory ? timeline : [])
+            await afterLayout()
+            if !opensWithHistory { host.rootView = hostedChat(timeline) }
+            for _ in 0..<10 {
+                await afterLayout()
+                if isLatestVisible(in: host) { break }
+            }
+            XCTAssertTrue(isLatestVisible(in: host), "打开会话时无需手动滚动即可看到最新历史消息 (预加载: \(opensWithHistory))")
+            host.rootView = hostedChat(nil)
+            await afterLayout()
+        }
+    }
+
+    @MainActor
+    func testChatBackgroundStaysUniformAfterSendingAndReadReceipt() async throws {
         let size = WindowLayout.defaultContentSize
         let sent = chatMessage("hello", direction: .outgoing)
         let read = chatMessage("hello", direction: .outgoing, readAtMs: 100)
@@ -559,7 +601,7 @@ final class WindowLayoutTests: XCTestCase {
             let background = Color(.sRGB, red: gray, green: gray, blue: gray)
             let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: name)
-            let host = NSHostingView(rootView: chat(nil, background: background))
+            let host = NSHostingView(rootView: hostedChat(nil, background: background))
             window.contentView = host
 
             func snapshot() throws -> NSBitmapImageRep {
@@ -577,7 +619,7 @@ final class WindowLayoutTests: XCTestCase {
             // Render the plain surface through the same color pipeline as the chat.
             let expected = try pixel(in: snapshot(), x: 0.5, y: 0.5)
             for (stage, timeline) in stages {
-                host.rootView = chat(timeline, background: background)
+                host.rootView = hostedChat(timeline, background: background)
                 host.layoutSubtreeIfNeeded()
                 // The timeline schedules bottom scrolling on the main queue.
                 await withCheckedContinuation { continuation in

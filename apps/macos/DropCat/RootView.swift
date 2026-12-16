@@ -2221,6 +2221,11 @@ struct ChatView: View {
                 case .file(let file): fileRow(file).id(item.id)
                 }
             }
+            // Scrolling to a target inside the lazy stack lays out the last rows.
+            // Its 4 pt height plus the 12 pt stack spacing preserves the bottom inset.
+            Color.clear.frame(height: 4)
+                .id(ChatScrollAnchor.bottom)
+                .allowsHitTesting(false)
         }
     }
 
@@ -2239,21 +2244,16 @@ struct ChatView: View {
 
     private func chatTimelineScrollView(_ proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
         ScrollView {
-            VStack(spacing: 0) {
-                chatTimelineRows
-                    .padding([.top, .horizontal], 16)
-                // Scroll to the end of the bottom padding, not the last bubble.
-                Color.clear.frame(height: 16).id(ChatScrollAnchor.bottom)
-                    .allowsHitTesting(false)
-            }
-            .background {
-                GeometryReader { content in
-                    Color.clear.preference(key: ChatScrollMetricsKey.self, value: ChatScrollMetrics(
-                        contentFrame: content.frame(in: .named(ChatScrollAnchor.viewport)),
-                        viewportHeight: viewportHeight
-                    ))
+            chatTimelineRows
+                .padding([.top, .horizontal], 16)
+                .background {
+                    GeometryReader { content in
+                        Color.clear.preference(key: ChatScrollMetricsKey.self, value: ChatScrollMetrics(
+                            contentFrame: content.frame(in: .named(ChatScrollAnchor.viewport)),
+                            viewportHeight: viewportHeight
+                        ))
+                    }
                 }
-            }
         }
         // Let the root window surface show through the timeline's AppKit scroll view.
         .scrollContentBackground(.hidden)
