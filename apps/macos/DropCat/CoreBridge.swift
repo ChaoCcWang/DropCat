@@ -395,6 +395,7 @@ enum FileTransferStatus: UInt8, Equatable, Sendable {
     case completed = 3
     case failed = 4
     case rejected = 5
+    case waitingForResume = 6
 
     var displayLabel: String {
         switch self {
@@ -410,6 +411,8 @@ enum FileTransferStatus: UInt8, Equatable, Sendable {
             return "传输失败"
         case .rejected:
             return "已拒绝"
+        case .waitingForResume:
+            return "连接中断，等待续传"
         }
     }
 }
@@ -2314,6 +2317,8 @@ final class CoreBridge: ObservableObject {
     private var lastReadIncomingCounts: [String: UInt64] = [:]
     private var lastNotifiedIncomingCounts: [String: UInt64] = [:]
     private var summariesInitialized = false
+    /// 最近一次成功拉取会话摘要时对应的事件序号；无新事件时跳过摘要查库。
+    private var conversationSummariesSequence: UInt64?
     private var connectWatchdogTask: Task<Void, Never>?
     /// 已尝试自动接收的文件请求，避免同一请求在轮询中重复触发。
     private var autoAcceptingOfferIds: Set<String> = []
@@ -2879,10 +2884,12 @@ final class CoreBridge: ObservableObject {
     private func syncRuntimeSnapshot(databaseURL: URL?) async {
         let currentGeneration = runtimeGeneration
         let handle = coreHandle
+        let requestedSummarySequence = lastEventSequence
+        let shouldRefreshSummaries = conversationSummariesSequence != requestedSummarySequence
         let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates, currentRelayPairingPeers, currentRelayPairingAvailable, currentDeviceRelayPairingCandidates) = await Task.detached(priority: .userInitiated) {
             () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [RelayPairingPeerInfo], Bool, [DeviceRelayPairingPeer]) in
             let summaryList: [DeviceConversationSummary]?
-            if let path = try? Self.resolveDatabaseURL(databaseURL) {
+            if shouldRefreshSummaries, let path = try? Self.resolveDatabaseURL(databaseURL) {
                 summaryList = handle.conversationSummaries(path: path.path)
             } else {
                 summaryList = nil
@@ -2990,7 +2997,11 @@ final class CoreBridge: ObservableObject {
         syncAwdlTransportContext()
         await evaluateAwdlAutoReconnect()
         if let summaries {
-            applyConversationSummaries(summaries)
+            let isNewer = conversationSummariesSequence.map { requestedSummarySequence >= $0 } ?? true
+            if isNewer {
+                applyConversationSummaries(summaries)
+                conversationSummariesSequence = requestedSummarySequence
+            }
         }
         if pendingFileOffers != offers {
             let newOffers = offers.filter { o in
@@ -3029,7 +3040,7 @@ final class CoreBridge: ObservableObject {
         if selectedChatPeerId != nil {
             let hasPendingOutgoing = activeChatMessages.contains(where: { $0.status == .pending })
             let hasActiveTransfers = activeChatFiles.contains(where: {
-                $0.status == .pending || $0.status == .accepted || $0.status == .transferring
+                $0.status == .pending || $0.status == .accepted || $0.status == .transferring || $0.status == .waitingForResume
             })
             if shouldRefreshChat || hasPendingOutgoing || hasActiveTransfers || lastChatSequence != lastEventSequence {
                 await refreshActiveChatMessages(databaseURL: databaseURL)
@@ -3158,6 +3169,7 @@ final class CoreBridge: ObservableObject {
             return false
         }
         databaseIssue = nil
+        conversationSummariesSequence = nil
         refreshHistory(databaseURL: targetURL)
         // The failed startup that produced the recovery UI may have left
         // listenPort == 0; always try to start the runtime after a reset.
@@ -4922,6 +4934,7 @@ final class CoreBridge: ObservableObject {
         lastReadIncomingCounts = [:]
         lastNotifiedIncomingCounts = [:]
         summariesInitialized = false
+        conversationSummariesSequence = nil
         updateDockBadge()
         chatErrorNotice = nil
         chatTransportNotice = nil

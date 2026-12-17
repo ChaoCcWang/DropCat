@@ -1041,6 +1041,13 @@ impl Storage {
         }
         Ok(())
     }
+    pub fn fail_unfinished_transfers(&self, error: &str) -> Result<usize> {
+        self.history.execute(
+            "UPDATE transfers SET status='failed', error=?1
+             WHERE status IN ('pending', 'accepted', 'transferring')",
+            [error],
+        ).map_err(Error::from)
+    }
     pub fn update_file_location(
         &self,
         id: &str,

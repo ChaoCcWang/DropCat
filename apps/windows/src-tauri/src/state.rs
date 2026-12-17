@@ -1591,6 +1591,8 @@ fn chat_message_dto(service: &CoreService, m: StoredMessage) -> ChatMessageDto {
 }
 
 fn file_transfer_dto(f: FileTransferRecord) -> FileTransferDto {
+    let status = if f.is_waiting_for_resume() { "waiting_for_resume" } else { transfer_status_str(f.status) };
+    let error = f.display_error().map(str::to_owned);
     FileTransferDto {
         file_id: f.file_id,
         request_id: f.request_id,
@@ -1599,10 +1601,10 @@ fn file_transfer_dto(f: FileTransferRecord) -> FileTransferDto {
         name: f.name,
         total_bytes: f.size,
         transferred_bytes: f.bytes_transferred,
-        status: transfer_status_str(f.status).to_owned(),
+        status: status.to_owned(),
         local_path: f.local_path,
         digest: f.digest,
-        error: f.error,
+        error,
         created_at_ms: f.created_at,
         recalled_at_ms: f.recalled_at,
         read_at_ms: f.read_at,

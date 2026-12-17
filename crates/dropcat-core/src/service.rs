@@ -53,6 +53,8 @@ pub const TRANSFER_STATUS_TRANSFERRING: u8 = 2;
 pub const TRANSFER_STATUS_COMPLETED: u8 = 3;
 pub const TRANSFER_STATUS_FAILED: u8 = 4;
 pub const TRANSFER_STATUS_REJECTED: u8 = 5;
+pub const TRANSFER_STATUS_WAITING_FOR_RESUME: u8 = 6;
+pub(crate) const FILE_RESUME_WAITING: &str = "dropcat:file-waiting-for-resume";
 
 pub const FILE_KIND_FILE: u8 = 0;
 pub const FILE_KIND_IMAGE: u8 = 1;
@@ -103,6 +105,21 @@ pub struct FileTransferRecord {
     pub created_at: i64,
     pub recalled_at: Option<i64>,
     pub read_at: Option<i64>,
+}
+
+impl FileTransferRecord {
+    pub fn is_waiting_for_resume(&self) -> bool {
+        self.status == StoredTransferStatus::Transferring && self.error.as_deref() == Some(FILE_RESUME_WAITING)
+    }
+
+    fn status_code(&self) -> u8 {
+        if self.is_waiting_for_resume() { TRANSFER_STATUS_WAITING_FOR_RESUME }
+        else { transfer_status_code(self.status) }
+    }
+
+    pub fn display_error(&self) -> Option<&str> {
+        if self.is_waiting_for_resume() { None } else { self.error.as_deref() }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1382,6 +1399,14 @@ impl CoreService {
             .create_file_transfer(&file, &transfer)
             .map_err(|_| CoreError::Unavailable)?;
         Ok(guard.record_change())
+    }
+
+    pub(crate) fn fail_interrupted_file_transfers(&self) -> Result<(), CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let changed = guard.storage.fail_unfinished_transfers("应用已重启，传输中断")
+            .map_err(|_| CoreError::Unavailable)?;
+        if changed != 0 { guard.record_change(); }
+        Ok(())
     }
 
     /// 更新指定文件的传输状态与已传字节进度。
@@ -3131,6 +3156,8 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
                 );
             }
             TimelineItem::File(file) => {
+                let status = file.status_code();
+                let error = file.display_error().unwrap_or_default().to_owned();
                 let Ok(file_id) = CString::new(file.file_id) else {
                     return -3;
                 };
@@ -3146,7 +3173,7 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
                 let Ok(digest) = CString::new(file.digest.unwrap_or_default()) else {
                     return -3;
                 };
-                let Ok(error) = CString::new(file.error.unwrap_or_default()) else {
+                let Ok(error) = CString::new(error) else {
                     return -3;
                 };
                 file_callback(
@@ -3158,7 +3185,7 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
                     name.as_ptr(),
                     file.size,
                     file.bytes_transferred,
-                    transfer_status_code(file.status),
+                    status,
                     local_path.as_ptr(),
                     digest.as_ptr(),
                     error.as_ptr(),
@@ -3566,6 +3593,8 @@ pub unsafe extern "C" fn dropcat_core_files(
     let rows: Result<Vec<_>, _> = files
         .into_iter()
         .map(|f| {
+            let status = f.status_code();
+            let error = CString::new(f.display_error().unwrap_or_default())?;
             Ok((
                 CString::new(f.file_id)?,
                 CString::new(f.request_id)?,
@@ -3573,10 +3602,10 @@ pub unsafe extern "C" fn dropcat_core_files(
                 CString::new(f.name)?,
                 f.size,
                 f.bytes_transferred,
-                transfer_status_code(f.status),
+                status,
                 CString::new(f.local_path.unwrap_or_default())?,
                 CString::new(f.digest.unwrap_or_default())?,
-                CString::new(f.error.unwrap_or_default())?,
+                error,
                 f.created_at,
                 file_kind_code(f.kind),
                 f.recalled_at.unwrap_or(0),

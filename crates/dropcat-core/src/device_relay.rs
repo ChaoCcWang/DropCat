@@ -1393,6 +1393,7 @@ mod tests {
         rt.online_peers.lock().unwrap().insert(
             key,
             OnlinePeerEntry {
+                wired: false,
                 conn_id: conn,
                 display_name: "peer".into(),
                 remote_addr: String::new(),

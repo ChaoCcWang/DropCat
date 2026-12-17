@@ -1958,7 +1958,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func fileHoverMenu(_ file: FileTransferItem) -> some View {
-        let unfinished = file.status == .pending || file.status == .accepted || file.status == .transferring
+        let unfinished = file.status == .pending || file.status == .accepted || file.status == .transferring || file.status == .waitingForResume
         Menu {
             if let path = file.localPath {
                 Button("打开目录") {
@@ -2826,6 +2826,9 @@ private struct FileMessageBubble: View {
         case .transferring:
             let pct = Int((progressFraction * 100).rounded())
             return "传输中 \(pct)%"
+        case .waitingForResume:
+            let pct = Int((progressFraction * 100).rounded())
+            return "等待续传 \(pct)%"
         case .completed:
             return "完成"
         case .rejected:
@@ -2839,7 +2842,7 @@ private struct FileMessageBubble: View {
         switch file.status {
         case .completed:
             return .green
-        case .rejected:
+        case .rejected, .waitingForResume:
             return .orange
         case .failed:
             return .red
@@ -2909,7 +2912,7 @@ private struct FileMessageBubble: View {
                             .clipShape(Capsule())
                     }
 
-                    if isTransferring {
+                    if isTransferring || file.status == .waitingForResume {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule()

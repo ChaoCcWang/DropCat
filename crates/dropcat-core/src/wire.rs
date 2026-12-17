@@ -34,6 +34,8 @@ const PATH_SWITCH_BYTES: usize = 1 + 32 + 32;
 pub const DEVICE_RELAY_MINOR: u16 = 4;
 pub(crate) const DEVICE_RELAY_FLOW_MINOR: u16 = 6;
 pub(crate) const DEVICE_RELAY_NAME_MINOR: u16 = 7;
+pub(crate) const FILE_RESUME_MINOR: u16 = 8;
+pub(crate) const LAN_LINK_MEDIUM_MINOR: u16 = 9;
 const NAMED_CANDIDATE_HEADER: usize = 1 + 32 + 8 + 4;
 pub(crate) const DEVICE_RELAY_WINDOW: u8 = 8;
 pub const MAX_DEVICE_RELAY_FRAGMENT: usize = 16 * 1024;
@@ -277,6 +279,13 @@ pub struct FileOfferEntry {
     pub size: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FileResumeState {
+    Unavailable,
+    Completed,
+    Partial { offset: u64, prefix_sha256: [u8; 32] },
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FrameTag {
@@ -298,6 +307,7 @@ enum FrameTag {
     PathProbe = 0x14,
     /// ProbeOnly 连接的探针响应。
     PathProbeAck = 0x15,
+    LanLinkMedium = 0x16,
     MessageEncrypted = 0x20,
     MessageAck = 0x21,
     ReadReceipt = 0x22,
@@ -314,6 +324,8 @@ enum FrameTag {
     FileCancel = 0x35,
     /// 图片消息请求；接收端按策略自动接收，不进入人工确认流程。
     ImageOffer = 0x37,
+    FileResume = 0x38,
+    FileResumeResponse = 0x39,
     DeviceRelayControl = 0x40,
     DeviceRelayData = 0x41,
     PathSwitch = 0x42,
@@ -338,6 +350,7 @@ impl TryFrom<u8> for FrameTag {
             0x13 => Ok(Self::PeerEndpoints),
             0x14 => Ok(Self::PathProbe),
             0x15 => Ok(Self::PathProbeAck),
+            0x16 => Ok(Self::LanLinkMedium),
             0x20 => Ok(Self::MessageEncrypted),
             0x21 => Ok(Self::MessageAck),
             0x22 => Ok(Self::ReadReceipt),
@@ -352,6 +365,8 @@ impl TryFrom<u8> for FrameTag {
             0x35 => Ok(Self::FileCancel),
             0x36 => Ok(Self::FileProgress),
             0x37 => Ok(Self::ImageOffer),
+            0x38 => Ok(Self::FileResume),
+            0x39 => Ok(Self::FileResumeResponse),
             0x40 => Ok(Self::DeviceRelayControl),
             0x41 => Ok(Self::DeviceRelayData),
             0x42 => Ok(Self::PathSwitch),
@@ -413,6 +428,8 @@ pub enum WireFrame {
     PathProbeAck {
         nonce: u64,
     },
+    /// Whether this socket uses a confirmed physical Ethernet interface on the sender.
+    LanLinkMedium { wired: bool },
     /// 经每连接 MessageCryptoSession 二次加密（ChaCha20-Poly1305 AEAD）的文字消息帧。
     MessageEncrypted {
         seq: u64,
@@ -488,6 +505,9 @@ pub enum WireFrame {
         file_id: [u8; 16],
         transferred: u64,
     },
+    /// 在新会话上查询本次请求中已获接收许可的文件断点。
+    FileResume { request_id: [u8; 16], files: Vec<[u8; 16]> },
+    FileResumeResponse { request_id: [u8; 16], files: Vec<([u8; 16], FileResumeState)> },
     /// 中止整个文件传输请求。
     FileCancel {
         request_id: [u8; 16],
@@ -519,6 +539,7 @@ impl WireFrame {
             Self::PeerEndpoints { .. } => FrameTag::PeerEndpoints,
             Self::PathProbe { .. } => FrameTag::PathProbe,
             Self::PathProbeAck { .. } => FrameTag::PathProbeAck,
+            Self::LanLinkMedium { .. } => FrameTag::LanLinkMedium,
             Self::MessageEncrypted { .. } => FrameTag::MessageEncrypted,
             Self::FormattedMessageEncrypted { .. } => FrameTag::FormattedMessageEncrypted,
             Self::MessageAck { .. } => FrameTag::MessageAck,
@@ -532,6 +553,8 @@ impl WireFrame {
             Self::FileComplete { .. } => FrameTag::FileComplete,
             Self::FileResult { .. } => FrameTag::FileResult,
             Self::FileProgress { .. } => FrameTag::FileProgress,
+            Self::FileResume { .. } => FrameTag::FileResume,
+            Self::FileResumeResponse { .. } => FrameTag::FileResumeResponse,
             Self::FileCancel { .. } => FrameTag::FileCancel,
             Self::DeviceRelayControl(_) => FrameTag::DeviceRelayControl,
             Self::PathSwitch { .. } => FrameTag::PathSwitch,
@@ -606,6 +629,7 @@ impl WireFrame {
                 }
                 Ok(buf)
             }
+            Self::LanLinkMedium { wired } => Ok(vec![u8::from(*wired)]),
             Self::PathProbe { nonce } | Self::PathProbeAck { nonce } => {
                 Ok(nonce.to_be_bytes().to_vec())
             }
@@ -759,6 +783,27 @@ impl WireFrame {
                 payload.extend(bytes);
                 Ok(payload)
             }
+            Self::FileResume { request_id, files } => {
+                let mut buf = encode_resume_header(request_id, files.len())?;
+                for id in files { buf.extend_from_slice(id); }
+                Ok(buf)
+            }
+            Self::FileResumeResponse { request_id, files } => {
+                let mut buf = encode_resume_header(request_id, files.len())?;
+                for (id, state) in files {
+                    buf.extend_from_slice(id);
+                    match state {
+                        FileResumeState::Unavailable => buf.push(0),
+                        FileResumeState::Completed => buf.push(1),
+                        FileResumeState::Partial { offset, prefix_sha256 } => {
+                            buf.push(2);
+                            buf.extend_from_slice(&offset.to_be_bytes());
+                            buf.extend_from_slice(prefix_sha256);
+                        }
+                    }
+                }
+                Ok(buf)
+            }
             Self::FileCancel { request_id, reason } => {
                 let bytes = reason.as_bytes();
                 if bytes.len() > 512 {
@@ -874,6 +919,11 @@ impl WireFrame {
                 );
                 Ok(Self::PathProbe { nonce })
             }
+            FrameTag::LanLinkMedium => match payload {
+                [0] => Ok(Self::LanLinkMedium { wired: false }),
+                [1] => Ok(Self::LanLinkMedium { wired: true }),
+                _ => Err(invalid("局域网连接介质标记无效")),
+            },
             FrameTag::PathProbeAck => {
                 let nonce = u64::from_be_bytes(
                     payload
@@ -1123,6 +1173,43 @@ impl WireFrame {
                     transferred,
                 })
             }
+            FrameTag::FileResume | FrameTag::FileResumeResponse => {
+                let error = || invalid("文件续传帧无效");
+                let (request_id, mut rest) = payload.split_at_checked(16).ok_or_else(error)?;
+                let request_id = request_id.try_into().map_err(|_| error())?;
+                if tag == FrameTag::FileResume {
+                    let chunks = rest.chunks_exact(16);
+                    if !chunks.remainder().is_empty() || !(1..=MAX_FILES_PER_OFFER).contains(&chunks.len()) {
+                        return Err(error());
+                    }
+                    let files = chunks.map(|id| id.try_into().expect("exact ID length")).collect();
+                    return Ok(Self::FileResume { request_id, files });
+                }
+                let mut files = Vec::new();
+                while !rest.is_empty() {
+                    if files.len() == MAX_FILES_PER_OFFER { return Err(error()); }
+                    let (id, tail) = rest.split_at_checked(16).ok_or_else(error)?;
+                    let (code, tail) = tail.split_first().ok_or_else(error)?;
+                    rest = tail;
+                    let state = match code {
+                        0 => FileResumeState::Unavailable,
+                        1 => FileResumeState::Completed,
+                        2 => {
+                            let (offset, tail) = rest.split_at_checked(8).ok_or_else(error)?;
+                            let (prefix_sha256, tail) = tail.split_at_checked(32).ok_or_else(error)?;
+                            rest = tail;
+                            FileResumeState::Partial {
+                                offset: u64::from_be_bytes(offset.try_into().map_err(|_| error())?),
+                                prefix_sha256: prefix_sha256.try_into().map_err(|_| error())?,
+                            }
+                        }
+                        _ => return Err(error()),
+                    };
+                    files.push((id.try_into().map_err(|_| error())?, state));
+                }
+                if files.is_empty() { return Err(error()); }
+                Ok(Self::FileResumeResponse { request_id, files })
+            }
             FrameTag::PathSwitch => {
                 let step = match payload.first() {
                     Some(0) => PathSwitchStep::Candidate,
@@ -1259,12 +1346,30 @@ fn decode_file_entries(payload: &[u8]) -> io::Result<([u8; 16], Vec<FileOfferEnt
     Ok((request_id, files))
 }
 
+fn encode_resume_header(request_id: &[u8; 16], count: usize) -> io::Result<Vec<u8>> {
+    if !(1..=MAX_FILES_PER_OFFER).contains(&count) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "续传文件数量无效"));
+    }
+    Ok(request_id.to_vec())
+}
+
 fn validate_payload_len(
     tag: FrameTag,
     payload_len: usize,
     max_file_chunk: usize,
     error_kind: io::ErrorKind,
 ) -> io::Result<()> {
+    let resume_entry_max = match tag {
+        FrameTag::FileResume => 16,
+        FrameTag::FileResumeResponse => 57,
+        _ => 0,
+    };
+    if resume_entry_max != 0 && !(32..=16 + MAX_FILES_PER_OFFER * resume_entry_max).contains(&payload_len) {
+        return Err(io::Error::new(error_kind, "文件续传帧长度无效"));
+    }
+    if tag == FrameTag::LanLinkMedium && payload_len != 1 {
+        return Err(io::Error::new(error_kind, "局域网连接介质帧长度无效"));
+    }
     if tag == FrameTag::PathSwitch && payload_len != PATH_SWITCH_BYTES {
         return Err(io::Error::new(error_kind, "路径切换帧长度无效"));
     }
@@ -1321,6 +1426,9 @@ fn parse_header(
         ));
     }
     let tag = FrameTag::try_from(header[6])?;
+    if tag == FrameTag::LanLinkMedium && version.minor < LAN_LINK_MEDIUM_MINOR {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "局域网连接介质帧版本无效"));
+    }
     if tag == FrameTag::PathSwitch && version.minor < PATH_SWITCH_MINOR {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "路径切换帧版本无效"));
     }
@@ -1401,6 +1509,9 @@ pub fn try_decode_buffered_with_limit(
 }
 
 fn decode_versioned_payload(version: ProtocolVersion, tag: FrameTag, payload: &[u8]) -> io::Result<WireFrame> {
+    if matches!(tag, FrameTag::FileResume | FrameTag::FileResumeResponse) && version.minor < FILE_RESUME_MINOR {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "文件续传帧版本无效"));
+    }
     if tag == FrameTag::DeviceRelayControl && matches!(payload.first(), Some(7 | 8))
         && version.minor < DEVICE_RELAY_FLOW_MINOR
     {
@@ -1481,6 +1592,8 @@ mod tests {
             },
             WireFrame::PathProbe { nonce: 0x01020304 },
             WireFrame::PathProbeAck { nonce: 0x01020304 },
+            WireFrame::LanLinkMedium { wired: false },
+            WireFrame::LanLinkMedium { wired: true },
             WireFrame::MessageEncrypted {
                 seq: 7,
                 message_id: [0x66; 16],
@@ -1581,6 +1694,39 @@ mod tests {
         oversized[6] = FrameTag::PairingHello as u8;
         oversized[7..11].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES as u32) + 1).to_be_bytes());
         assert!(read_frame(&mut io::Cursor::new(oversized)).is_err());
+    }
+
+    #[test]
+    fn lan_medium_is_versioned_and_rejects_invalid_values() {
+        let frame = WireFrame::LanLinkMedium { wired: true };
+        let mut encoded = encode_frame(&frame).unwrap();
+        assert_eq!(read_frame(&mut encoded.as_slice()).unwrap().1, frame);
+        encoded[HEADER_LEN] = 2;
+        assert!(read_frame(&mut encoded.as_slice()).is_err());
+        encoded[HEADER_LEN] = 1;
+        encoded[4..6].copy_from_slice(&(LAN_LINK_MEDIUM_MINOR - 1).to_be_bytes());
+        assert!(read_frame(&mut encoded.as_slice()).is_err());
+    }
+
+    #[test]
+    fn resume_frames_require_the_new_minor_and_bounded_entries() {
+        let request_id = [1; 16];
+        for frame in [
+            WireFrame::FileResume { request_id, files: vec![[2; 16], [3; 16]] },
+            WireFrame::FileResumeResponse { request_id, files: vec![
+                ([2; 16], FileResumeState::Partial { offset: 123, prefix_sha256: [4; 32] }),
+                ([3; 16], FileResumeState::Completed),
+                ([5; 16], FileResumeState::Unavailable),
+            ] },
+        ] {
+            let mut bytes = encode_frame(&frame).unwrap();
+            assert_eq!(read_frame(&mut bytes.as_slice()).unwrap().1, frame);
+            assert!(read_frame(&mut &bytes[..bytes.len() - 1]).is_err());
+            bytes[4..6].copy_from_slice(&(FILE_RESUME_MINOR - 1).to_be_bytes());
+            assert!(read_frame(&mut bytes.as_slice()).is_err());
+        }
+        assert!(encode_frame(&WireFrame::FileResume { request_id, files: vec![] }).is_err());
+        assert!(encode_frame(&WireFrame::FileResume { request_id, files: vec![[2; 16]; MAX_FILES_PER_OFFER + 1] }).is_err());
     }
 
     #[test]

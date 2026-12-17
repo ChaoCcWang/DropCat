@@ -609,6 +609,15 @@ test('renderFileBubble renders progress bar, statuses, actions, and escapes XSS'
   assert.doesNotMatch(transferringHtml, /<script>/);
   assert.match(transferringHtml, /&lt;script&gt;x&lt;\/script&gt;\.zip/);
 
+  const waitingHtml = renderFileBubble({
+    file_id: 'paused', direction: 'outgoing', name: 'large.bin',
+    total_bytes: 40 * 1024 ** 2, transferred_bytes: 10 * 1024 ** 2,
+    status: 'waiting_for_resume', local_path: null, error: null, created_at_ms: 1000,
+  }, false, false, 1_500_000);
+  assert.match(waitingHtml, /等待续传 25%/);
+  assert.match(waitingHtml, /<progress class="file-progress" max="100" value="25"/);
+  assert.doesNotMatch(waitingHtml, /class="file-rate"|重新发送/);
+
   const completedHtml = renderFileBubble({
     file_id: 'f2', direction: 'incoming', name: 'ok.pdf',
     total_bytes: 1000, transferred_bytes: 1000, status: 'completed',

@@ -616,6 +616,7 @@ export function renderFileBubble(file, online, busy = false, bytesPerSecond = nu
     ['pending', ['等待确认', 'neutral']], ['accepted', ['准备传输', 'transferring']],
     ['transferring', [`传输中 ${percentage}%`, 'transferring']], ['completed', ['完成', 'success']],
     ['failed', ['失败', 'danger']], ['rejected', ['拒绝', 'warning']],
+    ['waiting_for_resume', [`等待续传 ${percentage}%`, 'warning']],
   ]).get(file.status) ?? ['状态未知', 'neutral'];
   const actions = (canOpenFile(file) ? iconButton('打开目录', 'folder', 'open-file', { id: file.file_id, css: 'sm bordered', blocked: busy }) : '')
     + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '');
@@ -634,7 +635,7 @@ export function renderFileBubble(file, online, busy = false, bytesPerSecond = nu
         </div>
         ${file.error ? `<div class="file-error${file.status === 'rejected' ? ' warning' : ''}">${e(file.error)}</div>` : ''}
         ${actions ? `<div class="file-actions">${actions}</div>` : ''}
-        ${transferring ? `<progress class="file-progress" max="100" value="${e(percentage)}" aria-label="文件传输进度"></progress>` : ''}
+        ${transferring || file.status === 'waiting_for_resume' ? `<progress class="file-progress" max="100" value="${e(percentage)}" aria-label="文件传输进度"></progress>` : ''}
       </div>
       ${outgoing ? '' : bubbleMenuButton(file.file_id, 'file')}
     </div>
@@ -1144,7 +1145,7 @@ function renderSettings(state) {
       button('重试读取', 'refresh-device-relay', { css: small, blocked: deviceRelay.loading })) : '');
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.16';
+  const appVersion = state.core?.app_version || '0.1.17';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -2138,7 +2139,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.16';
+    const currentVersion = state.core?.app_version || '0.1.17';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -2839,7 +2840,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       if (recallBlocked) {
         addItem('撤回', null);
       } else if (isOutgoing(file) && chatAvailable(chat)) {
-        const canRecall = (item) => item && (['pending', 'accepted', 'transferring'].includes(item.status)
+        const canRecall = (item) => item && (['pending', 'accepted', 'transferring', 'waiting_for_resume'].includes(item.status)
           || (item.status === 'completed' && item.kind === 'image'));
         if (canRecall(file)) {
           const unfinished = file.status !== 'completed';

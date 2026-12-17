@@ -331,6 +331,79 @@ pub fn network_addresses() -> io::Result<Vec<NetworkAddress>> {
     Ok(addresses)
 }
 
+/// Prefer Ethernet only when the socket's local address uniquely identifies a wired interface.
+pub(crate) fn is_wired_lan_address(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return false;
+    }
+    let Ok(addresses) = network_addresses() else { return false };
+    let mut matches = addresses.iter().filter(|address| address.address == ip);
+    let Some(address) = matches.next() else { return false };
+    matches.next().is_none()
+        && !is_excluded_exchange_interface(&address.interface_name)
+        && is_wired_interface(address)
+}
+
+#[cfg(target_os = "macos")]
+fn is_wired_interface(address: &NetworkAddress) -> bool {
+    type CfRef = *const c_void;
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    extern "C" {
+        fn SCNetworkInterfaceCopyAll() -> CfRef;
+        fn SCNetworkInterfaceGetBSDName(interface: CfRef) -> CfRef;
+        fn SCNetworkInterfaceGetInterfaceType(interface: CfRef) -> CfRef;
+        static kSCNetworkInterfaceTypeEthernet: CfRef;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: CfRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
+        fn CFStringGetCString(string: CfRef, buffer: *mut c_char, capacity: isize, encoding: u32) -> u8;
+        fn CFEqual(a: CfRef, b: CfRef) -> u8;
+        fn CFRelease(object: CfRef);
+    }
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    let Ok(name) = CString::new(address.interface_name.as_str()) else { return false };
+    // All borrowed interface values remain valid for the lifetime of the retained array.
+    unsafe {
+        let all = SCNetworkInterfaceCopyAll();
+        if all.is_null() { return false; }
+        let wired = (0..CFArrayGetCount(all)).any(|index| {
+            let interface = CFArrayGetValueAtIndex(all, index);
+            if interface.is_null() { return false; }
+            let bsd = SCNetworkInterfaceGetBSDName(interface);
+            let kind = SCNetworkInterfaceGetInterfaceType(interface);
+            let mut bytes = [0; libc::IFNAMSIZ];
+            !bsd.is_null() && !kind.is_null()
+                && CFStringGetCString(bsd, bytes.as_mut_ptr(), bytes.len() as isize, CF_STRING_ENCODING_UTF8) != 0
+                && std::ffi::CStr::from_ptr(bytes.as_ptr()) == name.as_c_str()
+                && CFEqual(kind, kSCNetworkInterfaceTypeEthernet) != 0
+        });
+        CFRelease(all);
+        wired
+    }
+}
+
+#[cfg(windows)]
+fn is_wired_interface(address: &NetworkAddress) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2, IF_TYPE_ETHERNET_CSMACD};
+    use windows_sys::Win32::NetworkManagement::Ndis::{NdisPhysicalMediumWirelessLan, NdisPhysicalMediumNative802_11};
+    let Some(index) = address.interface_index.filter(|index| *index != 0) else { return false };
+    // GetIfEntry2 takes a zero-initialized row with just the interface index populated.
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceIndex = index;
+    const HARDWARE_INTERFACE: u8 = 1;
+    (unsafe { GetIfEntry2(&mut row) }) == 0
+        && row.Type == IF_TYPE_ETHERNET_CSMACD
+        && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0
+        && !matches!(row.PhysicalMediumType, NdisPhysicalMediumWirelessLan | NdisPhysicalMediumNative802_11)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn is_wired_interface(_address: &NetworkAddress) -> bool {
+    false
+}
+
 /// 将系统报告的 IPv4 地址转换为有限的本地发现候选，不发送网络请求。
 ///
 /// 仅接受 RFC 1918 私网及 IPv4 链路本地地址。每个较大的网段收窄到

@@ -379,6 +379,10 @@ impl StagedFileReceiver {
         self.written
     }
 
+    pub(crate) fn prefix_sha256(&self) -> [u8; 32] {
+        self.hasher.clone().finalize().into()
+    }
+
     /// 校验总长度和 SHA-256 摘要，并采用非覆盖策略（同名自动追加 ` (1)`、` (2)`…）原子落盘。
     pub fn temp_path(&self) -> &Path {
         &self.temp_path
