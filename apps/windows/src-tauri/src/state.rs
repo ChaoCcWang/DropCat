@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dropcat_core::diag_log::{init_log_file, log_info, log_warn};
 use dropcat_core::lan_runtime::{
-    ActivePairingSnapshot, LanRuntime, OnlinePeerSnapshot, PeerPathSnapshot, DEFAULT_LISTEN_PORT,
+    ActivePairingSnapshot, DeviceRelayPairingCandidate, LanRuntime, OnlinePeerSnapshot,
+    PeerPathSnapshot, DEFAULT_LISTEN_PORT,
 };
 use dropcat_core::network_info::{build_discovery_scan_schedule, DiscoveryScanBudget};
 use dropcat_core::relay_runtime::{
@@ -178,6 +179,26 @@ pub struct RelayPairingPeerDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct DeviceRelayPairingCandidateDto {
+    pub via: String,
+    pub peer: String,
+    // The opaque u64 window handle must round-trip through JavaScript without rounding.
+    pub window: String,
+    pub display_name: Option<String>,
+}
+
+impl From<DeviceRelayPairingCandidate> for DeviceRelayPairingCandidateDto {
+    fn from(candidate: DeviceRelayPairingCandidate) -> Self {
+        Self {
+            via: candidate.via.to_string(),
+            peer: candidate.peer.to_string(),
+            window: candidate.window.to_string(),
+            display_name: candidate.display_name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct RelayCandidateDto {
     pub device_id: String,
     pub did_prefix: String,
@@ -207,6 +228,7 @@ pub struct AppSnapshotDto {
     pub relay_candidates: Vec<RelayCandidateDto>,
     pub relay_pairing_peers: Vec<RelayPairingPeerDto>,
     pub relay_pairing_available: bool,
+    pub device_relay_pairing_candidates: Vec<DeviceRelayPairingCandidateDto>,
     pub log_file_path: String,
     pub default_download_dir: String,
     pub effective_download_dir: String,
@@ -358,6 +380,21 @@ impl From<SettingsDto> for StoredSettings {
                     Some(t.to_owned())
                 }
             }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct DeviceRelaySettingsDto {
+    pub enabled: bool,
+    pub intro_seen: bool,
+}
+
+impl From<dropcat_storage::DeviceRelaySettings> for DeviceRelaySettingsDto {
+    fn from(settings: dropcat_storage::DeviceRelaySettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            intro_seen: settings.intro_seen,
         }
     }
 }
@@ -673,6 +710,15 @@ impl AppState {
             relay_candidates,
             relay_pairing_peers,
             relay_pairing_available,
+            device_relay_pairing_candidates: rt
+                .filter(|_| pairing_active)
+                .map(|r| {
+                    r.device_relay_pairing_candidates()
+                        .into_iter()
+                        .map(Into::into)
+                        .collect()
+                })
+                .unwrap_or_default(),
             log_file_path: self.log_file_path.display().to_string(),
             default_download_dir: default_dl.display().to_string(),
             effective_download_dir: effective_dl.display().to_string(),
@@ -912,6 +958,9 @@ impl AppState {
         self.service
             .exit_pairing_mode()
             .map_err(|e| e.to_string())?;
+        if let Some(rt) = self.current_runtime() {
+            rt.refresh_device_relay_pairing();
+        }
         self.notify_relay_refresh();
         Ok(true)
     }
@@ -1017,6 +1066,26 @@ impl AppState {
             .ok_or_else(|| "局域网安全运行时尚未启动。".to_owned())?;
         rt.connect_pairing_via_relay(did_prefix)
             .map_err(|_| "无法经中继发起配对（未处于配对模式或已有配对在进行）。".to_owned())?;
+        Ok(true)
+    }
+
+    pub fn connect_pairing_via_device_relay(
+        &self,
+        via: &str,
+        peer: &str,
+        window: &str,
+    ) -> Result<bool, String> {
+        let candidate = DeviceRelayPairingCandidate {
+            via: parse_device_id_hex(via).ok_or("中继设备 ID 无效。")?,
+            peer: parse_device_id_hex(peer).ok_or("配对候选设备 ID 无效。")?,
+            window: window.parse().map_err(|_| "配对窗口标识无效。")?,
+            display_name: None,
+        };
+        let rt = self
+            .current_runtime()
+            .ok_or("局域网安全运行时尚未启动。")?;
+        rt.connect_pairing_via_device_relay(candidate)
+            .map_err(|_| "无法经设备中继发起配对，请确认双方仍处于配对模式且候选可用。")?;
         Ok(true)
     }
 
@@ -1299,6 +1368,32 @@ impl AppState {
         Ok(true)
     }
 
+    pub fn get_device_relay_settings(&self) -> Result<DeviceRelaySettingsDto, String> {
+        let result = self.service.device_relay_settings();
+        if result.is_err() {
+            if let Some(runtime) = self.current_runtime() {
+                runtime.refresh_device_relay_authorization();
+            }
+        }
+        result
+            .map(Into::into)
+            .map_err(|e| format!("读取设备中继设置失败：{e}"))
+    }
+
+    pub fn update_device_relay_settings(
+        &self,
+        enabled: Option<bool>,
+        mark_intro_seen: bool,
+    ) -> Result<DeviceRelaySettingsDto, String> {
+        let result = self.service.update_device_relay_settings(enabled, mark_intro_seen);
+        if let Some(runtime) = self.current_runtime() {
+            runtime.refresh_device_relay_authorization();
+        }
+        result
+            .map(|(settings, _)| settings.into())
+            .map_err(|e| format!("保存设备中继设置失败：{e}"))
+    }
+
     pub fn test_relay_connection(&self, relay_url: String) -> RelayTestResultDto {
         let (result, detail) = test_relay_connection_core(&relay_url);
         let message = match result {
@@ -1557,6 +1652,71 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         cond()
+    }
+
+    #[test]
+    fn device_relay_intro_and_disable_are_persisted_independently_of_public_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            AppState::initialize_with(
+                dir.path().to_path_buf(),
+                Arc::new(HostDevProtectionBackend),
+                0,
+                false,
+            )
+            .unwrap()
+        };
+        let app = start();
+        let initial = app.get_device_relay_settings().unwrap();
+        assert!(initial.enabled);
+        assert!(!initial.intro_seen);
+        assert!(!app.service.can_forward_device_relay());
+
+        let public = app.get_settings();
+        let db = rusqlite::Connection::open(dir.path().join("devices.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_intro BEFORE UPDATE ON device_relay_settings
+             BEGIN SELECT RAISE(ABORT, 'write blocked'); END;",
+        )
+        .unwrap();
+        assert!(app.update_device_relay_settings(None, true).is_err());
+        assert!(!app.service.can_forward_device_relay());
+        assert!(!app.get_device_relay_settings().unwrap().intro_seen);
+        db.execute_batch("DROP TRIGGER deny_intro").unwrap();
+        drop(db);
+
+        assert!(app.update_device_relay_settings(None, true).unwrap().intro_seen);
+        assert!(app.service.can_forward_device_relay());
+        assert!(!app.update_device_relay_settings(Some(false), false).unwrap().enabled);
+        assert!(!app.service.can_forward_device_relay());
+        app.shutdown();
+        drop(app);
+
+        let restarted = start();
+        let persisted = restarted.get_device_relay_settings().unwrap();
+        assert!(persisted.intro_seen);
+        assert!(!persisted.enabled);
+        assert!(!restarted.service.can_forward_device_relay());
+        assert_eq!(restarted.get_settings().relay_enabled, public.relay_enabled);
+        assert_eq!(restarted.get_settings().relay_url, public.relay_url);
+        restarted.shutdown();
+    }
+
+    #[test]
+    fn device_relay_pairing_window_round_trips_as_a_string() {
+        let via = DeviceId::from_fingerprint([1; 32]);
+        let peer = DeviceId::from_fingerprint([2; 32]);
+        let dto = DeviceRelayPairingCandidateDto::from(DeviceRelayPairingCandidate {
+            via,
+            peer,
+            window: u64::MAX,
+            display_name: Some("目标 Mac".into()),
+        });
+        assert_eq!(dto.display_name.as_deref(), Some("目标 Mac"));
+        assert_eq!(dto.window, "18446744073709551615");
+        assert_eq!(dto.window.parse::<u64>().unwrap(), u64::MAX);
+        assert_eq!(parse_device_id_hex(&dto.via), Some(via));
+        assert_eq!(parse_device_id_hex(&dto.peer), Some(peer));
     }
 
     #[test]

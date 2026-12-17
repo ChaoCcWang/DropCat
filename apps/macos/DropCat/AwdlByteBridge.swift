@@ -45,6 +45,7 @@ struct AwdlBridgeConfig: Equatable, Sendable {
 /// 可注入的双向字节通道抽象，用于包装 `NWConnection` 与本机回环 TCP 套接字并支持无硬件单元测试。
 protocol AwdlByteChannel: AnyObject, Sendable {
     func receive(maxLength: Int, completion: @escaping @Sendable (Data?, Bool, Error?) -> Void)
+    /// 多次提交按调用顺序写入；调用方负责限制未完成的发送数量。
     func send(data: Data, isComplete: Bool, completion: @escaping @Sendable (Error?) -> Void)
     func cancel()
 }
@@ -119,15 +120,19 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
     private var isClosed = false
-    private var shutdownWriteSent = false
 
     private var pendingReadMaxLength: Int?
     private var pendingReadCompletion: (@Sendable (Data?, Bool, Error?) -> Void)?
 
-    private var pendingWriteData: Data = Data()
-    private var pendingWriteOffset: Int = 0
-    private var pendingWriteComplete: Bool = false
-    private var pendingWriteCompletion: (@Sendable (Error?) -> Void)?
+    private struct WriteRequest {
+        let data: Data
+        let isComplete: Bool
+        let completion: @Sendable (Error?) -> Void
+    }
+
+    private var pendingWrites: [WriteRequest] = []
+    private var pendingWriteOffset = 0
+    private var finalWriteQueued = false
 
     private var pendingSourceCancels: Int = 0
 
@@ -278,15 +283,15 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
                 completion(NSError(domain: NSPOSIXErrorDomain, code: Int(ECANCELED)))
                 return
             }
-            if self.isClosed || self.fd < 0 {
+            guard !self.isClosed, self.fd >= 0, !self.finalWriteQueued else {
                 completion(NSError(domain: NSPOSIXErrorDomain, code: Int(ECANCELED)))
                 return
             }
-            self.pendingWriteData = data
-            self.pendingWriteOffset = 0
-            self.pendingWriteComplete = isComplete
-            self.pendingWriteCompletion = completion
-            self.attemptWriteLocked()
+            self.finalWriteQueued = isComplete
+            self.pendingWrites.append(WriteRequest(data: data, isComplete: isComplete, completion: completion))
+            if self.writeSource == nil {
+                self.attemptWriteLocked()
+            }
         }
     }
 
@@ -330,47 +335,36 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
     }
 
     private func attemptWriteLocked() {
-        guard !isClosed, fd >= 0, let completion = pendingWriteCompletion else {
-            return
-        }
-        while pendingWriteOffset < pendingWriteData.count {
-            let remaining = pendingWriteData.count - pendingWriteOffset
-            let written: ssize_t = pendingWriteData.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.write(fd, base.advanced(by: pendingWriteOffset), remaining)
-            }
-            if written > 0 {
-                pendingWriteOffset += written
-            } else if written < 0 {
-                let err = errno
+        guard !isClosed, fd >= 0 else { return }
+        while let request = pendingWrites.first {
+            while pendingWriteOffset < request.data.count {
+                let remaining = request.data.count - pendingWriteOffset
+                let written = request.data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.write(fd, base.advanced(by: pendingWriteOffset), remaining)
+                }
+                if written > 0 {
+                    pendingWriteOffset += written
+                    continue
+                }
+                let err = written == 0 ? EIO : errno
+                if err == EINTR { continue }
                 if err == EAGAIN || err == EWOULDBLOCK {
                     armWriteSourceLocked()
                     return
                 }
-                pendingWriteData = Data()
-                pendingWriteOffset = 0
-                pendingWriteComplete = false
-                pendingWriteCompletion = nil
-                cancelWriteSourceLocked()
-                completion(NSError(domain: NSPOSIXErrorDomain, code: Int(err)))
+                closeLocked(writeError: err)
                 return
-            } else {
-                break
             }
-        }
 
-        let shouldHalfClose = pendingWriteComplete
-        pendingWriteData = Data()
-        pendingWriteOffset = 0
-        pendingWriteComplete = false
-        pendingWriteCompletion = nil
+            pendingWrites.removeFirst()
+            pendingWriteOffset = 0
+            if request.isComplete {
+                _ = Darwin.shutdown(fd, SHUT_WR)
+            }
+            request.completion(nil)
+        }
         cancelWriteSourceLocked()
-
-        if shouldHalfClose && !shutdownWriteSent && fd >= 0 {
-            shutdownWriteSent = true
-            _ = Darwin.shutdown(fd, SHUT_WR)
-        }
-        completion(nil)
     }
 
     private func armReadSourceLocked() {
@@ -421,7 +415,7 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
         }
     }
 
-    private func closeLocked() {
+    private func closeLocked(writeError: Int32 = ECANCELED) {
         if isClosed { return }
         isClosed = true
 
@@ -429,11 +423,9 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
         pendingReadCompletion = nil
         pendingReadMaxLength = nil
 
-        let writeComp = pendingWriteCompletion
-        pendingWriteCompletion = nil
-        pendingWriteData = Data()
+        let writes = pendingWrites
+        pendingWrites = []
         pendingWriteOffset = 0
-        pendingWriteComplete = false
 
         cancelReadSourceLocked()
         cancelWriteSourceLocked()
@@ -443,8 +435,11 @@ final class LoopbackTcpByteChannel: AwdlByteChannel, @unchecked Sendable {
             fd = -1
         }
 
+        let error = NSError(domain: NSPOSIXErrorDomain, code: Int(writeError))
+        for request in writes {
+            request.completion(error)
+        }
         readComp?(nil, true, nil)
-        writeComp?(NSError(domain: NSPOSIXErrorDomain, code: Int(ECANCELED)))
     }
 
     deinit {
@@ -628,8 +623,17 @@ final class PosixSingleUseLoopbackListener: SingleUseLoopbackListener, @unchecke
     }
 }
 
-/// 有界双向字节搬运器：严格按单块在途实现背压，支持半关闭、单侧错误即时双向关闭与空闲超时。
+/// 有界双向流水线：每方向最多八块（默认 512 KiB），窗口满时才暂停读取。
 final class BidirectionalBytePump: @unchecked Sendable {
+    private struct Direction {
+        var receiving = false
+        var inFlight = 0
+        var receivedEOF = false
+
+        var finished: Bool { receivedEOF && inFlight == 0 }
+    }
+
+    static let maxInFlightChunks = 8
     private let left: AwdlByteChannel
     private let right: AwdlByteChannel
     private let chunkSize: Int
@@ -637,10 +641,10 @@ final class BidirectionalBytePump: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.dropcat.awdl.pump")
 
     private var onClosed: (@Sendable () -> Void)?
-    private var leftToRightDone = false
-    private var rightToLeftDone = false
+    private var directions = [Direction(), Direction()]
     private var closed = false
-    private var idleTimer: DispatchWorkItem?
+    private var idleTimer: DispatchSourceTimer?
+    private var idleDeadline = DispatchTime.now()
 
     init(
         left: AwdlByteChannel,
@@ -658,10 +662,22 @@ final class BidirectionalBytePump: @unchecked Sendable {
 
     func start() {
         queue.async { [weak self] in
-            guard let self, !self.closed else { return }
-            self.resetIdleTimerLocked()
-            self.pumpStep(fromLeftToRight: true)
-            self.pumpStep(fromLeftToRight: false)
+            guard let self, !self.closed, self.idleTimer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.setEventHandler { [weak self] in
+                guard let self, !self.closed else { return }
+                if .now() >= self.idleDeadline {
+                    self.closeBothLocked()
+                } else {
+                    self.idleTimer?.schedule(deadline: self.idleDeadline)
+                }
+            }
+            self.idleTimer = timer
+            self.noteActivityLocked()
+            timer.schedule(deadline: self.idleDeadline)
+            timer.resume()
+            self.pumpStep(0)
+            self.pumpStep(1)
         }
     }
 
@@ -671,74 +687,51 @@ final class BidirectionalBytePump: @unchecked Sendable {
         }
     }
 
-    private func pumpStep(fromLeftToRight: Bool) {
-        let source = fromLeftToRight ? left : right
-        let destination = fromLeftToRight ? right : left
+    private func pumpStep(_ index: Int) {
+        let direction = directions[index]
+        guard !direction.receivedEOF, !direction.receiving,
+              direction.inFlight < Self.maxInFlightChunks else { return }
+        directions[index].receiving = true
+        let source = index == 0 ? left : right
 
         source.receive(maxLength: chunkSize) { [weak self] data, isComplete, error in
-            guard let self else { return }
-            self.queue.async { [weak self] in
+            self?.queue.async { [weak self] in
                 guard let self, !self.closed else { return }
+                self.directions[index].receiving = false
                 if error != nil {
                     self.closeBothLocked()
                     return
                 }
-                self.resetIdleTimerLocked()
-
-                if let data, !data.isEmpty {
-                    destination.send(data: data, isComplete: isComplete) { [weak self] sendError in
-                        guard let self else { return }
-                        self.queue.async { [weak self] in
+                if isComplete || data?.isEmpty == false {
+                    self.noteActivityLocked()
+                    self.directions[index].receivedEOF = isComplete
+                    self.directions[index].inFlight += 1
+                    let destination = index == 0 ? self.right : self.left
+                    // 按接收顺序提交，包括最后的半关闭；完成回调只释放窗口名额。
+                    destination.send(data: data ?? Data(), isComplete: isComplete) { [weak self] sendError in
+                        self?.queue.async { [weak self] in
                             guard let self, !self.closed else { return }
                             if sendError != nil {
                                 self.closeBothLocked()
                                 return
                             }
-                            self.resetIdleTimerLocked()
-                            if isComplete {
-                                self.markDirectionDoneLocked(fromLeftToRight: fromLeftToRight)
+                            self.noteActivityLocked()
+                            self.directions[index].inFlight -= 1
+                            if self.directions[0].finished && self.directions[1].finished {
+                                self.closeBothLocked()
                             } else {
-                                self.pumpStep(fromLeftToRight: fromLeftToRight)
+                                self.pumpStep(index)
                             }
                         }
                     }
-                } else if isComplete {
-                    destination.send(data: Data(), isComplete: true) { [weak self] sendError in
-                        guard let self else { return }
-                        self.queue.async { [weak self] in
-                            guard let self, !self.closed else { return }
-                            if sendError != nil {
-                                self.closeBothLocked()
-                                return
-                            }
-                            self.markDirectionDoneLocked(fromLeftToRight: fromLeftToRight)
-                        }
-                    }
-                } else {
-                    self.pumpStep(fromLeftToRight: fromLeftToRight)
                 }
+                self.pumpStep(index)
             }
         }
     }
 
-    private func markDirectionDoneLocked(fromLeftToRight: Bool) {
-        if fromLeftToRight {
-            leftToRightDone = true
-        } else {
-            rightToLeftDone = true
-        }
-        if leftToRightDone && rightToLeftDone {
-            closeBothLocked()
-        }
-    }
-
-    private func resetIdleTimerLocked() {
-        idleTimer?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.closeBothLocked()
-        }
-        idleTimer = item
-        queue.asyncAfter(deadline: .now() + idleTimeout, execute: item)
+    private func noteActivityLocked() {
+        idleDeadline = .now() + idleTimeout
     }
 
     private func closeBothLocked() {

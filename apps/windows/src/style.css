@@ -695,6 +695,32 @@ button:disabled {
   flex: none;
 }
 
+.device-relay-intro-host {
+  flex: none;
+}
+
+.device-relay-intro {
+  margin: 8px 16px 0;
+  padding: 10px 12px;
+  border: 1px solid #cfe0fb;
+  border-radius: 10px;
+  background: #ebf3ff;
+  color: #2c4f85;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.device-relay-intro p {
+  margin: 3px 0 8px;
+}
+
+.device-relay-intro .section-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
 .update-banner {
   display: flex;
   align-items: center;
@@ -1458,6 +1484,11 @@ progress.pairing-progress::-moz-progress-bar {
   margin-top: 2px;
   font-size: 11px;
   color: #6b7b90;
+}
+
+.file-rate {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Light-green horizontal progress bar (CSP-safe native <progress>) */

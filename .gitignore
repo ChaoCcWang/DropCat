@@ -13,6 +13,7 @@
 # 本地 AI 工具配置目录
 .claude/
 .codex/
+.agents/
 
 # OpenSpec 未归档的变更文档（归档到 archive/ 后再提交）
 openspec/changes/*

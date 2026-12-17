@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use dropcat_storage::{
     Conversation as StoredConversation, DatabaseKey, Device as StoredDevice, DeviceEndpoint,
+    DeviceRelaySettings,
     Direction as StoredDirection, EndpointTransport, Error as StorageError, FileKind as StoredFileKind,
     FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
     MessageFormat as StoredMessageFormat, MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState, Storage,
@@ -220,6 +221,8 @@ pub struct StoredDeviceSnapshot {
 
 struct ServiceState {
     storage: Storage,
+    device_relay_can_forward: bool,
+    pairing_window: u64,
     sequence: u64,
     event_sequences: VecDeque<u64>,
     pairing_session: PairingSession,
@@ -291,10 +294,15 @@ impl CoreService {
     }
 
     fn from_storage(storage: Storage) -> Self {
+        let device_relay_can_forward = storage
+            .device_relay_settings()
+            .is_ok_and(|settings| settings.enabled && settings.intro_seen);
         Self {
             markdown: Mutex::default(),
             state: Mutex::new(ServiceState {
                 storage,
+                device_relay_can_forward,
+                pairing_window: 0,
                 sequence: 0,
                 event_sequences: VecDeque::with_capacity(EVENT_BUFFER_LIMIT),
                 pairing_session: PairingSession::new(
@@ -319,6 +327,7 @@ impl CoreService {
             .pairing_session
             .enter_pairing_mode(now, duration)
             .map_err(|_| CoreError::InvalidInput)?;
+        guard.pairing_window = guard.pairing_window.wrapping_add(1).max(1);
         let remaining = guard.pairing_session.pairing_mode_remaining(now);
         let seq = guard.record_change();
         Ok((seq, remaining))
@@ -343,6 +352,13 @@ impl CoreService {
             state.pairing_session.exit_pairing_mode(&state.storage);
             Ok((false, Duration::ZERO))
         }
+    }
+
+    pub(crate) fn active_pairing_window(&self) -> Option<(u64, Duration)> {
+        let state = self.state.lock().ok()?;
+        let now = Instant::now();
+        state.pairing_session.is_pairing_mode_active(now)
+            .then(|| (state.pairing_window, state.pairing_session.pairing_mode_remaining(now)))
     }
 
     pub fn is_pairing_mode_active_now(&self) -> bool {
@@ -1595,6 +1611,38 @@ impl CoreService {
         Ok(summaries)
     }
 
+    /// Authorization to forward for other devices, not authorization to use a relay.
+    pub fn can_forward_device_relay(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.device_relay_can_forward)
+    }
+
+    pub fn device_relay_settings(&self) -> Result<DeviceRelaySettings, StorageError> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("CoreService mutex should not be poisoned");
+        let result = state.storage.device_relay_settings();
+        if result.is_err() {
+            state.device_relay_can_forward = false;
+        }
+        result
+    }
+
+    pub fn update_device_relay_settings(
+        &self,
+        enabled: Option<bool>,
+        mark_intro_seen: bool,
+    ) -> Result<(DeviceRelaySettings, EventSequence), StorageError> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("CoreService mutex should not be poisoned");
+        state.device_relay_can_forward = false;
+        let settings = state.storage.update_device_relay_settings(enabled, mark_intro_seen)?;
+        state.device_relay_can_forward = settings.enabled && settings.intro_seen;
+        Ok((settings, state.record_change()))
+    }
+
     /// 供测试或受控模块在持锁上下文中直接访问底层存储。
     pub fn with_storage<T>(
         &self,
@@ -1953,6 +2001,9 @@ pub unsafe extern "C" fn dropcat_core_exit_pairing_mode(
     }
     match handle.service.exit_pairing_mode() {
         Ok(seq) => {
+            if let Some(rt) = current_runtime(handle) {
+                rt.refresh_device_relay_pairing();
+            }
             if let Ok(relay_guard) = handle.relay.lock() {
                 if let Some(relay) = relay_guard.as_ref() {
                     // 退出配对模式立即撤销声明、关闭配对会话并清空配对候选。
@@ -3813,6 +3864,60 @@ pub unsafe extern "C" fn dropcat_core_save_relay_settings(
     0
 }
 
+/// 读取本机设备中继设置，两项输出成功时同时写入。
+///
+/// # Safety
+/// `handle` 必须有效，两个输出指针必须可写。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_get_device_relay_settings(
+    handle: *const DropCatCoreHandle,
+    out_enabled: *mut u8,
+    out_intro_seen: *mut u8,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else { return -1 };
+    if out_enabled.is_null() || out_intro_seen.is_null() {
+        return -1;
+    }
+    let Ok(settings) = handle.service.device_relay_settings() else { return -2 };
+    *out_enabled = u8::from(settings.enabled);
+    *out_intro_seen = u8::from(settings.intro_seen);
+    0
+}
+
+/// 独立保存设备中继设置。`enabled` 为 -1 时保留原选择。
+///
+/// # Safety
+/// `handle` 必须有效；非空 `out_sequence` 必须可写。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_update_device_relay_settings(
+    handle: *const DropCatCoreHandle,
+    enabled: i8,
+    mark_intro_seen: u8,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else { return -1 };
+    let enabled = match enabled {
+        -1 => None,
+        0 => Some(false),
+        1 => Some(true),
+        _ => return -1,
+    };
+    if mark_intro_seen > 1 {
+        return -1;
+    }
+    let result = handle.service.update_device_relay_settings(enabled, mark_intro_seen != 0);
+    if let Some(runtime) = current_runtime(handle) {
+        runtime.refresh_device_relay_authorization();
+    }
+    let Ok((_, seq)) = result else {
+        return -2;
+    };
+    if !out_sequence.is_null() {
+        *out_sequence = seq.0;
+    }
+    0
+}
+
 /// 查询当前 Relay 信令连接状态与当日流量。
 ///
 /// 回调参数：`(ctx, state_code, enabled, online, used_bytes_today, daily_budget_bytes, matched_peers, last_error)`。
@@ -4022,6 +4127,49 @@ pub unsafe extern "C" fn dropcat_core_connect_pairing_via_relay(
     }
 }
 
+/// List untrusted, currently valid pairing candidates over a local device relay.
+///
+/// # Safety
+/// The handle and callback must be valid for this call; string pointers expire
+/// when the callback returns.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_device_relay_pairing_candidates(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(handle), Some(callback)) = (handle.as_ref(), callback) else { return -1 };
+    let Some(rt) = current_runtime(handle) else { return -2 };
+    for candidate in rt.device_relay_pairing_candidates() {
+        let via = CString::new(candidate.via.to_string()).expect("hexadecimal device ID");
+        let peer = CString::new(candidate.peer.to_string()).expect("hexadecimal device ID");
+        let display_name = candidate.display_name.and_then(|name| CString::new(name).ok());
+        callback(context, via.as_ptr(), peer.as_ptr(), candidate.window,
+            display_name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()));
+    }
+    0
+}
+
+/// # Safety
+/// The handle and both NUL-terminated device IDs must be valid for this call.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_connect_pairing_via_device_relay(
+    handle: *const DropCatCoreHandle,
+    via: *const c_char,
+    peer: *const c_char,
+    window: u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else { return -1 };
+    if via.is_null() || peer.is_null() || window == 0 { return -1; }
+    let parse = |ptr| CStr::from_ptr(ptr).to_str().ok().and_then(|id| parse_device_id_hex(id).ok());
+    let (Some(via), Some(peer)) = (parse(via), parse(peer)) else { return -1 };
+    let Some(rt) = current_runtime(handle) else { return -2 };
+    match rt.connect_pairing_via_device_relay(crate::lan_runtime::DeviceRelayPairingCandidate { via, peer, window, display_name: None }) {
+        Ok(()) => 0,
+        Err(_) => -2,
+    }
+}
+
 /// 查询服务端是否支持中继配对（已连接 v2 Relay）；未启动网络或旧服务端写 0。
 ///
 /// # Safety
@@ -4158,6 +4306,39 @@ mod tests {
     fn create_handle(path: *const c_char) -> *mut DropCatCoreHandle {
         let key = crate::test_database_key();
         unsafe { dropcat_core_create(path, key.as_bytes().as_ptr(), key.as_bytes().len()) }
+    }
+
+    #[test]
+    fn device_relay_authorization_requires_durable_intro_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("history.sqlite");
+        let key = crate::test_database_key();
+        let service = CoreService::open(&history, &key).unwrap();
+        assert!(!service.can_forward_device_relay());
+        service.update_device_relay_settings(Some(true), false).unwrap();
+        assert!(!service.can_forward_device_relay());
+
+        let db = rusqlite::Connection::open(dir.path().join("devices.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER deny_relay_write BEFORE UPDATE ON device_relay_settings \
+                          BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        assert!(service.update_device_relay_settings(None, true).is_err());
+        assert!(!service.can_forward_device_relay());
+        assert!(!service.device_relay_settings().unwrap().intro_seen);
+        db.execute_batch("DROP TRIGGER deny_relay_write").unwrap();
+
+        service.update_device_relay_settings(None, true).unwrap();
+        assert!(service.can_forward_device_relay());
+        assert!(CoreService::open(&history, &key).unwrap().can_forward_device_relay());
+        service.update_device_relay_settings(Some(false), false).unwrap();
+        assert!(!service.can_forward_device_relay());
+        assert!(!CoreService::open(&history, &key).unwrap().can_forward_device_relay());
+
+        service.update_device_relay_settings(Some(true), false).unwrap();
+        assert!(service.can_forward_device_relay());
+        db.execute_batch("DROP TABLE device_relay_settings").unwrap();
+        assert!(service.device_relay_settings().is_err());
+        assert!(!service.can_forward_device_relay());
+        assert!(!CoreService::open(&history, &key).unwrap().can_forward_device_relay());
     }
 
     #[test]

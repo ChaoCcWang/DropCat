@@ -180,6 +180,43 @@ fn history_v8_migration_preserves_existing_messages_and_device_store() {
     assert_eq!(fs::read(devices_path).unwrap(), devices_before);
 }
 
+#[test]
+fn device_relay_settings_migrate_and_survive_history_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let key = test_key();
+    let store = Storage::open(&db, &key).unwrap();
+    assert_eq!(store.device_relay_settings().unwrap(), DeviceRelaySettings::default());
+    setup(&store);
+    let devices = store.devices().unwrap();
+    let mut settings = store.settings().unwrap();
+    settings.relay_enabled = true;
+    settings.relay_url = Some("wss://relay.example.test/ws".to_owned());
+    store.save_settings(&settings).unwrap();
+    store.devices.execute_batch("DROP TABLE device_relay_settings; PRAGMA user_version=7;").unwrap();
+    drop(store);
+
+    let store = Storage::open(&db, &key).unwrap();
+    assert_eq!(db_version(&store.devices), SCHEMA_VERSION);
+    assert_eq!(store.device_relay_settings().unwrap(), DeviceRelaySettings::default());
+    assert_eq!(store.devices().unwrap(), devices);
+    assert_eq!(store.settings().unwrap(), settings);
+    let disabled = store.update_device_relay_settings(Some(false), false).unwrap();
+    assert!(!disabled.enabled && !disabled.intro_seen);
+    let seen = store.update_device_relay_settings(None, true).unwrap();
+    assert!(!seen.enabled && seen.intro_seen);
+    assert_eq!(store.update_device_relay_settings(None, false).unwrap(), seen);
+    drop(store);
+
+    let store = Storage::open(&db, &key).unwrap();
+    assert_eq!(store.device_relay_settings().unwrap(), seen);
+    drop(store);
+    fs::remove_file(&db).unwrap();
+    let store = Storage::open(&db, &key).unwrap();
+    assert_eq!(store.device_relay_settings().unwrap(), seen);
+    assert_eq!(store.devices().unwrap(), devices);
+}
+
 fn db_version(conn: &Connection) -> i64 {
     conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
 }

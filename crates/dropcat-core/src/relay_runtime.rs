@@ -194,18 +194,16 @@ struct OutboundBinaryItem {
 }
 
 const OUTBOUND_BINARY_QUEUE_CAP: usize = 64;
-
-enum BridgeDataMsg {
-    Data(Vec<u8>),
-    Closed,
-}
+/// Bound each downstream bridge independently (at most 16 MiB of queued payload).
+const INBOUND_BINARY_QUEUE_CAP: usize = 256;
+const INBOUND_BRIDGE_STALL: Duration = Duration::from_secs(5);
 
 struct ActiveSessionEntry {
     /// 登记到 `TransportRegistry` 的端口；配对桥接为 0（不参与链路分类）。
     registered_port: u16,
     /// 本机回环监听端口（用于按回环地址查找会话）。
     bridge_port: u16,
-    to_bridge_tx: Sender<BridgeDataMsg>,
+    to_bridge_tx: SyncSender<Vec<u8>>,
     ready_tx: Option<Sender<Result<(), String>>>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -248,7 +246,23 @@ fn local_relay_display_name(service: &CoreService) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+enum BridgeDelivery {
+    Delivered,
+    Backpressured(BinaryDataFrame),
+}
+
 impl RelayShared {
+    fn deliver_bridge_frame(&self, frame: BinaryDataFrame) -> BridgeDelivery {
+        let tx = self.sessions.lock().ok()
+            .and_then(|sessions| sessions.get(&frame.session_id).map(|entry| entry.to_bridge_tx.clone()));
+        let Some(tx) = tx else { return BridgeDelivery::Delivered };
+        match tx.try_send(frame.payload) {
+            Err(TrySendError::Full(payload)) => {
+                BridgeDelivery::Backpressured(BinaryDataFrame { session_id: frame.session_id, payload })
+            }
+            _ => BridgeDelivery::Delivered,
+        }
+    }
     fn new(
         service: Arc<CoreService>,
         local_did_hex: String,
@@ -339,7 +353,6 @@ impl RelayShared {
                     .unwrap_or("relay session closed")
                     .to_string()));
             }
-            let _ = entry.to_bridge_tx.send(BridgeDataMsg::Closed);
         }
     }
 
@@ -357,7 +370,6 @@ impl RelayShared {
             if let Some(ready_tx) = entry.ready_tx.take() {
                 let _ = ready_tx.send(Err("relay connection reset".to_string()));
             }
-            let _ = entry.to_bridge_tx.send(BridgeDataMsg::Closed);
         }
     }
 
@@ -790,7 +802,7 @@ impl RelayRuntime {
         };
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-        let (to_bridge_tx, to_bridge_rx) = mpsc::channel::<BridgeDataMsg>();
+        let (to_bridge_tx, to_bridge_rx) = mpsc::sync_channel(INBOUND_BINARY_QUEUE_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         {
@@ -1554,8 +1566,9 @@ fn run_session(
     )> = None;
     let mut pending_inbound: HashMap<
         [u8; SESSION_ID_LEN],
-        (Receiver<BridgeDataMsg>, Arc<AtomicBool>, Option<String>),
+        (Receiver<Vec<u8>>, Arc<AtomicBool>, Option<String>),
     > = HashMap::new();
+    let mut downstream_pending: Option<(BinaryDataFrame, Instant)> = None;
 
     let result = loop {
         // 1. 排空控制命令（至多 32 条）与有界二进制数据帧（至多 16 帧/轮，保障入站读帧与心跳不饿死）
@@ -1725,17 +1738,30 @@ fn run_session(
             current_poll = desired_poll;
         }
 
+        // Keep at most one additional frame. Pause socket reads to propagate TCP
+        // backpressure, but keep servicing outgoing data and control commands.
+        if let Some((frame, deadline)) = downstream_pending.take() {
+            if let BridgeDelivery::Backpressured(frame) = shared.deliver_bridge_frame(frame) {
+                if Instant::now() < deadline {
+                    downstream_pending = Some((frame, deadline));
+                    if !need_flush {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    continue;
+                }
+                pending_inbound.remove(&frame.session_id);
+                shared.close_session_entry(&frame.session_id, Some("relay inbound bridge stalled"));
+                let _ = cmd_tx.send(Command::CloseSession { session_id: frame.session_id, reason: None });
+            }
+        }
+
         let mut fatal_exit: Option<SessionExit> = None;
         for _ in 0..32 {
             match read_server_frame(&mut ws, None) {
                 Ok(Some(IncomingWsFrame::Binary(frame))) => {
-                    let sender_tx = shared
-                        .sessions
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.get(&frame.session_id).map(|e| e.to_bridge_tx.clone()));
-                    if let Some(tx) = sender_tx {
-                        let _ = tx.send(BridgeDataMsg::Data(frame.payload));
+                    if let BridgeDelivery::Backpressured(frame) = shared.deliver_bridge_frame(frame) {
+                        downstream_pending = Some((frame, Instant::now() + INBOUND_BRIDGE_STALL));
+                        break;
                     }
                 }
                 Ok(Some(IncomingWsFrame::Control(message))) => match message {
@@ -1820,7 +1846,7 @@ fn run_session(
                                 }
                             ),
                         );
-                        let (to_bridge_tx, to_bridge_rx) = mpsc::channel::<BridgeDataMsg>();
+                        let (to_bridge_tx, to_bridge_rx) = mpsc::sync_channel(INBOUND_BINARY_QUEUE_CAP);
                         let stop_flag = Arc::new(AtomicBool::new(false));
                         let peer_hint = if pairing {
                             None
@@ -1948,7 +1974,7 @@ fn run_outbound_bridge(
     listener: TcpListener,
     session_id: [u8; SESSION_ID_LEN],
     bridge_port: u16,
-    to_bridge_rx: Receiver<BridgeDataMsg>,
+    to_bridge_rx: Receiver<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let deadline = Instant::now() + RELAY_BRIDGE_ACCEPT_TIMEOUT;
@@ -2001,7 +2027,7 @@ fn run_inbound_bridge(
     cmd_tx: Sender<Command>,
     session_id: [u8; SESSION_ID_LEN],
     peer_hint: Option<String>,
-    to_bridge_rx: Receiver<BridgeDataMsg>,
+    to_bridge_rx: Receiver<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     if shared.local_listen_port == 0 || stop_flag.load(Ordering::SeqCst) {
@@ -2061,7 +2087,7 @@ fn pump_bridge_stream(
     stream: TcpStream,
     session_id: [u8; SESSION_ID_LEN],
     registered_port: u16,
-    to_bridge_rx: Receiver<BridgeDataMsg>,
+    to_bridge_rx: Receiver<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -2128,15 +2154,11 @@ fn pump_bridge_stream(
     let mut exit_reason = "主动停止";
     while !stop_flag.load(Ordering::SeqCst) {
         match to_bridge_rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(BridgeDataMsg::Data(bytes)) => {
-                if write_stream.write_all(&bytes).is_err() || write_stream.flush().is_err() {
+            Ok(bytes) => {
+                if write_stream.write_all(&bytes).is_err() {
                     exit_reason = "写入本地回环失败";
                     break;
                 }
-            }
-            Ok(BridgeDataMsg::Closed) => {
-                exit_reason = "中继会话被关闭";
-                break;
             }
             Err(RecvTimeoutError::Disconnected) => {
                 exit_reason = "中继数据通道断开";
@@ -2459,6 +2481,45 @@ mod tests {
         assert!(parse_relay_url("wss://relay.example.com/ws#frag").is_err());
         assert!(parse_relay_url("https://relay.example.com/ws").is_err());
         assert!(parse_relay_url("").is_err());
+    }
+
+    #[test]
+    fn full_downstream_bridge_preserves_pending_payload_until_space_is_available() {
+        let shared = RelayShared::new(
+            Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap()),
+            "11".repeat(32),
+            47890,
+            TransportRegistry::new(),
+            mpsc::sync_channel(1).0,
+        );
+        let session_id = [1; SESSION_ID_LEN];
+        let (to_bridge_tx, rx) = mpsc::sync_channel(INBOUND_BINARY_QUEUE_CAP);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        shared.sessions.lock().unwrap().insert(session_id, ActiveSessionEntry {
+            registered_port: 0,
+            bridge_port: 0,
+            to_bridge_tx,
+            ready_tx: None,
+            stop_flag: Arc::clone(&stop_flag),
+        });
+        for i in 0..INBOUND_BINARY_QUEUE_CAP {
+            let frame = BinaryDataFrame { session_id, payload: vec![i as u8] };
+            assert!(matches!(shared.deliver_bridge_frame(frame), BridgeDelivery::Delivered));
+        }
+        let extra = BinaryDataFrame { session_id, payload: vec![1, 2] };
+        let BridgeDelivery::Backpressured(pending) = shared.deliver_bridge_frame(extra) else {
+            panic!("full queue must return unsent data");
+        };
+        assert!(!stop_flag.load(Ordering::SeqCst));
+        assert_eq!(rx.try_recv().unwrap(), vec![0]);
+        assert!(matches!(shared.deliver_bridge_frame(pending), BridgeDelivery::Delivered));
+        for i in 1..INBOUND_BINARY_QUEUE_CAP {
+            assert_eq!(rx.try_recv().unwrap(), vec![i as u8]);
+        }
+        assert_eq!(rx.try_recv().unwrap(), vec![1, 2]);
+        shared.close_session_entry(&session_id, None);
+        assert!(stop_flag.load(Ordering::SeqCst));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     #[test]

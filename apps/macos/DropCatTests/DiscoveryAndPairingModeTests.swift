@@ -216,14 +216,17 @@ final class PermissionOnboardingTests: XCTestCase {
         XCTAssertFalse(model.prepareForLaunch(applicationActive: false))
         model.windowActivityChanged(active: false, applicationActive: false)
         XCTAssertNil(model.presentation)
+        XCTAssertFalse(model.canShowFollowingOnboarding)
         XCTAssertEqual(driver.notificationQueries, 0)
         model.windowActivityChanged(active: true, applicationActive: true)
         await eventually { model.presentation == .startup }
+        XCTAssertFalse(model.canShowFollowingOnboarding)
         XCTAssertEqual(model.notificationStatus, .notDetermined)
         XCTAssertEqual(model.localNetworkStatus, .unchecked)
         XCTAssertEqual(driver.notificationRequests, 0)
         XCTAssertTrue(driver.browserEvents.isEmpty)
         model.dismiss()
+        XCTAssertTrue(model.canShowFollowingOnboarding)
         model.windowClosed()
         XCTAssertEqual(releases, 1)
         model.windowActivityChanged(active: true, applicationActive: true)
@@ -267,6 +270,7 @@ final class PermissionOnboardingTests: XCTestCase {
         older.windowActivityChanged(active: true, applicationActive: true)
         await eventually { older.notificationStatus == .allowed }
         XCTAssertNil(older.presentation)
+        XCTAssertTrue(older.canShowFollowingOnboarding)
         older.checkLocalNetwork()
         XCTAssertTrue(driver.browserEvents.isEmpty)
 

@@ -165,6 +165,47 @@ private func sendAllBytes(to channel: AwdlByteChannel, data: Data, isComplete: B
     return box.error
 }
 
+/// 可暂停发送回调，独立观测桥接提交顺序和窗口大小。
+private final class ControlledAwdlByteChannel: AwdlByteChannel, @unchecked Sendable {
+    struct Send {
+        let data: Data
+        let isComplete: Bool
+        let complete: @Sendable (Error?) -> Void
+    }
+
+    private let lock = NSLock()
+    private let sendReady = DispatchSemaphore(value: 0)
+    private var reads: [Data]
+    private var sends: [Send] = []
+
+    init(reads: [Data] = []) {
+        self.reads = reads
+    }
+
+    func receive(maxLength: Int, completion: @escaping @Sendable (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        let data = reads.isEmpty ? nil : reads.removeFirst()
+        lock.unlock()
+        completion(data, data == nil, nil)
+    }
+
+    func send(data: Data, isComplete: Bool, completion: @escaping @Sendable (Error?) -> Void) {
+        lock.lock()
+        sends.append(Send(data: data, isComplete: isComplete, complete: completion))
+        lock.unlock()
+        sendReady.signal()
+    }
+
+    func nextSend(timeout: TimeInterval = 2) -> Send? {
+        guard sendReady.wait(timeout: .now() + timeout) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return sends.removeFirst()
+    }
+
+    func cancel() {}
+}
+
 // MARK: - AWDL 综合单元测试
 
 final class AwdlPeerToPeerTests: XCTestCase {
@@ -284,6 +325,79 @@ final class AwdlPeerToPeerTests: XCTestCase {
         wait(for: [recvBExp, recvAExp, closedExp], timeout: 8.0)
         XCTAssertEqual(results.gotB, payloadAtoB)
         XCTAssertEqual(results.gotA, payloadBtoA)
+    }
+
+    func testBidirectionalBytePumpFillsBoundedWindowBeforeWriteCallbacks() throws {
+        let window = BidirectionalBytePump.maxInFlightChunks
+        let chunks = (0...window).map { Data([UInt8($0)]) }
+        let left = ControlledAwdlByteChannel(reads: chunks)
+        let right = ControlledAwdlByteChannel()
+        let closed = DispatchSemaphore(value: 0)
+        let pump = BidirectionalBytePump(left: left, right: right, idleTimeout: 15, onClosed: { closed.signal() })
+        defer { pump.cancel() }
+        pump.start()
+
+        let reverseEOF = try XCTUnwrap(left.nextSend())
+        XCTAssertTrue(reverseEOF.isComplete)
+        reverseEOF.complete(nil)
+
+        var inFlight: [ControlledAwdlByteChannel.Send] = []
+        for data in chunks.prefix(window) {
+            let send = try XCTUnwrap(right.nextSend())
+            XCTAssertEqual(send.data, data)
+            XCTAssertFalse(send.isComplete)
+            inFlight.append(send)
+        }
+        XCTAssertNil(right.nextSend(timeout: 0.1), "window must pause before reading another chunk")
+
+        inFlight.removeFirst().complete(nil)
+        let tail = try XCTUnwrap(right.nextSend())
+        XCTAssertEqual(tail.data, chunks.last)
+        XCTAssertFalse(tail.isComplete)
+        inFlight.removeFirst().complete(nil)
+        let forwardEOF = try XCTUnwrap(right.nextSend())
+        XCTAssertTrue(forwardEOF.isComplete)
+        XCTAssertTrue(forwardEOF.data.isEmpty)
+
+        // The bridge must not consider a direction finished until older callbacks drain.
+        forwardEOF.complete(nil)
+        XCTAssertEqual(closed.wait(timeout: .now() + 0.1), .timedOut)
+        for send in inFlight { send.complete(nil) }
+        tail.complete(nil)
+        XCTAssertEqual(closed.wait(timeout: .now() + 2), .success)
+    }
+
+    func testLoopbackChannelDrainsQueuedWritesInOrderBeforeHalfClose() throws {
+        var sockets = [Int32](repeating: -1, count: 2)
+        guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else {
+            XCTFail("socketpair failed: \(errno)")
+            return
+        }
+        var smallBuffer: Int32 = 4 * 1024
+        XCTAssertEqual(Darwin.setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &smallBuffer,
+                                         socklen_t(MemoryLayout<Int32>.size)), 0)
+        let sender = try LoopbackTcpByteChannel(fileDescriptor: sockets[0])
+        let receiver = try LoopbackTcpByteChannel(fileDescriptor: sockets[1])
+        defer {
+            sender.cancel()
+            receiver.cancel()
+        }
+        let first = Data(repeating: 0x12, count: 256 * 1024)
+        let second = Data(repeating: 0x34, count: 256 * 1024)
+        let sentFirst = expectation(description: "first write completes")
+        let sentSecond = expectation(description: "second write and half-close complete")
+        sender.send(data: first, isComplete: false) { error in
+            XCTAssertNil(error)
+            sentFirst.fulfill()
+        }
+        sender.send(data: second, isComplete: true) { error in
+            XCTAssertNil(error)
+            sentSecond.fulfill()
+        }
+
+        // Read more than the payload to require EOF, not just the last data byte.
+        XCTAssertEqual(readAllBytes(from: receiver, expectedCount: first.count + second.count + 1), first + second)
+        wait(for: [sentFirst, sentSecond], timeout: 2, enforceOrder: true)
     }
 
     func testBidirectionalBytePumpTriggersIdleTimeoutCleanup() throws {
@@ -1065,8 +1179,9 @@ final class AwdlPeerToPeerTests: XCTestCase {
 
         let onlineDeadline = Date().addingTimeInterval(6.0)
         while Date() < onlineDeadline {
-            if bridgeA.onlineDevices.first?.address == "AWDL 点对点"
-                && bridgeB.onlineDevices.first?.address == "AWDL 点对点" {
+            if bridgeA.onlinePeerInfo(for: peerBId)?.transportKind == .awdl
+                && bridgeB.onlinePeerInfo(for: peerAId)?.transportKind == .awdl
+                && bridgeA.peerPathsByDevice[peerBId]?.contains(where: { $0.transportKind == .awdl && $0.isActive }) == true {
                 break
             }
             try await Task.sleep(nanoseconds: 40_000_000)
@@ -1221,7 +1336,7 @@ final class AwdlPeerToPeerTests: XCTestCase {
             manualOverride: false,
             hasActiveFileTransfer: false
         )
-        XCTAssertEqual(relayInfo.transportBadgeLabel, "中继（小文件）")
+        XCTAssertEqual(relayInfo.transportBadgeLabel, "公网中继（小文件）")
 
         let manualRelay = OnlinePeerInfo(
             deviceId: "d2",
@@ -1231,7 +1346,17 @@ final class AwdlPeerToPeerTests: XCTestCase {
             manualOverride: true,
             hasActiveFileTransfer: false
         )
-        XCTAssertEqual(manualRelay.transportBadgeLabel, "中继（小文件·手动）")
+        XCTAssertEqual(manualRelay.transportBadgeLabel, "公网中继（小文件·手动）")
+
+        let deviceRelay = OnlinePeerInfo(
+            deviceId: "d2",
+            displayName: "Win",
+            address: "relay-device-id",
+            transportKind: .deviceRelay,
+            relayDeviceName: "客厅 Mac"
+        )
+        XCTAssertEqual(deviceRelay.transportBadgeLabel, "经 客厅 Mac 中继")
+        XCTAssertNotEqual(deviceRelay.transportKind.systemImageName, relayInfo.transportKind.systemImageName)
 
         let lanPath = PeerTransportPath(
             transportKind: .lan,

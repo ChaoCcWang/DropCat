@@ -12,6 +12,186 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// 单条文本消息明文 UTF-8 上限（32 KiB）。
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 32 * 1024;
 pub const FORMATTED_MESSAGE_MINOR: u16 = 3;
+pub(crate) const PATH_SWITCH_MINOR: u16 = 5;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PathSwitchStep {
+    Candidate = 0,
+    Prepare = 1,
+    Ready = 2,
+    Commit = 3,
+    Applied = 4,
+    Finish = 5,
+    Abort = 6,
+    Finished = 7,
+    Cancel = 8,
+    Release = 9,
+    Released = 10,
+}
+
+const PATH_SWITCH_BYTES: usize = 1 + 32 + 32;
+pub const DEVICE_RELAY_MINOR: u16 = 4;
+pub(crate) const DEVICE_RELAY_FLOW_MINOR: u16 = 6;
+pub(crate) const DEVICE_RELAY_NAME_MINOR: u16 = 7;
+const NAMED_CANDIDATE_HEADER: usize = 1 + 32 + 8 + 4;
+pub(crate) const DEVICE_RELAY_WINDOW: u8 = 8;
+pub const MAX_DEVICE_RELAY_FRAGMENT: usize = 16 * 1024;
+const DEVICE_RELAY_ID_BYTES: usize = 16;
+const DEVICE_RELAY_OPEN_BODY: usize = DEVICE_RELAY_ID_BYTES + 1 + 32 + 8;
+const MAX_DEVICE_RELAY_CONTROL: usize = NAMED_CANDIDATE_HEADER + MAX_DISPLAY_NAME_BYTES;
+
+pub type DeviceRelayId = [u8; DEVICE_RELAY_ID_BYTES];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DeviceRelayPurpose {
+    Pairing = 0,
+    Paired = 1,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DeviceRelayCloseReason {
+    Closed = 0,
+    Unavailable = 1,
+    Budget = 2,
+    Revoked = 3,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeviceRelayControl {
+    Capability { can_forward: bool },
+    Open { id: DeviceRelayId, purpose: DeviceRelayPurpose, target: [u8; 32], window: u64 },
+    Offer { id: DeviceRelayId, purpose: DeviceRelayPurpose, source: [u8; 32], window: u64 },
+    Ready { id: DeviceRelayId },
+    Close { id: DeviceRelayId, reason: DeviceRelayCloseReason },
+    PairingWindow { window: u64, remaining_ms: u32 },
+    PairingCandidate { peer: [u8; 32], window: u64, remaining_ms: u32 },
+    NamedPairingCandidate { peer: [u8; 32], window: u64, remaining_ms: u32, display_name: String },
+    Credit { id: DeviceRelayId, fragments: u8 },
+    ReadyFlow { id: DeviceRelayId },
+}
+
+impl DeviceRelayControl {
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        match self {
+            Self::Capability { can_forward } => buf.extend([0, u8::from(*can_forward)]),
+            Self::Open { id, purpose, target, window }
+            | Self::Offer { id, purpose, source: target, window } => {
+                buf.push(if matches!(self, Self::Open { .. }) { 1 } else { 2 });
+                buf.extend(id);
+                buf.push(*purpose as u8);
+                buf.extend(target);
+                buf.extend(window.to_be_bytes());
+            }
+            Self::PairingWindow { window, remaining_ms }
+            | Self::PairingCandidate { window, remaining_ms, .. } => {
+                buf.push(if matches!(self, Self::PairingWindow { .. }) { 5 } else { 6 });
+                if let Self::PairingCandidate { peer, .. } = self {
+                    buf.extend(peer);
+                }
+                buf.extend(window.to_be_bytes());
+                buf.extend(remaining_ms.to_be_bytes());
+            }
+            Self::NamedPairingCandidate { peer, window, remaining_ms, display_name } => {
+                buf.push(9);
+                buf.extend(peer);
+                buf.extend(window.to_be_bytes());
+                buf.extend(remaining_ms.to_be_bytes());
+                buf.extend(display_name.as_bytes());
+            }
+            Self::ReadyFlow { id } => {
+                buf.push(8);
+                buf.extend(id);
+            }
+            Self::Credit { id, fragments } => {
+                buf.push(7);
+                buf.extend(id);
+                buf.push(*fragments);
+            }
+            Self::Ready { id } | Self::Close { id, .. } => {
+                buf.push(if matches!(self, Self::Ready { .. }) { 3 } else { 4 });
+                buf.extend(id);
+                if let Self::Close { reason, .. } = self {
+                    buf.push(*reason as u8);
+                }
+            }
+        }
+        buf
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "设备中继控制帧无效");
+        match bytes {
+            [0, mode @ 0..=1] => Ok(Self::Capability { can_forward: *mode == 1 }),
+            [kind @ (1 | 2), rest @ ..] if rest.len() == DEVICE_RELAY_OPEN_BODY => {
+                let id = rest[..DEVICE_RELAY_ID_BYTES].try_into().map_err(|_| invalid())?;
+                let purpose = match rest[DEVICE_RELAY_ID_BYTES] {
+                    0 => DeviceRelayPurpose::Pairing,
+                    1 => DeviceRelayPurpose::Paired,
+                    _ => return Err(invalid()),
+                };
+                let identity_end = DEVICE_RELAY_ID_BYTES + 1 + 32;
+                let peer = rest[DEVICE_RELAY_ID_BYTES + 1..identity_end].try_into().map_err(|_| invalid())?;
+                let window = u64::from_be_bytes(rest[identity_end..].try_into().map_err(|_| invalid())?);
+                if (purpose == DeviceRelayPurpose::Pairing) != (window != 0) {
+                    return Err(invalid());
+                }
+                if *kind == 1 {
+                    Ok(Self::Open { id, purpose, target: peer, window })
+                } else {
+                    Ok(Self::Offer { id, purpose, source: peer, window })
+                }
+            }
+            [kind @ (5 | 6), rest @ ..] if rest.len() == if *kind == 5 { 12 } else { 44 } => {
+                let (peer, timing) = rest.split_at(rest.len() - 12);
+                let window = u64::from_be_bytes(timing[..8].try_into().map_err(|_| invalid())?);
+                let remaining_ms = u32::from_be_bytes(timing[8..].try_into().map_err(|_| invalid())?);
+                if window == 0 || remaining_ms > crate::pairing_mode::MAX_PAIRING_DURATION.as_millis() as u32 {
+                    return Err(invalid());
+                }
+                if *kind == 5 {
+                    Ok(Self::PairingWindow { window, remaining_ms })
+                } else {
+                    Ok(Self::PairingCandidate { peer: peer.try_into().map_err(|_| invalid())?, window, remaining_ms })
+                }
+            }
+            [9, rest @ ..] if (NAMED_CANDIDATE_HEADER..MAX_DEVICE_RELAY_CONTROL).contains(&rest.len()) => {
+                let peer = rest[..32].try_into().map_err(|_| invalid())?;
+                let window = u64::from_be_bytes(rest[32..40].try_into().map_err(|_| invalid())?);
+                let remaining_ms = u32::from_be_bytes(rest[40..44].try_into().map_err(|_| invalid())?);
+                let display_name = std::str::from_utf8(&rest[44..]).map_err(|_| invalid())?;
+                if window == 0 || remaining_ms == 0
+                    || remaining_ms > crate::pairing_mode::MAX_PAIRING_DURATION.as_millis() as u32
+                    || display_name.trim().is_empty() || display_name.chars().any(char::is_control)
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::NamedPairingCandidate { peer, window, remaining_ms, display_name: display_name.to_owned() })
+            }
+            [kind @ (3 | 8), id @ ..] if id.len() == DEVICE_RELAY_ID_BYTES => {
+                let id = id.try_into().map_err(|_| invalid())?;
+                Ok(if *kind == 3 { Self::Ready { id } } else { Self::ReadyFlow { id } })
+            }
+            [7, id @ .., fragments @ 1..=DEVICE_RELAY_WINDOW] if id.len() == DEVICE_RELAY_ID_BYTES => {
+                Ok(Self::Credit { id: id.try_into().map_err(|_| invalid())?, fragments: *fragments })
+            }
+            [4, id @ .., reason] if id.len() == DEVICE_RELAY_ID_BYTES => {
+                let reason = match reason {
+                    0 => DeviceRelayCloseReason::Closed,
+                    1 => DeviceRelayCloseReason::Unavailable,
+                    2 => DeviceRelayCloseReason::Budget,
+                    3 => DeviceRelayCloseReason::Revoked,
+                    _ => return Err(invalid()),
+                };
+                Ok(Self::Close { id: id.try_into().map_err(|_| invalid())?, reason })
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
 const FORMATTED_HEADER_BYTES: usize = 9; // Timestamp and authenticated format code.
 const FORMATTED_MARKDOWN: u8 = 1;
 const MIN_FORMATTED_PAYLOAD: usize = 24 + 16 + FORMATTED_HEADER_BYTES + 1;
@@ -61,7 +241,7 @@ pub const LARGE_FILE_CHUNK_MINOR: u16 = 2;
 pub const MAX_FILES_PER_OFFER: usize = 64;
 /// 单条 PeerEndpoints 帧允许交换的最大网口地址数量。
 pub const MAX_EXCHANGED_ENDPOINTS: usize = 16;
-const MAX_DISPLAY_NAME_BYTES: usize = 256;
+pub(crate) const MAX_DISPLAY_NAME_BYTES: usize = 256;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -134,6 +314,9 @@ enum FrameTag {
     FileCancel = 0x35,
     /// 图片消息请求；接收端按策略自动接收，不进入人工确认流程。
     ImageOffer = 0x37,
+    DeviceRelayControl = 0x40,
+    DeviceRelayData = 0x41,
+    PathSwitch = 0x42,
 }
 
 impl TryFrom<u8> for FrameTag {
@@ -169,6 +352,9 @@ impl TryFrom<u8> for FrameTag {
             0x35 => Ok(Self::FileCancel),
             0x36 => Ok(Self::FileProgress),
             0x37 => Ok(Self::ImageOffer),
+            0x40 => Ok(Self::DeviceRelayControl),
+            0x41 => Ok(Self::DeviceRelayData),
+            0x42 => Ok(Self::PathSwitch),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "未知的控制协议帧类型",
@@ -307,9 +493,16 @@ pub enum WireFrame {
         request_id: [u8; 16],
         reason: String,
     },
+    DeviceRelayControl(DeviceRelayControl),
+    DeviceRelayData { id: DeviceRelayId, bytes: Vec<u8> },
+    PathSwitch { step: PathSwitchStep, previous: [u8; 32], candidate: [u8; 32] },
 }
 
 impl WireFrame {
+    pub(crate) fn is_device_relay(&self) -> bool {
+        matches!(self, Self::DeviceRelayControl(_) | Self::DeviceRelayData { .. })
+    }
+
     fn tag(&self) -> FrameTag {
         match self {
             Self::PairingHello { .. } => FrameTag::PairingHello,
@@ -340,6 +533,9 @@ impl WireFrame {
             Self::FileResult { .. } => FrameTag::FileResult,
             Self::FileProgress { .. } => FrameTag::FileProgress,
             Self::FileCancel { .. } => FrameTag::FileCancel,
+            Self::DeviceRelayControl(_) => FrameTag::DeviceRelayControl,
+            Self::PathSwitch { .. } => FrameTag::PathSwitch,
+            Self::DeviceRelayData { .. } => FrameTag::DeviceRelayData,
         }
     }
 
@@ -546,6 +742,22 @@ impl WireFrame {
                 buf.extend_from_slice(file_id);
                 buf.extend_from_slice(&transferred.to_be_bytes());
                 Ok(buf)
+            }
+            Self::PathSwitch { step, previous, candidate } => {
+                let mut payload = Vec::with_capacity(PATH_SWITCH_BYTES);
+                payload.push(*step as u8);
+                payload.extend(previous);
+                payload.extend(candidate);
+                Ok(payload)
+            }
+            Self::DeviceRelayControl(control) => Ok(control.encode()),
+            Self::DeviceRelayData { id, bytes } => {
+                let len = DEVICE_RELAY_ID_BYTES.saturating_add(bytes.len());
+                validate_payload_len(FrameTag::DeviceRelayData, len, 0, io::ErrorKind::InvalidInput)?;
+                let mut payload = Vec::with_capacity(len);
+                payload.extend(id);
+                payload.extend(bytes);
+                Ok(payload)
             }
             Self::FileCancel { request_id, reason } => {
                 let bytes = reason.as_bytes();
@@ -911,6 +1123,35 @@ impl WireFrame {
                     transferred,
                 })
             }
+            FrameTag::PathSwitch => {
+                let step = match payload.first() {
+                    Some(0) => PathSwitchStep::Candidate,
+                    Some(1) => PathSwitchStep::Prepare,
+                    Some(2) => PathSwitchStep::Ready,
+                    Some(3) => PathSwitchStep::Commit,
+                    Some(4) => PathSwitchStep::Applied,
+                    Some(5) => PathSwitchStep::Finish,
+                    Some(6) => PathSwitchStep::Abort,
+                    Some(7) => PathSwitchStep::Finished,
+                    Some(8) => PathSwitchStep::Cancel,
+                    Some(9) => PathSwitchStep::Release,
+                    Some(10) => PathSwitchStep::Released,
+                    _ => return Err(invalid("无效的路径切换步骤")),
+                };
+                let previous = payload.get(1..33).and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| invalid("缺少旧会话标识"))?;
+                let candidate = payload.get(33..).and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| invalid("缺少候选会话标识"))?;
+                Ok(Self::PathSwitch { step, previous, candidate })
+            }
+            FrameTag::DeviceRelayControl => DeviceRelayControl::decode(payload).map(Self::DeviceRelayControl),
+            FrameTag::DeviceRelayData => {
+                let (id, bytes) = payload.split_at(DEVICE_RELAY_ID_BYTES);
+                Ok(Self::DeviceRelayData {
+                    id: id.try_into().map_err(|_| invalid("设备中继标识无效"))?,
+                    bytes: bytes.to_vec(),
+                })
+            }
             FrameTag::FileCancel => {
                 if payload.len() < 18 {
                     return Err(invalid("取消帧长度不足"));
@@ -1024,7 +1265,20 @@ fn validate_payload_len(
     max_file_chunk: usize,
     error_kind: io::ErrorKind,
 ) -> io::Result<()> {
-    if tag == FrameTag::FileChunk {
+    if tag == FrameTag::PathSwitch && payload_len != PATH_SWITCH_BYTES {
+        return Err(io::Error::new(error_kind, "路径切换帧长度无效"));
+    }
+    if tag == FrameTag::DeviceRelayControl {
+        if !(2..=MAX_DEVICE_RELAY_CONTROL).contains(&payload_len) {
+            return Err(io::Error::new(error_kind, "设备中继控制帧长度无效"));
+        }
+    } else if tag == FrameTag::DeviceRelayData {
+        if !(DEVICE_RELAY_ID_BYTES + 1..=DEVICE_RELAY_ID_BYTES + MAX_DEVICE_RELAY_FRAGMENT)
+            .contains(&payload_len)
+        {
+            return Err(io::Error::new(error_kind, "设备中继分片长度无效"));
+        }
+    } else if tag == FrameTag::FileChunk {
         let max_payload_len = FILE_CHUNK_IDS_LEN + max_file_chunk.min(LARGE_FILE_CHUNK_BYTES);
         if payload_len <= FILE_CHUNK_IDS_LEN || payload_len > max_payload_len {
             return Err(io::Error::new(error_kind, "文件分块长度无效"));
@@ -1067,8 +1321,16 @@ fn parse_header(
         ));
     }
     let tag = FrameTag::try_from(header[6])?;
+    if tag == FrameTag::PathSwitch && version.minor < PATH_SWITCH_MINOR {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "路径切换帧版本无效"));
+    }
     if tag == FrameTag::FormattedMessageEncrypted && version.minor < FORMATTED_MESSAGE_MINOR {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "格式化消息帧版本无效"));
+    }
+    if matches!(tag, FrameTag::DeviceRelayControl | FrameTag::DeviceRelayData)
+        && version.minor < DEVICE_RELAY_MINOR
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "设备中继帧版本无效"));
     }
     let payload_len = u32::from_be_bytes([header[7], header[8], header[9], header[10]]) as usize;
     validate_payload_len(tag, payload_len, max_file_chunk, io::ErrorKind::InvalidData)?;
@@ -1133,9 +1395,23 @@ pub fn try_decode_buffered_with_limit(
     if buffer.len() < total_len {
         return Ok(None);
     }
-    let frame = WireFrame::decode_payload(tag, &buffer[HEADER_LEN..total_len])?;
+    let frame = decode_versioned_payload(version, tag, &buffer[HEADER_LEN..total_len])?;
     buffer.drain(..total_len);
     Ok(Some((version, frame)))
+}
+
+fn decode_versioned_payload(version: ProtocolVersion, tag: FrameTag, payload: &[u8]) -> io::Result<WireFrame> {
+    if tag == FrameTag::DeviceRelayControl && matches!(payload.first(), Some(7 | 8))
+        && version.minor < DEVICE_RELAY_FLOW_MINOR
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "设备中继流控帧版本无效"));
+    }
+    if tag == FrameTag::DeviceRelayControl && matches!(payload.first(), Some(9))
+        && version.minor < DEVICE_RELAY_NAME_MINOR
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "设备中继名称帧版本无效"));
+    }
+    WireFrame::decode_payload(tag, payload)
 }
 
 pub fn write_frame<W: Write>(writer: &mut W, frame: &WireFrame) -> io::Result<()> {
@@ -1151,7 +1427,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(ProtocolVersion, WireF
     let (version, tag, payload_len) = parse_header(&header, LARGE_FILE_CHUNK_BYTES)?;
     let mut payload = vec![0u8; payload_len];
     reader.read_exact(&mut payload)?;
-    let frame = WireFrame::decode_payload(tag, &payload)?;
+    let frame = decode_versioned_payload(version, tag, &payload)?;
     Ok((version, frame))
 }
 
@@ -1545,6 +1821,80 @@ mod tests {
         assert!(read_frame(&mut io::Cursor::new(bad_probe)).is_err());
         let bad_probe_ack = raw_frame(FrameTag::PathProbeAck, &[1, 2, 3, 4]);
         assert!(read_frame(&mut io::Cursor::new(bad_probe_ack)).is_err());
+    }
+
+    #[test]
+    fn device_relay_frames_are_versioned_and_bounded() {
+        use DeviceRelayControl::*;
+        let id = [0x11; DEVICE_RELAY_ID_BYTES];
+        let peer = [0x22; 32];
+        let frames = [
+            WireFrame::DeviceRelayControl(Capability { can_forward: true }),
+            WireFrame::DeviceRelayControl(Open { id, purpose: DeviceRelayPurpose::Pairing, target: peer, window: 7 }),
+            WireFrame::DeviceRelayControl(Offer { id, purpose: DeviceRelayPurpose::Paired, source: peer, window: 0 }),
+            WireFrame::DeviceRelayControl(PairingWindow { window: 7, remaining_ms: 5 }),
+            WireFrame::DeviceRelayControl(PairingCandidate { peer, window: 7, remaining_ms: 0 }),
+            WireFrame::DeviceRelayControl(Ready { id }),
+            WireFrame::DeviceRelayControl(Close { id, reason: DeviceRelayCloseReason::Budget }),
+            WireFrame::DeviceRelayData { id, bytes: vec![0x33; MAX_DEVICE_RELAY_FRAGMENT] },
+        ];
+        for frame in frames {
+            let mut buf = encode_frame(&frame).unwrap();
+            let original = buf.clone();
+            assert_eq!(try_decode_buffered(&mut buf).unwrap(), Some((PROTOCOL_VERSION, frame)));
+            assert!(buf.is_empty());
+            buf = original;
+            buf[4..6].copy_from_slice(&(DEVICE_RELAY_MINOR - 1).to_be_bytes());
+            assert!(try_decode_buffered(&mut buf).is_err());
+        }
+
+        for size in [0, MAX_DEVICE_RELAY_FRAGMENT + 1] {
+            assert!(encode_frame(&WireFrame::DeviceRelayData { id, bytes: vec![0; size] }).is_err());
+        }
+        let mut oversized = frame_header(FrameTag::DeviceRelayData,
+            DEVICE_RELAY_ID_BYTES + MAX_DEVICE_RELAY_FRAGMENT + 1).to_vec();
+        assert!(try_decode_buffered(&mut oversized).is_err());
+        let mut malformed = frame_header(FrameTag::DeviceRelayControl, 2).to_vec();
+        malformed.extend([0, 2]);
+        assert!(try_decode_buffered(&mut malformed).is_err());
+        assert_eq!(malformed.len(), HEADER_LEN + 2);
+    }
+
+    #[test]
+    fn device_relay_candidate_name_is_versioned_utf8_and_bounded() {
+        let candidate = |display_name| WireFrame::DeviceRelayControl(DeviceRelayControl::NamedPairingCandidate {
+            peer: [0x22; 32], window: 42, remaining_ms: 1000, display_name,
+        });
+        let frame = candidate("目标 Mac".into());
+        let mut bytes = encode_frame(&frame).unwrap();
+        assert_eq!(read_frame(&mut io::Cursor::new(&bytes)).unwrap(), (PROTOCOL_VERSION, frame));
+        let mut invalid_utf8 = bytes.clone();
+        *invalid_utf8.last_mut().unwrap() = 0xff;
+        assert!(try_decode_buffered(&mut invalid_utf8).is_err());
+        bytes[4..6].copy_from_slice(&(DEVICE_RELAY_NAME_MINOR - 1).to_be_bytes());
+        assert!(try_decode_buffered(&mut bytes).is_err());
+        for invalid in ["".into(), "a\0b".into(), "x".repeat(MAX_DISPLAY_NAME_BYTES + 1)] {
+            if let Ok(mut bytes) = encode_frame(&candidate(invalid)) {
+                assert!(try_decode_buffered(&mut bytes).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn device_relay_flow_requires_minor_six_and_bounded_credit() {
+        let id = [0x11; DEVICE_RELAY_ID_BYTES];
+        for control in [DeviceRelayControl::ReadyFlow { id }, DeviceRelayControl::Credit { id, fragments: DEVICE_RELAY_WINDOW }] {
+            let frame = WireFrame::DeviceRelayControl(control);
+            let mut encoded = encode_frame(&frame).unwrap();
+            assert_eq!(read_frame(&mut io::Cursor::new(&encoded)).unwrap(), (PROTOCOL_VERSION, frame));
+            encoded[4..6].copy_from_slice(&(DEVICE_RELAY_FLOW_MINOR - 1).to_be_bytes());
+            assert!(read_frame(&mut io::Cursor::new(&encoded)).is_err());
+            assert!(try_decode_buffered(&mut encoded).is_err());
+        }
+        for fragments in [0, DEVICE_RELAY_WINDOW + 1] {
+            let frame = WireFrame::DeviceRelayControl(DeviceRelayControl::Credit { id, fragments });
+            assert!(try_decode_buffered(&mut encode_frame(&frame).unwrap()).is_err());
+        }
     }
 
     #[test]

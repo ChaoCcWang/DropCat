@@ -19,11 +19,13 @@ enum DropCatAppIcon {
     }()
 }
 
-final class DropCatAppDelegate: NSObject, NSApplicationDelegate {
+final class DropCatAppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    @Published private(set) var windowInteractive = false
     weak var core: CoreBridge?
     weak var permissions: PermissionOnboarding?
     weak var mainWindow: NSWindow?
     var openMainWindowAction: (() -> Void)?
+    var relayIntroVisible = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MacSystemIntegration.installNotificationDelegate { [weak self] peerId in
@@ -61,18 +63,20 @@ final class DropCatAppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func syncMainWindowActivity() {
         let applicationActive = NSApp?.isActive == true
-        permissions?.windowActivityChanged(active: mainWindowIsInteractive,
+        let interactive = mainWindowIsInteractive
+        if windowInteractive != interactive { windowInteractive = interactive }
+        permissions?.windowActivityChanged(active: interactive,
                                            applicationActive: applicationActive)
         syncChatWindowActivity()
     }
 
     @MainActor
     func syncChatWindowActivity() {
-        core?.setChatWindowActive(mainWindowIsInteractive && permissions?.presentation == nil)
+        core?.setChatWindowActive(mainWindowIsInteractive && permissions?.presentation == nil && !relayIntroVisible)
     }
 
     @MainActor
-    private var mainWindowIsInteractive: Bool {
+    var mainWindowIsInteractive: Bool {
         NSApp?.isActive == true && NSApp?.isHidden == false
             && mainWindow?.isVisible == true && mainWindow?.isKeyWindow == true
             && mainWindow?.isMiniaturized == false
@@ -151,7 +155,7 @@ final class PermissionOnboarding: ObservableObject {
     private let openLocalNetworkSettings: () -> Bool
     private let isEnabled: Bool
     private var isWindowActive = false
-    private var startupEvaluated = false
+    @Published private(set) var startupEvaluated = false
     private var startupTimeout: Task<Void, Never>?
     private let startupTimeoutDuration: Duration
     private var noticeTask: Task<Void, Never>?
@@ -185,6 +189,9 @@ final class PermissionOnboarding: ObservableObject {
     }
 
     var showsLocalNetwork: Bool { probe.isSupported }
+    var canShowFollowingOnboarding: Bool {
+        (!isEnabled || startupEvaluated) && presentation == nil
+    }
 
     private var canEvaluateStartup: Bool {
         isEnabled && !startupEvaluated
@@ -336,8 +343,11 @@ private struct MainWindowHostView: View {
     @ObservedObject var core: CoreBridge
     @ObservedObject var updater: AppUpdater
     @ObservedObject var permissions: PermissionOnboarding
-    let appDelegate: DropCatAppDelegate
+    @ObservedObject var appDelegate: DropCatAppDelegate
     @Environment(\.openWindow) private var openWindow
+    @State private var relayIntroPresented = false
+    @State private var relayIntroSaveFailed = false
+    @State private var relayIntroDisableFailed = false
 
     private var windowActivityChanges: Publishers.MergeMany<NotificationCenter.Publisher> {
         Publishers.MergeMany([
@@ -356,18 +366,108 @@ private struct MainWindowHostView: View {
         core.activePairing.phase != .idle || !core.pendingFileOffers.isEmpty || core.notificationTargetPeerId != nil
     }
 
+    @MainActor
+    private var canPresentRelayIntro: Bool {
+        appDelegate.windowInteractive && permissions.canShowFollowingOnboarding && !hasPriorityContent
+    }
+
+    private var showsRelayIntro: Bool {
+        permissions.canShowFollowingOnboarding && !hasPriorityContent
+            && (relayIntroPresented || core.appSettings.shouldShowDeviceRelayIntro(windowInteractive: appDelegate.windowInteractive))
+    }
+
+    private var canUseRelayIntroActions: Bool {
+        relayIntroPresented && !core.isSavingDeviceRelaySettings && core.appSettings.deviceRelaySettingsAvailable
+    }
+
+    @MainActor
+    private var shouldSaveRelayIntro: Bool {
+        canPresentRelayIntro && relayIntroPresented && !relayIntroSaveFailed
+            && !core.isSavingDeviceRelaySettings
+            && core.appSettings.shouldShowDeviceRelayIntro(windowInteractive: appDelegate.windowInteractive)
+    }
+
+    private var deviceRelayIntro: some View {
+        StartupOnboardingPage(title: "设备中继") {
+            VStack(alignment: .leading, spacing: 16) {
+                Label("允许本设备作为中继", systemImage: TransportKindModel.deviceRelay.systemImageName)
+                    .font(.headline)
+                Text("设备中继默认开启，可为其他已配对设备转发加密数据。这会占用本机网络带宽，但本机无法读取转发内容。")
+                Text("可随时在「设置 → 设备中继」关闭。关闭后，仍可借用其他设备的中继。")
+                if relayIntroSaveFailed {
+                    Text(relayIntroDisableFailed ? "无法保存关闭选择，请重试。" : "无法保存展示状态，设备暂不提供转发，请重试。")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } actions: {
+            Button(relayIntroDisableFailed ? "重试关闭设备中继" : "关闭设备中继") {
+                Task { await saveRelayIntro(disable: true, dismiss: true) }
+            }
+            .keyboardShortcut(.cancelAction)
+            .disabled(!canUseRelayIntroActions)
+            Spacer()
+            Button(relayIntroSaveFailed ? "重试确认" : "继续进入") {
+                Task { await saveRelayIntro(disable: false, dismiss: true) }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(!canUseRelayIntroActions || relayIntroDisableFailed)
+        }
+        .overlay {
+            RelayIntroDisplayObserver { window in
+                guard canPresentRelayIntro, appDelegate.mainWindowIsInteractive,
+                      window === appDelegate.mainWindow, !relayIntroPresented,
+                      !core.appSettings.deviceRelayIntroSeen else { return }
+                relayIntroPresented = true
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    @MainActor
+    private func saveRelayIntro(disable: Bool, dismiss: Bool) async {
+        guard !core.isSavingDeviceRelaySettings else { return }
+        let saved = await core.saveDeviceRelaySettings(enabled: disable ? false : nil, markIntroSeen: true)
+        relayIntroSaveFailed = !saved
+        relayIntroDisableFailed = !saved && disable
+        if saved && (dismiss || !appDelegate.windowInteractive) { relayIntroPresented = false }
+    }
+
     var body: some View {
         let presentation = hasPriorityContent ? nil : permissions.presentation
+        let showsOnboarding = presentation != nil || showsRelayIntro
         RootView(core: core, updater: updater, openSystemPermissions: {
             if !hasPriorityContent { permissions.openFromSettings() }
         })
-            .disabled(presentation != nil)
-            .allowsHitTesting(presentation == nil)
-            .accessibilityHidden(presentation != nil)
+            .onChange(of: shouldSaveRelayIntro) { shouldSave in
+                guard shouldSave else { return }
+                Task {
+                    guard shouldSaveRelayIntro else { return }
+                    await saveRelayIntro(disable: false, dismiss: false)
+                }
+            }
+            .onChange(of: appDelegate.windowInteractive) { interactive in
+                if !interactive && core.appSettings.deviceRelayIntroSeen && !relayIntroSaveFailed {
+                    relayIntroPresented = false
+                }
+            }
+            .disabled(showsOnboarding)
+            .allowsHitTesting(!showsOnboarding)
+            .accessibilityHidden(showsOnboarding)
             .overlay {
                 if let presentation {
                     PermissionOnboardingView(permissions: permissions, presentation: presentation)
+                } else if showsRelayIntro {
+                    deviceRelayIntro
                 }
+            }
+            .onChange(of: showsRelayIntro) { visible in
+                appDelegate.relayIntroVisible = visible
+                if visible { appDelegate.mainWindow?.makeFirstResponder(nil) }
+                appDelegate.syncChatWindowActivity()
             }
             .onChange(of: permissions.presentation) { page in
                 if page != nil, !hasPriorityContent { appDelegate.mainWindow?.makeFirstResponder(nil) }
@@ -400,9 +500,71 @@ private struct MainWindowHostView: View {
                 permissions.windowClosed()
             }
             .onDisappear {
+                appDelegate.relayIntroVisible = false
                 core.setChatWindowActive(false)
                 permissions.windowClosed()
             }
+    }
+}
+
+private struct RelayIntroDisplayObserver: NSViewRepresentable {
+    var onDisplay: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> DisplayView {
+        let view = DisplayView()
+        view.onDisplay = onDisplay
+        return view
+    }
+
+    func updateNSView(_ view: DisplayView, context: Context) {
+        view.onDisplay = onDisplay
+    }
+
+    final class DisplayView: NSView {
+        var onDisplay: ((NSWindow) -> Void)?
+        private var displayCheckScheduled = false
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            guard !displayCheckScheduled, !dirtyRect.isEmpty, let window else { return }
+            displayCheckScheduled = true
+            // Attaching the banner to the view hierarchy does not mean it has been drawn.
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self else { return }
+                self.displayCheckScheduled = false
+                guard let window, self.window === window,
+                      !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return }
+                self.onDisplay?(window)
+            }
+        }
+    }
+}
+
+struct StartupOnboardingPage<Content: View, Actions: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(title)
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+            Divider()
+            ScrollView {
+                content()
+                    .frame(maxWidth: 480, alignment: .leading)
+                    .padding(20)
+                    .frame(maxWidth: .infinity)
+            }
+            Divider()
+            HStack(content: actions)
+                .padding(20)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
@@ -411,33 +573,17 @@ struct PermissionOnboardingView: View {
     let presentation: PermissionOnboarding.Presentation
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text("系统权限")
-                .font(.title2.bold())
-                .accessibilityAddTraits(.isHeader)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
-            Divider()
-            ScrollView {
-                permissionContent
-                    .frame(maxWidth: 480, alignment: .leading)
-                    .padding(20)
-                    .frame(maxWidth: .infinity)
+        StartupOnboardingPage(title: "系统权限") {
+            permissionContent
+        } actions: {
+            if presentation == .startup {
+                Button("稍后设置") { permissions.dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Divider()
-            HStack {
-                if presentation == .startup {
-                    Button("稍后设置") { permissions.dismiss() }.keyboardShortcut(.cancelAction)
-                }
-                Spacer()
-                Button(presentation == .startup ? "继续进入" : "返回") { permissions.dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(presentation == .startup ? .defaultAction : .cancelAction)
-            }
-            .padding(20)
+            Spacer()
+            Button(presentation == .startup ? "继续进入" : "返回") { permissions.dismiss() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(presentation == .startup ? .defaultAction : .cancelAction)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var permissionContent: some View {

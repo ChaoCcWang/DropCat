@@ -15,8 +15,9 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Schema version of the device store and the legacy plaintext store.
-pub const SCHEMA_VERSION: i64 = 7;
+/// Schema version of the device store.
+pub const SCHEMA_VERSION: i64 = 8;
+const LEGACY_SCHEMA_VERSION: i64 = 7;
 pub const HISTORY_SCHEMA_VERSION: i64 = 8;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 /// SQLCipher raw-key length. Keys are stored as `PRAGMA key = "x'<hex>'"`.
@@ -358,6 +359,19 @@ impl Default for Settings {
             relay_enabled: false,
             relay_url: None,
         }
+    }
+}
+
+/// Local forwarding preferences survive a chat-history reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceRelaySettings {
+    pub enabled: bool,
+    pub intro_seen: bool,
+}
+
+impl Default for DeviceRelaySettings {
+    fn default() -> Self {
+        Self { enabled: true, intro_seen: false }
     }
 }
 
@@ -1121,6 +1135,27 @@ impl Storage {
         )?;
         Ok(())
     }
+    pub fn device_relay_settings(&self) -> Result<DeviceRelaySettings> {
+        Ok(self.devices.query_row(
+            "SELECT enabled, intro_seen FROM device_relay_settings WHERE id=1",
+            [],
+            |row| Ok(DeviceRelaySettings { enabled: row.get(0)?, intro_seen: row.get(1)? }),
+        )?)
+    }
+
+    pub fn update_device_relay_settings(
+        &self,
+        enabled: Option<bool>,
+        mark_intro_seen: bool,
+    ) -> Result<DeviceRelaySettings> {
+        Ok(self.devices.query_row(
+            "UPDATE device_relay_settings SET enabled=coalesce(?1, enabled), \
+             intro_seen=(intro_seen OR ?2) WHERE id=1 RETURNING enabled, intro_seen",
+            params![enabled, mark_intro_seen],
+            |row| Ok(DeviceRelaySettings { enabled: row.get(0)?, intro_seen: row.get(1)? }),
+        )?)
+    }
+
     // Only SQLite rows are deleted, never files referenced by local_path.
     pub fn clear_history(&mut self, conversation_id: &str) -> Result<()> {
         // Conversation metadata lives in the pairing store; chat rows live in
@@ -1255,6 +1290,9 @@ fn initialize_devices(conn: &mut Connection) -> Result<()> {
     if version == 0 {
         tx.execute_batch(DEVICES_SCHEMA)?;
     }
+    if version < 8 {
+        tx.execute_batch(MIGRATION_DEVICES_V8)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -1303,17 +1341,17 @@ fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
     Ok(())
 }
 
-/// Brings an old single plaintext database up to the legacy v6 schema before
+/// Brings an old single plaintext database up to the last legacy schema before
 /// splitting it. Runs in one transaction.
 fn migrate_legacy_schema(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if !(0..=SCHEMA_VERSION).contains(&version) {
+    if !(0..=LEGACY_SCHEMA_VERSION).contains(&version) {
         return Err(Error::UnsupportedVersion {
             found: version,
-            supported: SCHEMA_VERSION,
+            supported: LEGACY_SCHEMA_VERSION,
         });
     }
     if version == 0 {
@@ -1357,8 +1395,8 @@ fn migrate_legacy_schema(conn: &mut Connection) -> Result<()> {
     if version < 7 {
         tx.execute_batch(MIGRATION_V7)?;
     }
-    if version < SCHEMA_VERSION {
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if version < LEGACY_SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", LEGACY_SCHEMA_VERSION)?;
     }
     tx.commit()?;
     Ok(())
@@ -1456,11 +1494,9 @@ pub fn migrate_plaintext_to_encrypted(
 }
 
 fn create_devices_from_legacy(devices_temp: &Path, legacy_path: &Path) -> Result<()> {
-    let conn = Connection::open(devices_temp)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    let mut conn = Connection::open(devices_temp)?;
+    initialize_devices(&mut conn)?;
     conn.pragma_update(None, "foreign_keys", false)?;
-    conn.execute_batch(DEVICES_SCHEMA)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     conn.execute_batch(&format!(
         "ATTACH DATABASE '{}' AS legacy;",
         escape_sql_literal(&legacy_path.to_string_lossy())
@@ -1890,6 +1926,15 @@ CREATE TABLE device_endpoints (
     PRIMARY KEY(device_id, transport_kind, address)
 );
 CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_verified_ms DESC, updated_ms DESC);
+"#;
+
+const MIGRATION_DEVICES_V8: &str = r#"
+CREATE TABLE device_relay_settings (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+    intro_seen INTEGER NOT NULL DEFAULT 0 CHECK(intro_seen IN (0, 1))
+);
+INSERT INTO device_relay_settings (id) VALUES (1);
 "#;
 
 const MIGRATION_HISTORY_V8: &str = "ALTER TABLE messages ADD COLUMN format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown'));";

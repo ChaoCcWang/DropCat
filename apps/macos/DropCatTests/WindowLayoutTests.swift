@@ -100,7 +100,7 @@ final class CoreBridgeTests: XCTestCase {
         }
         bridge.start()
         await fulfillment(of: [delivered], timeout: 5)
-        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 3, available: false))
+        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 7, available: false))
         bridge.stop()
         XCTAssertNil(bridge.status)
         subscription.cancel()
@@ -331,24 +331,35 @@ final class CoreBridgeTests: XCTestCase {
 
 final class WindowLayoutTests: XCTestCase {
     @MainActor
-    func testPermissionPageKeepsHeaderAndActionsOutsideScrollingBody() throws {
+    func testStartupPagesKeepSameHeaderAndActionsOutsideScrollingBody() throws {
         let permissions = PermissionOnboarding()
         for size in [WindowLayout.minimumContentSize, WindowLayout.defaultContentSize] {
-            let page = PermissionOnboardingView(permissions: permissions, presentation: .startup)
-            let host = NSHostingView(rootView: page.frame(width: size.width, height: size.height))
-            host.frame.size = size
-            host.layoutSubtreeIfNeeded()
-
-            func findScrollView(in view: NSView) -> NSScrollView? {
-                if let scrollView = view as? NSScrollView { return scrollView }
-                return view.subviews.lazy.compactMap { findScrollView(in: $0) }.first
+            func viewport<Page: View>(for page: Page) throws -> CGRect {
+                let host = NSHostingView(rootView: page.frame(width: size.width, height: size.height))
+                host.frame.size = size
+                host.layoutSubtreeIfNeeded()
+                func findScrollView(in view: NSView) -> NSScrollView? {
+                    if let scrollView = view as? NSScrollView { return scrollView }
+                    return view.subviews.lazy.compactMap { findScrollView(in: $0) }.first
+                }
+                let scroll = try XCTUnwrap(findScrollView(in: host))
+                return host.convert(scroll.bounds, from: scroll)
             }
-            let scroll = try XCTUnwrap(findScrollView(in: host))
-            let viewport = host.convert(scroll.bounds, from: scroll)
-            XCTAssertGreaterThan(viewport.height, 0, "正文需要可用的滚动区域")
-            XCTAssertGreaterThan(viewport.minY, 40, "滚动正文不可覆盖一端的固定操作或标题")
-            XCTAssertGreaterThan(size.height - viewport.maxY, 40, "滚动正文不可覆盖另一端的固定标题或操作")
-            XCTAssertEqual(viewport.width, size.width, accuracy: 1)
+            let permission = try viewport(for: PermissionOnboardingView(permissions: permissions, presentation: .startup))
+            let relay = try viewport(for: StartupOnboardingPage(title: "设备中继") {
+                Text("设备中继说明")
+            } actions: {
+                Button("关闭设备中继") {}
+                Spacer()
+                Button("继续进入") {}.buttonStyle(.borderedProminent)
+            })
+            XCTAssertGreaterThan(permission.height, 0, "正文需要可用的滚动区域")
+            XCTAssertGreaterThan(permission.minY, 40, "滚动正文不可覆盖一端的固定操作或标题")
+            XCTAssertGreaterThan(size.height - permission.maxY, 40, "滚动正文不可覆盖另一端的固定标题或操作")
+            XCTAssertEqual(permission.width, size.width, accuracy: 1)
+            XCTAssertEqual(relay.minY, permission.minY, accuracy: 1)
+            XCTAssertEqual(relay.maxY, permission.maxY, accuracy: 1)
+            XCTAssertEqual(relay.width, permission.width, accuracy: 1)
         }
     }
 
@@ -537,7 +548,7 @@ final class WindowLayoutTests: XCTestCase {
                 ChatView(
                     device: HistoricalDevice(id: "peer", name: "设备", note: nil, address: nil, pairingState: .available),
                     isOnline: true, onlineInfo: nil, availablePaths: [],
-                    messages: [], files: [], timeline: timeline, hasMoreOlder: false, isLoadingOlder: false,
+                    messages: [], files: [], timeline: timeline, fileTransferRates: [:], hasMoreOlder: false, isLoadingOlder: false,
                     loadOlder: {}, errorNotice: nil, isSwitchingTransport: false, transportNotice: nil,
                     goBack: {}, onOpenChat: {}, onCloseChat: {}, sendMessage: { _, _ in nil },
                     sendFiles: { _ in }, sendImages: { _ in }, retryMessage: { _ in }, recallMessage: { _ in },
@@ -711,6 +722,22 @@ final class WindowLayoutTests: XCTestCase {
         XCTAssertEqual(frame.width, 440)
         XCTAssertEqual(frame.height, 640)
         XCTAssertTrue(screen.contains(frame))
+    }
+
+    func testFileTransferRateUsesProgressDeltasAndClearsStaleSpeed() {
+        var sample = FileTransferRate(bytes: 1_000, now: 0)
+        sample.observe(bytes: 2_000, now: 0.25)
+        XCTAssertNil(sample.bytesPerSecond)
+        sample.observe(bytes: 4_000, now: 0.5)
+        XCTAssertEqual(sample.bytesPerSecond, 6_000)
+        sample.observe(bytes: 4_000, now: 1)
+        XCTAssertEqual(sample.bytesPerSecond, 6_000)
+        sample.observe(bytes: 4_000, now: 2.5)
+        XCTAssertEqual(sample.bytesPerSecond, 0)
+        sample.observe(bytes: 5_000, now: 3)
+        XCTAssertEqual(sample.bytesPerSecond, 2_000)
+        sample.observe(bytes: 4_000, now: 3.5)
+        XCTAssertNil(sample.bytesPerSecond)
     }
 
     func testFileNameDisplayFormatterSplitsPrefixAndExtension() {

@@ -10,23 +10,29 @@ pub const DEFAULT_REGISTRATION_TTL: Duration = Duration::from_secs(120);
 /// Relay 数据中继单文件硬上限（200 MiB = 209,715,200 字节；达到或超过即拒绝，严禁部分传输）。
 pub const MAX_RELAY_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
-/// 传输通道类型，全项目严格遵循 `Awdl > Lan > Relay` 优先级。
+/// 传输通道类型：AWDL > LAN > 设备中继 > 独立 Relay。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TransportKind {
     Awdl = 1,
     Lan = 2,
     Relay = 3,
+    DeviceRelay = 4,
 }
 
 impl TransportKind {
-    /// 数值越大优先级越高：AWDL (3) > LAN (2) > Relay (1)。
+    /// 数值越大优先级越高。
     pub const fn priority(self) -> u8 {
         match self {
-            Self::Awdl => 3,
-            Self::Lan => 2,
+            Self::Awdl => 4,
+            Self::Lan => 3,
+            Self::DeviceRelay => 2,
             Self::Relay => 1,
         }
+    }
+
+    pub const fn is_relay(self) -> bool {
+        matches!(self, Self::Relay | Self::DeviceRelay)
     }
 
     pub const fn is_higher_priority_than(self, other: Self) -> bool {
@@ -38,6 +44,7 @@ impl TransportKind {
             Self::Awdl => "awdl",
             Self::Lan => "lan",
             Self::Relay => "relay",
+            Self::DeviceRelay => "device_relay",
         }
     }
 
@@ -46,6 +53,7 @@ impl TransportKind {
             "awdl" => Some(Self::Awdl),
             "lan" => Some(Self::Lan),
             "relay" => Some(Self::Relay),
+            "device_relay" => Some(Self::DeviceRelay),
             _ => None,
         }
     }
@@ -59,6 +67,7 @@ impl TransportKind {
             1 => Some(Self::Awdl),
             2 => Some(Self::Lan),
             3 => Some(Self::Relay),
+            4 => Some(Self::DeviceRelay),
             _ => None,
         }
     }

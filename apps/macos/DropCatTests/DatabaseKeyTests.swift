@@ -97,6 +97,46 @@ final class DatabaseKeyTests: XCTestCase {
         return condition()
     }
 
+    func testDeviceRelayIntroAndDisablePersistSeparatelyFromPublicRelay() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("history.sqlite")
+        let keyStore = InMemoryDatabaseKeyStore()
+        let publicRelayURL = "wss://relay.example.invalid"
+        let bridge = CoreBridge(databaseKeyStore: keyStore)
+        defer { bridge.stop() }
+
+        await bridge.refreshSettings(databaseURL: databaseURL)
+        XCTAssertTrue(bridge.appSettings.deviceRelaySettingsAvailable)
+        XCTAssertTrue(bridge.appSettings.deviceRelayEnabled)
+        XCTAssertFalse(bridge.appSettings.deviceRelayIntroSeen)
+        XCTAssertFalse(bridge.appSettings.shouldShowDeviceRelayIntro(windowInteractive: false))
+        XCTAssertTrue(bridge.appSettings.shouldShowDeviceRelayIntro(windowInteractive: true))
+
+        let savedPublicRelay = await bridge.saveRelaySettings(enabled: true, url: publicRelayURL)
+        XCTAssertTrue(savedPublicRelay)
+        let markedSeen = await bridge.saveDeviceRelaySettings(markIntroSeen: true)
+        XCTAssertTrue(markedSeen)
+        XCTAssertTrue(bridge.appSettings.deviceRelayEnabled)
+        XCTAssertFalse(bridge.appSettings.shouldShowDeviceRelayIntro(windowInteractive: true))
+        let disabled = await bridge.saveDeviceRelaySettings(enabled: false, markIntroSeen: true)
+        XCTAssertTrue(disabled)
+        XCTAssertFalse(bridge.appSettings.deviceRelayEnabled)
+        bridge.stop()
+
+        let restarted = CoreBridge(databaseKeyStore: keyStore)
+        defer { restarted.stop() }
+        await restarted.refreshSettings(databaseURL: databaseURL)
+        XCTAssertTrue(restarted.appSettings.deviceRelaySettingsAvailable)
+        XCTAssertFalse(restarted.appSettings.deviceRelayEnabled)
+        XCTAssertTrue(restarted.appSettings.deviceRelayIntroSeen)
+        XCTAssertFalse(restarted.appSettings.shouldShowDeviceRelayIntro(windowInteractive: true))
+        XCTAssertTrue(restarted.appSettings.relayEnabled)
+        XCTAssertEqual(restarted.appSettings.relayURL, publicRelayURL)
+    }
+
     func testInMemoryDatabaseKeyStoreRoundTripAndValidation() throws {
         let store = InMemoryDatabaseKeyStore()
         XCTAssertNil(try store.loadKey())

@@ -195,6 +195,9 @@ enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
     case awdl = 1
     case lan = 2
     case relay = 3
+    case deviceRelay = 4
+
+    var isRelay: Bool { self == .relay || self == .deviceRelay }
 
     var displayLabel: String {
         switch self {
@@ -203,7 +206,9 @@ enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
         case .lan:
             return "局域网"
         case .relay:
-            return "中继（小文件）"
+            return "公网中继（小文件）"
+        case .deviceRelay:
+            return "设备中继（小文件）"
         }
     }
 
@@ -215,6 +220,8 @@ enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
             return "wifi"
         case .relay:
             return "cloud"
+        case .deviceRelay:
+            return "point.3.connected.trianglepath.dotted"
         }
     }
 }
@@ -234,7 +241,9 @@ struct PeerTransportPath: Equatable, Identifiable, Sendable {
         case .lan:
             return "局域网 · \(address)"
         case .relay:
-            return "中继（小文件）"
+            return "公网中继（小文件）"
+        case .deviceRelay:
+            return "设备中继（小文件）"
         }
     }
 
@@ -253,6 +262,7 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
     let manualOverride: Bool
     let hasActiveFileTransfer: Bool
     let markdownSupported: Bool
+    let relayDeviceName: String?
 
     init(
         deviceId: String,
@@ -261,7 +271,8 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
         transportKind: TransportKindModel = .lan,
         manualOverride: Bool = false,
         hasActiveFileTransfer: Bool = false,
-        markdownSupported: Bool = false
+        markdownSupported: Bool = false,
+        relayDeviceName: String? = nil
     ) {
         self.deviceId = deviceId
         self.displayName = displayName
@@ -270,6 +281,7 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
         self.manualOverride = manualOverride
         self.hasActiveFileTransfer = hasActiveFileTransfer
         self.markdownSupported = markdownSupported
+        self.relayDeviceName = relayDeviceName
     }
 
     var transportBadgeLabel: String {
@@ -280,8 +292,15 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
             let base = address.isEmpty ? "局域网" : "局域网 · \(address)"
             return manualOverride ? "\(base)（手动）" : base
         case .relay:
-            return manualOverride ? "中继（小文件·手动）" : "中继（小文件）"
+            return manualOverride ? "公网中继（小文件·手动）" : "公网中继（小文件）"
+        case .deviceRelay:
+            return Self.deviceRelayLabel(via: address, name: relayDeviceName)
         }
+    }
+
+    static func deviceRelayLabel(via: String, name: String?) -> String {
+        let label = name ?? (via.isEmpty ? "已配对设备" : "设备 \(via.prefix(8))…")
+        return "经 \(label) 中继"
     }
 }
 
@@ -414,6 +433,45 @@ struct FileTransferItem: Equatable, Identifiable, Sendable {
     var id: String { fileId }
 }
 
+/// Estimates per-file throughput from confirmed progress using monotonic snapshot times.
+struct FileTransferRate {
+    private var sampleBytes: UInt64
+    private var sampleTime: TimeInterval
+    private var lastBytes: UInt64
+    private var lastAdvance: TimeInterval
+    private(set) var bytesPerSecond: UInt64?
+
+    init(bytes: UInt64, now: TimeInterval) {
+        sampleBytes = bytes
+        sampleTime = now
+        lastBytes = bytes
+        lastAdvance = now
+    }
+
+    mutating func observe(bytes: UInt64, now: TimeInterval) {
+        if bytes < lastBytes || now < sampleTime {
+            self = Self(bytes: bytes, now: now)
+            return
+        }
+        if bytes > lastBytes {
+            lastBytes = bytes
+            lastAdvance = now
+        } else if now - lastAdvance >= 2 {
+            bytesPerSecond = 0
+            sampleBytes = bytes
+            sampleTime = now
+            return
+        }
+        let elapsed = now - sampleTime
+        if elapsed >= 0.5, bytes > sampleBytes {
+            let rate = Double(bytes - sampleBytes) / elapsed
+            bytesPerSecond = rate >= Double(UInt64.max) ? UInt64.max : UInt64(rate.rounded(.down))
+            sampleBytes = bytes
+            sampleTime = now
+        }
+    }
+}
+
 enum ChatTimelineItem: Identifiable, Equatable, Sendable {
     case message(ChatMessage)
     case file(FileTransferItem)
@@ -506,6 +564,19 @@ struct AppSettingsModel: Equatable, Sendable {
     var relayEnabled: Bool = false
     /// 公网 Relay 服务地址。
     var relayURL: String = ""
+    var deviceRelayEnabled: Bool = true
+    var deviceRelayIntroSeen: Bool = false
+    var deviceRelaySettingsAvailable = false
+
+    func shouldShowDeviceRelayIntro(windowInteractive: Bool) -> Bool {
+        windowInteractive && deviceRelaySettingsAvailable && !deviceRelayIntroSeen
+    }
+
+    mutating func copyDeviceRelaySettings(from other: Self) {
+        deviceRelayEnabled = other.deviceRelayEnabled
+        deviceRelayIntroSeen = other.deviceRelayIntroSeen
+        deviceRelaySettingsAvailable = other.deviceRelaySettingsAvailable
+    }
 
     static let defaults = AppSettingsModel(
         deviceName: nil,
@@ -975,6 +1046,28 @@ private let receiveRelayCandidate: @convention(c) (
 private final class RelayTestReceiver {
     var code: UInt8 = UInt8(DROPCAT_RELAY_TEST_PROTOCOL_ERROR)
     var detail: String = ""
+}
+
+struct DeviceRelayPairingPeer: Hashable, Identifiable, Sendable {
+    let via: String
+    let peer: String
+    let window: UInt64
+    let displayName: String?
+    var id: String { "\(via):\(peer):\(window)" }
+    var title: String { displayName ?? "设备 \(peer.prefix(8))…" }
+}
+
+private final class DeviceRelayPairingReceiver {
+    var peers: [DeviceRelayPairingPeer] = []
+}
+
+private let receiveDeviceRelayPairingPeer: @convention(c) (
+    UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UInt64, UnsafePointer<CChar>?
+) -> Void = { context, via, peer, window, displayName in
+    guard let context, let via, let peer else { return }
+    let receiver = Unmanaged<DeviceRelayPairingReceiver>.fromOpaque(context).takeUnretainedValue()
+    receiver.peers.append(DeviceRelayPairingPeer(via: String(cString: via), peer: String(cString: peer),
+                                                 window: window, displayName: displayName.map { String(cString: $0) }))
 }
 
 struct RelayPairingPeerInfo: Equatable, Hashable, Sendable {
@@ -1793,7 +1886,26 @@ private final class SerialCoreHandle: @unchecked Sendable {
                 model.relayEnabled = relayRec.enabled
                 model.relayURL = relayRec.url
             }
+            var enabled: UInt8 = 0
+            var introSeen: UInt8 = 0
+            if dropcat_core_get_device_relay_settings(active, &enabled, &introSeen) == 0 {
+                model.deviceRelayEnabled = enabled != 0
+                model.deviceRelayIntroSeen = introSeen != 0
+                model.deviceRelaySettingsAvailable = true
+            }
             return model
+        }
+    }
+
+    func updateDeviceRelaySettings(path: String, enabled: Bool?, markIntroSeen: Bool) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return (false, nil) }
+            let setting: Int8 = enabled.map { $0 ? 1 : 0 } ?? -1
+            var sequence: UInt64 = 0
+            let code = dropcat_core_update_device_relay_settings(
+                active, setting, markIntroSeen ? 1 : 0, &sequence
+            )
+            return code == 0 ? (true, sequence) : (false, nil)
         }
     }
 
@@ -1841,6 +1953,29 @@ private final class SerialCoreHandle: @unchecked Sendable {
                 dropcat_core_relay_candidates(existing, receiveRelayCandidate, context)
             }
             return code == 0 ? receiver.candidates : []
+        }
+    }
+
+    func deviceRelayPairingCandidates() -> [DeviceRelayPairingPeer] {
+        queue.sync {
+            guard let existing = handle else { return [] }
+            let receiver = DeviceRelayPairingReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_device_relay_pairing_candidates(existing, receiveDeviceRelayPairingPeer, context)
+            }
+            return code == 0 ? receiver.peers : []
+        }
+    }
+
+    func connectPairingViaDeviceRelay(_ candidate: DeviceRelayPairingPeer) -> Int32 {
+        queue.sync {
+            guard let existing = handle else { return -2 }
+            return candidate.via.withCString { via in
+                candidate.peer.withCString { peer in
+                    dropcat_core_connect_pairing_via_device_relay(existing, via, peer, candidate.window)
+                }
+            }
         }
     }
 
@@ -2092,6 +2227,8 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var selectedChatPeerId: String?
     @Published private(set) var activeChatMessages: [ChatMessage] = []
     @Published private(set) var activeChatFiles: [FileTransferItem] = []
+    @Published private(set) var fileTransferRates: [String: UInt64] = [:]
+    private var fileRateSamples: [String: FileTransferRate] = [:]
     @Published private(set) var chatTimeline: [ChatTimelineItem] = []
     @Published private(set) var chatHasMoreOlder = false
     @Published private(set) var chatIsLoadingOlder = false
@@ -2107,6 +2244,9 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var relayStatus: RelayStatusModel = .disabled
     @Published private(set) var relayCandidates: [RelayCandidateInfo] = []
     @Published private(set) var relayPairingPeers: [RelayPairingPeerInfo] = []
+    @Published private(set) var deviceRelayPairingCandidates: [DeviceRelayPairingPeer] = []
+    @Published private(set) var isSavingDeviceRelaySettings = false
+    private var deviceRelaySettingsRevision: UInt64 = 0
     @Published private(set) var relayPairingAvailable: Bool = false
     @Published private(set) var relayTestOutcome: RelayTestOutcome?
     @Published private(set) var isTestingRelay: Bool = false
@@ -2366,7 +2506,22 @@ final class CoreBridge: ObservableObject {
         return paths
     }
 
-    /// 手动切换在线设备的联通方式（仅当前会话生效，断开重连后恢复自动按 AWDL > LAN > Relay 优选）。
+    func deviceRelayLabel(via: String) -> String {
+        OnlinePeerInfo.deviceRelayLabel(via: via, name: relayDeviceName(for: via, peers: onlineDevices))
+    }
+
+    private func relayDeviceName(for deviceId: String, peers: [OnlinePeerInfo]) -> String? {
+        var names: [String?] = []
+        if case .loaded(let devices) = deviceHistory,
+           let device = devices.first(where: { $0.id == deviceId && $0.pairingState == .available }) {
+            names = [device.note, device.name]
+        }
+        names.append(peers.first(where: { $0.deviceId == deviceId })?.displayName)
+        return names.lazy.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+    }
+
+    /// 手动切换在线设备的联通方式（仅当前会话生效）。设备中继由核心自动选择。
     @discardableResult
     func switchPeerTransport(deviceId: String, to path: PeerTransportPath) async -> Bool {
         guard !isSwitchingTransport else {
@@ -2410,6 +2565,8 @@ final class CoreBridge: ObservableObject {
             targetWireAddress = path.address
         case .relay:
             targetWireAddress = "relay"
+        case .deviceRelay:
+            return false
         }
 
         isSwitchingTransport = true
@@ -2443,7 +2600,7 @@ final class CoreBridge: ObservableObject {
                 reason = switch path.transportKind {
                 case .awdl:
                     "无法建立 AWDL 点对点连接，请确认双端 Wi-Fi 可达"
-                case .relay:
+                case .relay, .deviceRelay:
                     "中继通道建立失败或超时"
                 case .lan:
                     "目标网口不可达或连接超时"
@@ -2722,8 +2879,8 @@ final class CoreBridge: ObservableObject {
     private func syncRuntimeSnapshot(databaseURL: URL?) async {
         let currentGeneration = runtimeGeneration
         let handle = coreHandle
-        let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates, currentRelayPairingPeers, currentRelayPairingAvailable) = await Task.detached(priority: .userInitiated) {
-            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [RelayPairingPeerInfo], Bool) in
+        let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates, currentRelayPairingPeers, currentRelayPairingAvailable, currentDeviceRelayPairingCandidates) = await Task.detached(priority: .userInitiated) {
+            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [RelayPairingPeerInfo], Bool, [DeviceRelayPairingPeer]) in
             let summaryList: [DeviceConversationSummary]?
             if let path = try? Self.resolveDatabaseURL(databaseURL) {
                 summaryList = handle.conversationSummaries(path: path.path)
@@ -2744,7 +2901,8 @@ final class CoreBridge: ObservableObject {
                 handle.relayStatus(),
                 handle.relayCandidates(),
                 handle.relayPairingPeers(),
-                handle.relayPairingSupport()
+                handle.relayPairingSupport(),
+                handle.deviceRelayPairingCandidates()
             )
         }.value
         guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
@@ -2759,6 +2917,10 @@ final class CoreBridge: ObservableObject {
         }
         if relayPairingAvailable != currentRelayPairingAvailable {
             relayPairingAvailable = currentRelayPairingAvailable
+        }
+        let candidates = pairingModeActive ? currentDeviceRelayPairingCandidates : []
+        if deviceRelayPairingCandidates != candidates {
+            deviceRelayPairingCandidates = candidates
         }
         let rewrittenPairing = ActivePairingState(
             phase: pairing.phase,
@@ -2779,7 +2941,8 @@ final class CoreBridge: ObservableObject {
                 transportKind: peer.transportKind,
                 manualOverride: peer.manualOverride,
                 hasActiveFileTransfer: peer.hasActiveFileTransfer,
-                markdownSupported: peer.markdownSupported
+                markdownSupported: peer.markdownSupported,
+                relayDeviceName: peer.transportKind == .deviceRelay ? relayDeviceName(for: peer.address, peers: peers) : nil
             )
         }
         if activePairing != rewrittenPairing {
@@ -2811,12 +2974,12 @@ final class CoreBridge: ObservableObject {
            let previous = lastOnlineTransportKinds[chatId],
            let current = currentKinds[chatId],
            previous != current {
-            if previous == .relay && current != .relay {
-                let label = rewrittenPeers.first(where: { $0.deviceId == chatId })?.transportBadgeLabel ?? ""
+            let label = rewrittenPeers.first(where: { $0.deviceId == chatId })?.transportBadgeLabel ?? ""
+            if (previous == .relay && current != .relay) || (previous == .deviceRelay && !current.isRelay) {
                 chatTransportNotice = ChatTransportNotice(isError: false, text: "已自动切换至「\(label)」")
                 runtimeNotice = chatTransportNotice?.text
-            } else if previous != .relay && current == .relay {
-                chatTransportNotice = ChatTransportNotice(isError: false, text: "网络变化，已回退至「中继（小文件）」")
+            } else if current.isRelay {
+                chatTransportNotice = ChatTransportNotice(isError: false, text: "网络变化，已切换至「\(label)」")
                 runtimeNotice = chatTransportNotice?.text
             }
         }
@@ -3605,6 +3768,25 @@ final class CoreBridge: ObservableObject {
         }
     }
 
+    @discardableResult
+    func connectPairingViaDeviceRelay(_ candidate: DeviceRelayPairingPeer) async -> Bool {
+        guard pairingModeActive, deviceRelayPairingCandidates.contains(where: { $0.id == candidate.id }) else {
+            runtimeNotice = "该设备中继配对候选已失效，请确认双方仍处于配对模式。"
+            return false
+        }
+        let handle = coreHandle
+        let code = await Task.detached(priority: .userInitiated) {
+            handle.connectPairingViaDeviceRelay(candidate)
+        }.value
+        guard code == 0 else {
+            runtimeNotice = "无法经设备中继发起配对，请确认转发设备仍可用，然后重试。"
+            return false
+        }
+        runtimeNotice = "已\(deviceRelayLabel(via: candidate.via))发起配对，请等待双端短码确认…"
+        await syncRuntimeSnapshot(databaseURL: activeDatabaseURL)
+        return true
+    }
+
     /// 经 Relay 向同一中继上处于配对模式的设备前缀发起首次配对。
     @discardableResult
     func connectPairingViaRelay(prefix: String, databaseURL: URL? = nil) async -> Bool {
@@ -4013,6 +4195,24 @@ final class CoreBridge: ObservableObject {
         }
         if activeChatFiles != files {
             activeChatFiles = files
+        }
+        updateFileTransferRates(files)
+    }
+
+    private func updateFileTransferRates(_ files: [FileTransferItem]) {
+        let now = ProcessInfo.processInfo.systemUptime
+        var samples: [String: FileTransferRate] = [:]
+        var rates: [String: UInt64] = [:]
+        for file in files where file.recalledAtMs == nil && (file.status == .accepted || file.status == .transferring) {
+            let bytes = min(file.transferredBytes, file.totalBytes)
+            var sample = fileRateSamples[file.id] ?? FileTransferRate(bytes: bytes, now: now)
+            sample.observe(bytes: bytes, now: now)
+            samples[file.id] = sample
+            rates[file.id] = sample.bytesPerSecond
+        }
+        fileRateSamples = samples
+        if fileTransferRates != rates {
+            fileTransferRates = rates
         }
     }
 
@@ -4456,6 +4656,8 @@ final class CoreBridge: ObservableObject {
         }
         let targetURL = databaseURL ?? activeDatabaseURL
         let handle = coreHandle
+        let relayRevision = deviceRelaySettingsRevision
+        let currentGeneration = generation
         let loaded = await Task.detached(priority: .userInitiated) { () -> AppSettingsModel? in
             do {
                 let path = try Self.resolveDatabaseURL(targetURL)
@@ -4464,8 +4666,14 @@ final class CoreBridge: ObservableObject {
                 return nil
             }
         }.value
-        if let loaded {
+        guard generation == currentGeneration, !Task.isCancelled else { return }
+        if var loaded {
+            if relayRevision != deviceRelaySettingsRevision {
+                loaded.copyDeviceRelaySettings(from: appSettings)
+            }
             appSettings = loaded
+        } else if relayRevision == deviceRelaySettingsRevision {
+            appSettings.deviceRelaySettingsAvailable = false
         }
         relayStatus = coreHandle.relayStatus()
         relayCandidates = coreHandle.relayCandidates()
@@ -4476,6 +4684,31 @@ final class CoreBridge: ObservableObject {
             downloadDirectoryNotice = accessed ? "已恢复目录授权：\(restoredURL.path)" : "自定义目录授权已失效，请重新选择"
         }
         loginItemStatus = MacSystemIntegration.loginItemStatus()
+    }
+
+    @discardableResult
+    func saveDeviceRelaySettings(enabled: Bool? = nil, markIntroSeen: Bool = false) async -> Bool {
+        guard appSettings.deviceRelaySettingsAvailable, !isSavingDeviceRelaySettings else { return false }
+        if enabled == nil && markIntroSeen && appSettings.deviceRelayIntroSeen { return true }
+        isSavingDeviceRelaySettings = true
+        defer { isSavingDeviceRelaySettings = false }
+        deviceRelaySettingsRevision &+= 1
+        let currentGeneration = generation
+        let targetURL = activeDatabaseURL
+        let handle = coreHandle
+        let (ok, _) = await Task.detached(priority: .userInitiated) {
+            guard let path = try? Self.resolveDatabaseURL(targetURL) else { return (false, nil as UInt64?) }
+            return handle.updateDeviceRelaySettings(path: path.path, enabled: enabled, markIntroSeen: markIntroSeen)
+        }.value
+        guard generation == currentGeneration else { return false }
+        deviceRelaySettingsRevision &+= 1
+        if ok {
+            var updated = appSettings
+            if let enabled { updated.deviceRelayEnabled = enabled }
+            if markIntroSeen { updated.deviceRelayIntroSeen = true }
+            appSettings = updated
+        }
+        return ok
     }
 
     @discardableResult
@@ -4494,7 +4727,9 @@ final class CoreBridge: ObservableObject {
             }
         }.value
         if ok {
-            appSettings = newSettings
+            var updated = newSettings
+            updated.copyDeviceRelaySettings(from: appSettings)
+            appSettings = updated
             if let seq {
                 lastEventSequence = seq
             }

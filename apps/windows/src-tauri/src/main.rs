@@ -228,6 +228,21 @@ async fn connect_pairing_via_relay(
 }
 
 #[tauri::command]
+async fn connect_pairing_via_device_relay(
+    state: State<'_, Arc<AppState>>,
+    via: String,
+    peer: String,
+    window_handle: String,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.connect_pairing_via_device_relay(&via, &peer, &window_handle)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn confirm_pairing(state: State<'_, Arc<AppState>>, attempt_id: u64) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.confirm_pairing(attempt_id))
@@ -640,6 +655,39 @@ async fn save_settings(
 }
 
 #[tauri::command]
+async fn get_device_relay_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<state::DeviceRelaySettingsDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.get_device_relay_settings())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_device_relay_settings(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    enabled: Option<bool>,
+    mark_intro_seen: bool,
+) -> Result<state::DeviceRelaySettingsDto, String> {
+    if mark_intro_seen
+        && (window.label() != "main"
+            || !window.is_visible().unwrap_or(false)
+            || window.is_minimized().unwrap_or(true)
+            || !window.is_focused().unwrap_or(false))
+    {
+        return Err("请在主窗口处于前台时重试保存设备中继提示。".into());
+    }
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.update_device_relay_settings(enabled, mark_intro_seen)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn test_relay_connection(
     state: State<'_, Arc<AppState>>,
     relay_url: String,
@@ -721,7 +769,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// 只允许运行一个抛猫实例：重复启动时激活已有窗口并退出本进程，
 /// 避免两个进程争抢监听端口（第二个实例会退回随机端口）与设备身份/存储状态。
 #[cfg(windows)]
-fn ensure_single_instance() -> bool {
+fn ensure_single_instance(background: bool) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -737,6 +785,10 @@ fn ensure_single_instance() -> bool {
         return true;
     }
 
+    if background {
+        return false;
+    }
+
     // 已有实例在运行（可能最小化到托盘），把它带回前台后退出。
     let title: Vec<u16> = "抛猫\0".encode_utf16().collect();
     let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
@@ -750,7 +802,7 @@ fn ensure_single_instance() -> bool {
 }
 
 #[cfg(not(windows))]
-fn ensure_single_instance() -> bool {
+fn ensure_single_instance(_background: bool) -> bool {
     true
 }
 
@@ -784,7 +836,11 @@ fn install_startup_diagnostics() {
 
 fn main() {
     install_startup_diagnostics();
-    if !ensure_single_instance() {
+    let background = std::env::args_os().any(|arg| arg == "--background");
+    if !ensure_single_instance(background) {
+        if background {
+            return;
+        }
         report_startup_failure(
             "抛猫已在运行（可能在托盘或已隐藏）。\n请从任务栏/托盘打开，或在任务管理器中结束 DropCat.exe 后重试。",
         );
@@ -826,6 +882,7 @@ fn main() {
             discovered_candidates,
             connect_pairing,
             connect_pairing_via_relay,
+            connect_pairing_via_device_relay,
             confirm_pairing,
             reject_pairing,
             clear_pairing,
@@ -858,6 +915,8 @@ fn main() {
             fetch_update_resource,
             get_settings,
             save_settings,
+            get_device_relay_settings,
+            update_device_relay_settings,
             test_relay_connection,
             set_launch_at_login,
             network_addresses,
@@ -896,7 +955,9 @@ fn main() {
                 }
                 #[cfg(windows)]
                 configure_windows_webview(&window);
-                window.show()?;
+                if !background {
+                    window.show()?;
+                }
             }
 
             // 2. 构建系统托盘（显示主窗口、开关配对模式、明确退出抛猫）

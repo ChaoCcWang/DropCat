@@ -479,6 +479,7 @@ dependencies = [
  "mio",
  "pulldown-cmark",
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",

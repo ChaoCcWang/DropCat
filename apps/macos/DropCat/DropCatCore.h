@@ -236,12 +236,23 @@ int32_t dropcat_core_online_devices(
     void *context
 );
 
-// 传输通道类型码（严格优先级：AWDL > LAN > Relay）。
+// 传输通道类型码（严格优先级：AWDL > LAN > 设备中继 > Relay）。
 enum {
     DROPCAT_TRANSPORT_AWDL = 1,
     DROPCAT_TRANSPORT_LAN = 2,
     DROPCAT_TRANSPORT_RELAY = 3,
+    DROPCAT_TRANSPORT_DEVICE_RELAY = 4,
 };
+
+// 设备中继会话的 address 字段为中继设备 ID，而非 IP 地址。
+int32_t dropcat_core_device_relay_pairing_candidates(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *via, const char *peer, uint64_t window, const char *display_name),
+    void *context
+);
+int32_t dropcat_core_connect_pairing_via_device_relay(
+    const DropCatCoreHandle *handle, const char *via, const char *peer, uint64_t window
+);
 
 // 同步读取在线设备的当前通道元数据（transport_kind、是否手动锁定当前会话、是否有进行中文件传输）。
 int32_t dropcat_core_online_devices_ex(
@@ -616,6 +627,20 @@ int32_t dropcat_core_save_relay_settings(
     const DropCatCoreHandle *handle,
     uint8_t relay_enabled,
     const char *relay_url,
+    uint64_t *out_sequence
+);
+
+int32_t dropcat_core_get_device_relay_settings(
+    const DropCatCoreHandle *handle,
+    uint8_t *out_enabled,
+    uint8_t *out_intro_seen
+);
+
+// enabled: -1 preserves the stored choice; 0 disables; 1 enables.
+int32_t dropcat_core_update_device_relay_settings(
+    const DropCatCoreHandle *handle,
+    int8_t enabled,
+    uint8_t mark_intro_seen,
     uint64_t *out_sequence
 );
 

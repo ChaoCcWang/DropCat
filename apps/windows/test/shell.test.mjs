@@ -20,6 +20,7 @@ import {
   parseSemver,
   renderFileBubble,
   splitDisplayFileName,
+  updateFileTransferRates,
   validateManualEndpoint,
 } from '../src/main.js';
 
@@ -123,6 +124,10 @@ class FakeNode {
 
   removeEventListener(type, fn) {
     this.listeners.get(type)?.delete(fn);
+  }
+
+  getClientRects() {
+    return this.hidden || !this.parentNode ? [] : [this.getBoundingClientRect()];
   }
 
   appendChild(child) {
@@ -274,10 +279,11 @@ function parseHtml(html, parent, doc) {
 }
 
 function createHarness(overrides = {}) {
-  let windowFocused = true;
+  let windowFocused = overrides.focused ?? true;
   const doc = new FakeNode('#document', null);
   Object.assign(doc, {
     activeElement: null,
+    hidden: overrides.hidden ?? false,
     hasFocus: () => windowFocused,
     createElement(tag) { return new FakeNode(tag, doc); },
   });
@@ -292,6 +298,7 @@ function createHarness(overrides = {}) {
   let nextTimerId = 1;
   const timers = new Map();
   const timeouts = new Map();
+  const frames = new Map();
   const clipboardWrites = [];
   const win = {
     innerWidth: 440,
@@ -328,6 +335,17 @@ function createHarness(overrides = {}) {
     },
     triggerKeydown(key) {
       for (const fn of [...(windowListeners.get('keydown') ?? [])]) fn({ key });
+    },
+    requestAnimationFrame(fn) {
+      const id = nextTimerId++;
+      frames.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    paintFrame() {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      for (const fn of callbacks) fn(nowMs);
     },
     setInterval(fn, ms) {
       const id = nextTimerId++;
@@ -443,6 +461,7 @@ function createHarness(overrides = {}) {
     networkAddresses: [{ interface_name: 'Wi-Fi', address: '192.168.1.10', prefix_length: 24, is_loopback: false }],
     networkMacs: [{ interface_name: 'Wi-Fi', mac: 'AA:BB:CC:DD:EE:FF' }],
     hostname: 'DESKTOP-TEST',
+    deviceRelay: overrides.deviceRelay ?? { enabled: true, intro_seen: true },
   };
 
   const invoke = overrides.invoke ?? (async (cmd, args) => {
@@ -466,6 +485,11 @@ function createHarness(overrides = {}) {
       }
       case 'mark_conversation_read': return true;
       case 'get_settings': return structuredClone(state.settings);
+      case 'get_device_relay_settings': return structuredClone(state.deviceRelay);
+      case 'update_device_relay_settings':
+        if (args.enabled != null) state.deviceRelay.enabled = args.enabled;
+        if (args.markIntroSeen) state.deviceRelay.intro_seen = true;
+        return structuredClone(state.deviceRelay);
       case 'save_settings': state.settings = structuredClone(args.settings); return true;
       case 'set_launch_at_login':
         state.snapshot.login_item_status = { state: args.enabled ? 'enabled' : 'disabled', label: args.enabled ? '已启用' : '未启用' };
@@ -491,6 +515,7 @@ function createHarness(overrides = {}) {
         return true;
       case 'connect_paired':
       case 'connect_pairing':
+      case 'connect_pairing_via_device_relay':
       case 'confirm_pairing':
       case 'reject_pairing':
       case 'clear_pairing':
@@ -552,14 +577,35 @@ test('pure helpers: formatDeviceTitle, formatBytes, escapeHtml, validateManualEn
   assert.deepEqual(merged.map((x) => x.key), ['msg:a:1', 'file:f1', 'msg:a:2']);
 });
 
+test('file transfer rates use per-file progress, expire on stalls, and clear at terminal states', () => {
+  const pending = (id, bytes, status = 'transferring') => ({ file_id: id, transferred_bytes: bytes, total_bytes: 20_000, status });
+  let rates = updateFileTransferRates(new Map(), [pending('a', 1000), pending('b', 3000)], 0);
+  assert.equal(rates.get('a').bytesPerSecond, null);
+  rates = updateFileTransferRates(rates, [pending('a', 2000), pending('b', 3500)], 250);
+  assert.equal(rates.get('a').bytesPerSecond, null);
+  rates = updateFileTransferRates(rates, [pending('a', 4000), pending('b', 4000)], 500);
+  assert.equal(rates.get('a').bytesPerSecond, 6000);
+  assert.equal(rates.get('b').bytesPerSecond, 2000);
+  rates = updateFileTransferRates(rates, [pending('a', 4000), pending('b', 4000, 'failed')], 2500);
+  assert.equal(rates.get('a').bytesPerSecond, 0);
+  assert.ok(!rates.has('b'));
+  rates = updateFileTransferRates(rates, [pending('a', 5000)], 3000);
+  assert.equal(rates.get('a').bytesPerSecond, 2000);
+  rates = updateFileTransferRates(rates, [pending('a', 4000)], 3500);
+  assert.equal(rates.get('a').bytesPerSecond, null);
+  rates = updateFileTransferRates(rates, [pending('a', 20_000, 'completed')], 4000);
+  assert.equal(rates.size, 0);
+});
+
 test('renderFileBubble renders progress bar, statuses, actions, and escapes XSS', () => {
   const transferringHtml = renderFileBubble({
     file_id: 'f1', direction: 'incoming', name: '<script>x</script>.zip',
     total_bytes: 2000, transferred_bytes: 1000, status: 'transferring',
     local_path: null, error: null, created_at_ms: 1000,
-  }, true);
+  }, true, false, 1_500_000);
   assert.match(transferringHtml, /<progress class="file-progress" max="100" value="50"/);
   assert.match(transferringHtml, /传输中 50%/);
+  assert.match(transferringHtml, /aria-label="传输速度 1\.5 MB\/s">1\.5 MB\/s</);
   assert.doesNotMatch(transferringHtml, /<script>/);
   assert.match(transferringHtml, /&lt;script&gt;x&lt;\/script&gt;\.zip/);
 
@@ -567,10 +613,10 @@ test('renderFileBubble renders progress bar, statuses, actions, and escapes XSS'
     file_id: 'f2', direction: 'incoming', name: 'ok.pdf',
     total_bytes: 1000, transferred_bytes: 1000, status: 'completed',
     local_path: 'C:\\Downloads\\ok.pdf', error: null, created_at_ms: 2000,
-  }, false);
+  }, false, false, 1_500_000);
   assert.match(completedHtml, /完成/);
-  assert.match(completedHtml, /打开目录/);
-  assert.doesNotMatch(completedHtml, /<progress/);
+  assert.match(completedHtml, /data-action="open-file"[^>]*title="打开目录" aria-label="打开目录"><svg\b/);
+  assert.doesNotMatch(completedHtml, />打开目录<\/button>|<progress|class="file-rate"/);
 
   const rejectedOnline = renderFileBubble({
     file_id: 'f3', direction: 'outgoing', name: 'a.bin',
@@ -1356,6 +1402,217 @@ test('manual update check reports the API quota reset time when every feed is ra
   h.win.triggerBeforeUnload();
 });
 
+test('device relay intro waits for an interactive foreground paint and saves without taking focus', async () => {
+  const h = createHarness({ hidden: true, focused: false, deviceRelay: { enabled: true, intro_seen: false } });
+  const writes = () => h.calls.filter(({ cmd }) => cmd === 'update_device_relay_settings');
+  const intro = () => h.root.querySelector('.device-relay-intro');
+  await h.app.ready;
+  h.win.paintFrame();
+  h.win.paintFrame();
+  assert.equal(intro(), null);
+  assert.equal(writes().length, 0);
+
+  h.win.setHidden(false);
+  assert.equal(intro(), null, 'visible but unfocused does not qualify');
+  const settings = h.root.querySelector('button[data-action="settings"]');
+  settings.focus();
+  h.win.setFocused(true);
+  assert.match(intro().textContent, /默认开启.*带宽.*密文|默认开启.*密文.*带宽/);
+  assert.equal(h.doc.activeElement, settings);
+  h.win.paintFrame();
+  assert.equal(writes().length, 0, 'DOM insertion and the first frame do not count');
+  h.win.setHidden(true);
+  h.win.paintFrame();
+  assert.equal(writes().length, 0, 'hiding before presentation cancels authorization');
+  h.win.setHidden(false);
+  h.win.paintFrame();
+  h.win.paintFrame();
+  await flush();
+  assert.deepEqual(writes().map(({ args }) => args), [{ enabled: null, markIntroSeen: true }]);
+  assert.deepEqual(h.state.deviceRelay, { enabled: true, intro_seen: true });
+  assert.equal(h.doc.activeElement, settings);
+  assert.ok(intro(), 'authorization does not require dismissing the prompt');
+  settings.dispatch('click');
+  await flush();
+  assert.ok(h.root.querySelector('input[data-setting="device_relay_enabled"]')?.checked, 'settings remain usable');
+  h.win.setHidden(true);
+  h.win.setHidden(false);
+  h.win.paintFrame();
+  h.win.paintFrame();
+  assert.equal(intro(), null);
+  assert.equal(writes().length, 1);
+  h.app.close();
+});
+
+test('device relay intro waits behind an existing pairing dialog and retries a failed save', async () => {
+  let fail = true;
+  const h = createHarness({
+    deviceRelay: { enabled: true, intro_seen: false },
+    handlers: {
+      update_device_relay_settings: ({ markIntroSeen }, state) => {
+        if (fail) throw '设备中继写入失败';
+        state.deviceRelay.intro_seen = markIntroSeen;
+        return structuredClone(state.deviceRelay);
+      },
+    },
+  });
+  h.state.snapshot.active_pairing.phase = 1;
+  await h.app.ready;
+  h.win.paintFrame();
+  h.win.paintFrame();
+  assert.equal(h.root.querySelector('.device-relay-intro'), null);
+  assert.equal(h.calls.filter(({ cmd }) => cmd === 'update_device_relay_settings').length, 0);
+  h.state.snapshot.active_pairing.phase = 0;
+  h.emit('dropcat-state-changed', {});
+  await flush();
+  h.win.paintFrame();
+  h.win.paintFrame();
+  await flush();
+  assert.equal(h.state.deviceRelay.intro_seen, false);
+  assert.match(h.root.querySelector('.device-relay-intro').textContent, /设备中继写入失败/);
+  h.win.paintFrame();
+  h.win.paintFrame();
+  assert.equal(h.calls.filter(({ cmd }) => cmd === 'update_device_relay_settings').length, 1);
+  fail = false;
+  h.root.querySelector('button[data-action="dismiss-device-relay-intro"]').dispatch('click');
+  await flush();
+  assert.equal(h.state.deviceRelay.intro_seen, true);
+  assert.equal(h.root.querySelector('.device-relay-intro'), null);
+  h.app.close();
+});
+
+test('closing device relay in the intro persists across restarts without changing public relay', async () => {
+  const durable = { enabled: true, intro_seen: false };
+  const h = createHarness({ deviceRelay: durable });
+  h.state.settings.relay_enabled = true;
+  h.state.settings.relay_url = 'wss://relay.example.test/ws';
+  await h.app.ready;
+  h.win.paintFrame();
+  h.win.paintFrame();
+  await flush();
+  h.root.querySelector('button[data-action="disable-device-relay-intro"]').dispatch('click');
+  await flush();
+  assert.deepEqual(durable, { enabled: false, intro_seen: true });
+  assert.equal(h.root.querySelector('.device-relay-intro'), null);
+  assert.deepEqual(h.calls.filter(({ cmd }) => cmd === 'update_device_relay_settings').at(-1).args,
+    { enabled: false, markIntroSeen: false });
+  assert.equal(h.calls.some(({ cmd }) => cmd === 'save_settings'), false);
+  assert.equal(h.state.settings.relay_enabled, true);
+  assert.equal(h.state.settings.relay_url, 'wss://relay.example.test/ws');
+  h.app.close();
+
+  const restarted = createHarness({ deviceRelay: durable });
+  await restarted.app.ready;
+  restarted.win.paintFrame();
+  restarted.win.paintFrame();
+  assert.equal(restarted.root.querySelector('.device-relay-intro'), null);
+  restarted.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  const toggle = restarted.root.querySelector('input[data-setting="device_relay_enabled"]');
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  toggle.checked = true;
+  toggle.dispatch('change');
+  await flush();
+  assert.equal(durable.enabled, true);
+  assert.equal(restarted.calls.some(({ cmd }) => cmd === 'save_settings'), false);
+  assert.equal(restarted.root.querySelector('.device-relay-intro'), null);
+  restarted.app.close();
+});
+
+test('a failed intro disable keeps the retry visible without permitting keep enabled', async () => {
+  let failDisable = true;
+  const h = createHarness({
+    deviceRelay: { enabled: true, intro_seen: false },
+    handlers: {
+      update_device_relay_settings: ({ enabled, markIntroSeen }, state) => {
+        if (enabled === false && failDisable) throw '无法保存关闭选择';
+        if (enabled !== null) state.deviceRelay.enabled = enabled;
+        if (markIntroSeen) state.deviceRelay.intro_seen = true;
+        return structuredClone(state.deviceRelay);
+      },
+    },
+  });
+  await h.app.ready;
+  h.win.paintFrame();
+  h.win.paintFrame();
+  await flush();
+  const disable = () => h.root.querySelector('button[data-action="disable-device-relay-intro"]');
+  disable().dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.device-relay-intro').textContent, /无法保存关闭选择/);
+  assert.equal(h.root.querySelector('button[data-action="dismiss-device-relay-intro"]').disabled, true);
+  failDisable = false;
+  disable().dispatch('click');
+  await flush();
+  assert.deepEqual(h.state.deviceRelay, { enabled: false, intro_seen: true });
+  assert.equal(h.root.querySelector('.device-relay-intro'), null);
+  h.app.close();
+});
+
+test('device relay candidates use an unverified target and name the locally paired intermediary', async () => {
+  const h = createHarness({ deviceRelay: { enabled: false, intro_seen: true } });
+  const peer = '1f'.repeat(32);
+  const windowHandle = '18446744073709551615';
+  h.state.snapshot.device_relay_pairing_candidates = [
+    { via: 'dev-online', peer, window: windowHandle, display_name: '目标 Mac <办公>' },
+    { via: 'dev-online', peer: '2e'.repeat(32), window: '9' },
+  ];
+  await h.app.ready;
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  const candidate = () => h.root.querySelector('button[data-action="device-relay-peer"]');
+  assert.equal(candidate(), null);
+  h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
+  await flush();
+  assert.match(candidate().textContent, /目标 Mac <办公>.*设备 ID 前缀 1f1f1f1f1f1f1f1f.*未经身份认证.*经 客厅笔记本 中继/s);
+  assert.match(h.root.querySelectorAll('button[data-action="device-relay-peer"]')[1].textContent, /设备 2e2e2e2e…/);
+  assert.doesNotMatch(candidate().textContent, /公网中继|已连接|局域网/);
+  candidate().dispatch('click');
+  await flush();
+  assert.deepEqual(h.calls.find(({ cmd }) => cmd === 'connect_pairing_via_device_relay')?.args,
+    { via: 'dev-online', peer, windowHandle });
+  assert.equal(h.calls.some(({ cmd }) => cmd === 'connect_pairing_via_relay'), false);
+  h.root.querySelector('button[data-action="exit-mode"]').dispatch('click');
+  await flush();
+  assert.equal(candidate(), null);
+  h.app.close();
+});
+
+test('device relay sessions label the intermediary separately from LAN, AWDL and public relay', async () => {
+  const h = createHarness();
+  const peer = h.state.snapshot.online_devices[0];
+  const paths = [
+    { transport_kind: 'awdl', address: 'awdl', verified: true },
+    { transport_kind: 'lan', address: '192.168.1.20:47890', verified: true },
+    { transport_kind: 'device_relay', address: 'dev-offline', verified: true, is_active: true },
+    { transport_kind: 'relay', address: 'relay', verified: true },
+  ];
+  h.state.devices[1].note = '<中继 B>';
+  Object.assign(peer, { transport_kind: 'device_relay', address: 'dev-offline', paths });
+  await h.app.ready;
+  assert.match(h.root.querySelector('[data-device="dev-online"]').textContent, /联通方式：经 <中继 B> 中继/);
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const top = () => h.root.querySelector('.top-bar');
+  const footer = () => h.root.querySelector('.page-footer');
+  assert.match(top().textContent, /经 <中继 B> 中继/);
+  assert.match(top().innerHTML, /经 &lt;中继 B&gt; 中继/);
+  assert.match(footer().textContent, /当前经 <中继 B> 中继.*200 MiB/);
+  h.root.querySelector('button[data-action="toggle-transport-panel"]').dispatch('click');
+  const strip = h.root.querySelector('.page-strip');
+  for (const title of ['AWDL 点对点', '局域网 · 192.168.1.20:47890', '经 <中继 B> 中继', '公网中继（小文件）']) {
+    assert.ok(strip.textContent.includes(title), title);
+  }
+  assert.equal(strip.querySelector('button[data-id="device_relay|dev-offline"]'), null);
+  Object.assign(peer, { transport_kind: 'relay', address: 'relay', paths: [] });
+  h.emit('dropcat-state-changed', {});
+  await flush();
+  assert.match(top().textContent, /公网中继/);
+  assert.match(footer().textContent, /当前通过公网中继/);
+  assert.doesNotMatch(top().textContent, /经 <中继 B> 中继/);
+  h.app.close();
+});
+
 test('relay pairing candidates render with local prefix and invoke connect_pairing_via_relay', async () => {
   const h = createHarness();
   h.state.settings.relay_enabled = true;
@@ -1379,16 +1636,16 @@ test('relay pairing candidates render with local prefix and invoke connect_pairi
   h.root.querySelector('button[data-action="discovery"]').dispatch('click');
   await flush();
   // 未开启配对模式时不展示中继配对候选。
-  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /同一中继上的配对模式设备/);
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /同一公网中继上的配对模式设备/);
 
   h.root.querySelector('button[data-action="enter-mode"]').dispatch('click');
   await flush();
   const html = h.root.querySelector('.page-scroll').innerHTML;
-  assert.match(html, /同一中继上的配对模式设备（未认证）/);
+  assert.match(html, /同一公网中继上的配对模式设备（未认证）/);
   assert.match(html, /本机前缀 a1b2c3d4…/);
   assert.match(html, /22222222…/);
   assert.match(html, /33333333…/);
-  assert.match(html, /经中继发起配对/);
+  assert.match(html, /经公网中继发起配对/);
 
   h.root.querySelector('button[data-action="relay-peer"][data-id="2222222222222222"]').dispatch('click');
   await flush();
@@ -1400,7 +1657,7 @@ test('relay pairing candidates render with local prefix and invoke connect_pairi
   // 退出配对模式后中继配对候选从界面清空。
   h.root.querySelector('button[data-action="exit-mode"]').dispatch('click');
   await flush();
-  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /同一中继上的配对模式设备/);
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /同一公网中继上的配对模式设备/);
   h.win.triggerBeforeUnload();
 });
 
@@ -1507,13 +1764,13 @@ test('relay settings, connection test, relay badge and 200MB error message work'
   await flush();
 
   const homeHtml = h.root.querySelector('.page-scroll').innerHTML;
-  assert.match(homeHtml, /联通方式：中继（小文件）/);
+  assert.match(homeHtml, /联通方式：公网中继（小文件）/);
   assert.match(homeHtml, /中继发现：1 个候选地址/);
 
   // Navigate to chat and verify relay small-file banner + 200 MB error notice
   h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
   await flush();
-  assert.match(h.root.querySelector('.page-footer').innerHTML, /当前通过公网中继（仅支持单文件小于 200 MB/);
+  assert.match(h.root.querySelector('.page-footer').innerHTML, /当前通过公网中继（仅支持单文件小于 200 MiB/);
   h.emit('dropcat-file-drop', { paths: ['C:\\temp\\big.bin'] });
   await flush();
   assert.match(h.root.querySelector('.page-notice').innerHTML, /超过中继小文件上限（200 MB），请改用直连、AWDL 或有线/);
@@ -1594,7 +1851,7 @@ test('transport switch shows in-progress, success and failure notices with refre
   switchBtns[0].dispatch('click');
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'switch_peer_transport' && c.args.transportKind === 'relay' && c.args.ipPort === 'relay'));
-  assert.match(h.root.querySelector('.page-notice').innerHTML, /已切换至「中继（小文件）」/);
+  assert.match(h.root.querySelector('.page-notice').innerHTML, /已切换至「公网中继（小文件）」/);
   assert.match(h.root.querySelector('.top-bar').innerHTML, /中继（小文件·手动）/);
 
   // Failure path shows explicit error notice
@@ -1662,6 +1919,43 @@ test('bubble menus stay inside the window and anchor on the button rather than i
   assert.ok(parseFloat(menu().style.top) + bounds.height <= h.win.innerHeight - 8);
   menu().querySelector('.context-menu-item').dispatch('keydown', { key: 'Escape' });
   assert.equal(menu(), null);
+});
+
+test('chat updates the file speed from snapshots and stops sampling when leaving', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  const incoming = h.state.files['dev-online'][0];
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.file-rate'), null);
+  assert.equal(h.win.activeTimerCount, 1);
+
+  h.win.advanceTime(500);
+  incoming.transferred_bytes = 1524;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(h.root.querySelector('.file-rate')?.textContent, '1 KB/s');
+
+  const callsBeforeStall = h.calls.length;
+  h.win.advanceTime(2000);
+  h.win.tickTimers();
+  assert.equal(h.root.querySelector('.file-rate')?.textContent, '0 B/s');
+  assert.equal(h.calls.length, callsBeforeStall, 'rate expiry does not fetch extra snapshots');
+
+  incoming.status = 'completed';
+  incoming.transferred_bytes = incoming.total_bytes;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(h.root.querySelector('.file-rate'), null);
+  assert.equal(h.win.activeTimerCount, 0);
+
+  incoming.status = 'transferring';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(h.win.activeTimerCount, 1);
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  assert.equal(h.win.activeTimerCount, 0);
 });
 
 test('completed outgoing files show a disabled recall action instead of a bubble hint', async (t) => {

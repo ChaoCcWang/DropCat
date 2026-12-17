@@ -26,6 +26,36 @@ export function formatBytes(bytes) {
   return `${byteFormatter.format(size)} ${byteUnits[unit]}`;
 }
 
+const isFileTransferring = (file) => file.status === 'accepted' || file.status === 'transferring';
+
+export function updateFileTransferRates(previous, files, now) {
+  const rates = new Map();
+  for (const file of files) {
+    if (file.recalled_at_ms || !isFileTransferring(file)) continue;
+    const bytes = Math.min(Number(file.transferred_bytes), Number(file.total_bytes));
+    if (!Number.isFinite(bytes) || bytes < 0) continue;
+    const prior = previous.get(file.file_id);
+    const sample = prior && bytes >= prior.lastBytes && now >= prior.at
+      ? { ...prior } : { bytes, at: now, lastBytes: bytes, lastAdvance: now, bytesPerSecond: null };
+    if (bytes > sample.lastBytes) {
+      sample.lastBytes = bytes;
+      sample.lastAdvance = now;
+    } else if (now - sample.lastAdvance >= 2000) {
+      sample.bytesPerSecond = 0;
+      sample.bytes = bytes;
+      sample.at = now;
+    }
+    const elapsed = now - sample.at;
+    if (elapsed >= 500 && bytes > sample.bytes) {
+      sample.bytesPerSecond = Math.floor((bytes - sample.bytes) * 1000 / elapsed);
+      sample.bytes = bytes;
+      sample.at = now;
+    }
+    rates.set(file.file_id, sample);
+  }
+  return rates;
+}
+
 export function mergeChatTimeline(messages, files) {
   return [
     ...messages.map((data) => ({ type: 'message', key: `msg:${data.sender_id}:${data.message_id}`, data })),
@@ -545,7 +575,7 @@ export function splitDisplayFileName(fileName) {
   return { stem: name.slice(0, dotIndex), ext };
 }
 
-function renderImageBubble(file, online, busy = false) {
+function renderImageBubble(file, busy, rateText) {
   const outgoing = isOutgoing(file);
   const unfinished = file.status === 'pending' || file.status === 'accepted' || file.status === 'transferring';
   const read = outgoing && file.read_at_ms;
@@ -562,14 +592,15 @@ function renderImageBubble(file, online, busy = false) {
       ${outgoing ? '' : bubbleMenuButton(file.file_id, 'file')}
     </div>
     <div class="timeline-meta">
-      <span class="${read ? 'meta-read' : ''}">${e(statusLabel)}</span>
+      <span class="${read ? 'meta-read' : ''}">${e(statusLabel)}</span>${rateText ? ` <span class="file-rate" aria-label="传输速度 ${e(rateText)}">${e(rateText)}</span>` : ''}
     </div>
   </article>`;
 }
 
-export function renderFileBubble(file, online, busy = false) {
+export function renderFileBubble(file, online, busy = false, bytesPerSecond = null) {
   const outgoing = isOutgoing(file);
-  const transferring = file.status === 'transferring' || file.status === 'accepted';
+  const transferring = isFileTransferring(file);
+  const rateText = transferring && Number.isFinite(bytesPerSecond) ? `${formatBytes(bytesPerSecond)}/s` : '';
   if (file.recalled_at_ms) {
     const kindLabel = file.kind === 'image' ? '图片' : '文件';
     return `<article class="timeline-row recalled">
@@ -577,7 +608,7 @@ export function renderFileBubble(file, online, busy = false) {
     </article>`;
   }
   if (file.kind === 'image' && file.local_path && file.status !== 'failed' && file.status !== 'rejected' && (outgoing || file.status === 'completed')) {
-    return renderImageBubble(file, online, busy);
+    return renderImageBubble(file, busy, rateText);
   }
   const ratio = Number(file.transferred_bytes) / Number(file.total_bytes);
   const percentage = file.total_bytes > 0 && Number.isFinite(ratio) ? Math.round(Math.max(0, Math.min(1, ratio)) * 100) : 0;
@@ -586,7 +617,7 @@ export function renderFileBubble(file, online, busy = false) {
     ['transferring', [`传输中 ${percentage}%`, 'transferring']], ['completed', ['完成', 'success']],
     ['failed', ['失败', 'danger']], ['rejected', ['拒绝', 'warning']],
   ]).get(file.status) ?? ['状态未知', 'neutral'];
-  const actions = (canOpenFile(file) ? button('打开目录', 'open-file', { id: file.file_id, css: small, glyph: 'folder', blocked: busy }) : '')
+  const actions = (canOpenFile(file) ? iconButton('打开目录', 'folder', 'open-file', { id: file.file_id, css: 'sm bordered', blocked: busy }) : '')
     + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '');
   const { stem, ext } = splitDisplayFileName(file.name);
   const fileIcon = file.kind === 'image' ? 'incoming' : (outgoing ? 'outgoing' : 'incoming');
@@ -598,7 +629,7 @@ export function renderFileBubble(file, online, busy = false) {
         <div class="file-bubble-head">
           <span class="file-icon tone-${e(tone)}">${icon(fileIcon)}</span>
           <div class="file-info"><div class="file-name" title="${e(file.name)}"><span class="file-name-stem">${e(stem)}</span>${ext ? `<span class="file-name-ext">${e(ext)}</span>` : ''}</div>
-            <div class="file-size">${e(formatBytes(file.total_bytes))}${file.status === 'transferring' && file.total_bytes > 0 ? ` · ${percentage}%` : ''}</div>
+            <div class="file-size">${e(formatBytes(file.total_bytes))}${rateText ? ` · <span class="file-rate" aria-label="传输速度 ${e(rateText)}">${e(rateText)}</span>` : ''}</div>
           </div>${pill(label, tone)}
         </div>
         ${file.error ? `<div class="file-error${file.status === 'rejected' ? ' warning' : ''}">${e(file.error)}</div>` : ''}
@@ -682,22 +713,24 @@ function pairingAddressText(address) {
   return text;
 }
 
-function formatTransportBadge(online) {
-  if (!online) return '';
-  const kind = String(online.transport_kind || 'lan').toLowerCase();
-  if (kind === 'relay') {
-    return online.manual_override ? '中继（小文件·手动）' : '中继（小文件）';
-  }
-  const base = kind === 'awdl' ? 'AWDL 点对点'
-    : online.address ? `局域网 · ${online.address}` : '局域网';
-  return online.manual_override ? `${base}（手动）` : base;
+function deviceRelayLabel(state, via) {
+  const provider = state.devices?.find((device) => device.id === via && device.pairing_state === 'available');
+  const name = provider?.note?.trim() || provider?.name || (via ? `设备 ${via.slice(0, 8)}…` : '已配对设备');
+  return `经 ${name} 中继`;
 }
 
-function formatTransportPathTitle(path) {
-  const kind = String(path.transport_kind || 'lan').toLowerCase();
+function formatTransportPathTitle(state, path) {
+  const kind = path.transport_kind || 'lan';
   if (kind === 'awdl') return 'AWDL 点对点';
-  if (kind === 'relay') return '中继（小文件）';
-  return `局域网 · ${path.address}`;
+  if (kind === 'device_relay') return deviceRelayLabel(state, path.address);
+  if (kind === 'relay') return '公网中继（小文件）';
+  return path.address ? `局域网 · ${path.address}` : '局域网';
+}
+
+function formatTransportBadge(state, online) {
+  const title = formatTransportPathTitle(state, online);
+  if (!online.manual_override) return title;
+  return online.transport_kind === 'relay' ? '公网中继（小文件·手动）' : `${title}（手动）`;
 }
 
 function relayCandidatesForDevice(state, deviceId) {
@@ -712,9 +745,9 @@ function renderDevice(device, state) {
   const removing = state.unpairId === id;
   const clearing = state.clearSessionId === id;
   const address = online
-    ? `联通方式：${formatTransportBadge(online)}`
+    ? `联通方式：${formatTransportBadge(state, online)}`
     : relayCands.length > 0
-      ? `中继发现：${relayCands.length} 个候选地址`
+      ? `公网中继发现：${relayCands.length} 个候选地址`
       : device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
   const label = formatDeviceTitle(device);
   const unread = state.unreadCounts?.get(id) ?? 0;
@@ -831,7 +864,7 @@ function renderRelayPairing(state, active) {
   const localPrefix = String(snapshot?.identity?.device_id ?? '').slice(0, 16);
   let body;
   if (!relayEnabled) {
-    body = '<p class="muted-text">中继未启用：请在「设置 → 中继发现」开启并填写 wss:// 地址，即可跨网络发现并配对。</p>';
+    body = '<p class="muted-text">公网中继未启用：请在「设置 → 中继发现」开启并填写 wss:// 地址，即可跨网络发现并配对。</p>';
   } else if (!relay?.online) {
     body = `<p class="muted-text">${e(`中继未连接（${relay?.state_label ?? '连接中'}）。请检查地址、网络与证书，或先测试连接。`)}</p>`;
   } else if (!supported) {
@@ -843,13 +876,29 @@ function renderRelayPairing(state, active) {
       const entry = relayPeerEntry(peer);
       const prefix = String(entry.did_prefix || '');
       const name = String(entry.display_name || '').trim();
-      return `<button type="button" class="candidate-card" ${dataAction('relay-peer', prefix)}>
+      return `<button type="button" class="candidate-card" ${dataAction('relay-peer', prefix)}${disabled(state.busy.has('connect-pairing'))}>
         <span class="candidate-info"><span class="candidate-name">${e(name || `${prefix.slice(0, 8)}…`)}</span><span class="candidate-meta">${e(name ? `广播名称 · 设备 ID 前缀 ${prefix}（请与对端核对）` : `设备 ID 前缀 ${prefix}（请与对端核对）`)}</span></span>
-        ${pill('经中继发起配对', 'warning')}
+        ${pill('经公网中继发起配对', 'warning')}
       </button>`;
     }).join('')}</div>`;
   }
-  return `<div class="section-header"><h2>同一中继上的配对模式设备（未认证）</h2>${localPrefix ? `<span class="muted-text mono">本机前缀 ${e(`${localPrefix.slice(0, 8)}…`)}</span>` : ''}</div>${body}`;
+  return `<div class="section-header"><h2>同一公网中继上的配对模式设备（未认证）</h2>${localPrefix ? `<span class="muted-text mono">本机前缀 ${e(`${localPrefix.slice(0, 8)}…`)}</span>` : ''}</div>${body}`;
+}
+
+const deviceRelayCandidateKey = ({ via, peer, window }) => `${via}:${peer}:${window}`;
+
+function renderDeviceRelayPairing(state, active, connecting) {
+  if (!active) return '';
+  const candidates = state.snapshot?.device_relay_pairing_candidates ?? [];
+  return `<div class="section-header"><h2>设备中继候选（未认证）</h2></div>
+    ${candidates.length ? `<div class="card-stack">${candidates.map((candidate) => {
+      const prefix = candidate.peer.slice(0, 16);
+      const title = candidate.display_name || `设备 ${prefix.slice(0, 8)}…`;
+      return `<button type="button" class="candidate-card" ${dataAction('device-relay-peer', deviceRelayCandidateKey(candidate))}${disabled(connecting)}>
+        <span class="candidate-info"><span class="candidate-name" title="${e(title)}">${e(title)}</span><span class="candidate-meta">设备 ID 前缀 ${e(prefix)} · 未经身份认证 · 请核对短码</span></span>
+        ${pill(deviceRelayLabel(state, candidate.via), 'warning')}
+      </button>`;
+    }).join('')}</div>` : '<p class="muted-text">正在等待经已配对设备发现其他配对模式设备…</p>'}`;
 }
 
 function renderDiscovery(state, seconds) {
@@ -886,6 +935,7 @@ function renderDiscovery(state, seconds) {
     <span class="candidate-info"><span class="candidate-name">${e(candidate.display_name)}</span><span class="candidate-meta">${e([endpointText(candidate), candidate.interface_description, candidate.source, '未经身份认证'].filter(Boolean).join(' · '))}</span></span>
     ${pill('发起配对', 'warning')}
   </button>`).join('')}</div>` : `<p class="muted-text">${active ? state.candidateError ? '无法读取候选设备，请重试或使用手动连接。' : (lanCandidates.length === 0 && (state.snapshot?.relay_pairing_peers?.length ?? 0) > 0 ? '局域网未发现其他设备；已通过中继发现的设备见下方。' : '正在搜索同一局域网内处于配对模式的抛猫设备…') : '配对模式关闭时不会广播或发现未知设备。'}</p>`}
+  ${renderDeviceRelayPairing(state, active, connecting)}
   ${renderRelayPairing(state, active)}
   ${renderScanPlan(state)}
   <div class="card manual-form-card">
@@ -916,7 +966,7 @@ function renderChatHeader(state) {
   return `<div class="top-bar-left">${backButton()}<div class="page-title-group">
     <h1 tabindex="-1" title="${e(title)}">${e(title)}</h1>
     <div class="page-title-sub">${online
-      ? `<button class="transport-badge-btn" type="button" ${dataAction('toggle-transport-panel')} title="查看或切换联通方式（仅本次会话生效）">${pill(formatTransportBadge(online), 'success')} <span aria-hidden="true">▾</span></button>`
+      ? `<button class="transport-badge-btn" type="button" ${dataAction('toggle-transport-panel')} title="查看或切换联通方式（仅本次会话生效）">${pill(formatTransportBadge(state, online), 'success')} <span aria-hidden="true">▾</span></button>`
       : pill('离线 · 只读', 'neutral')}</div>
   </div></div><div class="top-bar-actions">${reconnectButton(device, Boolean(online), state.busy.has('reconnect'))}
     ${device && device.pairing_state !== 'available'
@@ -938,13 +988,13 @@ function renderTransportStrip(state) {
       const statusText = p.verified ? `已验证可达${rtt}` : '缓存网口';
       return `<div class="transport-path-row">
         <div class="transport-path-info">
-          <div class="transport-path-title">${e(formatTransportPathTitle(p))}</div>
+          <div class="transport-path-title">${e(formatTransportPathTitle(state, p))}</div>
           <div class="transport-path-meta">${e(statusText)}</div>
         </div>
-        ${p.is_active ? pill('当前', 'success') : p.verified ? button(chat.switchingTransportKey === key ? '切换中…' : '切换', 'request-switch-transport', { id: key, css: 'btn-sm', blocked: chat.busy || Boolean(chat.switchingTransportKey) }) : ''}
+        ${p.is_active ? pill('当前', 'success') : p.verified && p.transport_kind !== 'device_relay' ? button(chat.switchingTransportKey === key ? '切换中…' : '切换', 'request-switch-transport', { id: key, css: 'btn-sm', blocked: chat.busy || Boolean(chat.switchingTransportKey) }) : ''}
       </div>`;
     }).join('')
-    : `<div class="transport-path-meta">当前活跃连接：${e(formatTransportBadge(online))}</div>`;
+    : `<div class="transport-path-meta">当前活跃连接：${e(formatTransportBadge(state, online))}</div>`;
   const confirmBar = pending ? `<div class="inline-confirm" role="group" aria-label="确认切换通道">
     <p>当前有文件正在传输，立即切换联通方式可能会中断传输。是否继续切换？</p>
     <div class="inline-confirm-actions">
@@ -954,7 +1004,7 @@ function renderTransportStrip(state) {
   </div>` : '';
   return `<div class="transport-panel" role="region" aria-label="联通方式切换">
     <div class="transport-panel-header">
-      <div><strong>联通方式（仅本次会话生效）</strong><div class="transport-path-meta">默认按 AWDL > 局域网 > 中继 自动优选，断开重连后恢复。</div></div>
+      <div><strong>联通方式（仅本次会话生效）</strong><div class="transport-path-meta">默认按 AWDL > 局域网 > 设备中继 > 公网中继自动优选，断开重连后恢复。</div></div>
       ${button('收起', 'toggle-transport-panel', { css: 'btn-sm' })}
     </div>
     <div class="transport-path-list">${rows}</div>
@@ -968,7 +1018,7 @@ function renderChatTimeline(state) {
   const items = chat.timeline;
   const loadingOlder = chat.loadingOlder ? '<div class="chat-loading-older" role="status">正在加载更早消息…</div>' : '';
   const body = items.length ? items.map(({ type, data }) => type === 'file'
-    ? renderFileBubble(data, online, chat.busy)
+    ? renderFileBubble(data, online, chat.busy, chat.fileTransferRates.get(data.file_id)?.bytesPerSecond)
     : renderTextBubble(data, online, chat.busy, chat.markdownSourceKeys)).join('')
     : `<p class="chat-empty">${chat.loading ? '正在读取聊天和文件记录…' : `暂无消息或文件记录。${online ? '可将普通文件拖入窗口发送。' : ''}`}</p>`;
   const newMessages = chat.hasNewMessages ? '<button type="button" class="new-messages-pill" data-action="scroll-latest">有新消息</button>' : '';
@@ -978,8 +1028,10 @@ function renderChatTimeline(state) {
 function renderChatComposer(state) {
   const chat = state.chat;
   const online = onlineInfo(state, chatDevice(state));
-  const relayBanner = online && String(online.transport_kind || '').toLowerCase() === 'relay'
-    ? '<div class="chat-relay-banner" role="status">当前通过公网中继（仅支持单文件小于 200 MB；大文件请改用直连或有线）</div>'
+  const relayRoute = online?.transport_kind === 'relay' ? '通过公网中继'
+    : online?.transport_kind === 'device_relay' ? deviceRelayLabel(state, online.address) : '';
+  const relayBanner = relayRoute
+    ? `<div class="chat-relay-banner" role="status">当前${e(relayRoute)}（仅支持单文件小于 200 MiB；大文件请改用直连或有线）</div>`
     : '';
   const blocked = chat.busy || !chat.draft.trim();
   const markdownFallback = chat.draftFormat === 'markdown' && online?.markdown_supported !== true
@@ -1013,6 +1065,18 @@ const toggleNames = new Map([
 function settingList(entries, format, empty, error) {
   if (!entries?.length) return settingText(entries ? empty : error || '正在读取…');
   return `<ul class="net-list">${entries.map((entry) => `<li>${e(format(entry))}</li>`).join('')}</ul>`;
+}
+
+function renderDeviceRelayIntro({ busy, error, disableFailed }) {
+  return `<section class="device-relay-intro" aria-labelledby="device-relay-intro-title">
+    <strong id="device-relay-intro-title">首次使用设备中继</strong>
+    <p>设备中继默认开启，只为两台已配对且直连本机的设备转发密文。转发会占用本机带宽，但不会读取消息或文件内容。可在「设置 → 设备中继」随时修改。</p>
+    ${error ? notice({ text: error, error: true }) : ''}
+    <div class="section-actions">
+      ${button(disableFailed ? '重试关闭设备中继' : '关闭设备中继', 'disable-device-relay-intro', { css: small, blocked: busy })}
+      ${button('知道了', 'dismiss-device-relay-intro', { css: 'btn-primary btn-sm', blocked: busy || disableFailed })}
+    </div>
+  </section>`;
 }
 
 function renderSettings(state) {
@@ -1070,6 +1134,14 @@ function renderSettings(state) {
     + settingRow('中继服务地址（WSS）', relayUrlControl)
     + settingRow('连接诊断', relayTestControl);
 
+  const deviceRelay = state.deviceRelay;
+  const deviceRelayGroup = settingToggle('允许本设备作为中继', 'device_relay_enabled',
+    deviceRelay.settings?.enabled === true, !deviceRelay.settings || deviceRelay.busy || deviceRelay.loading,
+    settingText('只控制本机是否为其他已配对设备转发密文，不影响本机使用设备中继或公网中继。')
+    + (!deviceRelay.settings && !deviceRelay.error ? settingText('正在读取…') : '')
+    + (deviceRelay.error ? settingText(deviceRelay.error, 'warning') : ''))
+    + (!deviceRelay.settings && deviceRelay.error ? settingRow('设备中继设置', '',
+      button('重试读取', 'refresh-device-relay', { css: small, blocked: deviceRelay.loading })) : '');
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
   const appVersion = state.core?.app_version || '0.1.16';
@@ -1091,7 +1163,7 @@ function renderSettings(state) {
     + settingRow('软件更新（GitHub Release）', updateDesc, updateControls);
   return `${state.settingsError ? notice({ text: '无法读取设置，请刷新后重试。', error: true }) : ''}
     ${state.settingsError ? button('刷新设置', 'refresh-settings', { blocked: state.settingsLoading }) : ''}
-    ${settingGroup('设备', deviceGroup)}${settingGroup('中继发现', relayGroup)}${settingGroup('文件', fileGroup)}${settingGroup('系统', systemGroup)}
+    ${settingGroup('设备', deviceGroup)}${settingGroup('设备中继', deviceRelayGroup)}${settingGroup('中继发现', relayGroup)}${settingGroup('文件', fileGroup)}${settingGroup('系统', systemGroup)}
     ${settingGroup('日志与诊断', settingRow('运行日志文件', settingText(logPath ?? '不可用'), button('打开日志目录', 'open-log', { css: small, blocked: !logPath || state.busy.has('open-log') })))}
     ${settingGroup('关于', aboutGroup)}`;
 }
@@ -1112,9 +1184,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   let refreshRequested = false;
   let refreshTask;
   let stateRefreshTimer;
+  let fileRateTimer;
   let modeRevision = 0;
   let summariesInitialized = false;
   let updateRevision = 0;
+  let introFrame;
   const readIncoming = new Map();
   const notifiedIncoming = new Map();
   const unlisteners = new Set();
@@ -1125,7 +1199,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     page: 'devices', view: {}, core: null, snapshot: null, devices: null, candidates: [], scan: null, chat: null,
     pairingActive: false, deadline: 0, manual: { open: false, host: '', port: '47890' },
     clearSessionId: null,
-    settings: null, network: {}, offerChoice: null, busy: new Set(),
+    settings: null, deviceRelay: {}, network: {}, offerChoice: null, busy: new Set(),
     unreadCounts: new Map(),
     nameEditing: false, relayEditing: false, toast: null,
     update: { status: 'idle' },
@@ -1134,13 +1208,14 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   if (root.className === 'boot-screen') root.className = '';
   root.innerHTML = `<main class="shell" id="main-content"><div class="inline-panel-host"></div><div class="page-host">
-    <header class="top-bar"></header><div class="page-strip"></div><div class="page-notice"></div>
+    <header class="top-bar"></header><div class="device-relay-intro-host"></div><div class="page-strip"></div><div class="page-notice"></div>
     <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div>
   </div></main><div class="toast-host" role="status" aria-live="polite"></div>`;
-  const regions = Object.fromEntries(['inline-panel-host', 'page-host', 'top-bar', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'toast-host']
+  const regions = Object.fromEntries(['inline-panel-host', 'page-host', 'top-bar', 'device-relay-intro-host', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'toast-host']
     .map((key) => [key, root.querySelector(`.${key}`)]));
   const panel = regions['inline-panel-host'];
   const header = regions['top-bar'];
+  const introHost = regions['device-relay-intro-host'];
   const strip = regions['page-strip'];
   const feedback = regions['page-notice'];
   const body = regions['page-scroll'];
@@ -1239,6 +1314,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (chatPage && chat && followLatest) chat.hasNewMessages = false;
     patch(body, historyError ? renderHistoryRecovery(state) : chatPage ? renderChatTimeline(state) : state.page === 'devices' ? renderDevices(state)
       : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
+    syncDeviceRelayIntro();
     patch(footer, historyError ? '' : chatPage ? renderChatComposer(state) : '', !changed);
     if (chatPage && chat) {
       if (preserve) {
@@ -1308,6 +1384,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     } else {
       clearCountdown();
       state.candidates = [];
+      if (state.snapshot) state.snapshot.device_relay_pairing_candidates = [];
     }
   }
 
@@ -1356,14 +1433,51 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  function isChatWindowActive() {
+  function isMainWindowActive() {
     const doc = root.ownerDocument;
     return !doc.hidden && doc.hasFocus();
   }
 
+  function canShowDeviceRelayIntro() {
+    return Boolean(state.snapshot && !state.snapshot.history_error && !panel.childElementCount && isMainWindowActive());
+  }
+
+  function cancelIntroPaintCheck() {
+    if (introFrame === undefined) return;
+    hostWindow.cancelAnimationFrame(introFrame);
+    introFrame = undefined;
+  }
+
+  function syncDeviceRelayIntro() {
+    const relay = state.deviceRelay;
+    const foreground = canShowDeviceRelayIntro();
+    if (!isMainWindowActive() && relay.settings?.intro_seen && !relay.error) relay.presented = false;
+    const show = foreground && (relay.presented || relay.settings?.intro_seen === false);
+    patch(introHost, show ? renderDeviceRelayIntro(relay) : '');
+    if (!show || relay.settings?.intro_seen !== false || relay.busy || relay.error) {
+      cancelIntroPaintCheck();
+      return;
+    }
+    if (introFrame !== undefined) return;
+    // Leave a rendering opportunity before the second frame; insertion alone is not presentation.
+    introFrame = hostWindow.requestAnimationFrame(() => {
+      introFrame = hostWindow.requestAnimationFrame(() => {
+        introFrame = undefined;
+        if (closing || !canShowDeviceRelayIntro() || !introHost.querySelector('.device-relay-intro')?.getClientRects().length) return;
+        relay.presented = true;
+        void updateDeviceRelay(undefined, true);
+      });
+    });
+  }
+
+  function mainWindowActivityChanged() {
+    markActiveChatRead();
+    render();
+  }
+
   function markActiveChatRead() {
     const chat = state.chat;
-    if (closing || state.page !== 'chat' || !chat?.hasLoadedTimeline || !isChatWindowActive()) return;
+    if (closing || state.page !== 'chat' || !chat?.hasLoadedTimeline || !isMainWindowActive()) return;
     const peerId = chat.peerId;
     const dev = state.devices?.find((item) => item.id === peerId);
     const count = Number(dev?.incoming_count ?? 0);
@@ -1386,7 +1500,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       summariesInitialized = true;
       return;
     }
-    const activePeer = state.page === 'chat' && state.chat?.hasLoadedTimeline && isChatWindowActive()
+    const activePeer = state.page === 'chat' && state.chat?.hasLoadedTimeline && isMainWindowActive()
       ? state.chat.peerId : null;
     for (const dev of devices) {
       const count = Number(dev.incoming_count ?? 0);
@@ -1440,6 +1554,27 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     return offer ? `offer:${offer.request_id}` : '';
   }
 
+  function updateChatFileRates(chat) {
+    const now = hostWindow.performance.now();
+    const previous = chat.fileTransferRates;
+    const next = updateFileTransferRates(previous, chat.files, now);
+    chat.fileTransferRates = next;
+    if (next.size > 0 && fileRateTimer === undefined) {
+      fileRateTimer = hostWindow.setInterval(() => {
+        if (!closing && state.chat === chat && updateChatFileRates(chat)) render();
+      }, 500);
+    } else if (next.size === 0) {
+      clearFileRateTimer();
+    }
+    return next.size !== previous.size || [...next].some(([id, sample]) =>
+      sample.bytesPerSecond !== previous.get(id)?.bytesPerSecond);
+  }
+
+  function clearFileRateTimer() {
+    if (fileRateTimer !== undefined) hostWindow.clearInterval(fileRateTimer);
+    fileRateTimer = undefined;
+  }
+
   async function refreshChat(chat = state.chat) {
     if (closing || !chat) return;
     const revision = ++chat.revision;
@@ -1463,6 +1598,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         ? new Set(chat.timeline.map(timelineItemKey)) : null;
       const previousReadableKeys = new Set(chat.timeline.filter(isReadableIncoming).map(timelineItemKey));
       applyTimelineItems(chat, items, true);
+      updateChatFileRates(chat);
       if (chat.timeline.some((item) => isReadableIncoming(item) && !previousReadableKeys.has(timelineItemKey(item)))) {
         chat.needsReadReceipt = true;
       }
@@ -1496,6 +1632,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (closing || state.chat !== chat) return;
     if (page && Array.isArray(page.items)) {
       applyTimelineItems(chat, page.items);
+      updateChatFileRates(chat);
       chat.hasMoreOlder = Boolean(page.has_more);
     }
     chat.loadingOlder = false;
@@ -1566,23 +1703,25 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
           state.snapshot = snapshot.value;
           state.loginOverride = null;
           if (modeRevision === revision) setPairingMode(snapshot.value.pairing_mode_active, snapshot.value.pairing_remaining_seconds);
+          else state.snapshot.device_relay_pairing_candidates = [];
           const offer = (state.snapshot.pending_file_offers ?? [])[0];
           if (state.offerChoice && state.offerChoice.id !== offer?.request_id) state.offerChoice = null;
-          // 在线通道自动变化提示（中继 -> 局域网/AWDL 自动升级，或回退中继）。
+          // Report automatic changes between either relay type and direct paths.
           if (previousOnline && state.chat) {
             const previous = previousOnline.find((d) => d.device_id === state.chat.peerId);
             const current = (state.snapshot.online_devices ?? []).find((d) => d.device_id === state.chat.peerId);
             if (previous && current && previous.transport_kind !== current.transport_kind && !state.chat.switchingTransportKey) {
-              if (previous.transport_kind === 'relay' && current.transport_kind !== 'relay') {
-                state.view.notice = { tone: 'success', text: `已自动切换至「${formatTransportBadge(current)}」` };
-              } else if (previous.transport_kind !== 'relay' && current.transport_kind === 'relay') {
-                state.view.notice = { tone: 'warning', text: '网络变化，已回退至「中继（小文件）」' };
-              }
+              const rank = ['relay', 'device_relay', 'lan', 'awdl'];
+              const improved = rank.indexOf(current.transport_kind || 'lan') > rank.indexOf(previous.transport_kind || 'lan');
+              const title = formatTransportBadge(state, current);
+              state.view.notice = improved
+                ? { tone: 'success', text: `已自动切换至「${title}」` }
+                : { tone: 'warning', text: `网络变化，已回退至「${title}」` };
             }
           }
         } else {
-          // A failed snapshot cannot establish that a peer is still authenticated online.
-          if (state.snapshot) state.snapshot = { ...state.snapshot, online_devices: [] };
+          // Failed snapshots cannot establish an authenticated session or a live pairing candidate.
+          if (state.snapshot) state.snapshot = { ...state.snapshot, online_devices: [], device_relay_pairing_candidates: [] };
         }
         if (previousPanel !== panelKey()) state.panelNotice = null;
         const pairingSnapshot = state.snapshot?.active_pairing;
@@ -1667,8 +1806,57 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
+  async function readDeviceRelaySettings() {
+    const relay = state.deviceRelay;
+    if (closing || relay.loading || relay.busy) return;
+    relay.loading = true;
+    relay.error = null;
+    render();
+    try {
+      relay.settings = await requireSuccess('get_device_relay_settings', undefined, '无法读取设备中继设置，请重试。');
+    } catch (error) {
+      relay.error = errorText(error, '无法读取设备中继设置，请重试。');
+    } finally {
+      relay.loading = false;
+      render();
+    }
+  }
+
+  async function updateDeviceRelay(enabled, markIntroSeen, dismiss = false) {
+    const relay = state.deviceRelay;
+    if (closing || relay.busy || relay.loading || !relay.settings) return;
+    relay.busy = true;
+    relay.error = null;
+    render();
+    try {
+      relay.settings = await requireSuccess('update_device_relay_settings', { enabled: enabled ?? null, markIntroSeen }, '无法保存设备中继设置，请重试。');
+      if (dismiss) relay.presented = false;
+      relay.disableFailed = false;
+    } catch (error) {
+      relay.disableFailed = dismiss && enabled === false;
+      relay.error = errorText(error, '无法保存设备中继设置，请重试。');
+    } finally {
+      relay.busy = false;
+      render();
+    }
+  }
+
+  function finishDeviceRelayIntro(disable) {
+    const relay = state.deviceRelay;
+    if (!relay.settings || relay.busy || (!disable && relay.disableFailed)
+        || !canShowDeviceRelayIntro() || !introHost.childElementCount) return;
+    relay.presented = true;
+    if (!disable && relay.settings.intro_seen && !relay.error) {
+      relay.presented = false;
+      render();
+    } else {
+      void updateDeviceRelay(disable ? false : undefined, !relay.settings.intro_seen, true);
+    }
+  }
+
   function navigate(page, device) {
     if (closing || (page === state.page && (!device || state.chat?.peerId === device.id))) return;
+    clearFileRateTimer();
     state.page = page;
     state.view = {};
     state.chat = device ? {
@@ -1680,6 +1868,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       markdownSourceKeys: new Set(),
       messages: [],
       files: [],
+      fileTransferRates: new Map(),
       timeline: [],
       hasMoreOlder: false,
       loadingOlder: false,
@@ -1761,7 +1950,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   }
 
   async function executeTransportSwitch(target, key) {
-    const title = formatTransportPathTitle(target);
+    const title = formatTransportPathTitle(state, target);
     await runChat(`切换至「${title}」失败。`, async (chat) => {
       chat.switchingTransportKey = key;
       state.view.notice = { text: `正在切换至「${title}」…` };
@@ -1841,6 +2030,20 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }, 'discovery');
   }
 
+  function connectDeviceRelayPairing(candidate) {
+    if (!state.pairingActive || remainingSeconds() <= 0) return;
+    const failure = '无法经设备中继发起配对，请确认双方仍处于配对模式。';
+    const { via, peer, window: windowHandle } = candidate;
+    void perform('connect-pairing', failure, async (stillHere) => {
+      try {
+        await requireSuccess('connect_pairing_via_device_relay', { via, peer, windowHandle }, failure);
+        if (!closing && stillHere()) displayError('已发起设备中继配对，请核对双方短码。', false, 'discovery');
+      } finally {
+        await refreshState();
+      }
+    }, 'discovery');
+  }
+
   async function saveSettings(changes) {
     if (closing || !state.settings) return;
     const failure = '无法保存设置，请重试。';
@@ -1857,7 +2060,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   }
 
   function changeSetting(key, value) {
-    if (key === 'launch_at_login') {
+    if (key === 'device_relay_enabled') {
+      void updateDeviceRelay(value, false);
+    } else if (key === 'launch_at_login') {
       const login = state.loginOverride ?? state.snapshot?.login_item_status;
       if (!login || login.state === 'unavailable') return;
       void perform('settings', '无法设置登录时启动。', async () => {
@@ -1992,6 +2197,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'refresh-scan': void refreshScan(); break;
       case 'refresh-network': void refreshNetwork(); break;
       case 'refresh-settings': void refreshSettings(); break;
+      case 'refresh-device-relay': void readDeviceRelaySettings(); break;
+      case 'disable-device-relay-intro': finishDeviceRelayIntro(true); break;
+      case 'dismiss-device-relay-intro': finishDeviceRelayIntro(false); break;
       case 'edit-name':
         state.nameEditing = true;
         state.nameDraft = state.settings?.device_name ?? '';
@@ -2077,6 +2285,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'relay-peer': {
         const available = state.snapshot?.relay_pairing_peers ?? [];
         if (available.some((peer) => relayPeerEntry(peer).did_prefix === id)) connectRelayPairing(id);
+        break;
+      }
+      case 'device-relay-peer': {
+        const candidate = state.snapshot?.device_relay_pairing_candidates?.find((item) => deviceRelayCandidateKey(item) === id);
+        if (candidate) connectDeviceRelayPairing(candidate);
         break;
       }
       case 'confirm-pairing': case 'reject-pairing': case 'clear-pairing': pairingAction(action, id); break;
@@ -2386,6 +2599,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     closing = true;
     closeContextMenu();
     clearCountdown();
+    clearFileRateTimer();
     if (stateRefreshTimer !== undefined && stateRefreshTimer >= 0) {
       hostWindow.clearTimeout?.(stateRefreshTimer);
     }
@@ -2405,8 +2619,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     root.ownerDocument.removeEventListener('pointercancel', finishBubbleMenuPress);
     hostWindow.removeEventListener('resize', positionContextMenu);
     hostWindow.removeEventListener('beforeunload', close);
-    hostWindow.removeEventListener('focus', markActiveChatRead);
-    root.ownerDocument.removeEventListener('visibilitychange', markActiveChatRead);
+    cancelIntroPaintCheck();
+    hostWindow.removeEventListener('focus', mainWindowActivityChanged);
+    hostWindow.removeEventListener('blur', mainWindowActivityChanged);
+    root.ownerDocument.removeEventListener('visibilitychange', mainWindowActivityChanged);
   }
 
   async function register(name, handler) {
@@ -2758,8 +2974,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   // 默认右键菜单已移除；文本消息气泡使用自定义菜单。
   root.addEventListener('contextmenu', contextMenu);
   hostWindow.addEventListener('beforeunload', close, { once: true });
-  hostWindow.addEventListener('focus', markActiveChatRead);
-  root.ownerDocument.addEventListener('visibilitychange', markActiveChatRead);
+  hostWindow.addEventListener('focus', mainWindowActivityChanged);
+  hostWindow.addEventListener('blur', mainWindowActivityChanged);
+  root.ownerDocument.addEventListener('visibilitychange', mainWindowActivityChanged);
   render();
 
   async function checkCore() {
@@ -2783,7 +3000,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       if (dev) navigate('chat', dev);
     }),
   ]).then(async () => {
-    if (!closing) await Promise.all([checkCore(), refreshState(), refreshSettings()]);
+    if (!closing) await Promise.all([checkCore(), refreshState(), refreshSettings(), readDeviceRelaySettings()]);
     if (!closing) scheduleAutoUpdateCheck();
   });
   return { ready, close };

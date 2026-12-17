@@ -206,6 +206,7 @@ struct RootView: View {
                     messages: core.activeChatMessages,
                     files: core.activeChatFiles,
                     timeline: core.chatTimeline,
+                    fileTransferRates: core.fileTransferRates,
                     hasMoreOlder: core.chatHasMoreOlder,
                     isLoadingOlder: core.chatIsLoadingOlder,
                     loadOlder: {
@@ -279,6 +280,8 @@ struct RootView: View {
                     relayEnabled: core.appSettings.relayEnabled,
                     relayPairingAvailable: core.relayPairingAvailable,
                     relayPairingPeers: core.relayPairingPeers,
+                    deviceRelayPairingPeers: core.deviceRelayPairingCandidates,
+                    deviceRelayLabel: { core.deviceRelayLabel(via: $0) },
                     localPrefix: core.localDeviceIDPrefix,
                     enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
                     exitPairingMode: { Task { await core.exitPairingMode() } },
@@ -288,6 +291,9 @@ struct RootView: View {
                     },
                     onSelectRelayPeer: { prefix in
                         Task { await core.connectPairingViaRelay(prefix: prefix) }
+                    },
+                    onSelectDeviceRelayPeer: { candidate in
+                        Task { await core.connectPairingViaDeviceRelay(candidate) }
                     }
                 )
             case .manualConnect:
@@ -326,6 +332,13 @@ struct RootView: View {
                     awdlP2PEnabled: core.awdlP2PEnabled,
                     awdlState: core.awdlState,
                     setAwdlP2PEnabled: { enabled in core.setAwdlP2PEnabled(enabled) },
+                    isSavingDeviceRelaySettings: core.isSavingDeviceRelaySettings,
+                    setDeviceRelayEnabled: { enabled in
+                        Task {
+                            let ok = await core.saveDeviceRelaySettings(enabled: enabled)
+                            showToast(ok ? "已保存" : "无法保存设备中继设置，请重试", error: !ok)
+                        }
+                    },
                     relayStatus: core.relayStatus,
                     relayTestOutcome: core.relayTestOutcome,
                     isTestingRelay: core.isTestingRelay,
@@ -1832,6 +1845,7 @@ struct ChatView: View {
     let messages: [ChatMessage]
     let files: [FileTransferItem]
     let timeline: [ChatTimelineItem]
+    let fileTransferRates: [String: UInt64]
     let hasMoreOlder: Bool
     let isLoadingOlder: Bool
     let loadOlder: () -> Void
@@ -2085,6 +2099,7 @@ struct ChatView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
+                    let rateText = fileTransferRates[file.id].map { "\(formatByteCount($0))/s" }
                     HStack(alignment: .bottom, spacing: 6) {
                         if file.direction == .outgoing {
                             fileHoverMenu(file)
@@ -2108,7 +2123,7 @@ struct ChatView: View {
                                 file: file,
                                 isOnline: isOnline,
                                 sizeText: formatByteCount(file.totalBytes),
-                                transferredText: formatByteCount(file.transferredBytes),
+                                rateText: rateText,
                                 onOpenFolder: { path in
                                     let url = URL(fileURLWithPath: path)
                                     if FileManager.default.fileExists(atPath: path) {
@@ -2146,6 +2161,12 @@ struct ChatView: View {
     @ViewBuilder
     private func fileMetaRow(_ file: FileTransferItem) -> some View {
         HStack(spacing: 6) {
+            if let rate = fileTransferRates[file.id], file.status == .accepted || file.status == .transferring,
+               file.kind == .image, file.direction == .outgoing, file.localPath != nil {
+                Text("\(formatByteCount(rate))/s")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
             Text(fileMetaLabel(file))
                 .font(.caption2)
                 .foregroundColor(file.readAtMs != nil ? .accentColor : .secondary)
@@ -2487,12 +2508,13 @@ struct ChatView: View {
 
             Divider()
 
-            if isOnline && onlineInfo?.transportKind == .relay {
+            if isOnline, let onlineInfo, onlineInfo.transportKind.isRelay {
                 HStack(spacing: 6) {
-                    Image(systemName: "cloud")
+                    Image(systemName: onlineInfo.transportKind.systemImageName)
                         .font(.caption2)
                         .foregroundColor(.orange)
-                    Text("当前通过公网中继（仅支持单文件小于 200 MB；大文件请改用直连、AWDL 或有线）")
+                    let route = onlineInfo.transportKind == .deviceRelay ? onlineInfo.transportBadgeLabel : "通过公网中继"
+                    Text("当前\(route)（仅支持单文件小于 200 MiB；大文件请改用直连）")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     Spacer(minLength: 0)
@@ -2611,7 +2633,7 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("联通方式（仅本次会话生效）")
                     .font(.headline)
-                Text("默认按 AWDL > 局域网 > 中继 自动优选，断开重连后恢复。")
+                Text("自动优选：AWDL > 局域网 > 设备中继 > 公网中继。在线时双方空闲才自动切换，手动选择在断开后恢复自动。")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -2631,7 +2653,7 @@ struct ChatView: View {
                                 .foregroundColor(path.isActive ? .green : .secondary)
                                 .frame(width: 18)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(path.displayTitle)
+                                Text(path.isActive && path.transportKind == .deviceRelay ? onlineInfo.transportBadgeLabel : path.displayTitle)
                                     .font(.callout)
                                     .lineLimit(1)
                                 HStack(spacing: 6) {
@@ -2650,7 +2672,7 @@ struct ChatView: View {
                                 Label("当前", systemImage: "checkmark.circle.fill")
                                     .font(.caption)
                                     .foregroundColor(.green)
-                            } else if path.verified {
+                            } else if path.verified && path.transportKind != .deviceRelay {
                                 Button(isSwitchingTransport ? "切换中…" : "切换") {
                                     showTransportPopover = false
                                     if onlineInfo.hasActiveFileTransfer {
@@ -2776,7 +2798,7 @@ private struct FileMessageBubble: View {
     let file: FileTransferItem
     let isOnline: Bool
     let sizeText: String
-    let transferredText: String
+    let rateText: String?
     let onOpenFolder: (String) -> Void
     let onResend: (String) -> Void
 
@@ -2863,10 +2885,13 @@ private struct FileMessageBubble: View {
                                 Text(sizeText)
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
-                                if file.status == .transferring && file.totalBytes > 0 {
-                                    Text("· \(Int((progressFraction * 100).rounded()))%")
-                                        .font(.caption2)
+                                if isTransferring, let rateText {
+                                    Text("· \(rateText)")
+                                        .font(.caption2.monospacedDigit())
                                         .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .accessibilityLabel("传输速度 \(rateText)")
                                 }
                             }
                         }
@@ -2909,10 +2934,13 @@ private struct FileMessageBubble: View {
                                 onOpenFolder(path)
                             } label: {
                                 Label("打开目录", systemImage: "folder")
+                                    .labelStyle(.iconOnly)
                                     .font(.caption)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
+                            .help("打开目录")
+                            .accessibilityLabel("打开目录")
                         }
 
                         if isOnline && isOutgoing
@@ -3070,14 +3098,61 @@ private struct DiscoveryView: View {
     let relayEnabled: Bool
     let relayPairingAvailable: Bool
     let relayPairingPeers: [RelayPairingPeerInfo]
+    let deviceRelayPairingPeers: [DeviceRelayPairingPeer]
+    let deviceRelayLabel: (String) -> String
     let localPrefix: String?
     let enterPairingMode: () -> Void
     let exitPairingMode: () -> Void
     let refreshScanPlan: () -> Void
     let onSelectCandidate: (DiscoveredCandidate) -> Void
     let onSelectRelayPeer: (String) -> Void
+    let onSelectDeviceRelayPeer: (DeviceRelayPairingPeer) -> Void
 
     @State private var connectingCandidateId: String?
+
+    private var deviceRelayPairingSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("设备中继配对候选（未认证）")
+                .font(.headline)
+            if !pairingModeActive {
+                Text("开启配对模式后，可通过双方都已配对并直连的中继设备互相发现。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if deviceRelayPairingPeers.isEmpty {
+                Text("暂无经设备中继发现的候选。请确认对方也已开启配对模式。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(deviceRelayPairingPeers) { candidate in
+                    HStack(spacing: 8) {
+                        Image(systemName: TransportKindModel.deviceRelay.systemImageName)
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(candidate.title)
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                                .help(candidate.title)
+                            Text(deviceRelayLabel(candidate.via))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("设备 ID 前缀 \(candidate.peer.prefix(16)) · 未认证")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        Spacer(minLength: 4)
+                        Button("发起配对") { onSelectDeviceRelayPeer(candidate) }
+                            .buttonStyle(.bordered)
+                            .disabled(pairingConnectionInProgress)
+                    }
+                    .padding(10)
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     /// 已在 Relay 配对候选中展示的同一设备不再重复出现在局域网候选列表。
     private var lanCandidates: [DiscoveredCandidate] {
@@ -3310,10 +3385,12 @@ private struct DiscoveryView: View {
                         }
                     }
 
-                    // 同一 Relay 上的配对模式设备：仅展示 16 位前缀，来源标注「中继」。
+                    deviceRelayPairingSection
+
+                    // 同一公网 Relay 上的配对模式设备：仅展示 16 位前缀。
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("同一中继上的配对模式设备（未认证）")
+                            Text("同一公网中继上的配对模式设备（未认证）")
                                 .font(.headline)
                             Spacer()
                             if let localPrefix {
@@ -3329,7 +3406,7 @@ private struct DiscoveryView: View {
                                 .font(.callout)
                                 .foregroundColor(.secondary)
                         } else if !relayEnabled {
-                            Text("中继未启用：请在「设置 → 中继」中开启并填写 wss:// 地址，即可跨网络发现并配对。")
+                            Text("公网中继未启用：请在「设置 → 公网中继发现」中开启并填写 wss:// 地址，即可跨网络发现并配对。")
                                 .font(.callout)
                                 .foregroundColor(.secondary)
                         } else if !relayStatus.online {
@@ -3359,7 +3436,7 @@ private struct DiscoveryView: View {
                                             HStack(spacing: 6) {
                                                 Text(name.isEmpty ? String(peer.didPrefix.prefix(8)) + "…" : name)
                                                     .font(name.isEmpty ? .headline.monospaced() : .headline)
-                                                Text("中继")
+                                                Text("公网中继")
                                                     .font(.caption2.weight(.semibold))
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 2)
@@ -3878,6 +3955,8 @@ private struct SettingsView: View {
     let awdlP2PEnabled: Bool
     let awdlState: AwdlTransportState
     let setAwdlP2PEnabled: (Bool) -> Void
+    let isSavingDeviceRelaySettings: Bool
+    let setDeviceRelayEnabled: (Bool) -> Void
     let relayStatus: RelayStatusModel
     let relayTestOutcome: RelayTestOutcome?
     let isTestingRelay: Bool
@@ -4048,7 +4127,39 @@ private struct SettingsView: View {
                         .padding(.vertical, 13)
                     }
 
-                    SettingsSection(title: "中继发现") {
+                    SettingsSection(title: "设备中继") {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: TransportKindModel.deviceRelay.systemImageName)
+                                .frame(width: 20)
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("允许本设备作为中继")
+                                Text("默认开启。为其他已配对设备转发密文会占用本机带宽。关闭后立即停止提供转发，不影响本机借用其他设备中继或使用公网中继。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if !appSettings.deviceRelaySettingsAvailable {
+                                    Button("重新读取设备中继设置", action: refreshSettings)
+                                        .buttonStyle(.link)
+                                        .font(.caption)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("允许本设备作为中继", isOn: Binding(
+                                get: { appSettings.deviceRelayEnabled && appSettings.deviceRelaySettingsAvailable },
+                                set: setDeviceRelayEnabled
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!appSettings.deviceRelaySettingsAvailable || isSavingDeviceRelaySettings)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                    }
+
+                    SettingsSection(title: "公网中继发现") {
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: "network")
                                 .frame(width: 20)

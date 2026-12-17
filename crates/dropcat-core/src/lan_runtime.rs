@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -43,7 +43,9 @@ use crate::transport::{ConnectIntent, TransportKind, TransportRegistry, MAX_RELA
 use crate::wire::{
     decode_formatted_plaintext, encode_formatted_plaintext, encode_frame, file_chunk_prefix, try_decode_buffered_with_limit, EndpointAddr, FileOfferEntry,
     WireFrame, LARGE_FILE_CHUNK_BYTES, LARGE_FILE_CHUNK_MINOR, MAX_FILES_PER_OFFER,
-    normalize_markdown_source, FORMATTED_MESSAGE_MINOR, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES,
+    normalize_markdown_source, DeviceRelayControl, DeviceRelayPurpose, DEVICE_RELAY_MINOR,
+    FORMATTED_MESSAGE_MINOR, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES, PathSwitchStep,
+    PATH_SWITCH_MINOR,
 };
 use crate::{CoreError, DeviceId, MessageId, CRYPTO_PROTOCOL_VERSION};
 
@@ -57,7 +59,8 @@ const FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MESSAGE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// 旧连接被新连接替换且仍有未确认文本消息时的最长排空等待时间。
 const REPLACED_CONN_PENDING_DRAIN: Duration = Duration::from_millis(1500);
-const PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 128 * 1024;
+/// 每会话合并中间进度，避免高速传输时频繁提交 SQLite 事务和刷新界面。
+const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// 单会话共享：读文件、排队、写入套接字的块合计最多 8 个。
 const MAX_QUEUED_FILE_CHUNKS: usize = 8;
 const SESSION_WRITE_STALL: Duration = Duration::from_secs(20);
@@ -175,6 +178,7 @@ struct PeerMultipathState {
     last_disconnected_transport: Option<(TransportKind, Instant)>,
     last_downgrade_at: Option<Instant>,
     pending_upgrade: Option<PendingUpgradeTarget>,
+    last_upgrade_attempt: Option<Instant>,
 }
 
 enum PairingControlCmd {
@@ -265,6 +269,21 @@ impl Drop for FileChunkPermit {
 struct QueuedFrame {
     frame: WireFrame,
     file: Option<QueuedFile>,
+    relay_live: Option<Arc<AtomicBool>>,
+    flushed: Option<Arc<AtomicBool>>,
+}
+
+impl QueuedFrame {
+    fn mark_flushed(&self) {
+        if let Some(flushed) = &self.flushed {
+            flushed.store(true, Ordering::Release);
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.file.as_ref().is_some_and(QueuedFile::cancelled)
+            || self.relay_live.as_ref().is_some_and(|live| !live.load(Ordering::Acquire))
+    }
 }
 
 struct QueuedFile {
@@ -281,28 +300,110 @@ impl QueuedFile {
     }
 }
 
+const RELAY_SESSION_QUEUE_SIZE: usize = 16;
+const RELAY_CLOSE_QUEUE_SIZE: usize = 16;
+
+#[derive(Default)]
+struct RelayFrames {
+    frames: VecDeque<QueuedFrame>,
+    closed: bool,
+}
+
 #[derive(Clone)]
 struct SessionSender {
     tx: mpsc::Sender<QueuedFrame>,
+    relay: Arc<Mutex<RelayFrames>>,
+    relay_open_rate: Arc<Mutex<device_relay::OpenRate>>,
     wake: Option<Arc<mio::Waker>>,
 }
 
+struct SessionReceiver {
+    normal: mpsc::Receiver<QueuedFrame>,
+    relay: Arc<Mutex<RelayFrames>>,
+    prefer_relay: std::cell::Cell<bool>,
+}
+
+impl Drop for SessionReceiver {
+    fn drop(&mut self) {
+        if let Ok(mut relay) = self.relay.lock() {
+            relay.frames.clear();
+            relay.closed = true;
+        }
+    }
+}
+
+impl SessionReceiver {
+    fn try_recv(&self) -> Result<QueuedFrame, mpsc::TryRecvError> {
+        let pop_relay = || self.relay.lock().ok().and_then(|mut relay| relay.frames.pop_front());
+        let frame = if self.prefer_relay.get() {
+            pop_relay().map_or_else(|| self.normal.try_recv(), Ok)
+        } else {
+            self.normal.try_recv().or_else(|err| pop_relay().ok_or(err))
+        }?;
+        self.prefer_relay.set(!frame.frame.is_device_relay());
+        Ok(frame)
+    }
+}
+
 impl SessionSender {
-    fn channel(wake: Option<Arc<mio::Waker>>) -> (Self, mpsc::Receiver<QueuedFrame>) {
-        let (tx, rx) = mpsc::channel();
-        (Self { tx, wake }, rx)
+    fn channel(wake: Option<Arc<mio::Waker>>) -> (Self, SessionReceiver) {
+        let (tx, normal) = mpsc::channel();
+        let relay = Arc::new(Mutex::new(RelayFrames::default()));
+        (Self { tx, relay: relay.clone(), relay_open_rate: Arc::default(), wake }, SessionReceiver {
+            normal, relay, prefer_relay: std::cell::Cell::new(false),
+        })
     }
 
     fn send(&self, frame: WireFrame) -> Result<(), mpsc::SendError<QueuedFrame>> {
-        self.enqueue(QueuedFrame { frame, file: None })
+        self.enqueue(QueuedFrame { frame, file: None, relay_live: None, flushed: None })
+    }
+
+    fn send_tracked(&self, frame: WireFrame) -> Option<Arc<AtomicBool>> {
+        let flushed = Arc::new(AtomicBool::new(false));
+        self.enqueue(QueuedFrame { frame, file: None, relay_live: None, flushed: Some(flushed.clone()) }).ok()?;
+        Some(flushed)
+    }
+
+    fn allow_relay_open(&self, now: Instant) -> bool {
+        self.relay_open_rate.lock().is_ok_and(|mut rate| rate.allow(now))
+    }
+
+    fn send_relay(&self, frame: WireFrame, live: Option<Arc<AtomicBool>>) -> bool {
+        let control_reserve = matches!(&frame, WireFrame::DeviceRelayControl(
+            DeviceRelayControl::Close { .. } | DeviceRelayControl::Credit { .. }
+        ));
+        self.enqueue_relay(control_reserve, live, || frame)
+    }
+
+    fn send_relay_bytes(&self, id: crate::wire::DeviceRelayId, bytes: &mut Vec<u8>, live: &Arc<AtomicBool>) -> bool {
+        self.enqueue_relay(false, Some(live.clone()), || WireFrame::DeviceRelayData {
+            id, bytes: std::mem::take(bytes),
+        })
+    }
+
+    fn enqueue_relay(&self, control_reserve: bool, live: Option<Arc<AtomicBool>>, frame: impl FnOnce() -> WireFrame) -> bool {
+        let Ok(mut relay) = self.relay.lock() else { return false };
+        relay.frames.retain(|queued| !queued.cancelled());
+        let limit = RELAY_SESSION_QUEUE_SIZE + if control_reserve { RELAY_CLOSE_QUEUE_SIZE } else { 0 };
+        if relay.closed || relay.frames.len() >= limit {
+            return false;
+        }
+        relay.frames.push_back(QueuedFrame { frame: frame(), file: None, relay_live: live, flushed: None });
+        drop(relay);
+        self.wake();
+        true
     }
 
     fn enqueue(&self, frame: QueuedFrame) -> Result<(), mpsc::SendError<QueuedFrame>> {
         self.tx.send(frame)?;
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
         if let Some(wake) = &self.wake {
             let _ = wake.wake();
         }
-        Ok(())
     }
 }
 
@@ -322,7 +423,6 @@ struct ActiveIncomingFile {
     safe_name: String,
     expected_size: u64,
     receiver: Option<StagedFileReceiver>,
-    last_persisted_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -356,6 +456,403 @@ struct FileTransferStore {
     /// key: (request_id_hex, file_id_hex)
     active_incoming: HashMap<(String, String), ActiveIncomingFile>,
     outgoing_requests: HashMap<String, OutgoingFileRequest>,
+    admitting: HashMap<String, usize>,
+    path_switches: HashMap<String, PathSwitchState>,
+    switch_candidates: HashMap<[u8; 32], PathCandidate>,
+}
+
+#[derive(Clone)]
+enum PathSwitchPhase {
+    Preparing,
+    Ready,
+    Committed,
+    Applied,
+    Finishing,
+    Confirmed,
+    Cancelling,
+    Releasing,
+    Acknowledging(Arc<AtomicBool>),
+}
+
+struct PathSwitchState {
+    old_conn: u64,
+    binding: PathBinding,
+    phase: PathSwitchPhase,
+    updated: Instant,
+    started: Instant,
+}
+
+struct PathCandidate {
+    peer: String,
+    old_conn: u64,
+    entry: Option<OnlinePeerEntry>,
+    outcome: Arc<AtomicUsize>,
+    socket: TcpStream,
+    failed: bool,
+    matched: bool,
+}
+
+const PATH_PREPARE_TIMEOUT: Duration = Duration::from_secs(3);
+const PATH_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const PATH_OLD_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
+const CANDIDATE_PENDING: usize = 0;
+const CANDIDATE_ACTIVE: usize = 1;
+const CANDIDATE_ABORTED: usize = 2;
+
+#[derive(Clone, Copy)]
+struct PathBinding {
+    previous: [u8; 32],
+    candidate: [u8; 32],
+}
+
+impl PathBinding {
+    fn frame(self, step: PathSwitchStep) -> WireFrame {
+        WireFrame::PathSwitch { step, previous: self.previous, candidate: self.candidate }
+    }
+}
+
+impl FileTransferStore {
+    fn disconnect_path_switch(&mut self, peer: &str, conn: u64) {
+        if self.path_switches.get(peer).is_some_and(|state| state.old_conn == conn) {
+            self.path_switches.remove(peer);
+        }
+        self.switch_candidates.retain(|_, candidate| {
+            let keep = candidate.old_conn != conn;
+            if !keep {
+                candidate.outcome.store(CANDIDATE_ABORTED, Ordering::Release);
+            }
+            keep
+        });
+    }
+
+    fn resolve_path_switch(&mut self, peer: &str, candidate: [u8; 32], enabled: bool) {
+        if self.path_switches.get(peer).is_some_and(|state| state.binding.candidate == candidate) {
+            self.path_switches.remove(peer);
+        }
+        if self.switch_candidates.get(&candidate).is_some_and(|path| path.peer == peer) {
+            if let Some(path) = self.switch_candidates.remove(&candidate) {
+                path.outcome.store(if enabled { CANDIDATE_ACTIVE } else { CANDIDATE_ABORTED }, Ordering::Release);
+            }
+        }
+    }
+}
+
+fn can_reserve_path(rt: &LanRuntime, peer: &str, files: &FileTransferStore, old: &OnlinePeerEntry, path: PathBinding) -> bool {
+    !old.manual_override && !files.is_busy(peer) && !files.path_switches.contains_key(peer)
+        && files.switch_candidates.get(&path.candidate).is_some_and(|candidate| {
+            candidate.peer == peer && candidate.old_conn == old.conn_id && !candidate.failed
+                && candidate.matched
+                && candidate.entry.as_ref().is_some_and(|entry| entry.transport_kind.is_higher_priority_than(old.transport_kind))
+        })
+        && rt.peer_paths.lock().is_ok_and(|paths| {
+            paths.get(peer).and_then(|state| state.last_downgrade_at)
+                .is_none_or(|at| at.elapsed() >= effective_upgrade_cooldown(rt))
+        })
+}
+
+fn reserve_path(files: &mut FileTransferStore, peer: &str, old_conn: u64, binding: PathBinding, phase: PathSwitchPhase) {
+    files.path_switches.insert(peer.to_owned(), PathSwitchState {
+        old_conn, binding, phase, updated: Instant::now(), started: Instant::now(),
+    });
+}
+
+fn begin_path_switch(rt: &LanRuntime, peer: &str, old_conn: u64, path: PathBinding, tx: &SessionSender) {
+    let Ok(peers) = rt.online_peers.lock() else { return };
+    let Some(old) = peers.get(peer).filter(|entry| entry.conn_id == old_conn && entry.switch_binding == Some(path.previous)) else { return };
+    let Ok(mut files) = rt.file_transfers.lock() else { return };
+    if can_reserve_path(rt, peer, &files, old, path) {
+        reserve_path(&mut files, peer, old_conn, path, PathSwitchPhase::Preparing);
+        if tx.send(path.frame(PathSwitchStep::Prepare)).is_err() {
+            files.resolve_path_switch(peer, path.candidate, false);
+            rt.file_admission_changed.notify_all();
+        }
+    }
+}
+
+// Keep the current route published until the decision is final. `Applied`
+// acknowledges that the candidate is staged, not that it is serving traffic.
+fn resolve_path(rt: &LanRuntime, peers: &mut HashMap<String, OnlinePeerEntry>, files: &mut FileTransferStore,
+    peer: &str, path: PathBinding, enable: bool,
+) {
+    let enable = enable && files.path_switches.get(peer).is_some_and(|state| {
+        state.binding.candidate == path.candidate
+            && peers.get(peer).is_some_and(|entry| entry.conn_id == state.old_conn)
+    });
+    let enabled = enable && files.switch_candidates.get_mut(&path.candidate)
+        .and_then(|candidate| candidate.entry.take()).is_some_and(|entry| {
+            peers.insert(peer.to_owned(), entry);
+            true
+        });
+    files.resolve_path_switch(peer, path.candidate, enabled);
+    rt.file_admission_changed.notify_all();
+}
+
+fn handle_path_switch(rt: &LanRuntime, peer: &str, conn: u64, binding: [u8; 32], tx: &SessionSender,
+    path: PathBinding, step: PathSwitchStep,
+) {
+    use PathSwitchPhase as Phase;
+    use PathSwitchStep as Step;
+    if path.previous != binding { return; }
+    let coordinator = rt.local_id.to_string().as_str() < peer;
+    let Ok(mut peers) = rt.online_peers.lock() else { return };
+    if peers.get(peer).is_none_or(|entry| entry.conn_id != conn) {
+        return;
+    }
+    let mut files = match rt.file_transfers.lock() { Ok(files) => files, Err(_) => return };
+    let phase = files.path_switches.get(peer).filter(|state| state.old_conn == conn
+        && state.binding.candidate == path.candidate).map(|state| state.phase.clone());
+    let candidate_alive = files.switch_candidates.get(&path.candidate).is_some_and(|candidate|
+        candidate.peer == peer && candidate.old_conn == conn && !candidate.failed);
+    let reply = |step| { let _ = tx.send(path.frame(step)); };
+    let next = match (coordinator, step, phase) {
+        (false, Step::Prepare, None) => {
+            // A Prepare on the old socket can beat the Candidate frame on the
+            // other socket. The coordinator retries; don't reject that race.
+            if files.switch_candidates.get(&path.candidate).is_some_and(|c|
+                c.peer == peer && c.old_conn == conn && !c.failed && !c.matched)
+            {
+                return;
+            }
+            if let Some(old) = peers.get(peer).filter(|entry| entry.conn_id == conn) {
+                if can_reserve_path(rt, peer, &files, old, path) {
+                    reserve_path(&mut files, peer, conn, path, Phase::Ready);
+                    reply(Step::Ready);
+                    return;
+                }
+            }
+            reply(Step::Abort);
+            return;
+        }
+        (false, Step::Prepare, Some(Phase::Ready)) => { reply(Step::Ready); return; }
+        (true, Step::Ready, Some(Phase::Preparing)) if candidate_alive && !files.is_busy(peer) => {
+            reply(Step::Commit);
+            Phase::Committed
+        }
+        (false, Step::Commit, Some(Phase::Ready)) if candidate_alive && !files.is_busy(peer) => {
+            reply(Step::Applied);
+            Phase::Applied
+        }
+        (false, Step::Commit, Some(Phase::Applied | Phase::Confirmed)) => { reply(Step::Applied); return; }
+        (false, Step::Commit | Step::Finish | Step::Cancel, Some(Phase::Acknowledging(_))) => return,
+        (false, Step::Commit, _) => {
+            resolve_path(rt, &mut peers, &mut files, peer, path, false);
+            reply(Step::Abort);
+            return;
+        }
+        (true, Step::Applied, Some(Phase::Committed)) if candidate_alive => {
+            reply(Step::Finish);
+            Phase::Finishing
+        }
+        (false, Step::Finish, Some(Phase::Applied)) if candidate_alive => {
+            reply(Step::Finished);
+            Phase::Confirmed
+        }
+        (false, Step::Finish, Some(Phase::Confirmed)) => { reply(Step::Finished); return; }
+        (false, Step::Finish, _) | (false, Step::Cancel, _) => {
+            resolve_path(rt, &mut peers, &mut files, peer, path, false);
+            reply(Step::Abort);
+            return;
+        }
+        (true, Step::Finished, Some(Phase::Finishing)) if candidate_alive => {
+            reply(Step::Release);
+            Phase::Releasing
+        }
+        (false, Step::Release, Some(Phase::Confirmed)) if !candidate_alive => {
+            resolve_path(rt, &mut peers, &mut files, peer, path, false);
+            reply(Step::Abort);
+            return;
+        }
+        (false, Step::Release, Some(Phase::Confirmed)) => {
+            let Some(flushed) = tx.send_tracked(path.frame(Step::Released)) else { return };
+            Phase::Acknowledging(flushed)
+        }
+        (true, Step::Released, Some(Phase::Releasing)) => {
+            resolve_path(rt, &mut peers, &mut files, peer, path, true);
+            return;
+        }
+        (true, Step::Abort, Some(Phase::Preparing | Phase::Committed | Phase::Finishing | Phase::Cancelling | Phase::Releasing))
+        | (false, Step::Abort, Some(Phase::Ready)) => {
+            resolve_path(rt, &mut peers, &mut files, peer, path, false);
+            return;
+        }
+        _ => return,
+    };
+    if let Some(state) = files.path_switches.get_mut(peer) {
+        state.phase = next;
+        state.updated = Instant::now();
+    }
+}
+
+fn tick_path_switch(rt: &LanRuntime, peer: &str, conn: u64, tx: &SessionSender) -> bool {
+    use PathSwitchPhase as Phase;
+    use PathSwitchStep as Step;
+    let Ok(mut peers) = rt.online_peers.lock() else { return false };
+    let Ok(mut files) = rt.file_transfers.lock() else { return false };
+    let Some(state) = files.path_switches.get(peer).filter(|state| state.old_conn == conn) else { return false };
+    let (path, phase, elapsed, age) = (state.binding, state.phase.clone(), state.updated.elapsed(), state.started.elapsed());
+    if peers.get(peer).is_none_or(|entry| entry.conn_id != conn) {
+        let _ = tx.send(path.frame(Step::Abort));
+        resolve_path(rt, &mut peers, &mut files, peer, path, false);
+        return false;
+    }
+    if let Phase::Acknowledging(flushed) = &phase {
+        if flushed.load(Ordering::Acquire) {
+            resolve_path(rt, &mut peers, &mut files, peer, path, true);
+            return false;
+        }
+        return true;
+    }
+    let failed = files.switch_candidates.get(&path.candidate).is_none_or(|candidate| candidate.failed);
+    // After we send Ready, the coordinator might already have sent Commit.
+    // Only the coordinator can decide to cancel; the participant must keep
+    // its reservation until it hears that decision on this same connection.
+    if matches!(phase, Phase::Preparing) && (failed || files.is_busy(peer) || age >= PATH_PREPARE_TIMEOUT) {
+        let _ = tx.send(path.frame(Step::Abort));
+        resolve_path(rt, &mut peers, &mut files, peer, path, false);
+        return false;
+    }
+    if elapsed >= PATH_RETRY_INTERVAL {
+        let retry = match phase {
+            Phase::Preparing => Some((Step::Prepare, phase)),
+            Phase::Ready => Some((Step::Ready, phase)),
+            Phase::Committed | Phase::Finishing if failed => Some((Step::Cancel, Phase::Cancelling)),
+            Phase::Committed => Some((Step::Commit, phase)),
+            Phase::Finishing => Some((Step::Finish, phase)),
+            Phase::Cancelling => Some((Step::Cancel, phase)),
+            Phase::Applied => Some((Step::Applied, phase)),
+            Phase::Confirmed => Some((Step::Finished, phase)),
+            Phase::Releasing => Some((Step::Release, phase)),
+            _ => None,
+        };
+        if let Some((step, next)) = retry {
+            let _ = tx.send(path.frame(step));
+            if let Some(state) = files.path_switches.get_mut(peer) {
+                state.phase = next;
+                state.updated = Instant::now();
+            }
+        }
+    }
+    true
+}
+
+fn path_switch_candidate(
+    rt: &LanRuntime,
+    peer: &str,
+    transport: &mut FramedTlsTransport,
+    entry: OnlinePeerEntry,
+) -> Option<(Option<u64>, Option<OnlinePeerEntry>)> {
+    use PathSwitchStep::Candidate;
+    let binding = entry.switch_binding?;
+    let (old_conn, previous, old_sender) = {
+        let peers = rt.online_peers.lock().ok()?;
+        match peers.get(peer) {
+            Some(old) if old.peer_minor >= PATH_SWITCH_MINOR => (
+                Some(old.conn_id), old.switch_binding?, Some(old.outgoing.clone()),
+            ),
+            Some(_) => return Some((None, Some(entry))),
+            None => (None, [0; 32], None),
+        }
+    };
+    let path = PathBinding { previous, candidate: binding };
+    let outcome = Arc::new(AtomicUsize::new(CANDIDATE_PENDING));
+    let mut entry = Some(entry);
+    if let Some(old_conn) = old_conn {
+        let mut files = rt.file_transfers.lock().ok()?;
+        if files.path_switches.contains_key(peer)
+            || files.switch_candidates.values().filter(|candidate| candidate.peer == peer).count() >= 4
+        {
+            return None;
+        }
+        files.switch_candidates.insert(binding, PathCandidate {
+            peer: peer.to_owned(), old_conn, entry: entry.take(), outcome: outcome.clone(),
+            socket: transport.stream.try_clone().ok()?, failed: false, matched: false,
+        });
+    }
+    let matched = transport.send_now(&path.frame(Candidate)).is_ok()
+        && transport.recv_until(PATH_PREPARE_TIMEOUT, &rt.shutdown).is_ok_and(|frame| frame == path.frame(Candidate));
+    if old_conn.is_none() {
+        return matched.then_some((None, entry));
+    }
+    let old_conn = old_conn?;
+    let old_sender = old_sender?;
+    if let Ok(mut files) = rt.file_transfers.lock() {
+        if let Some(candidate) = files.switch_candidates.get_mut(&binding) {
+            candidate.matched = matched;
+            candidate.failed = !matched;
+        }
+    }
+    if matched && rt.local_id.to_string().as_str() < peer {
+        begin_path_switch(rt, peer, old_conn, path, &old_sender);
+    }
+
+    let deadline = Instant::now() + PATH_PREPARE_TIMEOUT;
+    let mut failed = !matched;
+    loop {
+        match outcome.load(Ordering::Acquire) {
+            CANDIDATE_ACTIVE => return Some((Some(old_conn), None)),
+            CANDIDATE_ABORTED => return None,
+            _ => {}
+        }
+        if rt.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        if !failed {
+            // Keep the candidate alive and buffer bytes until the old path resolves
+            // the switch. No application frame may be handled here.
+            failed = !transport.step_read().unwrap_or(false)
+                || transport.plain_buf.len() > 2 * LARGE_FILE_CHUNK_BYTES;
+        } else {
+            thread::sleep(IO_POLL_SLICE);
+        }
+        let mut files = rt.file_transfers.lock().ok()?;
+        let reserved = files.path_switches.get(peer).is_some_and(|state| state.binding.candidate == binding);
+        if failed && reserved {
+            if let Some(candidate) = files.switch_candidates.get_mut(&binding) {
+                candidate.failed = true;
+                let _ = candidate.socket.shutdown(std::net::Shutdown::Both);
+            }
+        } else if !reserved && (failed || Instant::now() >= deadline) {
+            if outcome.load(Ordering::Acquire) == CANDIDATE_ACTIVE {
+                return Some((Some(old_conn), None));
+            }
+            files.resolve_path_switch(peer, binding, false);
+            return None;
+        }
+        drop(files);
+        // Direct candidates use a nonblocking socket before the main loop begins.
+        thread::sleep(IO_POLL_SLICE);
+    }
+}
+
+impl FileTransferStore {
+    fn is_busy(&self, peer: &str) -> bool {
+        self.admitting.contains_key(peer)
+            || self.pending_offers.values().any(|offer| offer.peer_id == peer)
+            || self.active_incoming.values().any(|file| file.peer_id == peer)
+            || self.outgoing_requests.values().any(|req| req.peer_id == peer)
+    }
+
+    fn begin_admission(&mut self, peer: &str) {
+        *self.admitting.entry(peer.to_owned()).or_default() += 1;
+    }
+}
+
+struct FileAdmission<'a> {
+    rt: &'a LanRuntime,
+    peer: String,
+}
+
+impl Drop for FileAdmission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut files) = self.rt.file_transfers.lock() {
+            if let Some(count) = files.admitting.get_mut(&self.peer) {
+                *count -= 1;
+                if *count == 0 {
+                    files.admitting.remove(&self.peer);
+                }
+            }
+        }
+    }
 }
 
 struct OnlinePeerEntry {
@@ -366,11 +863,16 @@ struct OnlinePeerEntry {
     manual_override: bool,
     /// Wire minor advertised by the peer; new frames are gated on this value.
     peer_minor: u16,
+    switch_binding: Option<[u8; 32]>,
     outgoing: SessionSender,
     crypto: Arc<Mutex<MessageCryptoSession>>,
     /// Outgoing text messages sent on this connection awaiting MessageAck.
     pending_acks: Arc<Mutex<Vec<(String, Instant)>>>,
 }
+
+#[path = "device_relay.rs"]
+mod device_relay;
+pub use device_relay::DeviceRelayPairingCandidate;
 
 /// 局域网安全传输运行时：管理统一 TCP/TLS 1.3 监听端口、首次配对通道、已配对重连与在线状态。
 pub struct LanRuntime {
@@ -389,11 +891,13 @@ pub struct LanRuntime {
     pairing: Arc<Mutex<ActivePairingStore>>,
     online_peers: Arc<Mutex<HashMap<String, OnlinePeerEntry>>>,
     file_transfers: Arc<Mutex<FileTransferStore>>,
+    file_admission_changed: Condvar,
     transport_registry: TransportRegistry,
     peer_paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
     relay_candidate_source: Mutex<Option<Arc<dyn RelayCandidateSource>>>,
     /// 本次配对尝试中由 Relay 打开的回环桥接地址（配对终态后主动关闭）。
     relay_pairing_bridges: Mutex<HashSet<SocketAddr>>,
+    device_relay: Mutex<device_relay::Forwarder>,
     #[cfg(test)]
     allow_loopback_probe_for_test: Arc<AtomicBool>,
     #[cfg(test)]
@@ -521,10 +1025,12 @@ impl LanRuntime {
             pairing: Arc::new(Mutex::new(ActivePairingStore::default())),
             online_peers: Arc::new(Mutex::new(HashMap::new())),
             file_transfers: Arc::new(Mutex::new(FileTransferStore::default())),
+            file_admission_changed: Condvar::new(),
             transport_registry: TransportRegistry::new(),
             peer_paths: Arc::new(Mutex::new(HashMap::new())),
             relay_candidate_source: Mutex::new(None),
             relay_pairing_bridges: Mutex::new(HashSet::new()),
+            device_relay: Mutex::default(),
             #[cfg(test)]
             allow_loopback_probe_for_test: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -630,6 +1136,12 @@ impl LanRuntime {
     /// 停止监听与全部工作线程，并同步 join；返回后保证不再触发任何外部签名回调。
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(_files) = self.file_transfers.lock() {
+            self.file_admission_changed.notify_all();
+        }
+        if let Ok(mut relay) = self.device_relay.lock() {
+            relay.shutdown();
+        }
         if let Ok(mut guard) = self.pairing.lock() {
             guard.control = None;
         }
@@ -666,6 +1178,32 @@ impl LanRuntime {
         }
     }
 
+    pub fn refresh_device_relay_pairing(&self) {
+        if let Ok(mut relay) = self.device_relay.lock() {
+            relay.maintain(self, Instant::now());
+        }
+    }
+
+    pub fn refresh_device_relay_authorization(&self) {
+        if let Ok(mut relay) = self.device_relay.lock() {
+            if !self.service.can_forward_device_relay() {
+                relay.revoke_provider();
+            }
+        }
+    }
+
+    fn close_device_relay_leg(&self, conn_id: u64) {
+        if let Ok(mut relay) = self.device_relay.lock() {
+            relay.close_leg(conn_id);
+        }
+    }
+
+    fn revoke_device_relay_peer(&self, peer: DeviceId) {
+        if let Ok(mut relay) = self.device_relay.lock() {
+            relay.revoke_peer(peer);
+        }
+    }
+
     pub fn active_pairing_snapshot(&self) -> ActivePairingSnapshot {
         self.pairing
             .lock()
@@ -694,6 +1232,16 @@ impl LanRuntime {
     }
 
     /// 发起首次配对（要求本地处于有效配对模式）。
+    pub fn device_relay_pairing_candidates(&self) -> Vec<DeviceRelayPairingCandidate> {
+        self.device_relay.lock().map(|relay| relay.pairing_candidates(self)).unwrap_or_default()
+    }
+
+    pub fn connect_pairing_via_device_relay(
+        self: &Arc<Self>, selected: DeviceRelayPairingCandidate,
+    ) -> Result<(), CoreError> {
+        self.device_relay.lock().map_err(|_| CoreError::Unavailable)?.open_pairing_endpoint(self, selected)
+    }
+
     pub fn connect_pairing(self: &Arc<Self>, addr: SocketAddr) -> Result<(), CoreError> {
         self.connect_pairing_candidates(vec![addr])
     }
@@ -928,6 +1476,7 @@ impl LanRuntime {
         validate_p256_spki(&expected_spki).map_err(|_| TransportSwitchError::InvalidTarget)?;
 
         let addr = match transport_kind {
+            TransportKind::DeviceRelay => return Err(TransportSwitchError::InvalidTarget),
             TransportKind::Relay => {
                 let label = target.trim();
                 if !label.is_empty() && !label.eq_ignore_ascii_case("relay") {
@@ -1140,9 +1689,9 @@ impl LanRuntime {
         validate_p256_spki(&expected_spki)?;
 
         if let Ok(mut map) = self.peer_paths.lock() {
-            if let Some(state) = map.get_mut(&peer_key) {
-                state.pending_upgrade = None;
-            }
+            let state = map.entry(peer_key.clone()).or_default();
+            state.pending_upgrade = None;
+            state.last_upgrade_attempt = Some(Instant::now());
         }
         let rt = Arc::clone(self);
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
@@ -1182,9 +1731,19 @@ impl LanRuntime {
         let Ok(ft) = self.file_transfers.lock() else {
             return false;
         };
-        ft.pending_offers.values().any(|o| o.peer_id == peer_id)
-            || ft.active_incoming.values().any(|a| a.peer_id == peer_id)
-            || ft.outgoing_requests.values().any(|r| r.peer_id == peer_id)
+        ft.is_busy(peer_id)
+    }
+
+    fn admit_outgoing_file(&self, peer: &str) -> Result<FileAdmission<'_>, CoreError> {
+        let files = self.file_transfers.lock().map_err(|_| CoreError::Unavailable)?;
+        let mut files = self.file_admission_changed.wait_while(files, |files| {
+            files.path_switches.contains_key(peer) && !self.shutdown.load(Ordering::Acquire)
+        }).map_err(|_| CoreError::Unavailable)?;
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(CoreError::Unavailable);
+        }
+        files.begin_admission(peer);
+        Ok(FileAdmission { rt: self, peer: peer.to_owned() })
     }
 
     pub fn online_peers(&self) -> Vec<OnlinePeerSnapshot> {
@@ -1238,7 +1797,7 @@ impl LanRuntime {
             let key_addr = match kind {
                 TransportKind::Awdl => "awdl".to_owned(),
                 TransportKind::Relay => "relay".to_owned(),
-                TransportKind::Lan => addr.clone(),
+                TransportKind::DeviceRelay | TransportKind::Lan => addr.clone(),
             };
             by_key.insert(
                 (kind, key_addr.clone()),
@@ -1298,11 +1857,13 @@ impl LanRuntime {
                 let key_addr = match kind {
                     TransportKind::Awdl => "awdl".to_owned(),
                     TransportKind::Relay => "relay".to_owned(),
+                TransportKind::DeviceRelay => "device_relay".to_owned(),
                     TransportKind::Lan => ep.address.clone(),
                 };
                 let is_active = active_info.as_ref().is_some_and(|(k, a)| match *k {
                     TransportKind::Awdl => kind == TransportKind::Awdl,
                     TransportKind::Relay => kind == TransportKind::Relay,
+                    TransportKind::DeviceRelay => false,
                     TransportKind::Lan => kind == TransportKind::Lan && a == &key_addr,
                 });
                 // 只有本次会话内真正探活/建链成功的路径才算“已验证可达”，
@@ -1312,7 +1873,7 @@ impl LanRuntime {
                         is_active || by_key.contains_key(&(TransportKind::Lan, key_addr.clone()))
                     }
                     TransportKind::Relay => relay_peer_online || is_active,
-                    TransportKind::Awdl => is_active,
+                    TransportKind::Awdl | TransportKind::DeviceRelay => is_active,
                 };
                 // 历史 AWDL / Relay 端点若当前既不活跃、也不在线，不应出现在可切换列表中；
                 // 历史 LAN 网口若未在本会话探活成功，保留为“缓存网口”（verified = false）。
@@ -1405,7 +1966,11 @@ impl LanRuntime {
         let _ = self
             .service
             .mark_pending_messages_unknown(&self.local_id.to_string(), peer_id);
-        self.service.unpair_device(peer_id)
+        let result = self.service.unpair_device(peer_id);
+        if let Ok(peer) = parse_device_id_hex_local(peer_id) {
+            self.revoke_device_relay_peer(peer);
+        }
+        result
     }
 
     /// 向已认证在线设备发送经每连接 AEAD 二次加密的文字消息；离线设备直接拒绝（不提供离线队列）。
@@ -1734,6 +2299,7 @@ impl LanRuntime {
         if paths.is_empty() || paths.len() > MAX_FILES_PER_OFFER {
             return Err(CoreError::InvalidInput);
         }
+        let _admission = self.admit_outgoing_file(peer_id)?;
         let (outgoing, transport_kind, conn_id) = {
             let guard = self
                 .online_peers
@@ -1757,7 +2323,7 @@ impl LanRuntime {
                 validate_outgoing_regular_file(&path).map_err(|_| CoreError::InvalidInput)?;
             // 经 Relay 会话发送文件前执行单文件 < 200 MiB 硬准入校验：
             // 任一文件达到或超过上限时拒绝整个请求，不写数据库记录也不产生任何中继字节。
-            if transport_kind == TransportKind::Relay && size >= MAX_RELAY_FILE_BYTES {
+            if transport_kind.is_relay() && size >= MAX_RELAY_FILE_BYTES {
                 log_warn(
                     "file",
                     format!(
@@ -1885,14 +2451,17 @@ impl LanRuntime {
         save_dir: &Path,
     ) -> Result<(), CoreError> {
         let canonical_dir = canonicalize_save_dir(save_dir).map_err(|_| CoreError::InvalidInput)?;
-        let offer = {
+        let (offer, _admission) = {
             let mut ft = self
                 .file_transfers
                 .lock()
                 .map_err(|_| CoreError::Unavailable)?;
-            ft.pending_offers
+            let offer = ft.pending_offers
                 .remove(request_id_hex)
-                .ok_or(CoreError::InvalidInput)?
+                .ok_or(CoreError::InvalidInput)?;
+            ft.begin_admission(&offer.peer_id);
+            let admission = FileAdmission { rt: self, peer: offer.peer_id.clone() };
+            (offer, admission)
         };
 
         let outgoing = {
@@ -1965,7 +2534,6 @@ impl LanRuntime {
                         safe_name: f.name.clone(),
                         expected_size: f.size,
                         receiver: None,
-                        last_persisted_bytes: 0,
                     },
                 );
             }
@@ -2061,7 +2629,7 @@ fn accept_loop(rt: &Arc<LanRuntime>, listener: TcpListener) {
                 let conn_id = rt.next_conn_id.fetch_add(1, Ordering::Relaxed);
                 let worker_rt = Arc::clone(rt);
                 let _ = rt.spawn_worker("dropcat-lan-in", move || {
-                    run_inbound_connection(&worker_rt, conn_id, stream, peer_addr);
+                    run_inbound_connection(&worker_rt, conn_id, stream, peer_addr, None);
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -2082,6 +2650,7 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
     let mut last_attempt: HashMap<String, Instant> = HashMap::new();
     // 连续失败次数用于指数退避：5s → 10s → 20s → 40s → 60s 封顶，避免对端长期离线/被解除配对时无休止重试。
     let mut failure_counts: HashMap<String, u32> = HashMap::new();
+    let mut last_device_relay_upgrade: HashMap<String, Instant> = HashMap::new();
     // 刚启动时仅等待极短时间让监听线程进入就绪态，随即立刻周知全部历史已配对设备。
     let mut first_pass = true;
     while !rt.shutdown.load(Ordering::SeqCst) {
@@ -2100,16 +2669,20 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
             }
         }
 
+        let now = Instant::now();
+        if let Ok(mut relay) = rt.device_relay.lock() {
+            relay.maintain(rt, now);
+        }
         let Ok(snapshot) = rt.service.device_snapshot() else {
             continue;
         };
-        let now = Instant::now();
         for dev in snapshot.devices {
             if rt.shutdown.load(Ordering::SeqCst) {
                 return;
             }
             if dev.pairing_state != PairingState::Available {
-                failure_counts.remove(&dev.id);
+                    failure_counts.remove(&dev.id);
+                last_device_relay_upgrade.remove(&dev.id);
                 last_attempt.remove(&dev.id);
                 continue;
             }
@@ -2124,10 +2697,35 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
             if let Some(active_kind) = online_transport {
                 last_attempt.remove(&dev.id);
                 failure_counts.remove(&dev.id);
-                if active_kind == TransportKind::Relay {
+                if active_kind.is_relay() {
                     probe_lan_candidates_while_on_relay(rt, peer_id, &dev.id, &dev.public_key);
                 }
+                if active_kind == TransportKind::Relay
+                    && !last_device_relay_upgrade.get(&dev.id).is_some_and(|at| now.saturating_duration_since(*at) < AUTO_RECONNECT_RETRY_INTERVAL)
+                    && can_upgrade_to_device_relay(rt, &dev.id)
+                {
+                    let providers = rt.device_relay.lock().map(|relay| relay.providers_for(rt, peer_id)).unwrap_or_default();
+                    if !providers.is_empty() {
+                        last_device_relay_upgrade.insert(dev.id.clone(), now);
+                        let _ = spawn_device_relay_reconnect(rt, peer_id, dev.public_key.clone(),
+                            providers, false, ConnectIntent::Normal);
+                    }
+                } else if active_kind != TransportKind::Relay {
+                    last_device_relay_upgrade.remove(&dev.id);
+                }
                 continue;
+            }
+            // A session can authenticate and disconnect between two scheduler ticks.
+            // In that case do not count its successful connection as a failed attempt.
+            if let Some(attempt) = last_attempt.get(&dev.id) {
+                let disconnected_after_attempt = rt.peer_paths.lock().is_ok_and(|paths| {
+                    paths.get(&dev.id).and_then(|state| state.last_disconnected_transport)
+                        .is_some_and(|(_, disconnected)| disconnected > *attempt)
+                });
+                if disconnected_after_attempt {
+                    last_attempt.remove(&dev.id);
+                    failure_counts.remove(&dev.id);
+                }
             }
             let plan = plan_reconnect_candidates(rt, &dev.id, dev.last_known_address.as_deref());
             if plan.is_empty() {
@@ -2174,12 +2772,14 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
 pub struct ReconnectCandidatePlan {
     pub lan_addrs: Vec<SocketAddr>,
     pub relay_addrs: Vec<SocketAddr>,
+    pub device_relay_providers: Vec<DeviceId>,
     pub data_bridge_available: bool,
 }
 
 impl ReconnectCandidatePlan {
     pub fn is_empty(&self) -> bool {
-        self.lan_addrs.is_empty() && self.relay_addrs.is_empty() && !self.data_bridge_available
+        self.lan_addrs.is_empty() && self.relay_addrs.is_empty()
+            && self.device_relay_providers.is_empty() && !self.data_bridge_available
     }
 }
 
@@ -2213,9 +2813,13 @@ fn plan_reconnect_candidates(
         }
         data_bridge_available = source.can_open_data_bridge(peer_id);
     }
+    let device_relay_providers = parse_device_id_hex_local(peer_id).ok().map(|target| {
+        rt.device_relay.lock().map(|relay| relay.providers_for(rt, target)).unwrap_or_default()
+    }).unwrap_or_default();
     ReconnectCandidatePlan {
         lan_addrs,
         relay_addrs,
+        device_relay_providers,
         data_bridge_available,
     }
 }
@@ -2234,6 +2838,7 @@ fn spawn_reconnect_plan(
             expected_spki,
             plan.lan_addrs,
             plan.relay_addrs,
+            plan.device_relay_providers,
             plan.data_bridge_available,
             intent,
         )
@@ -2244,14 +2849,97 @@ fn spawn_reconnect_plan(
             expected_spki,
             plan.relay_addrs,
             Vec::new(),
+            plan.device_relay_providers,
             plan.data_bridge_available,
             intent,
         )
+    } else if !plan.device_relay_providers.is_empty() {
+        spawn_device_relay_reconnect(rt, peer_id, expected_spki, plan.device_relay_providers,
+            plan.data_bridge_available, intent)
     } else if plan.data_bridge_available {
         spawn_relay_data_bridge_reconnect(rt, peer_id, expected_spki, intent)
     } else {
         Err(CoreError::InvalidInput)
     }
+}
+
+fn can_upgrade_to_device_relay(rt: &LanRuntime, peer: &str) -> bool {
+    let can_upgrade = rt.online_peers.lock().is_ok_and(|peers| {
+        peers.get(peer).is_some_and(|entry| !entry.manual_override && entry.transport_kind == TransportKind::Relay)
+    });
+    can_upgrade && !rt.has_active_file_transfer(peer) && rt.peer_paths.lock().is_ok_and(|paths| {
+        paths.get(peer).is_none_or(|state| state.pending_upgrade.is_none()
+            && state.verified_lan_paths.is_empty()
+            && state.probing_inflight.is_empty()
+            && state.last_downgrade_at.is_none_or(|at| at.elapsed() >= effective_upgrade_cooldown(rt)))
+    })
+}
+
+fn spawn_device_relay_reconnect(
+    rt: &Arc<LanRuntime>,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
+    providers: Vec<DeviceId>,
+    data_bridge_fallback: bool,
+    intent: ConnectIntent,
+) -> Result<(), CoreError> {
+    let key = peer_id.to_string();
+    let inflight = Arc::clone(&rt.reconnect_inflight);
+    if !inflight.lock().map_err(|_| CoreError::Unavailable)?.insert(key.clone()) {
+        return Ok(());
+    }
+    let worker = Arc::clone(rt);
+    let worker_key = key.clone();
+    let result = rt.spawn_worker("dropcat-device-relay-reconnect", move || {
+        let guard = RaceInflightGuard {
+            set: inflight, key: worker_key.clone(), remaining: Arc::new(AtomicUsize::new(1)),
+            won: Arc::new(AtomicBool::new(false)), fallback: None, released: false,
+        };
+        let eligible = || {
+            if worker.shutdown.load(Ordering::Acquire) { return false; }
+            let online = worker.online_peers.lock().ok().and_then(|peers|
+                peers.get(&worker_key).map(|entry| entry.transport_kind));
+            intent == ConnectIntent::ManualSwitch || online.is_none()
+                || can_upgrade_to_device_relay(&worker, &worker_key)
+        };
+        if intent == ConnectIntent::Normal && worker.local_id.as_bytes() > peer_id.as_bytes() {
+            let deadline = Instant::now() + RELAY_INITIATOR_GRACE;
+            while Instant::now() < deadline {
+                if !eligible() { return; }
+                thread::sleep(IO_POLL_SLICE);
+            }
+        }
+        for via in providers {
+            if !eligible() { return; }
+            let (tx, rx) = mpsc::channel();
+            let ticket = worker.device_relay.lock().ok().and_then(|mut relay| {
+                relay.open_endpoint(&worker, via, peer_id, intent, tx).ok()
+            });
+            let Some((conn, id)) = ticket else { continue };
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT + Duration::from_secs(2);
+            loop {
+                match rx.recv_timeout(IO_POLL_SLICE) {
+                    Ok(SwitchOutcome::Connected) => return,
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !worker.shutdown.load(Ordering::Acquire)
+                        && worker.file_transfers.lock().is_ok_and(|files| files.path_switches.contains_key(&worker_key)) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) if eligible() && Instant::now() < deadline => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                }
+            }
+            if let Ok(mut relay) = worker.device_relay.lock() {
+                relay.cancel_endpoint(conn, id);
+            }
+        }
+        drop(guard);
+        if data_bridge_fallback && eligible() && worker.online_peers.lock().is_ok_and(|peers| !peers.contains_key(&worker_key)) {
+            let _ = spawn_relay_data_bridge_reconnect(&worker, peer_id, expected_spki, intent);
+        }
+    });
+    if result.is_err() {
+        if let Ok(mut set) = rt.reconnect_inflight.lock() { set.remove(&key); }
+    }
+    result
 }
 
 fn spawn_relay_data_bridge_reconnect(
@@ -2382,7 +3070,7 @@ fn spawn_concurrent_reconnect(
     addrs: Vec<SocketAddr>,
     intent: ConnectIntent,
 ) -> Result<(), CoreError> {
-    spawn_concurrent_reconnect_inner(rt, peer_id, expected_spki, addrs, Vec::new(), false, intent)
+    spawn_concurrent_reconnect_inner(rt, peer_id, expected_spki, addrs, Vec::new(), Vec::new(), false, intent)
 }
 
 fn spawn_concurrent_reconnect_inner(
@@ -2391,6 +3079,7 @@ fn spawn_concurrent_reconnect_inner(
     expected_spki: Vec<u8>,
     mut addrs: Vec<SocketAddr>,
     relay_fallback_addrs: Vec<SocketAddr>,
+    device_relay_providers: Vec<DeviceId>,
     data_bridge_fallback: bool,
     intent: ConnectIntent,
 ) -> Result<(), CoreError> {
@@ -2417,7 +3106,7 @@ fn spawn_concurrent_reconnect_inner(
 
     let won = Arc::new(AtomicBool::new(false));
     let remaining = Arc::new(AtomicUsize::new(addrs.len()));
-    let fallback_payload = if relay_fallback_addrs.is_empty() && !data_bridge_fallback {
+    let fallback_payload = if relay_fallback_addrs.is_empty() && device_relay_providers.is_empty() && !data_bridge_fallback {
         None
     } else {
         Some(Arc::new(Mutex::new(Some(RelayFallbackTask {
@@ -2425,6 +3114,7 @@ fn spawn_concurrent_reconnect_inner(
             peer_id,
             expected_spki: expected_spki.clone(),
             addrs: relay_fallback_addrs,
+            device_relay_providers,
             data_bridge_fallback,
             intent,
         }))))
@@ -2480,6 +3170,7 @@ struct RelayFallbackTask {
     peer_id: DeviceId,
     expected_spki: Vec<u8>,
     addrs: Vec<SocketAddr>,
+    device_relay_providers: Vec<DeviceId>,
     data_bridge_fallback: bool,
     intent: ConnectIntent,
 }
@@ -2532,9 +3223,14 @@ impl RaceInflightGuard {
                                             task.expected_spki,
                                             task.addrs,
                                             Vec::new(),
+                                            task.device_relay_providers,
                                             task.data_bridge_fallback,
                                             task.intent,
                                         );
+                                    } else if !task.device_relay_providers.is_empty() {
+                                        let _ = spawn_device_relay_reconnect(&task.rt, task.peer_id,
+                                            task.expected_spki, task.device_relay_providers,
+                                            task.data_bridge_fallback, task.intent);
                                     } else if task.data_bridge_fallback {
                                         log_info(
                                             "lan",
@@ -2640,15 +3336,24 @@ fn complete_tls_handshake<C>(
     Ok(())
 }
 
+fn supports_device_relay(kind: TransportKind, peer_minor: u16) -> bool {
+    matches!(kind, TransportKind::Lan | TransportKind::Awdl) && peer_minor >= DEVICE_RELAY_MINOR
+}
+
+fn device_relay_capability(kind: TransportKind, peer_minor: u16, can_forward: bool) -> Option<WireFrame> {
+    supports_device_relay(kind, peer_minor)
+        .then_some(WireFrame::DeviceRelayControl(DeviceRelayControl::Capability { can_forward }))
+}
+
 fn session_file_chunk_limit(kind: TransportKind, peer_minor: u16) -> usize {
-    if kind != TransportKind::Relay && peer_minor >= LARGE_FILE_CHUNK_MINOR {
+    if !kind.is_relay() && peer_minor >= LARGE_FILE_CHUNK_MINOR {
         LARGE_FILE_CHUNK_BYTES
     } else {
         MAX_FILE_CHUNK_BYTES
     }
 }
 
-struct DirectSessionIo {
+struct SessionIo {
     stream: mio::net::TcpStream,
     poll: mio::Poll,
     events: mio::Events,
@@ -2656,7 +3361,7 @@ struct DirectSessionIo {
     write_progress_at: Option<Instant>,
 }
 
-impl DirectSessionIo {
+impl SessionIo {
     fn new(stream: &TcpStream) -> io::Result<(Self, Arc<mio::Waker>)> {
         let poll = mio::Poll::new()?;
         let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1))?);
@@ -2682,23 +3387,28 @@ struct PendingWrite {
     queued: QueuedFrame,
     header: Vec<u8>,
     offset: usize,
+    split_chunk: bool,
 }
 
 impl PendingWrite {
     fn new(queued: QueuedFrame, chunk_limit: usize) -> io::Result<Self> {
+        let split_chunk = chunk_limit == LARGE_FILE_CHUNK_BYTES
+            && matches!(queued.frame, WireFrame::FileChunk { .. });
         let header = match &queued.frame {
-            WireFrame::FileChunk { request_id, file_id, data } => {
+            WireFrame::FileChunk { request_id, file_id, data } if split_chunk => {
                 file_chunk_prefix(request_id, file_id, data.len(), chunk_limit)?.to_vec()
             }
+            // Keep small-frame TLS record grouping unchanged for legacy and Relay peers.
             frame => encode_frame(frame)?,
         };
-        Ok(Self { queued, header, offset: 0 })
+        Ok(Self { queued, header, offset: 0, split_chunk })
     }
 
     fn remaining(&self) -> &[u8] {
         if self.offset < self.header.len() {
             &self.header[self.offset..]
-        } else if let WireFrame::FileChunk { data, .. } = &self.queued.frame {
+        } else if self.split_chunk {
+            let WireFrame::FileChunk { data, .. } = &self.queued.frame else { unreachable!() };
             &data[self.offset - self.header.len()..]
         } else {
             &[]
@@ -2712,7 +3422,6 @@ struct FramedTlsTransport {
     plain_buf: Vec<u8>,
     peer_minor: Option<u16>,
     chunk_limit: usize,
-    direct: Option<DirectSessionIo>,
 }
 
 impl FramedTlsTransport {
@@ -2723,7 +3432,6 @@ impl FramedTlsTransport {
             plain_buf: Vec::new(),
             peer_minor: None,
             chunk_limit: MAX_FILE_CHUNK_BYTES,
-            direct: None,
         }
     }
 
@@ -2790,28 +3498,7 @@ impl FramedTlsTransport {
         }
     }
 
-    fn poll_once(
-        &mut self,
-        incoming: &mut Vec<WireFrame>,
-        outgoing_rx: Option<&mpsc::Receiver<QueuedFrame>>,
-    ) -> io::Result<bool> {
-        if let (Some(direct), Some(rx)) = (&mut self.direct, outgoing_rx) {
-            return Self::poll_direct(
-                direct, &mut self.conn, &mut self.plain_buf, self.chunk_limit, incoming, rx,
-            );
-        }
-        if let Some(rx) = outgoing_rx {
-            for _ in 0..SESSION_IO_STEPS {
-                let Ok(queued) = rx.try_recv() else { break };
-                if queued.file.as_ref().is_some_and(QueuedFile::cancelled) {
-                    continue;
-                }
-                // Keep legacy/Relay TLS record grouping unchanged. Only the large-block
-                // path writes the prefix and data separately to avoid a 1 MiB copy.
-                let encoded = encode_frame(&queued.frame)?;
-                self.write_encoded_flushing(&encoded)?;
-            }
-        }
+    fn poll_pairing(&mut self, incoming: &mut Vec<WireFrame>) -> io::Result<bool> {
         while self.conn.wants_write() {
             self.conn.write_tls(&mut self.stream)?;
         }
@@ -2822,35 +3509,39 @@ impl FramedTlsTransport {
         Ok(open || !incoming.is_empty())
     }
 
-    fn poll_direct(
-        direct: &mut DirectSessionIo,
-        conn: &mut Connection,
-        plain_buf: &mut Vec<u8>,
-        chunk_limit: usize,
+    fn poll_session(
+        &mut self,
+        io: &mut SessionIo,
         incoming: &mut Vec<WireFrame>,
-        rx: &mpsc::Receiver<QueuedFrame>,
+        rx: &SessionReceiver,
     ) -> io::Result<bool> {
+        let conn = &mut self.conn;
+        let plain_buf = &mut self.plain_buf;
+        let chunk_limit = self.chunk_limit;
         let mut advanced = false;
         for _ in 0..SESSION_IO_STEPS {
-            if direct.pending.is_none() {
+            if io.pending.is_none() {
                 if let Ok(queued) = rx.try_recv() {
                     advanced = true;
-                    if !queued.file.as_ref().is_some_and(QueuedFile::cancelled) {
-                        direct.pending = Some(PendingWrite::new(queued, chunk_limit)?);
+                    if !queued.cancelled() {
+                        io.pending = Some(PendingWrite::new(queued, chunk_limit)?);
                     }
                 }
             }
             if !conn.wants_write() {
-                let Some(pending) = &mut direct.pending else {
-                    direct.write_progress_at = None;
+                let Some(pending) = &mut io.pending else {
+                    io.write_progress_at = None;
                     break;
                 };
-                if (pending.offset == 0 && pending.queued.file.as_ref().is_some_and(QueuedFile::cancelled))
+                if (pending.offset == 0 && pending.queued.cancelled())
                     || pending.remaining().is_empty()
                 {
                     // The permit remains live until all ciphertext for the frame is written.
-                    direct.pending = None;
-                    direct.write_progress_at = None;
+                    if pending.offset != 0 {
+                        pending.queued.mark_flushed();
+                    }
+                    io.pending = None;
+                    io.write_progress_at = None;
                     advanced = true;
                     continue;
                 }
@@ -2863,8 +3554,8 @@ impl FramedTlsTransport {
                 advanced = true;
             }
             if conn.wants_write() {
-                let last_progress = direct.write_progress_at.get_or_insert_with(Instant::now);
-                match conn.write_tls(&mut direct.stream) {
+                let last_progress = io.write_progress_at.get_or_insert_with(Instant::now);
+                match conn.write_tls(&mut io.stream) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(_) => {
                         *last_progress = Instant::now();
@@ -2889,7 +3580,7 @@ impl FramedTlsTransport {
                 incoming.push(frame);
                 return Ok(true);
             }
-            match conn.read_tls(&mut direct.stream) {
+            match conn.read_tls(&mut io.stream) {
                 Ok(0) => return Ok(false),
                 Ok(_) => {
                     Self::process_tls_packets(conn)?;
@@ -2904,7 +3595,7 @@ impl FramedTlsTransport {
         if let Some((_, frame)) = try_decode_buffered_with_limit(plain_buf, chunk_limit)? {
             incoming.push(frame);
         } else if !advanced {
-            match direct.poll.poll(&mut direct.events, Some(IO_POLL_SLICE)) {
+            match io.poll.poll(&mut io.events, Some(IO_POLL_SLICE)) {
                 Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
                 _ => {}
             }
@@ -2987,7 +3678,7 @@ fn run_outbound_pairing(rt: &Arc<LanRuntime>, conn_id: u64, addrs: Vec<SocketAdd
         match TcpStream::connect_timeout(addr, CONNECT_TIMEOUT) {
             Ok(stream) => {
                 log_info("pairing", format!("配对 TCP 已连接：{addr}"));
-                run_outbound_pairing_on(rt, conn_id, *addr, stream);
+                run_outbound_pairing_on(rt, conn_id, *addr, stream, None);
                 return;
             }
             Err(err) => {
@@ -3058,7 +3749,14 @@ fn run_outbound_pairing_on(
     conn_id: u64,
     addr: SocketAddr,
     mut stream: TcpStream,
+    relay: Option<DeviceRelayHandshake>,
 ) {
+    if relay.is_some_and(|binding| binding.purpose != DeviceRelayPurpose::Pairing)
+        || (relay.is_some() && !rt.service.is_pairing_mode_active_now())
+    {
+        set_pairing_failed(rt, conn_id, "设备中继配对通道已失效");
+        return;
+    }
     if configure_stream(&stream).is_err() {
         set_pairing_failed(rt, conn_id, "配置网络连接失败");
         return;
@@ -3087,6 +3785,10 @@ fn run_outbound_pairing_on(
         set_pairing_failed(rt, conn_id, "对端设备身份公钥无效");
         return;
     };
+    if relay.is_some_and(|binding| binding.peer != peer_id) {
+        set_pairing_failed(rt, conn_id, "设备中继对端身份不一致");
+        return;
+    }
     if peer_id == rt.local_id || peer_spki == rt.local_spki {
         set_pairing_failed(rt, conn_id, "不能与本机相同设备身份配对");
         return;
@@ -3169,7 +3871,7 @@ fn run_outbound_pairing_on(
     };
 
     // Relay 配对桥接的回环地址只用于本次握手，不能作为对端直连地址持久化或重连。
-    let is_relay_bridge = rt.is_relay_pairing_bridge(addr);
+    let is_relay_bridge = relay.is_some() || rt.is_relay_pairing_bridge(addr);
     let reconnect_port = if peer_listen_port != 0 {
         peer_listen_port
     } else {
@@ -3203,17 +3905,33 @@ fn run_outbound_pairing_on(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DeviceRelayHandshake {
+    peer: DeviceId,
+    purpose: DeviceRelayPurpose,
+    via: DeviceId,
+}
+
 fn run_inbound_connection(
     rt: &Arc<LanRuntime>,
     conn_id: u64,
     mut stream: TcpStream,
     peer_addr: SocketAddr,
+    relay: Option<DeviceRelayHandshake>,
 ) {
     if configure_stream(&stream).is_err() {
         return;
     }
     let service_for_verifier = Arc::clone(&rt.service);
     let Ok(server_cfg) = build_dynamic_server_config(Arc::clone(&rt.local_signer), move |spki| {
+        if let Some(relay) = relay {
+            let matches = crate::tls_identity::device_id_from_p256_spki(spki)
+                .is_ok_and(|id| id == relay.peer);
+            return matches && match relay.purpose {
+                DeviceRelayPurpose::Pairing => service_for_verifier.is_pairing_mode_active_now(),
+                DeviceRelayPurpose::Paired => service_for_verifier.is_available_peer_spki(spki),
+            };
+        }
         service_for_verifier.is_available_peer_spki(spki)
                 || service_for_verifier.is_pairing_mode_active_now()
                 // 曾经配对后被本机主动解除的设备：允许完成握手，仅用于送达“已解除配对”通知。
@@ -3253,6 +3971,16 @@ fn run_inbound_connection(
     let Ok(first_frame) = transport.recv_until(HANDSHAKE_TIMEOUT, &rt.shutdown) else {
         return;
     };
+    if let Some(relay) = relay {
+        let valid_purpose = matches!((relay.purpose, &first_frame),
+            (DeviceRelayPurpose::Pairing, WireFrame::PairingHello { .. })
+            | (DeviceRelayPurpose::Paired, WireFrame::SessionHello {
+                connect_intent: ConnectIntent::Normal | ConnectIntent::ManualSwitch, ..
+            }));
+        if relay.peer != peer_id || !valid_purpose {
+            return;
+        }
+    }
     match first_frame {
         WireFrame::PairingHello {
             display_name,
@@ -3348,7 +4076,11 @@ fn run_inbound_connection(
             } else {
                 peer_addr.port()
             };
-            let canonical_addr = SocketAddr::new(peer_addr.ip(), reconnect_port).to_string();
+            let canonical_addr = if relay.is_some() {
+                String::new()
+            } else {
+                SocketAddr::new(peer_addr.ip(), reconnect_port).to_string()
+            };
             let _ = drive_pairing_confirmation_loop(
                 rt,
                 conn_id,
@@ -3407,7 +4139,11 @@ fn run_inbound_connection(
                 }
                 return;
             }
-            let transport_kind = rt.transport_registry.classify_peer_addr(peer_addr);
+            let transport_kind = if relay.is_some() {
+                TransportKind::DeviceRelay
+            } else {
+                rt.transport_registry.classify_peer_addr(peer_addr)
+            };
             let port = if listen_port != 0 {
                 listen_port
             } else {
@@ -3427,6 +4163,8 @@ fn run_inbound_connection(
                 false,
                 None,
                 None,
+                None,
+                relay.map(|binding| binding.via),
             );
         }
         _ => {}
@@ -3552,7 +4290,7 @@ fn drive_pairing_confirmation_loop(
         }
 
         incoming.clear();
-        match transport.poll_once(&mut incoming, None) {
+        match transport.poll_pairing(&mut incoming) {
             Ok(false) => {
                 if completed {
                     break;
@@ -3730,12 +4468,33 @@ fn run_outbound_paired(
     addr: SocketAddr,
     connect_intent: ConnectIntent,
     race_won: Option<Arc<AtomicBool>>,
-    mut inflight_guard: Option<RaceInflightGuard>,
+    inflight_guard: Option<RaceInflightGuard>,
     switch_outcome: Option<mpsc::Sender<SwitchOutcome>>,
+) {
+    run_outbound_paired_via(rt, conn_id, peer_id, expected_spki, addr, connect_intent,
+        race_won, inflight_guard, switch_outcome, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_outbound_paired_via(
+    rt: &Arc<LanRuntime>,
+    conn_id: u64,
+    peer_id: DeviceId,
+    expected_spki: Vec<u8>,
+    addr: SocketAddr,
+    connect_intent: ConnectIntent,
+    race_won: Option<Arc<AtomicBool>>,
+    inflight_guard: Option<RaceInflightGuard>,
+    switch_outcome: Option<mpsc::Sender<SwitchOutcome>>,
+    relay_stream: Option<(TcpStream, DeviceId)>,
 ) {
     let mut switch_outcome = SwitchOutcomeSender::new(switch_outcome);
     let peer_key = peer_id.to_string();
-    let transport_kind = rt.transport_registry.classify_peer_addr(addr);
+    let transport_kind = if relay_stream.is_some() {
+        TransportKind::DeviceRelay
+    } else {
+        rt.transport_registry.classify_peer_addr(addr)
+    };
     if connect_intent == ConnectIntent::Normal {
         if race_won
             .as_ref()
@@ -3757,7 +4516,12 @@ fn run_outbound_paired(
             return;
         }
     }
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+    let relay_via = relay_stream.as_ref().map(|(_, via)| *via);
+    let stream = match relay_stream {
+        Some((stream, _)) => Ok(stream),
+        None => TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT),
+    };
+    let Ok(mut stream) = stream else {
         log_warn(
             "lan",
             format!(
@@ -3885,10 +4649,6 @@ fn run_outbound_paired(
         addr.port()
     };
     let session_addr = SocketAddr::new(addr.ip(), port);
-    // 握手与认证已完成，立即释放 reconnect_inflight 占位，避免会话存续期间阻塞后续切换或断线重连。
-    if let Some(ref mut g) = inflight_guard {
-        g.release_now();
-    }
     run_authenticated_session_loop(
         rt,
         conn_id,
@@ -3902,31 +4662,17 @@ fn run_outbound_paired(
         true,
         race_won,
         Some(switch_outcome),
+        inflight_guard,
+        relay_via,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_authenticated_session_loop(
-    rt: &Arc<LanRuntime>,
-    conn_id: u64,
-    peer_id: DeviceId,
-    mut peer_name: String,
-    session_addr: SocketAddr,
-    transport_kind: TransportKind,
-    connect_intent: ConnectIntent,
-    crypto: MessageCryptoSession,
-    transport: &mut FramedTlsTransport,
-    is_outbound: bool,
-    race_won: Option<Arc<AtomicBool>>,
-    mut switch_outcome: Option<SwitchOutcomeSender>,
-) {
-    let peer_key = peer_id.to_string();
-    let local_key = rt.local_id.to_string();
+fn persist_session_endpoint(rt: &LanRuntime, peer_key: &str, peer_name: &str, session_addr: SocketAddr, transport_kind: TransportKind) {
     let session_addr_str = session_addr.to_string();
     let now_ms = current_unix_millis();
     // Relay 会话没有可直连地址（其地址是临时回环桥接端口），不得写入最后已知地址。
     let last_known_address = match transport_kind {
-        TransportKind::Relay => None,
+        TransportKind::Relay | TransportKind::DeviceRelay => None,
         _ => Some(session_addr_str.clone()),
     };
     let _ =
@@ -3968,31 +4714,95 @@ fn run_authenticated_session_loop(
             // 清理旧版本把 Relay 回环桥接端口写入 last_known_address 的记录。
             let _ = rt.service.clear_loopback_last_known_address(&peer_key);
         }
+        TransportKind::DeviceRelay => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_authenticated_session_loop(
+    rt: &Arc<LanRuntime>,
+    conn_id: u64,
+    peer_id: DeviceId,
+    mut peer_name: String,
+    session_addr: SocketAddr,
+    transport_kind: TransportKind,
+    connect_intent: ConnectIntent,
+    crypto: MessageCryptoSession,
+    transport: &mut FramedTlsTransport,
+    is_outbound: bool,
+    race_won: Option<Arc<AtomicBool>>,
+    mut switch_outcome: Option<SwitchOutcomeSender>,
+    mut inflight_guard: Option<RaceInflightGuard>,
+    relay_via: Option<DeviceId>,
+) {
+    let peer_key = peer_id.to_string();
+    let local_key = rt.local_id.to_string();
+    let session_addr_str = relay_via.map(|via| via.to_string()).unwrap_or_else(|| session_addr.to_string());
     let chunk_limit = session_file_chunk_limit(transport_kind, transport.peer_minor());
-    let wake = if chunk_limit == LARGE_FILE_CHUNK_BYTES {
-        match DirectSessionIo::new(&transport.stream) {
-            Ok((io, wake)) => {
-                transport.direct = Some(io);
-                Some(wake)
-            }
-            Err(err) => {
-                log_warn("lan", format!("无法初始化直连会话 I/O：{err}"));
-                return;
-            }
+    // All authenticated transports must keep reading while writes are backpressured.
+    let (mut session_io, wake) = match SessionIo::new(&transport.stream) {
+        Ok(io) => io,
+        Err(err) => {
+            log_warn("lan", format!("无法初始化会话 I/O：{err}"));
+            return;
         }
-    } else {
-        None
     };
     transport.chunk_limit = chunk_limit;
-    let (tx, rx) = SessionSender::channel(wake);
+    let (tx, rx) = SessionSender::channel(Some(wake));
     let chunk_budget = Arc::new(FileChunkBudget::default());
     let shared_crypto = Arc::new(Mutex::new(crypto));
     let pending_acks: Arc<Mutex<Vec<(String, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+    let entry = OnlinePeerEntry {
+        conn_id,
+        display_name: peer_name.clone(),
+        remote_addr: session_addr_str.clone(),
+        transport_kind,
+        manual_override: connect_intent == ConnectIntent::ManualSwitch,
+        peer_minor: transport.peer_minor(),
+        switch_binding: transport.conn.export_keying_material(
+            [0; 32], b"dropcat path switch binding v1", None,
+        ).ok(),
+        outgoing: tx.clone(),
+        crypto: Arc::clone(&shared_crypto),
+        pending_acks: Arc::clone(&pending_acks),
+    };
+    let switch_binding = entry.switch_binding;
+    let (mut replaced_conn, entry) = if connect_intent == ConnectIntent::Normal
+        && transport.peer_minor() >= PATH_SWITCH_MINOR
     {
+        let Some(result) = path_switch_candidate(rt, &peer_key, transport, entry) else {
+            if is_outbound && !transport_kind.is_relay() && !rt.shutdown.load(Ordering::Acquire) {
+                let still_upgrade = rt.online_peers.lock().is_ok_and(|peers| peers.get(&peer_key)
+                    .is_some_and(|old| !old.manual_override && transport_kind.is_higher_priority_than(old.transport_kind)));
+                if still_upgrade {
+                    if let Ok(mut paths) = rt.peer_paths.lock() {
+                        let state = paths.entry(peer_key.clone()).or_default();
+                        if state.pending_upgrade.as_ref().is_none_or(|candidate|
+                            transport_kind.is_higher_priority_than(candidate.transport_kind))
+                        {
+                            let target_addr = transport.stream.peer_addr().unwrap_or(session_addr);
+                            state.pending_upgrade = Some(PendingUpgradeTarget { target_addr, transport_kind });
+                        }
+                        state.last_upgrade_attempt = Some(Instant::now());
+                    }
+                }
+            }
+            return;
+        };
+        result
+    } else {
+        (None, Some(entry))
+    };
+    let coordinated_switch = entry.is_none();
+    if let Some(entry) = entry {
         let Ok(mut peers) = rt.online_peers.lock() else {
             return;
         };
+        // A concurrent manual switch must not overwrite a committed decision.
+        // It may be retried once that short-lived decision has resolved.
+        if rt.file_transfers.lock().is_ok_and(|files| files.path_switches.contains_key(&peer_key)) {
+            return;
+        }
         if let Some(existing) = peers.get(&peer_key) {
             if connect_intent == ConnectIntent::ManualSwitch {
                 // 手动切换无条件替换当前活跃连接（仅当前会话生效）。
@@ -4055,21 +4865,9 @@ fn run_authenticated_session_loop(
             flag.store(true, Ordering::SeqCst);
         }
         let manual_override = connect_intent == ConnectIntent::ManualSwitch;
-        let is_new_online = !peers.contains_key(&peer_key);
-        peers.insert(
-            peer_key.clone(),
-            OnlinePeerEntry {
-                conn_id,
-                display_name: peer_name.clone(),
-                remote_addr: session_addr_str.clone(),
-                transport_kind,
-                manual_override,
-                peer_minor: transport.peer_minor(),
-                outgoing: tx.clone(),
-                crypto: Arc::clone(&shared_crypto),
-                pending_acks: Arc::clone(&pending_acks),
-            },
-        );
+        replaced_conn = peers.get(&peer_key).map(|entry| entry.conn_id);
+        let is_new_online = replaced_conn.is_none();
+        peers.insert(peer_key.clone(), entry);
         // 若刚从更高优先级通道断线并在短期内通过低优先级重连上线，启动回退防抖冷却窗口。
         if is_new_online && !manual_override {
             if let Ok(mut map) = rt.peer_paths.lock() {
@@ -4094,6 +4892,19 @@ fn run_authenticated_session_loop(
             }
         }
     }
+    if !coordinated_switch {
+        if let Some(conn) = replaced_conn {
+            rt.close_device_relay_leg(conn);
+        }
+    } else if let Some(flag) = race_won.as_ref() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    persist_session_endpoint(rt, &peer_key, &peer_name, session_addr, transport_kind);
+    // Release the race only after publishing the winner. Releasing at Hello
+    // would start fallback attempts while the successful path is still staging.
+    if let Some(guard) = inflight_guard.as_mut() {
+        guard.release_now();
+    }
     rt.send_stored_read_receipt_on_connect(&peer_key);
     log_info(
         "lan",
@@ -4107,6 +4918,11 @@ fn run_authenticated_session_loop(
     );
     // 已认证会话建立后，在加密隧道内立即向对端交换本机有效局域网网口列表。
     let local_endpoints = collect_endpoints_for_exchange(rt);
+    let relay_supported = supports_device_relay(transport_kind, transport.peer_minor());
+    let mut can_forward = rt.service.can_forward_device_relay();
+    if let Some(capability) = device_relay_capability(transport_kind, transport.peer_minor(), can_forward) {
+        let _ = tx.send_relay(capability, None);
+    }
     let _ = tx.send(WireFrame::PeerEndpoints {
         listen_port: rt.listen_port,
         addresses: local_endpoints.clone(),
@@ -4118,7 +4934,9 @@ fn run_authenticated_session_loop(
     }
 
     let mut incoming = Vec::new();
+    let mut file_progress = SessionFileProgress::default();
     let mut last_ping = Instant::now();
+    let mut last_peer_frame = Instant::now();
     let mut last_sent_endpoints = local_endpoints;
     let mut last_endpoint_refresh = Instant::now();
     let mut ping_seq = 1u64;
@@ -4135,7 +4953,15 @@ fn run_authenticated_session_loop(
             .lock()
             .ok()
             .map(|g| g.get(&peer_key).map(|e| e.conn_id == conn_id));
+        let switch_pending = switch_binding.is_some() && tick_path_switch(rt, &peer_key, conn_id, &tx);
+        // A half-open old TCP session must not hold file admissions forever.
+        // Treat loss of its existing Ping/Pong traffic as a session disconnect,
+        // not as permission to restore an unconfirmed old route.
+        if switch_pending && last_peer_frame.elapsed() >= PATH_OLD_IDLE_TIMEOUT {
+            break;
+        }
         match session_state {
+            Some(Some(true)) | Some(Some(false)) if switch_pending => {}
             Some(Some(true)) => {}
             Some(Some(false)) => {
                 chunk_budget.close();
@@ -4180,6 +5006,14 @@ fn run_authenticated_session_loop(
             }
         }
 
+        if relay_supported && replaced_drain_deadline.is_none() {
+            let current = rt.service.can_forward_device_relay();
+            if current != can_forward && tx.send_relay(
+                WireFrame::DeviceRelayControl(DeviceRelayControl::Capability { can_forward: current }), None,
+            ) {
+                can_forward = current;
+            }
+        }
         if replaced_drain_deadline.is_none() && last_ping.elapsed() >= KEEPALIVE_INTERVAL {
             let _ = tx.send(WireFrame::Ping { nonce: ping_seq });
             ping_seq = ping_seq.saturating_add(1);
@@ -4209,9 +5043,19 @@ fn run_authenticated_session_loop(
             maybe_execute_pending_upgrade(rt, peer_id, &peer_key);
         }
         expire_stale_file_offers(rt, &peer_key, conn_id, &tx);
+        if relay_supported && transport.peer_minor() >= crate::wire::DEVICE_RELAY_FLOW_MINOR
+            && replaced_drain_deadline.is_none()
+        {
+            if let Ok(mut relay) = rt.device_relay.lock() {
+                relay.flush_flow(rt, conn_id, Instant::now());
+            }
+        }
 
+        if replaced_drain_deadline.is_none() {
+            file_progress.flush_if_due(rt, &peer_key, conn_id, &tx, Instant::now());
+        }
         incoming.clear();
-        match transport.poll_once(&mut incoming, Some(&rx)) {
+        match transport.poll_session(&mut session_io, &mut incoming, &rx) {
             Ok(true) => {}
             Ok(false) => break,
             Err(err) => {
@@ -4220,6 +5064,9 @@ fn run_authenticated_session_loop(
             }
         }
 
+        if !incoming.is_empty() {
+            last_peer_frame = Instant::now();
+        }
         let mut protocol_error = false;
         for frame in incoming.drain(..) {
             if replaced_drain_deadline.is_some() && matches!(frame,
@@ -4232,8 +5079,27 @@ fn run_authenticated_session_loop(
             }
             let formatted = matches!(&frame, WireFrame::FormattedMessageEncrypted { .. });
             match frame {
+                frame if frame.is_device_relay() => {
+                    if !relay_supported {
+                        protocol_error = true;
+                        break;
+                    }
+                    if replaced_drain_deadline.is_none() {
+                        if let Ok(mut relay) = rt.device_relay.lock() {
+                            relay.handle(rt, peer_id, conn_id, frame);
+                        }
+                    }
+                }
                 WireFrame::Ping { nonce } => {
                     let _ = tx.send(WireFrame::Pong { nonce });
+                }
+                WireFrame::PathSwitch { step, previous, candidate } => {
+                    if transport.peer_minor() >= PATH_SWITCH_MINOR {
+                        if let Some(binding) = switch_binding {
+                            handle_path_switch(rt, &peer_key, conn_id, binding, &tx,
+                                PathBinding { previous, candidate }, step);
+                        }
+                    }
                 }
                 WireFrame::Pong { .. } => {}
                 WireFrame::PeerEndpoints {
@@ -4463,13 +5329,19 @@ fn run_authenticated_session_loop(
                     file_id,
                     data,
                 } => {
-                    handle_incoming_file_chunk(rt, &peer_key, conn_id, request_id, file_id, &data, &tx);
+                    let key = (request_id, file_id);
+                    if handle_incoming_file_chunk(rt, &peer_key, conn_id, request_id, file_id, &data, &tx) {
+                        file_progress.incoming.insert(key);
+                    } else {
+                        file_progress.incoming.remove(&key);
+                    }
                 }
                 WireFrame::FileComplete {
                     request_id,
                     file_id,
                     sha256,
                 } => {
+                    file_progress.incoming.remove(&(request_id, file_id));
                     handle_incoming_file_complete(rt, &peer_key, conn_id, request_id, file_id, sha256, &tx);
                 }
                 WireFrame::FileResult {
@@ -4478,6 +5350,7 @@ fn run_authenticated_session_loop(
                     ok,
                     error,
                 } => {
+                    file_progress.outgoing.remove(&(request_id, file_id));
                     handle_outgoing_file_result(rt, &peer_key, conn_id, request_id, file_id, ok, error);
                 }
                 WireFrame::FileProgress {
@@ -4485,7 +5358,9 @@ fn run_authenticated_session_loop(
                     file_id,
                     transferred,
                 } => {
-                    handle_outgoing_file_progress(rt, &peer_key, conn_id, request_id, file_id, transferred);
+                    if handle_outgoing_file_progress(rt, &peer_key, conn_id, request_id, file_id, transferred) {
+                        file_progress.outgoing.insert((request_id, file_id));
+                    }
                 }
                 WireFrame::FileCancel { request_id, reason } => {
                     handle_file_cancel(rt, &peer_key, conn_id, request_id, reason);
@@ -4493,6 +5368,7 @@ fn run_authenticated_session_loop(
                 WireFrame::PairingRevoked { .. } => {
                     // 对端主动解除配对：立即在本地同步解除（保留历史），随后断开当前会话。
                     let _ = rt.service.unpair_device(&peer_key);
+                    rt.revoke_device_relay_peer(peer_id);
                     log_info(
                         "lan",
                         format!(
@@ -4513,9 +5389,13 @@ fn run_authenticated_session_loop(
         }
     }
 
+    // The final acknowledgement may have flushed on the same poll that read EOF.
+    if !peer_revoked && !rt.shutdown.load(Ordering::Acquire) && switch_binding.is_some() {
+        let _ = tick_path_switch(rt, &peer_key, conn_id, &tx);
+    }
     chunk_budget.close();
+    drop(session_io);
     drop(rx);
-    transport.direct.take();
     let end_reason = if peer_revoked {
         "对端已解除配对"
     } else if replaced_drain_deadline.is_some() {
@@ -4533,6 +5413,10 @@ fn run_authenticated_session_loop(
         ),
     );
     let was_current = if let Ok(mut peers) = rt.online_peers.lock() {
+        if let Ok(mut files) = rt.file_transfers.lock() {
+            files.disconnect_path_switch(&peer_key, conn_id);
+            rt.file_admission_changed.notify_all();
+        }
         if peers.get(&peer_key).is_some_and(|e| e.conn_id == conn_id) {
             peers.remove(&peer_key);
             true
@@ -4572,6 +5456,7 @@ fn run_authenticated_session_loop(
             .service
             .mark_pending_messages_unknown(&local_key, &peer_key);
     }
+    rt.close_device_relay_leg(conn_id);
     cleanup_session_file_transfers(rt, &peer_key, conn_id);
     let _ = rt.service.notify_change();
 }
@@ -4953,6 +5838,9 @@ fn effective_upgrade_cooldown(rt: &LanRuntime) -> Duration {
 }
 
 fn maybe_execute_pending_upgrade(rt: &Arc<LanRuntime>, peer_id: DeviceId, peer_key: &str) {
+    if rt.has_active_file_transfer(peer_key) {
+        return;
+    }
     let cooldown = effective_upgrade_cooldown(rt);
     let target = {
         let Ok(mut map) = rt.peer_paths.lock() else {
@@ -4970,7 +5858,7 @@ fn maybe_execute_pending_upgrade(rt: &Arc<LanRuntime>, peer_id: DeviceId, peer_k
         {
             return;
         }
-        if rt.has_active_file_transfer(peer_key) {
+        if state.last_upgrade_attempt.is_some_and(|at| at.elapsed() < PATH_RETRY_INTERVAL) {
             return;
         }
         let target_addr = pending.target_addr;
@@ -5177,7 +6065,7 @@ fn handle_incoming_file_offer(
     }
     // 接收端双重校验：经 Relay 会话收到任一 >= 200 MiB 文件时立即以专用 reason_code=5 拒绝，
     // 不写 SQLite 记录也不落盘。
-    if transport_kind == TransportKind::Relay
+    if transport_kind.is_relay()
         && files.iter().any(|entry| entry.size >= MAX_RELAY_FILE_BYTES)
     {
         log_warn(
@@ -5415,12 +6303,69 @@ fn stream_file(
                 file_cancel: Arc::clone(&item.file_cancel),
                 permit,
             }),
+            relay_live: None,
+            flushed: None,
         }).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "传输连接已断开"))?;
         if done {
             return Ok(());
         }
     }
     Ok(())
+}
+
+/// 每会话只保留每个文件的最新进度。收到完成/失败帧时直接写终态，不再刷新中间进度。
+#[derive(Default)]
+struct SessionFileProgress {
+    incoming: HashSet<([u8; 16], [u8; 16])>,
+    outgoing: HashSet<([u8; 16], [u8; 16])>,
+    next_flush: Option<Instant>,
+}
+
+impl SessionFileProgress {
+    fn flush_if_due(
+        &mut self,
+        rt: &LanRuntime,
+        peer_key: &str,
+        conn_id: u64,
+        tx: &SessionSender,
+        now: Instant,
+    ) {
+        if (self.incoming.is_empty() && self.outgoing.is_empty())
+            || self.next_flush.is_some_and(|due| now < due)
+        {
+            return;
+        }
+        self.next_flush = Some(now + FILE_PROGRESS_INTERVAL);
+        let Ok(ft) = rt.file_transfers.lock() else { return };
+        let now_ms = current_unix_millis();
+        for (request_id, file_id) in self.incoming.drain() {
+            let key = (hex_encode_16(&request_id), hex_encode_16(&file_id));
+            let Some(file) = ft.active_incoming.get(&key) else { continue };
+            if file.peer_id != peer_key || file.conn_id != conn_id {
+                continue;
+            }
+            let Some(receiver) = &file.receiver else { continue };
+            let written = receiver.bytes_written();
+            let _ = rt.service.update_file_transfer(
+                &key.1, StoredTransferStatus::Transferring, written, None, now_ms,
+            );
+            // Report bytes written to the temporary file, never bytes merely queued or read.
+            let _ = tx.send(WireFrame::FileProgress { request_id, file_id, transferred: written });
+        }
+        for (request_id, file_id) in self.outgoing.drain() {
+            let Some(req) = ft.outgoing_requests.get(&hex_encode_16(&request_id)) else { continue };
+            if req.peer_id != peer_key || req.conn_id != conn_id || !req.started {
+                continue;
+            }
+            let Some(file) = req.files.iter().find(|file| file.file_id == file_id) else { continue };
+            if file.is_cancelled() {
+                continue;
+            }
+            let _ = rt.service.update_file_transfer(
+                &file.file_id_hex, StoredTransferStatus::Transferring, file.confirmed_bytes, None, now_ms,
+            );
+        }
+    }
 }
 
 fn handle_incoming_file_chunk(
@@ -5431,91 +6376,44 @@ fn handle_incoming_file_chunk(
     file_id: [u8; 16],
     data: &[u8],
     tx: &SessionSender,
-) {
+) -> bool {
     let key = (hex_encode_16(&request_id), hex_encode_16(&file_id));
-    let mut failed_error: Option<String> = None;
-    let mut progress_update: Option<u64> = None;
-
-    if let Ok(mut ft) = rt.file_transfers.lock() {
-        let Some(active) = ft.active_incoming.get_mut(&key) else {
-            // 未经接收确认的文件数据块：直接忽略并回报拒绝，绝不写盘！
-            let _ = tx.send(WireFrame::FileResult {
-                request_id,
-                file_id,
-                ok: false,
-                error: "未授权的文件数据块".into(),
-            });
-            return;
-        };
-        if active.peer_id != peer_key || active.conn_id != conn_id {
-            return;
-        }
-        if active.receiver.is_none() {
-            match StagedFileReceiver::create(
-                &active.save_dir,
-                &active.safe_name,
-                active.expected_size,
-                &key.1,
-            ) {
-                Ok(r) => active.receiver = Some(r),
-                Err(err) => {
-                    failed_error = Some(err.to_string());
-                }
-            }
-        }
-        if failed_error.is_none() {
-            if let Some(receiver) = active.receiver.as_mut() {
-                match receiver.write_chunk(data) {
-                    Ok(written) => {
-                        if written.saturating_sub(active.last_persisted_bytes)
-                            >= PROGRESS_PERSIST_INTERVAL_BYTES
-                            || written == active.expected_size
-                        {
-                            active.last_persisted_bytes = written;
-                            progress_update = Some(written);
-                        }
-                    }
-                    Err(err) => {
-                        failed_error = Some(err.to_string());
-                    }
-                }
-            }
-        }
-        if failed_error.is_some() {
-            // 移除即触发 StagedFileReceiver::drop 自动删除临时文件。
-            ft.active_incoming.remove(&key);
-        }
-    }
-
-    if let Some(err_msg) = failed_error {
-        let _ = rt.service.update_file_transfer(
-            &key.1,
-            StoredTransferStatus::Failed,
-            0,
-            Some(err_msg.clone()),
-            current_unix_millis(),
-        );
+    let Ok(mut ft) = rt.file_transfers.lock() else { return false };
+    let Some(active) = ft.active_incoming.get_mut(&key) else {
+        // 未经用户确认或已经结束的传输绝不写盘。
         let _ = tx.send(WireFrame::FileResult {
             request_id,
             file_id,
             ok: false,
-            error: err_msg,
+            error: "未授权的文件数据块".into(),
         });
-    } else if let Some(written) = progress_update {
-        let _ = rt.service.update_file_transfer(
-            &key.1,
-            StoredTransferStatus::Transferring,
-            written,
-            None,
-            current_unix_millis(),
-        );
-        // 回报真实已落盘字节数，让发送端展示与实际接收一致的进度。
-        let _ = tx.send(WireFrame::FileProgress {
-            request_id,
-            file_id,
-            transferred: written,
-        });
+        return false;
+    };
+    if active.peer_id != peer_key || active.conn_id != conn_id {
+        return false;
     }
+
+    let write_result = (|| {
+        let receiver = match &mut active.receiver {
+            Some(receiver) => receiver,
+            slot @ None => slot.insert(StagedFileReceiver::create(
+                &active.save_dir, &active.safe_name, active.expected_size, &key.1,
+            )?),
+        };
+        receiver.write_chunk(data)
+    })();
+    if let Err(err) = write_result {
+        let written = active.receiver.as_ref().map_or(0, StagedFileReceiver::bytes_written);
+        // 移除即触发 StagedFileReceiver::drop 自动删除临时文件。
+        ft.active_incoming.remove(&key);
+        let error = err.to_string();
+        let _ = rt.service.update_file_transfer(
+            &key.1, StoredTransferStatus::Failed, written, Some(error.clone()), current_unix_millis(),
+        );
+        let _ = tx.send(WireFrame::FileResult { request_id, file_id, ok: false, error });
+        return false;
+    }
+    true
 }
 
 fn handle_incoming_file_complete(
@@ -5579,6 +6477,7 @@ fn handle_incoming_file_complete(
         },
     };
 
+    let written = receiver.bytes_written();
     let expected_hex = hex_encode_32_bytes(&sha256);
     if let Ok(file) = rt.service.file_for_peer(peer_key, &key.1) {
         if file.kind == StoredFileKind::Image
@@ -5588,7 +6487,7 @@ fn handle_incoming_file_complete(
             let _ = rt.service.update_file_transfer(
                 &key.1,
                 StoredTransferStatus::Failed,
-                0,
+                written,
                 Some(msg.clone()),
                 current_unix_millis(),
             );
@@ -5623,7 +6522,7 @@ fn handle_incoming_file_complete(
             let _ = rt.service.update_file_transfer(
                 &key.1,
                 StoredTransferStatus::Failed,
-                0,
+                written,
                 Some(msg.clone()),
                 current_unix_millis(),
             );
@@ -5644,23 +6543,18 @@ fn handle_outgoing_file_progress(
     request_id: [u8; 16],
     file_id: [u8; 16],
     transferred: u64,
-) {
-    let req_hex = hex_encode_16(&request_id);
-    let fid_hex = hex_encode_16(&file_id);
-    let Ok(mut ft) = rt.file_transfers.lock() else { return };
-    let Some(req) = ft.outgoing_requests.get_mut(&req_hex) else { return };
+) -> bool {
+    let Ok(mut ft) = rt.file_transfers.lock() else { return false };
+    let Some(req) = ft.outgoing_requests.get_mut(&hex_encode_16(&request_id)) else { return false };
     if req.peer_id != peer_key || req.conn_id != conn_id || !req.started {
-        return;
+        return false;
     }
-    let Some(item) = req.files.iter_mut().find(|f| f.file_id_hex == fid_hex) else { return };
+    let Some(item) = req.files.iter_mut().find(|file| file.file_id == file_id) else { return false };
     if item.is_cancelled() || transferred <= item.confirmed_bytes || transferred > item.size {
-        return;
+        return false;
     }
-    if rt.service.update_file_transfer(
-        &fid_hex, StoredTransferStatus::Transferring, transferred, None, current_unix_millis(),
-    ).is_ok() {
-        item.confirmed_bytes = transferred;
-    }
+    item.confirmed_bytes = transferred;
+    true
 }
 
 fn handle_outgoing_file_result(
@@ -5777,11 +6671,13 @@ fn handle_file_cancel(rt: &LanRuntime, peer_key: &str, conn_id: u64, request_id:
             .collect();
         for k in keys {
             // Drop 自动删除未完成的临时文件。
-            ft.active_incoming.remove(&k);
+            let written = ft.active_incoming.remove(&k)
+                .and_then(|active| active.receiver.as_ref().map(StagedFileReceiver::bytes_written))
+                .unwrap_or(0);
             let _ = rt.service.update_file_transfer(
                 &k.1,
                 StoredTransferStatus::Failed,
-                0,
+                written,
                 Some(err_text.clone()),
                 now_ms,
             );
@@ -5821,11 +6717,13 @@ fn cleanup_session_file_transfers(rt: &LanRuntime, peer_key: &str, conn_id: u64)
         .map(|(k, _)| k.clone())
         .collect();
     for k in in_keys {
-        ft.active_incoming.remove(&k);
+        let written = ft.active_incoming.remove(&k)
+            .and_then(|active| active.receiver.as_ref().map(StagedFileReceiver::bytes_written))
+            .unwrap_or(0);
         let _ = rt.service.update_file_transfer(
             &k.1,
             StoredTransferStatus::Failed,
-            0,
+            written,
             Some("连接已断开，已清理未完成临时文件".into()),
             now_ms,
         );
@@ -6400,9 +7298,9 @@ mod tests {
 
     #[test]
     fn file_chunk_limits_follow_authenticated_minor_and_transport() {
-        for kind in [TransportKind::Lan, TransportKind::Awdl, TransportKind::Relay] {
+        for kind in [TransportKind::Lan, TransportKind::Awdl, TransportKind::Relay, TransportKind::DeviceRelay] {
             for minor in [0, 1, LARGE_FILE_CHUNK_MINOR] {
-                let expected = if kind == TransportKind::Relay || minor < LARGE_FILE_CHUNK_MINOR {
+                let expected = if kind.is_relay() || minor < LARGE_FILE_CHUNK_MINOR {
                     MAX_FILE_CHUNK_BYTES
                 } else {
                     LARGE_FILE_CHUNK_BYTES
@@ -6433,13 +7331,13 @@ mod tests {
             let producer = scope.spawn(|| stream_file([1; 16], &item, &tx, &budget, LARGE_FILE_CHUNK_BYTES));
             let mut held = Vec::new();
             for _ in 0..MAX_QUEUED_FILE_CHUNKS {
-                let queued = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let queued = rx.normal.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert!(matches!(&queued.frame, WireFrame::FileChunk { data, .. } if data.len() == LARGE_FILE_CHUNK_BYTES));
                 held.push(queued);
             }
             let competing = scope.spawn(|| budget.acquire(&item).is_none());
             assert_eq!(budget.state.lock().unwrap().used, 8);
-            assert!(matches!(rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)));
+            assert!(matches!(rx.normal.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)));
             budget.close();
             assert!(competing.join().unwrap());
             producer.join().unwrap().unwrap();
@@ -6447,6 +7345,92 @@ mod tests {
             assert_eq!(budget.state.lock().unwrap().used, 0);
             assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         });
+    }
+
+    #[test]
+    fn file_progress_coalesces_written_and_confirmed_bytes_without_overwriting_final_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(CoreService::open(dir.path().join("history.sqlite"), &crate::test_database_key()).unwrap());
+        let rt = LanRuntime::start(service.clone(), TestExternalP256Signer::generate(), "Local".into(), 0).unwrap();
+        let peer = "peer";
+        service.with_storage(|store| store.save_device(&StoredDevice {
+            id: peer.into(), public_key: vec![1, 2, 3], name: "Peer".into(), note: None,
+            last_known_address: None, pairing_state: PairingState::None,
+        }), true).unwrap();
+        let conn_id = 1;
+        let request = [1; 16];
+        let incoming = [2; 16];
+        let outgoing = [3; 16];
+        let request_hex = hex_encode_16(&request);
+        let file_size = 16;
+        let (tx, rx) = SessionSender::channel(None);
+        for (id, direction, name) in [
+            (incoming, StoredDirection::Incoming, "in.bin"),
+            (outgoing, StoredDirection::Outgoing, "out.bin"),
+        ] {
+            service.create_file_record(
+                peer, &hex_encode_16(&id), &request_hex, direction, StoredFileKind::File,
+                name, file_size, None, StoredTransferStatus::Accepted, current_unix_millis(),
+            ).unwrap();
+        }
+        {
+            let mut transfers = rt.file_transfers.lock().unwrap();
+            transfers.active_incoming.insert((request_hex.clone(), hex_encode_16(&incoming)), ActiveIncomingFile {
+                conn_id, peer_id: peer.into(), save_dir: dir.path().into(), safe_name: "in.bin".into(),
+                expected_size: file_size, receiver: None,
+            });
+            let cancel = Arc::new(AtomicBool::new(false));
+            transfers.outgoing_requests.insert(request_hex, OutgoingFileRequest {
+                conn_id, peer_id: peer.into(), started: true, cancel: cancel.clone(),
+                files: vec![OutgoingFileItem {
+                    file_id: outgoing, file_id_hex: hex_encode_16(&outgoing), path: dir.path().join("out.bin"),
+                    size: file_size, request_cancel: cancel, file_cancel: Arc::default(), confirmed_bytes: 0,
+                }],
+            });
+        }
+
+        let record = |id| service.file_for_peer(peer, &hex_encode_16(&id)).unwrap();
+        let mut progress = SessionFileProgress::default();
+        let now = Instant::now();
+        for n in [4, 8, 12] {
+            assert!(handle_incoming_file_chunk(&rt, peer, conn_id, request, incoming, b"abcd", &tx));
+            progress.incoming.insert((request, incoming));
+            assert!(handle_outgoing_file_progress(&rt, peer, conn_id, request, outgoing, n));
+            progress.outgoing.insert((request, outgoing));
+        }
+        assert_eq!(record(incoming).bytes_transferred, 0);
+        assert_eq!(record(outgoing).bytes_transferred, 0);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        progress.flush_if_due(&rt, peer, conn_id, &tx, now);
+        assert_eq!(record(incoming).bytes_transferred, 12);
+        assert_eq!(record(outgoing).bytes_transferred, 12);
+        assert_eq!(rx.try_recv().unwrap().frame, WireFrame::FileProgress { request_id: request, file_id: incoming, transferred: 12 });
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        assert!(!handle_outgoing_file_progress(&rt, peer, conn_id, request, outgoing, 8));
+        assert!(!handle_outgoing_file_progress(&rt, peer, conn_id, request, outgoing, file_size + 1));
+        assert!(!handle_outgoing_file_progress(&rt, peer, conn_id + 1, request, outgoing, file_size));
+        assert!(handle_outgoing_file_progress(&rt, peer, conn_id, request, outgoing, file_size));
+        assert!(handle_incoming_file_chunk(&rt, peer, conn_id, request, incoming, b"abcd", &tx));
+        progress.incoming.insert((request, incoming));
+        progress.outgoing.insert((request, outgoing));
+        progress.flush_if_due(&rt, peer, conn_id, &tx, now);
+        assert_eq!(record(incoming).bytes_transferred, 12);
+        assert_eq!(record(outgoing).bytes_transferred, 12);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        let digest = Sha256::digest(b"abcdabcdabcdabcd").into();
+        handle_incoming_file_complete(&rt, peer, conn_id, request, incoming, digest, &tx);
+        handle_outgoing_file_result(&rt, peer, conn_id, request, outgoing, true, String::new());
+        progress.flush_if_due(&rt, peer, conn_id, &tx, now + FILE_PROGRESS_INTERVAL);
+        for id in [incoming, outgoing] {
+            let file = record(id);
+            assert_eq!(file.status, StoredTransferStatus::Completed);
+            assert_eq!(file.bytes_transferred, file_size);
+        }
+        assert!(matches!(rx.try_recv().unwrap().frame, WireFrame::FileResult { ok: true, .. }));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        rt.stop();
     }
 
     #[test]
@@ -7197,6 +8181,122 @@ mod tests {
     }
 
     #[test]
+    fn path_switch_commit_timeout_keeps_old_route_and_file_admission_reserved() {
+        let service = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
+        let rt = LanRuntime::start(service, TestExternalP256Signer::generate(), "switch".into(), 0).unwrap();
+        let peer = "ff".repeat(32);
+        let (tx, rx) = SessionSender::channel(None);
+        let binding = PathBinding { previous: [1; 32], candidate: [2; 32] };
+        let make_entry = |conn_id, transport_kind, switch_binding| OnlinePeerEntry {
+            conn_id,
+            display_name: "peer".into(),
+            remote_addr: "127.0.0.1:99".into(),
+            transport_kind,
+            manual_override: false,
+            peer_minor: PATH_SWITCH_MINOR,
+            switch_binding: Some(switch_binding),
+            outgoing: tx.clone(),
+            crypto: Arc::new(Mutex::new(MessageCryptoSession::from_exporter_secret(
+                &[3; 32], &[4; 16], SessionRole::Client, CRYPTO_PROTOCOL_VERSION,
+                &rt.local_id, &DeviceId::from_fingerprint([255; 32]),
+            ).unwrap())),
+            pending_acks: Arc::default(),
+        };
+        rt.online_peers.lock().unwrap().insert(peer.clone(), make_entry(42, TransportKind::DeviceRelay, binding.previous));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let outcome = Arc::new(AtomicUsize::new(CANDIDATE_PENDING));
+        {
+            let mut files = rt.file_transfers.lock().unwrap();
+            files.switch_candidates.insert(binding.candidate, PathCandidate {
+                peer: peer.clone(), old_conn: 42, entry: Some(make_entry(43, TransportKind::Lan, binding.candidate)),
+                outcome: outcome.clone(), socket, failed: false, matched: true,
+            });
+        }
+        begin_path_switch(&rt, &peer, 42, binding, &tx);
+        assert_eq!(rx.try_recv().unwrap().frame, binding.frame(PathSwitchStep::Prepare));
+        {
+            let mut files = rt.file_transfers.lock().unwrap();
+            files.path_switches.get_mut(&peer).unwrap().started -= PATH_PREPARE_TIMEOUT;
+        }
+        assert!(!tick_path_switch(&rt, &peer, 42, &tx));
+        assert_eq!(rx.try_recv().unwrap().frame, binding.frame(PathSwitchStep::Abort));
+        assert_eq!(outcome.load(Ordering::Acquire), CANDIDATE_ABORTED);
+        assert_eq!(rt.online_peers.lock().unwrap()[&peer].conn_id, 42);
+
+        let register = |candidate| {
+            let binding = PathBinding { candidate: [candidate; 32], ..binding };
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let outcome = Arc::new(AtomicUsize::new(CANDIDATE_PENDING));
+            rt.file_transfers.lock().unwrap().switch_candidates.insert(binding.candidate, PathCandidate {
+                peer: peer.clone(), old_conn: 42, entry: Some(make_entry(43, TransportKind::Lan, binding.candidate)),
+                outcome: outcome.clone(), socket, failed: false, matched: true,
+            });
+            (binding, outcome)
+        };
+        let (failed, failed_outcome) = register(3);
+        begin_path_switch(&rt, &peer, 42, failed, &tx);
+        assert_eq!(rx.try_recv().unwrap().frame, failed.frame(PathSwitchStep::Prepare));
+        rt.file_transfers.lock().unwrap().switch_candidates.get_mut(&failed.candidate).unwrap().failed = true;
+        assert!(!tick_path_switch(&rt, &peer, 42, &tx));
+        assert_eq!(rx.try_recv().unwrap().frame, failed.frame(PathSwitchStep::Abort));
+        assert_eq!(failed_outcome.load(Ordering::Acquire), CANDIDATE_ABORTED);
+        assert_eq!(rt.online_peers.lock().unwrap()[&peer].conn_id, 42);
+
+        let (binding, outcome) = register(5);
+        let (competing, competing_outcome) = register(6);
+        begin_path_switch(&rt, &peer, 42, binding, &tx);
+        assert_eq!(rx.try_recv().unwrap().frame, binding.frame(PathSwitchStep::Prepare));
+        begin_path_switch(&rt, &peer, 42, competing, &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(competing_outcome.load(Ordering::Acquire), CANDIDATE_PENDING);
+        handle_path_switch(&rt, &peer, 42, binding.previous, &tx, binding, PathSwitchStep::Ready);
+        assert_eq!(rx.try_recv().unwrap().frame, binding.frame(PathSwitchStep::Commit));
+        {
+            let mut files = rt.file_transfers.lock().unwrap();
+            let state = files.path_switches.get_mut(&peer).unwrap();
+            state.updated -= PATH_PREPARE_TIMEOUT * 2;
+            state.started -= PATH_PREPARE_TIMEOUT * 2;
+        }
+        let stale = PathBinding { candidate: [9; 32], ..binding };
+        handle_path_switch(&rt, &peer, 42, binding.previous, &tx, stale, PathSwitchStep::Abort);
+        assert!(tick_path_switch(&rt, &peer, 42, &tx));
+        assert_eq!(rx.try_recv().unwrap().frame, binding.frame(PathSwitchStep::Commit));
+        assert_eq!(rt.online_peers.lock().unwrap()[&peer].conn_id, 42);
+        assert_eq!(outcome.load(Ordering::Acquire), CANDIDATE_PENDING);
+
+        let (admitted, admission) = mpsc::channel();
+        let worker = rt.clone();
+        let target = peer.clone();
+        let waiter = thread::spawn(move || {
+            let _file = worker.admit_outgoing_file(&target).unwrap();
+            admitted.send(worker.online_peers.lock().unwrap()[&target].conn_id).unwrap();
+        });
+        assert!(matches!(admission.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)));
+        for (received, sent) in [
+            (PathSwitchStep::Applied, PathSwitchStep::Finish),
+            (PathSwitchStep::Finished, PathSwitchStep::Release),
+        ] {
+            handle_path_switch(&rt, &peer, 42, binding.previous, &tx, binding, received);
+            assert_eq!(rx.try_recv().unwrap().frame, binding.frame(sent));
+            assert_eq!(rt.online_peers.lock().unwrap()[&peer].conn_id, 42);
+        }
+        handle_path_switch(&rt, &peer, 42, binding.previous, &tx, binding, PathSwitchStep::Released);
+        assert_eq!(admission.recv_timeout(Duration::from_secs(2)).unwrap(), 43);
+        assert_eq!(outcome.load(Ordering::Acquire), CANDIDATE_ACTIVE);
+        assert!(rt.file_transfers.lock().unwrap().path_switches.is_empty());
+        {
+            let mut files = rt.file_transfers.lock().unwrap();
+            files.disconnect_path_switch(&peer, 42);
+            assert_eq!(competing_outcome.load(Ordering::Acquire), CANDIDATE_ABORTED);
+            assert!(files.switch_candidates.is_empty());
+        }
+        assert_eq!(rt.online_peers.lock().unwrap()[&peer].conn_id, 43);
+        waiter.join().unwrap();
+        rt.stop();
+    }
+
+    #[test]
     fn multipath_priority_upgrade_manual_override_cooldown_and_file_transfer_guard() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
@@ -7275,10 +8375,27 @@ mod tests {
         // 2. Relay -> LAN 自动升级。
         assert!(rt_a.request_auto_upgrade(id_b, addr_b_lan).unwrap());
         assert!(wait_until(Duration::from_secs(5), || {
-            rt_a.online_peers()
-                .iter()
-                .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Lan)
+            rt_a.online_peers().iter().any(|p| p.device_id == id_b_str
+                && p.transport_kind == TransportKind::Lan)
+                && rt_b.online_peers().iter().any(|p| p.device_id == rt_a.local_id.to_string()
+                    && p.transport_kind == TransportKind::Lan)
         }));
+
+        // A request already admitted on just the receiving peer isn't yet in
+        // either transfer list. It must still prevent replacing the old route.
+        let id_a_str = rt_a.local_id.to_string();
+        let reservation = rt_b.admit_outgoing_file(&id_a_str).unwrap();
+        let previous = rt_a.online_peers.lock().unwrap()[&id_b_str].conn_id;
+        assert!(rt_a.request_auto_upgrade(id_b, awdl_bridge).unwrap());
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.peer_paths.lock().unwrap().get(&id_b_str)
+                .is_some_and(|paths| paths.pending_upgrade.is_some())
+        }));
+        assert_eq!(rt_a.online_peers.lock().unwrap()[&id_b_str].conn_id, previous);
+        assert_eq!(rt_b.online_peers.lock().unwrap()[&id_a_str].transport_kind, TransportKind::Lan);
+        // Leave the test on LAN, then independently exercise a real file offer.
+        rt_a.peer_paths.lock().unwrap().get_mut(&id_b_str).unwrap().pending_upgrade = None;
+        drop(reservation);
 
         // 3. 文件传输保护：在 LAN 上发起一个待确认文件传输，此时触发自动升级至 AWDL 必须延后，直到传输结束空闲后自动切至 AWDL。
         let tmp_file = dir_a.path().join("sample.txt");
@@ -7615,7 +8732,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_end_to_end_pairing_reconnect_1mib_transfer_and_auto_upgrade_leaves_relay() {
+    fn relay_end_to_end_pairing_reconnect_bidirectional_transfer_and_auto_upgrade_leaves_relay() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         let save_dir_b = dir_b.path().join("downloads");
@@ -7760,40 +8877,38 @@ mod tests {
         }));
         assert!(relay_state.active_session_count() >= 1);
 
-        // 3. 经 Relay 数据通道完成 6 MiB 小文件端到端加密传输（超过旧 4 MiB 队列阈值以验证端到端背压与进度流转）
+        // 3. 双向同时传输超过队列窗口的文件，验证 Relay 写背压不会阻塞反向读取。
         let small_file = dir_a.path().join("sample-6mib.bin");
+        let reverse_file = dir_b.path().join("reverse-6mib.bin");
+        let save_dir_a = dir_a.path().join("downloads");
+        std::fs::create_dir(&save_dir_a).unwrap();
         let payload: Vec<u8> = (0..(6 * 1024 * 1024))
             .map(|i| ((i * 31) % 251) as u8)
             .collect();
         std::fs::write(&small_file, &payload).unwrap();
+        std::fs::write(&reverse_file, &payload).unwrap();
         let req_id = rt_a2.send_files(&id_b_str, vec![small_file]).unwrap();
+        let reverse_req = rt_b.send_files(&id_a_str, vec![reverse_file]).unwrap();
         assert!(wait_until(Duration::from_secs(5), || {
-            rt_b.pending_file_offers()
-                .iter()
-                .any(|o| o.request_id == req_id)
+            rt_b.pending_file_offers().iter().any(|offer| offer.request_id == req_id)
+                && rt_a2.pending_file_offers().iter().any(|offer| offer.request_id == reverse_req)
         }));
         rt_b.accept_file_offer(&req_id, &save_dir_b).unwrap();
+        rt_a2.accept_file_offer(&reverse_req, &save_dir_a).unwrap();
 
         assert!(wait_until(Duration::from_secs(20), || {
-            svc_a
-                .files_for_peer(&id_b_str)
-                .map(|(files, _)| {
-                    files.iter().any(|f| {
-                        f.request_id == req_id && f.status == StoredTransferStatus::Completed
+            [(&svc_a, &id_b_str), (&svc_b, &id_a_str)].into_iter().all(|(svc, peer)| {
+                svc.files_for_peer(peer).is_ok_and(|(files, _)| {
+                    [&req_id, &reverse_req].into_iter().all(|request| {
+                        files.iter().any(|file| &file.request_id == request
+                            && file.status == StoredTransferStatus::Completed
+                            && file.bytes_transferred == payload.len() as u64)
                     })
                 })
-                .unwrap_or(false)
-                && svc_b
-                    .files_for_peer(&id_a_str)
-                    .map(|(files, _)| {
-                        files.iter().any(|f| {
-                            f.request_id == req_id && f.status == StoredTransferStatus::Completed
-                        })
-                    })
-                    .unwrap_or(false)
+            })
         }));
-        let received = std::fs::read(save_dir_b.join("sample-6mib.bin")).unwrap();
-        assert_eq!(received, payload);
+        assert_eq!(std::fs::read(save_dir_b.join("sample-6mib.bin")).unwrap(), payload);
+        assert_eq!(std::fs::read(save_dir_a.join("reverse-6mib.bin")).unwrap(), payload);
 
         // 4. 随后本机与对端同时具备局域网直连能力（本机发现新网口）：
         //    在线会话会周期重发 PeerEndpoints，中继在线期间也会周期性重新探活 LAN 候选，
@@ -8251,10 +9366,13 @@ mod tests {
         let spki_b_of_a = svc_b.stored_device(&id_a_str).unwrap().unwrap().public_key;
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let _ = spawn_relay_data_bridge_reconnect(
+                // A stale device-relay provider must not suppress the independent Relay fallback.
+                let _ = spawn_device_relay_reconnect(
                     &rt_a,
                     id_b,
                     spki_a_of_b,
+                    vec![DeviceId::from_fingerprint([0xAA; 32])],
+                    true,
                     ConnectIntent::Normal,
                 );
             });
@@ -8300,6 +9418,73 @@ mod tests {
     }
 
     #[test]
+    fn device_relay_capability_is_gated_on_direct_session_and_peer_minor() {
+        for kind in [TransportKind::Lan, TransportKind::Awdl] {
+            assert!(device_relay_capability(kind, DEVICE_RELAY_MINOR - 1, true).is_none());
+            assert_eq!(device_relay_capability(kind, DEVICE_RELAY_MINOR, false),
+                Some(WireFrame::DeviceRelayControl(DeviceRelayControl::Capability { can_forward: false })));
+        }
+        assert!(device_relay_capability(TransportKind::Relay, DEVICE_RELAY_MINOR, true).is_none());
+    }
+
+    #[test]
+    fn device_relay_legacy_peer_exchanges_messages_without_relay_frames() {
+        let service = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
+        service.update_device_relay_settings(None, true).unwrap();
+        let signer = TestExternalP256Signer::generate();
+        let legacy = TestExternalP256Signer::generate();
+        let legacy_spki = legacy.spki_der().to_vec();
+        let legacy_id = crate::tls_identity::device_id_from_p256_spki(&legacy_spki).unwrap();
+        let legacy_key = legacy_id.to_string();
+        service.with_storage(|store| {
+            store.save_device(&StoredDevice {
+                id: legacy_key.clone(), public_key: legacy_spki, name: "Legacy".into(),
+                note: None, last_known_address: None, pairing_state: PairingState::PendingConfirmation,
+            })?;
+            store.update_pairing_state(&legacy_key, PairingState::CommitUncertain)?;
+            store.update_pairing_state(&legacy_key, PairingState::Available)
+        }, true).unwrap();
+        let rt = LanRuntime::start(service.clone(), signer.clone(), "Modern".into(), 0).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", rt.listen_port())).unwrap();
+        configure_stream(&stream).unwrap();
+        let cfg = build_client_config(legacy, PeerCertPolicy::ExactSpki(signer.spki_der().to_vec())).unwrap();
+        let mut conn = ClientConnection::new(cfg, ServerName::try_from("dropcat.local").unwrap()).unwrap();
+        complete_tls_handshake(&mut stream, &mut conn, &rt.shutdown).unwrap();
+        let mut crypto = derive_message_session_from_tls_auto_salt(&conn, SessionRole::Client,
+            CRYPTO_PROTOCOL_VERSION, &legacy_id, &rt.local_device_id()).unwrap();
+        let mut transport = FramedTlsTransport::new(stream, conn.into());
+        let mut send_legacy = |frame: &WireFrame| {
+            let mut bytes = encode_frame(frame).unwrap();
+            bytes[4..6].copy_from_slice(&(DEVICE_RELAY_MINOR - 1).to_be_bytes());
+            transport.write_encoded_flushing(&bytes).unwrap();
+        };
+        send_legacy(&WireFrame::SessionHello {
+            display_name: "Legacy".into(), listen_port: 0, connect_intent: ConnectIntent::Normal,
+        });
+        let from_legacy = encrypt_chat_message(&mut crypto, [0x41; 16], 1, "legacy message",
+            MessageFormat::Plain, DEVICE_RELAY_MINOR - 1).unwrap();
+        send_legacy(&from_legacy);
+        assert!(wait_until(Duration::from_secs(4), || service.messages_for_peer(&legacy_key)
+            .is_ok_and(|(messages, _)| messages.iter().any(|item| item.text == "legacy message"))));
+        let msg_id = rt.send_text_message(&legacy_key, "modern message").unwrap();
+        loop {
+            let frame = transport.recv_until(Duration::from_secs(4), &rt.shutdown).unwrap();
+            assert!(!frame.is_device_relay() && !matches!(frame, WireFrame::PathSwitch { .. }),
+                "legacy session received a new control frame");
+            if let WireFrame::MessageEncrypted { seq, message_id, ciphertext } = frame {
+                assert_eq!(hex_encode_16(&message_id), msg_id);
+                let payload = crypto.decrypt(&EncryptedMessageFrame {
+                    seq, message_id: MessageId(message_id), ciphertext,
+                }).unwrap();
+                assert_eq!(decode_message_plaintext(&payload).unwrap().1, "modern message");
+                break;
+            }
+        }
+        drop(transport);
+        rt.stop();
+    }
+
+    #[test]
     fn chat_extension_frames_are_gated_on_peer_minor() {
         let dir = tempfile::tempdir().unwrap();
         let service = Arc::new(
@@ -8336,6 +9521,7 @@ mod tests {
                     remote_addr: "127.0.0.1:1".into(),
                     transport_kind: TransportKind::Lan,
                     manual_override: false,
+                    switch_binding: None,
                     peer_minor: 0,
                     outgoing: tx.clone(),
                     crypto: Arc::new(Mutex::new(crypto)),
@@ -8411,6 +9597,7 @@ mod tests {
                     remote_addr: "127.0.0.1:1".into(),
                     transport_kind: TransportKind::Lan,
                     manual_override: false,
+                    switch_binding: None,
                     peer_minor: 1,
                     outgoing: tx,
                     crypto: Arc::new(Mutex::new(crypto)),
@@ -8494,6 +9681,7 @@ mod tests {
                     remote_addr: "127.0.0.1:1".into(),
                     transport_kind: TransportKind::Lan,
                     manual_override: false,
+                    switch_binding: None,
                     peer_minor: 0,
                     outgoing: tx,
                     crypto: Arc::new(Mutex::new(crypto)),
@@ -8566,6 +9754,7 @@ mod tests {
                     remote_addr: "127.0.0.1:1".into(),
                     transport_kind: TransportKind::Lan,
                     manual_override: false,
+                    switch_binding: None,
                     peer_minor: 1,
                     outgoing: tx,
                     crypto: Arc::new(Mutex::new(crypto)),
