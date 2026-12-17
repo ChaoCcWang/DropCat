@@ -1072,7 +1072,9 @@ impl LanRuntime {
             #[cfg(test)]
             allow_loopback_probe_for_test: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
-            local_endpoints_override_for_test: Arc::new(Mutex::new(None)),
+            // Tests run multiple peers on one host; don't advertise the host's real NICs
+            // and trigger path upgrades that replace the loopback sessions under test.
+            local_endpoints_override_for_test: Arc::new(Mutex::new(Some(Vec::new()))),
             #[cfg(test)]
             cooldown_override_for_test: Arc::new(Mutex::new(None)),
         });
