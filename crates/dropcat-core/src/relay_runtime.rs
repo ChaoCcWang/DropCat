@@ -1635,23 +1635,22 @@ fn run_session(
             break exit;
         }
         let mut binary_send_err = false;
-        for _ in 0..16 {
-            let Ok(item) = data_rx.try_recv() else {
-                break;
-            };
+        // Send at most one binary frame before returning to the read loop. On Windows the
+        // send buffer is small enough that a multi-frame blocking flush can stall both
+        // directions while the peer is waiting for us to read its frames.
+        if let Ok(item) = data_rx.try_recv() {
             let is_active = shared
                 .sessions
                 .lock()
                 .map(|g| g.contains_key(&item.session_id))
                 .unwrap_or(false);
-            if !is_active {
-                continue;
+            if is_active {
+                if send_binary_queued(&mut ws, item.session_id, item.payload).is_err() {
+                    binary_send_err = true;
+                } else {
+                    need_flush = true;
+                }
             }
-            if send_binary_queued(&mut ws, item.session_id, item.payload).is_err() {
-                binary_send_err = true;
-                break;
-            }
-            need_flush = true;
         }
         if binary_send_err || (need_flush && ws.flush().is_err()) {
             break SessionExit::Transient(
