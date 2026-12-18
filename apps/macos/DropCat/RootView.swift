@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -227,6 +228,21 @@ struct RootView: View {
                     },
                     sendMessage: { text, format in
                         await core.sendMessage(to: device.id, text: text, format: format)
+                    },
+                    sendSticker: { hash in
+                        await core.sendSticker(to: device.id, hashHex: hash)
+                    },
+                    loadStickerPacks: {
+                        await core.loadStickerPacks()
+                    },
+                    importStickerPack: { path, isZip in
+                        await core.importStickerPack(sourcePath: path, isZip: isZip)
+                    },
+                    addStickerToPack: { hash, title in
+                        await core.addStickerToPack(hashHex: hash, title: title)
+                    },
+                    deleteStickerPack: { packId in
+                        await core.deleteStickerPack(packId: packId)
                     },
                     sendFiles: { urls in
                         _ = await core.sendFiles(to: device.id, fileURLs: urls)
@@ -1856,6 +1872,11 @@ struct ChatView: View {
     let onOpenChat: () -> Void
     let onCloseChat: () -> Void
     let sendMessage: (String, ChatMessageFormat) async -> String?
+    let sendSticker: (String) async -> String?
+    let loadStickerPacks: () async -> [StickerPackInfo]?
+    let importStickerPack: (String, Bool) async -> Bool
+    let addStickerToPack: (String, String?) async -> Bool
+    let deleteStickerPack: (String) async -> Bool
     let sendFiles: ([URL]) async -> Void
     let sendImages: ([URL]) async -> Void
     let retryMessage: (String) -> Void
@@ -1883,6 +1904,11 @@ struct ChatView: View {
     @State private var pendingOlderAnchor: String?
     @State private var hoveredTimelineId: String?
     @State private var markdownSourceIDs: Set<String> = []
+    @State private var stickerPacks: [StickerPackInfo] = []
+    @State private var showStickerPicker = false
+    @State private var stickerBusy = false
+    @State private var stickerActiveTab = "default"
+    @State private var stickerRecent: [String] = []
     @State private var lastOlderLoadAt = Date.distantPast
 
     private var deviceTitle: String {
@@ -1938,6 +1964,12 @@ struct ChatView: View {
             }
             Button(msg.format == .markdown ? "复制 Markdown 源文" : "复制") {
                 copyTextToPasteboard(msg.text)
+            }
+            if msg.isSticker, msg.direction == .incoming, let sticker = msg.sticker,
+               !sticker.isBuiltin, sticker.isAvailable {
+                Button("收藏表情") {
+                    Task { _ = await addStickerToPack(sticker.hash, sticker.title) }
+                }
             }
             if msg.direction == .outgoing, isOnline, msg.status == .acknowledged {
                 Button("撤回", role: .destructive) {
@@ -2030,6 +2062,8 @@ struct ChatView: View {
                 Spacer()
             }
             .padding(.vertical, 4)
+        } else if msg.isSticker {
+            stickerMessageRow(msg)
         } else {
             let isOutgoing = msg.direction == .outgoing
             let canPreview = msg.format == .markdown && msg.markdown?.isEmpty == false
@@ -2052,25 +2086,312 @@ struct ChatView: View {
                         }
                     }
                 ) {
-                    messageHoverMenu(msg, displayMode: displayMode)
+                    if isOutgoing && msg.status == .pending {
+                        bubbleLoadingView
+                    } else {
+                        messageHoverMenu(msg, displayMode: displayMode)
+                    }
                 }
 
                 if isOutgoing {
-                    HStack(spacing: 6) {
-                        Text(messageStatusLabel(msg))
-                            .font(.caption2)
-                            .foregroundColor(messageStatusColor(msg))
-                        if isOnline && (msg.status == .failed || msg.status == .unknown) {
-                            Button("重试") {
-                                retryMessage(msg.messageId)
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption2)
-                        }
-                    }
+                    outgoingStatusMeta(msg)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func stickerMessageRow(_ msg: ChatMessage) -> some View {
+        let isOutgoing = msg.direction == .outgoing
+        let sticker = msg.sticker
+        let stickerSize: CGFloat = 32
+        VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+            Text(formatTimestamp(msg.createdAtMs))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            HStack(alignment: .bottom, spacing: 6) {
+                if isOutgoing {
+                    if msg.status == .pending {
+                        bubbleLoadingView
+                    } else {
+                        messageHoverMenu(msg, displayMode: .preview)
+                    }
+                }
+                VStack(spacing: 4) {
+                    let displayPath = sticker.flatMap { $0.isAvailable ? ($0.originalPath ?? $0.thumbPath) : $0.thumbPath }
+                    if let displayPath, FileManager.default.fileExists(atPath: displayPath),
+                       let nsImage = NSImage(contentsOfFile: displayPath) {
+                        if sticker?.mime == "image/png" {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(height: stickerSize)
+                        } else {
+                            StickerAssetView(
+                                path: displayPath,
+                                fallbackPath: sticker?.thumbPath,
+                                title: sticker?.title ?? "表情",
+                                size: stickerSize
+                            )
+                            .frame(height: stickerSize)
+                        }
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: "face.smiling")
+                                .font(.system(size: 14))
+                            if sticker?.assetState == 0 {
+                                Text("未接收")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .frame(height: stickerSize)
+                    }
+                    if let sticker, sticker.isPending {
+                        Text("正在接收原图…")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                if !isOutgoing {
+                    messageHoverMenu(msg, displayMode: .preview)
+                }
+            }
+            if isOutgoing {
+                outgoingStatusMeta(msg)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: isOutgoing ? .trailing : .leading)
+    }
+
+    private func reloadStickerPacks() {
+        Task {
+            if let packs = await loadStickerPacks() {
+                await MainActor.run { stickerPacks = packs }
+            }
+        }
+    }
+
+    private func importStickerFolder() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                stickerBusy = true
+                let previousIds = Set(stickerPacks.map(\.id))
+                let ok = await importStickerPack(url.path, false)
+                if ok, let packs = await loadStickerPacks() {
+                    stickerPacks = packs
+                    if let added = packs.first(where: { !$0.builtin && !previousIds.contains($0.id) }) {
+                        stickerActiveTab = added.id
+                    }
+                }
+                stickerBusy = false
+            }
+        }
+    }
+
+    private var builtinStickerPack: StickerPackInfo? {
+        stickerPacks.first(where: \.builtin)
+    }
+
+    private var customStickerPacks: [StickerPackInfo] {
+        stickerPacks.filter { !$0.builtin }
+    }
+
+    private var favoritesPack: StickerPackInfo? {
+        customStickerPacks.first(where: { $0.name == "收到的表情" })
+    }
+
+    private var stickerPackTabs: [StickerPackInfo] {
+        customStickerPacks.filter { $0.name != "收到的表情" }
+    }
+
+    private var activeCustomPack: StickerPackInfo? {
+        stickerPackTabs.first(where: { $0.id == stickerActiveTab })
+    }
+
+    private var stickerTabTitle: String {
+        if stickerActiveTab == "favorites" { return "收藏表情" }
+        if let pack = activeCustomPack { return pack.name }
+        return "默认表情"
+    }
+
+    private var activeStickerEntries: [StickerEntryInfo] {
+        if stickerActiveTab == "favorites" {
+            return favoritesPack?.entries ?? []
+        }
+        if let pack = activeCustomPack {
+            return pack.entries
+        }
+        return builtinStickerPack?.entries ?? []
+    }
+
+    private var recentStickerEntries: [StickerEntryInfo] {
+        var byHash: [String: StickerEntryInfo] = [:]
+        for pack in stickerPacks {
+            for entry in pack.entries where byHash[entry.hash] == nil {
+                byHash[entry.hash] = entry
+            }
+        }
+        return stickerRecent.compactMap { byHash[$0] }.prefix(12).map { $0 }
+    }
+
+    private func sendStickerFromPicker(_ entry: StickerEntryInfo) {
+        showStickerPicker = false
+        stickerRecent = [entry.hash] + stickerRecent.filter { $0 != entry.hash }
+        if stickerRecent.count > 24 { stickerRecent = Array(stickerRecent.prefix(24)) }
+        Task {
+            stickerBusy = true
+            _ = await sendSticker(entry.hash)
+            stickerBusy = false
+        }
+    }
+
+    @ViewBuilder
+    private func stickerGrid(_ entries: [StickerEntryInfo], emptyText: String) -> some View {
+        if entries.isEmpty {
+            Text(emptyText)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 24)
+        } else {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 8), spacing: 2) {
+                ForEach(entries) { entry in
+                    Button {
+                        sendStickerFromPicker(entry)
+                    } label: {
+                        Group {
+                            if let thumbPath = entry.thumbPath,
+                               let image = NSImage(contentsOfFile: thumbPath) {
+                                Image(nsImage: image)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                            } else {
+                                Text(String(entry.title.prefix(2))).font(.caption2)
+                            }
+                        }
+                        .frame(width: 36, height: 36)
+                        .padding(2)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(stickerBusy)
+                    .help(entry.title)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stickerTabButton<Label: View>(_ id: String, title: String, @ViewBuilder label: () -> Label) -> some View {
+        let active = stickerActiveTab == id
+        Button {
+            stickerActiveTab = id
+        } label: {
+            label()
+                .frame(width: 24, height: 24)
+                .padding(5)
+                .background(active ? Color(nsColor: .separatorColor).opacity(0.35) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var stickerPopoverView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(stickerTabTitle).font(.callout.weight(.semibold))
+                Spacer()
+                if let pack = activeCustomPack {
+                    Button("删除表情包") {
+                        Task {
+                            _ = await deleteStickerPack(pack.id)
+                            stickerActiveTab = "default"
+                            reloadStickerPacks()
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                    .disabled(stickerBusy)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if stickerPacks.isEmpty {
+                        Text("正在读取表情包…").font(.caption).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+                    } else if stickerActiveTab == "default" {
+                        if !recentStickerEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("最近使用").font(.caption).foregroundColor(.secondary)
+                                stickerGrid(recentStickerEntries, emptyText: "")
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(builtinStickerPack?.name ?? "默认表情").font(.caption).foregroundColor(.secondary)
+                            stickerGrid(activeStickerEntries, emptyText: "暂无内置表情")
+                        }
+                    } else if stickerActiveTab == "favorites" {
+                        stickerGrid(activeStickerEntries, emptyText: "暂无收藏表情，收到贴纸后点「添加到表情」即可收藏。")
+                    } else {
+                        stickerGrid(activeStickerEntries, emptyText: "这个表情包里还没有表情。")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            HStack(spacing: 4) {
+                stickerTabButton("default", title: "默认表情") {
+                    Image(systemName: "face.smiling").font(.system(size: 15))
+                }
+                stickerTabButton("favorites", title: "收藏表情") {
+                    Image(systemName: "heart").font(.system(size: 15))
+                }
+                ForEach(stickerPackTabs) { pack in
+                    stickerTabButton(pack.id, title: pack.name) {
+                        if let coverHash = pack.coverHash,
+                           let cover = pack.entries.first(where: { $0.hash == coverHash }) ?? pack.entries.first,
+                           let thumbPath = cover.thumbPath,
+                           let image = NSImage(contentsOfFile: thumbPath) {
+                            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                        } else {
+                            Text(String(pack.name.prefix(1))).font(.caption2)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+                Button {
+                    importStickerFolder()
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 15))
+                        .frame(width: 24, height: 24)
+                        .padding(5)
+                }
+                .buttonStyle(.plain)
+                .disabled(stickerBusy)
+                .help("导入表情包文件夹")
+                .accessibilityLabel("导入表情包文件夹")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+        .frame(width: 352, height: 342)
     }
 
     @ViewBuilder
@@ -2167,10 +2488,19 @@ struct ChatView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundColor(.secondary)
             }
-            Text(fileMetaLabel(file))
-                .font(.caption2)
-                .foregroundColor(file.readAtMs != nil ? .accentColor : .secondary)
+            if file.direction == .outgoing, file.status == .completed || file.readAtMs != nil {
+                if file.readAtMs != nil {
+                    readDotsView
+                } else {
+                    deliveredDotView
+                }
+            } else {
+                Text(fileMetaLabel(file))
+                    .font(.caption2)
+                    .foregroundColor(file.readAtMs != nil ? .accentColor : .secondary)
+            }
         }
+        .padding(.top, 4)
     }
 
     private func fileMetaLabel(_ file: FileTransferItem) -> String {
@@ -2179,6 +2509,62 @@ struct ChatView: View {
             return file.kind == .image ? "已发送" : "发出文件"
         }
         return file.kind == .image ? "收到图片" : "收到文件"
+    }
+
+    private var bubbleLoadingView: some View {
+        ProgressView()
+            .controlSize(.mini)
+            .frame(width: 22, height: 22)
+            .accessibilityLabel("发送中")
+    }
+
+    private var deliveredDotView: some View {
+        Circle()
+            .fill(Color(red: 0.56, green: 0.80, blue: 1.0))
+            .frame(width: 6, height: 6)
+            .accessibilityLabel("已送达")
+    }
+
+    private var readDotsView: some View {
+        HStack(spacing: 2) {
+            Circle().fill(Color.gray.opacity(0.55)).frame(width: 5, height: 5)
+            Circle().fill(Color.gray.opacity(0.55)).frame(width: 5, height: 5)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("已读")
+    }
+
+    @ViewBuilder
+    private func outgoingStatusMeta(_ msg: ChatMessage) -> some View {
+        switch msg.status {
+        case .pending:
+            EmptyView()
+        case .acknowledged:
+            Group {
+                if msg.readAtMs != nil {
+                    readDotsView
+                } else {
+                    deliveredDotView
+                }
+            }
+            .padding(.top, 4)
+        case .failed, .unknown:
+            HStack(spacing: 6) {
+                Text(messageStatusLabel(msg))
+                    .font(.caption2)
+                    .foregroundColor(messageStatusColor(msg))
+                if isOnline {
+                    Button("重试") {
+                        retryMessage(msg.messageId)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
+            }
+            .padding(.top, 4)
+        case .received:
+            EmptyView()
+        }
     }
 
     private func messageStatusLabel(_ msg: ChatMessage) -> String {
@@ -2218,7 +2604,7 @@ struct ChatView: View {
     }
 
     private var chatTimelineRows: some View {
-        LazyVStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 20) {
             if isLoadingOlder {
                 HStack {
                     Spacer()
@@ -2243,7 +2629,7 @@ struct ChatView: View {
                 }
             }
             // Scrolling to a target inside the lazy stack lays out the last rows.
-            // Its 4 pt height plus the 12 pt stack spacing preserves the bottom inset.
+            // Its 4 pt height plus the 20 pt stack spacing preserves the bottom inset.
             Color.clear.frame(height: 4)
                 .id(ChatScrollAnchor.bottom)
                 .allowsHitTesting(false)
@@ -2545,6 +2931,19 @@ struct ChatView: View {
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         Button {
+                            showStickerPicker.toggle()
+                            if showStickerPicker { reloadStickerPacks() }
+                        } label: {
+                            Image(systemName: "face.smiling")
+                                .font(.system(size: 15))
+                        }
+                        .buttonStyle(ChatComposerIconStyle(highlighted: showStickerPicker))
+                        .accessibilityLabel("表情")
+                        .help("选择表情")
+                        .popover(isPresented: $showStickerPicker, arrowEdge: .bottom) {
+                            stickerPopoverView
+                        }
+                        Button {
                             draft.format = draft.format == .markdown ? .plain : .markdown
                         } label: {
                             ChatComposerGlyph.markdown.icon
@@ -2698,6 +3097,7 @@ struct ChatView: View {
 
     private func submitMessage() {
         guard isOnline, let submission = draft.begin() else { return }
+        showStickerPicker = false
         Task {
             let sentId = await sendMessage(submission.text, submission.format)
             draft.finish(submission, succeeded: sentId != nil)
@@ -4757,5 +5157,187 @@ private struct UnavailableSettingRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Displays an animated sticker with native NSImageView GIF playback and pauses
+/// when the hosting window resigns key or the app hides.
+struct StickerAssetView: NSViewRepresentable {
+    let path: String
+    let fallbackPath: String?
+    let title: String
+    let size: CGFloat
+
+    func makeNSView(context: Context) -> StickerNSView {
+        let view = StickerNSView(size: size)
+        view.configure(path: path, fallbackPath: fallbackPath)
+        return view
+    }
+
+    func updateNSView(_ nsView: StickerNSView, context: Context) {
+        nsView.configure(path: path, fallbackPath: fallbackPath)
+    }
+}
+
+final class StickerNSView: NSView {
+    private let imageView = NSImageView()
+    private let fixedSize: CGFloat
+    private var currentPath: String?
+    private var fallbackPath: String?
+    private var isPlaying = true
+    private var observers: [NSObjectProtocol] = []
+    private var frames: [NSImage] = []
+    private var frameDelays: [TimeInterval] = []
+    private var frameIndex = 0
+    private var frameTimer: Timer?
+    private var usesFramePlayer = false
+
+    init(size: CGFloat) {
+        fixedSize = size
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.animates = true
+        imageView.frame = bounds
+        imageView.autoresizingMask = [.width, .height]
+        addSubview(imageView)
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.applyPlaying(false)
+        })
+        observers.append(center.addObserver(forName: NSApplication.didUnhideNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.applyPlaying(true)
+        })
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: fixedSize, height: fixedSize)
+    }
+
+    override func layout() {
+        super.layout()
+        imageView.frame = bounds
+    }
+
+    deinit {
+        frameTimer?.invalidate()
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        if let window {
+            observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                self?.applyPlaying(false)
+            })
+            observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                self?.applyPlaying(true)
+            })
+        }
+        applyPlaying(window != nil && window?.isKeyWindow == true || window == nil)
+    }
+
+    func configure(path: String, fallbackPath: String?) {
+        guard currentPath != path || self.fallbackPath != fallbackPath else { return }
+        currentPath = path
+        self.fallbackPath = fallbackPath
+        stopFramePlayer()
+        let url = URL(fileURLWithPath: path)
+        let source = CGImageSourceCreateWithURL(url as CFURL, nil)
+        let frameCount = source.map { CGImageSourceGetCount($0) } ?? 0
+        let isGif = path.lowercased().hasSuffix(".gif")
+        if let source, frameCount > 1, !isGif {
+            // Downsample each frame for display; cap frames and frame rate.
+            let limit = min(frameCount, 120)
+            var loadedFrames: [NSImage] = []
+            var delays: [TimeInterval] = []
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 320,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            var totalDuration: TimeInterval = 0
+            for index in 0..<limit {
+                guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { continue }
+                let delay = (CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any])
+                    .flatMap { $0[kCGImagePropertyGIFDictionary] as? [CFString: Any] }
+                    .flatMap { $0[kCGImagePropertyGIFUnclampedDelayTime] as? Double }
+                let clamped = max(0.05, min(delay ?? 0.1, 2.0))
+                if totalDuration + clamped > 30 { break }
+                totalDuration += clamped
+                loadedFrames.append(NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
+                delays.append(clamped)
+            }
+            if loadedFrames.count > 1 {
+                frames = loadedFrames
+                frameDelays = delays
+                frameIndex = 0
+                usesFramePlayer = true
+                imageView.animates = false
+                imageView.image = frames[0]
+                applyPlaying(isPlaying)
+                return
+            }
+        }
+        usesFramePlayer = false
+        frames = []
+        var image = NSImage(contentsOfFile: path)
+        if image == nil, let fallbackPath {
+            image = NSImage(contentsOfFile: fallbackPath)
+        }
+        imageView.image = image
+        imageView.animates = isPlaying
+    }
+
+    private func stopFramePlayer() {
+        frameTimer?.invalidate()
+        frameTimer = nil
+    }
+
+    private func startFramePlayer() {
+        guard usesFramePlayer, frames.count > 1, frameTimer == nil else { return }
+        frameIndex = 0
+        imageView.image = frames[0]
+        scheduleNextFrame()
+    }
+
+    private func scheduleNextFrame() {
+        guard usesFramePlayer, frames.count > 1 else { return }
+        let delay = frameDelays.indices.contains(frameIndex) ? frameDelays[frameIndex] : 0.1
+        frameTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, self.usesFramePlayer, self.isPlaying else { return }
+            self.frameIndex = (self.frameIndex + 1) % self.frames.count
+            self.imageView.image = self.frames[self.frameIndex]
+            self.scheduleNextFrame()
+        }
+    }
+
+    func applyPlaying(_ playing: Bool) {
+        isPlaying = playing
+        if usesFramePlayer {
+            if playing {
+                startFramePlayer()
+            } else {
+                stopFramePlayer()
+            }
+        } else {
+            imageView.animates = playing
+        }
+    }
+
+    var isAnimatingForTesting: Bool { usesFramePlayer ? (frameTimer != nil) : imageView.animates }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        applyPlaying(false)
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        applyPlaying(true)
     }
 }

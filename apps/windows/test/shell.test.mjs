@@ -19,6 +19,8 @@ import {
   parseReleaseAssetsHtml,
   parseSemver,
   renderFileBubble,
+  renderStickerBubble,
+  renderStickerPanel,
   splitDisplayFileName,
   updateFileTransferRates,
   validateManualEndpoint,
@@ -2036,7 +2038,7 @@ test('text message menu stays clickable across a timeline redraw and dismisses w
 
   const pressed = more();
   pressed.dispatch('pointerdown', { button: 0, pointerId: 1 });
-  h.state.messages['dev-online'][1].status = 'pending';
+  h.state.messages['dev-online'][1].status = 'failed';
   h.emit('dropcat-state-changed');
   await flush();
   assert.notEqual(more(), pressed);
@@ -2045,6 +2047,17 @@ test('text message menu stays clickable across a timeline redraw and dismisses w
   assert.ok(menu());
   h.root.dispatch('pointerdown', { button: 0, pointerId: 1 });
   assert.equal(menu(), null);
+
+  // Pending messages show a spinner in the menu slot and hide the more menu.
+  h.state.messages['dev-online'][1].status = 'pending';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(more(), undefined);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /bubble-loading/);
+
+  h.state.messages['dev-online'][1].status = 'acknowledged';
+  h.emit('dropcat-state-changed');
+  await flush();
   more().dispatch('click');
   h.state.messages['dev-online'][1].recalled_at_ms = 9000;
   h.emit('dropcat-state-changed');
@@ -2222,4 +2235,72 @@ test('unpaired device session can be cleared and removed from the device list', 
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'clear_session' && c.args.peerId === 'dev-offline'));
   h.win.triggerBeforeUnload();
+});
+
+test('sticker bubble renders thumbnail placeholder and add action', () => {
+  const message = {
+    sender_id: 'peer', message_id: 'm-sticker', direction: 'incoming', text: '[表情]',
+    status: 'received', created_at_ms: 1000, recalled_at_ms: null, read_at_ms: null,
+    sticker: {
+      hash: 'a'.repeat(64), mime: 'image/gif', byte_size: 1024, pack_kind: 'custom',
+      pack_name: '测试包', title: '开心', asset_state: 'pending',
+      thumb_path: '/tmp/thumb.png', original_path: null,
+    },
+  };
+  const pending = renderStickerBubble(message, true, false);
+  assert.match(pending, /data-sticker-path="\/tmp\/thumb.png"/);
+  assert.match(pending, /正在接收原图/);
+  assert.doesNotMatch(pending, /data-action="add-sticker"/);
+
+  const missing = renderStickerBubble({
+    ...message,
+    sticker: { ...message.sticker, asset_state: 'missing', thumb_path: null },
+  }, false, false);
+  assert.match(missing, /原始文件未接收/);
+
+  const ready = renderStickerBubble({
+    ...message,
+    sticker: { ...message.sticker, asset_state: 'available', original_path: '/tmp/orig.gif' },
+  }, true, false);
+  assert.match(ready, /data-sticker-path="\/tmp\/orig.gif"/);
+  assert.doesNotMatch(ready, /data-action="add-sticker"/);
+  assert.match(ready, /sticker-bubble"/);
+});
+
+test('sticker picker uses bottom tabs, thumbnails and folder import only', () => {
+  const offline = renderStickerPanel({ stickerPickerOpen: false, stickerPacks: [], busy: new Set() });
+  assert.equal(offline, '');
+  const packs = [
+    { id: 'builtin', name: '内置表情', builtin: true, entries: [
+      { hash: 'a'.repeat(64), title: 'Smiling face', thumb_path: '/tmp/a.png' },
+    ] },
+    { id: 'pack-1', name: '我的包', builtin: false, cover_hash: 'b'.repeat(64), entries: [
+      { hash: 'b'.repeat(64), title: '开心', thumb_path: '/tmp/b.png' },
+    ] },
+  ];
+  const html = renderStickerPanel({
+    stickerPickerOpen: true, stickerActiveTab: 'default', stickerRecent: ['a'.repeat(64)],
+    busy: new Set(), stickerPacks: packs,
+  });
+  assert.match(html, /data-action="send-sticker" data-id="aaaa/);
+  assert.match(html, /data-sticker-thumb-hash="aaaa/);
+  assert.match(html, /data-action="select-sticker-tab" data-id="default"/);
+  assert.match(html, /data-action="select-sticker-tab" data-id="favorites"/);
+  assert.match(html, /data-action="select-sticker-tab" data-id="pack-1"/);
+  assert.match(html, /data-action="import-sticker-folder"/);
+  assert.doesNotMatch(html, /data-action="import-sticker-zip"/);
+  assert.doesNotMatch(html, />关闭</);
+  assert.match(html, /最近使用/);
+  assert.match(html, /sticker-tabbar/);
+
+  const packView = renderStickerPanel({
+    stickerPickerOpen: true, stickerActiveTab: 'pack-1', busy: new Set(), stickerPacks: packs,
+  });
+  assert.match(packView, /data-action="send-sticker" data-id="bbbb/);
+  assert.match(packView, /data-action="delete-sticker-pack" data-id="pack-1"/);
+
+  const favorites = renderStickerPanel({
+    stickerPickerOpen: true, stickerActiveTab: 'favorites', busy: new Set(), stickerPacks: packs,
+  });
+  assert.match(favorites, /暂无收藏表情/);
 });

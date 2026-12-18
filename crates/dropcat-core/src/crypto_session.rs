@@ -18,11 +18,15 @@ pub const TLS_MESSAGE_EXPORTER_LABEL: &[u8] = b"EXPORTER-dropcat-msg-v1";
 const KDF_DOMAIN_PREFIX: &[u8] = b"dropcat-msg-v1";
 const AAD_DOMAIN_PREFIX: &[u8] = b"dropcat-aad-v1";
 const FORMATTED_AAD_DOMAIN_PREFIX: &[u8] = b"dropcat-aad-v2";
+const STICKER_AAD_DOMAIN_PREFIX: &[u8] = b"dropcat-aad-v3";
+const STICKER_BLOB_AAD_DOMAIN_PREFIX: &[u8] = b"dropcat-aad-v4";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MessageAad {
     Legacy,
     Formatted,
+    Sticker,
+    StickerBlob,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -370,6 +374,8 @@ impl MessageCryptoSession {
         aad[0..14].copy_from_slice(match domain {
             MessageAad::Legacy => AAD_DOMAIN_PREFIX,
             MessageAad::Formatted => FORMATTED_AAD_DOMAIN_PREFIX,
+            MessageAad::Sticker => STICKER_AAD_DOMAIN_PREFIX,
+            MessageAad::StickerBlob => STICKER_BLOB_AAD_DOMAIN_PREFIX,
         });
         aad[14..16].copy_from_slice(&self.version.major.to_be_bytes());
         aad[16..18].copy_from_slice(&self.version.minor.to_be_bytes());
@@ -649,5 +655,55 @@ mod tests {
         .unwrap();
         let frame = client.encrypt(MessageId([9; 16]), b"wire-compatible").unwrap();
         assert_eq!(server.decrypt(&frame).unwrap(), b"wire-compatible");
+    }
+
+    #[test]
+    fn sticker_aad_domains_are_isolated_from_text_and_each_other() {
+        let (secret, salt, client_id, server_id) = fixture();
+        let mut client = MessageCryptoSession::from_exporter_secret(
+            &secret,
+            &salt,
+            SessionRole::Client,
+            CRYPTO_PROTOCOL_VERSION,
+            &client_id,
+            &server_id,
+        )
+        .unwrap();
+        let mut server = MessageCryptoSession::from_exporter_secret(
+            &secret,
+            &salt,
+            SessionRole::Server,
+            CRYPTO_PROTOCOL_VERSION,
+            &client_id,
+            &server_id,
+        )
+        .unwrap();
+        let message_id = MessageId([7; 16]);
+        let sticker = client
+            .encrypt_with_aad(message_id, b"sticker", MessageAad::Sticker)
+            .unwrap();
+        assert_eq!(
+            server.decrypt_with_aad(&sticker, MessageAad::Legacy),
+            Err(CryptoSessionError::AuthenticationFailed)
+        );
+        assert_eq!(
+            server.decrypt_with_aad(&sticker, MessageAad::StickerBlob),
+            Err(CryptoSessionError::AuthenticationFailed)
+        );
+        assert_eq!(
+            server.decrypt_with_aad(&sticker, MessageAad::Sticker).unwrap(),
+            b"sticker"
+        );
+        let blob = client
+            .encrypt_with_aad(MessageId([8; 16]), b"blob", MessageAad::StickerBlob)
+            .unwrap();
+        assert_eq!(
+            server.decrypt_with_aad(&blob, MessageAad::Sticker),
+            Err(CryptoSessionError::AuthenticationFailed)
+        );
+        assert_eq!(
+            server.decrypt_with_aad(&blob, MessageAad::StickerBlob).unwrap(),
+            b"blob"
+        );
     }
 }

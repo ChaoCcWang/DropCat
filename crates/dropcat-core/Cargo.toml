@@ -18,6 +18,7 @@ chacha20poly1305 = "=0.10.1"
 dropcat-relay-proto = { path = "../dropcat-relay-proto" }
 dropcat-storage = { path = "../dropcat-storage", default-features = false }
 hkdf = "=0.12.4"
+image = { version = "=0.25.10", default-features = false, features = ["png", "gif", "webp"] }
 if-addrs = "=0.13.4"
 mio = { version = "=1.2.5", features = ["net", "os-poll"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
@@ -33,6 +34,7 @@ vodozemac = { version = "=0.9.0", default-features = false }
 webpki-roots = "=1.0.12"
 x509-parser = "=0.16.0"
 zeroize = { version = "=1.8.2", features = ["derive"] }
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 dropcat-relay = { path = "../dropcat-relay" }

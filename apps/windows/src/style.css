@@ -1258,7 +1258,7 @@ progress.pairing-progress::-moz-progress-bar {
   padding: 14px 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 20px;
   position: relative;
 }
 
@@ -1281,7 +1281,7 @@ progress.pairing-progress::-moz-progress-bar {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 4px;
+  gap: 6px;
 }
 
 .timeline-row.outgoing {
@@ -1371,6 +1371,7 @@ progress.pairing-progress::-moz-progress-bar {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-top: 4px;
   font-size: 11px;
   color: #728296;
 }
@@ -1559,6 +1560,13 @@ progress.file-progress::-moz-progress-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-composer-buttons {
+  display: flex;
+  align-items: center;
+  flex: none;
   gap: 8px;
 }
 
@@ -2191,4 +2199,88 @@ progress.file-progress::-moz-progress-bar {
 
 .context-menu-item.danger {
   color: #b91c1c;
+}
+
+
+/* Sticker picker and bubbles */
+.chat-composer-anchor { position: relative; }
+.sticker-picker {
+  position: absolute;
+  left: 12px;
+  bottom: calc(100% + 8px);
+  width: min(360px, calc(100vw - 24px));
+  max-height: min(380px, 62vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid #dfe6f0;
+  border-radius: 14px;
+  box-shadow: 0 10px 30px rgba(20, 35, 60, 0.18);
+  z-index: 60;
+}
+.sticker-picker-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px 4px; font-size: 13px; color: #182437; }
+.sticker-picker-body { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 12px 10px; }
+.sticker-section h4 { margin: 8px 0 6px; font-size: 12px; font-weight: 500; color: #7c8798; }
+.sticker-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; }
+.sticker-pick-item {
+  display: flex; align-items: center; justify-content: center;
+  aspect-ratio: 1; padding: 3px; border: none; border-radius: 8px;
+  background: transparent; cursor: pointer;
+}
+.sticker-pick-item:hover { background: #eef2f8; }
+.sticker-pick-item img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.sticker-pick-item:disabled { cursor: not-allowed; }
+.sticker-empty { margin: 18px 0; font-size: 12px; color: #8a97a8; text-align: center; }
+.sticker-tabbar { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid #e8edf4; background: #ffffff; overflow-x: auto; }
+.sticker-tab {
+  flex: none; display: inline-grid; place-items: center;
+  width: 34px; height: 34px; padding: 4px;
+  border: 1px solid transparent; border-radius: 8px;
+  background: transparent; color: #5b6675; cursor: pointer;
+}
+.sticker-tab:hover { background: #f2f5fa; }
+.sticker-tab.active { background: #eef2f8; border-color: #d9e1ec; color: #182437; }
+.sticker-tab img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.sticker-tab-add { margin-left: auto; color: #7c8798; }
+.sticker-bubble { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; padding: 0; border-radius: 0; background: transparent; max-width: 168px; }
+.sticker-img { height: 32px; width: auto; max-width: 64px; object-fit: contain; image-rendering: auto; }
+.sticker-placeholder { min-height: 32px; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted, #888); }
+.sticker-state { font-size: 11px; color: var(--muted, #888); }
+
+/* Message sending spinner and delivery dots */
+.bubble-loading {
+  flex: 0 0 auto;
+  width: var(--bubble-menu-size);
+  height: var(--bubble-menu-size);
+  display: inline-grid;
+  place-items: center;
+}
+.bubble-spinner {
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid rgba(127, 127, 127, 0.28);
+  border-top-color: #6288b8;
+  border-radius: 50%;
+  animation: bubble-spin 0.8s linear infinite;
+}
+@keyframes bubble-spin { to { transform: rotate(360deg); } }
+.status-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #8ecbff;
+}
+.status-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.status-dots i {
+  display: block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #b3bcc8;
 }

@@ -322,6 +322,7 @@ mod tests {
             created_at: 0,
             recalled_at: None,
             read_at: None,
+            sticker: None,
         };
         let first = cache.get(&message).unwrap();
         assert!(Arc::ptr_eq(&first, &cache.get(&message).unwrap()));

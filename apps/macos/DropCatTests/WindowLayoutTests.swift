@@ -100,7 +100,7 @@ final class CoreBridgeTests: XCTestCase {
         }
         bridge.start()
         await fulfillment(of: [delivered], timeout: 5)
-        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 9, available: false))
+        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 10, available: false))
         bridge.stop()
         XCTAssertNil(bridge.status)
         subscription.cancel()
@@ -551,6 +551,8 @@ final class WindowLayoutTests: XCTestCase {
                     messages: [], files: [], timeline: timeline, fileTransferRates: [:], hasMoreOlder: false, isLoadingOlder: false,
                     loadOlder: {}, errorNotice: nil, isSwitchingTransport: false, transportNotice: nil,
                     goBack: {}, onOpenChat: {}, onCloseChat: {}, sendMessage: { _, _ in nil },
+                    sendSticker: { _ in nil }, loadStickerPacks: { [] }, importStickerPack: { _, _ in false },
+                    addStickerToPack: { _, _ in false }, deleteStickerPack: { _ in false },
                     sendFiles: { _ in }, sendImages: { _ in }, retryMessage: { _ in }, recallMessage: { _ in },
                     recallFile: { _ in }, clearHistory: {}, clearSession: {}, connectPaired: {}, switchTransport: { _ in false }
                 )

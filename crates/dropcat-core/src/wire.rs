@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::sticker::MAX_STICKER_PLAINTEXT_BYTES;
 use crate::transport::ConnectIntent;
 use crate::{ProtocolVersion, PROTOCOL_VERSION};
 
@@ -12,6 +13,53 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// 单条文本消息明文 UTF-8 上限（32 KiB）。
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 32 * 1024;
 pub const FORMATTED_MESSAGE_MINOR: u16 = 3;
+pub const STICKER_MINOR: u16 = 10;
+/// Sticker original file chunk plaintext upper bound (48 KiB).
+pub const MAX_STICKER_CHUNK_BYTES: usize = 48 * 1024;
+const STICKER_MESSAGE_MIN_PAYLOAD: usize = 24 + 16 + 16;
+const STICKER_MESSAGE_MAX_PAYLOAD: usize = 24 + 16 + MAX_STICKER_PLAINTEXT_BYTES;
+const STICKER_BLOB_CHUNK_MIN_PAYLOAD: usize = 8 + 16 + 32 + 8 + 16;
+const STICKER_BLOB_CHUNK_MAX_PAYLOAD: usize = 8 + 16 + 32 + 8 + MAX_STICKER_CHUNK_BYTES + 16;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StickerAckState {
+    Have = 0,
+    Need = 1,
+}
+
+impl StickerAckState {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Have),
+            1 => Some(Self::Need),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StickerBlobStatus {
+    Ok = 0,
+    HashMismatch = 1,
+    SizeMismatch = 2,
+    IoError = 3,
+    Cancelled = 4,
+}
+
+impl StickerBlobStatus {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Ok),
+            1 => Some(Self::HashMismatch),
+            2 => Some(Self::SizeMismatch),
+            3 => Some(Self::IoError),
+            4 => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
 pub(crate) const PATH_SWITCH_MINOR: u16 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,6 +362,12 @@ enum FrameTag {
     Recall = 0x23,
     RecallResult = 0x24,
     FormattedMessageEncrypted = 0x25,
+    StickerMessageEncrypted = 0x26,
+    StickerMessageAck = 0x27,
+    StickerBlobChunk = 0x28,
+    StickerBlobAck = 0x29,
+    StickerBlobCancel = 0x2A,
+    StickerBlobCredit = 0x2B,
     FileOffer = 0x30,
     FileOfferResponse = 0x31,
     FileChunk = 0x32,
@@ -357,6 +411,12 @@ impl TryFrom<u8> for FrameTag {
             0x23 => Ok(Self::Recall),
             0x24 => Ok(Self::RecallResult),
             0x25 => Ok(Self::FormattedMessageEncrypted),
+            0x26 => Ok(Self::StickerMessageEncrypted),
+            0x27 => Ok(Self::StickerMessageAck),
+            0x28 => Ok(Self::StickerBlobChunk),
+            0x29 => Ok(Self::StickerBlobAck),
+            0x2A => Ok(Self::StickerBlobCancel),
+            0x2B => Ok(Self::StickerBlobCredit),
             0x30 => Ok(Self::FileOffer),
             0x31 => Ok(Self::FileOfferResponse),
             0x32 => Ok(Self::FileChunk),
@@ -441,6 +501,43 @@ pub enum WireFrame {
         seq: u64,
         message_id: [u8; 16],
         ciphertext: Vec<u8>,
+    },
+    /// 经每连接加密会话二次加密的贴纸消息（元数据与内联缩略图）。
+    StickerMessageEncrypted {
+        seq: u64,
+        message_id: [u8; 16],
+        ciphertext: Vec<u8>,
+    },
+    /// 接收方确认贴纸消息并告知本地是否已有该资源。
+    StickerMessageAck {
+        message_id: [u8; 16],
+        state: StickerAckState,
+    },
+    /// 贴纸原始文件加密分片。
+    StickerBlobChunk {
+        seq: u64,
+        message_id: [u8; 16],
+        hash: [u8; 32],
+        offset: u64,
+        ciphertext: Vec<u8>,
+    },
+    /// 贴纸原始文件接收结果。
+    StickerBlobAck {
+        message_id: [u8; 16],
+        hash: [u8; 32],
+        status: StickerBlobStatus,
+    },
+    /// 中止某次贴纸原始文件传输。
+    StickerBlobCancel {
+        message_id: [u8; 16],
+        hash: [u8; 32],
+        reason_code: u8,
+    },
+    /// 接收方授予发送方额外分片窗口额度。
+    StickerBlobCredit {
+        message_id: [u8; 16],
+        hash: [u8; 32],
+        credits: u32,
     },
     /// 接收端完成 SQLite 持久化后回传的幂等确认帧。
     MessageAck {
@@ -542,6 +639,12 @@ impl WireFrame {
             Self::LanLinkMedium { .. } => FrameTag::LanLinkMedium,
             Self::MessageEncrypted { .. } => FrameTag::MessageEncrypted,
             Self::FormattedMessageEncrypted { .. } => FrameTag::FormattedMessageEncrypted,
+            Self::StickerMessageEncrypted { .. } => FrameTag::StickerMessageEncrypted,
+            Self::StickerMessageAck { .. } => FrameTag::StickerMessageAck,
+            Self::StickerBlobChunk { .. } => FrameTag::StickerBlobChunk,
+            Self::StickerBlobAck { .. } => FrameTag::StickerBlobAck,
+            Self::StickerBlobCancel { .. } => FrameTag::StickerBlobCancel,
+            Self::StickerBlobCredit { .. } => FrameTag::StickerBlobCredit,
             Self::MessageAck { .. } => FrameTag::MessageAck,
             Self::ReadReceipt { .. } => FrameTag::ReadReceipt,
             Self::Recall { .. } => FrameTag::Recall,
@@ -656,6 +759,79 @@ impl WireFrame {
                 buf.extend_from_slice(&seq.to_be_bytes());
                 buf.extend_from_slice(message_id);
                 buf.extend_from_slice(ciphertext);
+                Ok(buf)
+            }
+            Self::StickerMessageEncrypted {
+                seq,
+                message_id,
+                ciphertext,
+            } => {
+                if ciphertext.len() < 16 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "贴纸消息载荷长度不足"));
+                }
+                let len = 24usize.saturating_add(ciphertext.len());
+                validate_payload_len(
+                    FrameTag::StickerMessageEncrypted,
+                    len,
+                    MAX_FILE_CHUNK_BYTES,
+                    io::ErrorKind::InvalidInput,
+                )?;
+                let mut buf = Vec::with_capacity(len);
+                buf.extend_from_slice(&seq.to_be_bytes());
+                buf.extend_from_slice(message_id);
+                buf.extend_from_slice(ciphertext);
+                Ok(buf)
+            }
+            Self::StickerMessageAck { message_id, state } => {
+                let mut buf = Vec::with_capacity(17);
+                buf.extend_from_slice(message_id);
+                buf.push(*state as u8);
+                Ok(buf)
+            }
+            Self::StickerBlobChunk {
+                seq,
+                message_id,
+                hash,
+                offset,
+                ciphertext,
+            } => {
+                if ciphertext.len() < 16 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "贴纸分片载荷长度不足"));
+                }
+                let len = 64usize.saturating_add(ciphertext.len());
+                validate_payload_len(
+                    FrameTag::StickerBlobChunk,
+                    len,
+                    MAX_FILE_CHUNK_BYTES,
+                    io::ErrorKind::InvalidInput,
+                )?;
+                let mut buf = Vec::with_capacity(len);
+                buf.extend_from_slice(&seq.to_be_bytes());
+                buf.extend_from_slice(message_id);
+                buf.extend_from_slice(hash);
+                buf.extend_from_slice(&offset.to_be_bytes());
+                buf.extend_from_slice(ciphertext);
+                Ok(buf)
+            }
+            Self::StickerBlobAck { message_id, hash, status } => {
+                let mut buf = Vec::with_capacity(49);
+                buf.extend_from_slice(message_id);
+                buf.extend_from_slice(hash);
+                buf.push(*status as u8);
+                Ok(buf)
+            }
+            Self::StickerBlobCancel { message_id, hash, reason_code } => {
+                let mut buf = Vec::with_capacity(49);
+                buf.extend_from_slice(message_id);
+                buf.extend_from_slice(hash);
+                buf.push(*reason_code);
+                Ok(buf)
+            }
+            Self::StickerBlobCredit { message_id, hash, credits } => {
+                let mut buf = Vec::with_capacity(52);
+                buf.extend_from_slice(message_id);
+                buf.extend_from_slice(hash);
+                buf.extend_from_slice(&credits.to_be_bytes());
                 Ok(buf)
             }
             Self::MessageAck { message_id } => Ok(message_id.to_vec()),
@@ -1018,6 +1194,95 @@ impl WireFrame {
                     .try_into()
                     .map_err(|_| invalid("消息确认 ID 长度必须为 16 字节"))?;
                 Ok(Self::MessageAck { message_id })
+            }
+            FrameTag::StickerMessageEncrypted => {
+                if payload.len() < STICKER_MESSAGE_MIN_PAYLOAD {
+                    return Err(invalid("贴纸消息帧长度不足"));
+                }
+                let seq = u64::from_be_bytes(
+                    payload[0..8].try_into().map_err(|_| invalid("贴纸消息序号无效"))?,
+                );
+                let message_id: [u8; 16] = payload[8..24]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸消息 ID 无效"))?;
+                let ciphertext = payload[24..].to_vec();
+                Ok(Self::StickerMessageEncrypted { seq, message_id, ciphertext })
+            }
+            FrameTag::StickerMessageAck => {
+                if payload.len() != 17 {
+                    return Err(invalid("贴纸消息确认帧长度无效"));
+                }
+                let message_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸消息 ID 无效"))?;
+                let state = StickerAckState::from_u8(payload[16])
+                    .ok_or_else(|| invalid("贴纸资源状态无效"))?;
+                Ok(Self::StickerMessageAck { message_id, state })
+            }
+            FrameTag::StickerBlobChunk => {
+                if !(STICKER_BLOB_CHUNK_MIN_PAYLOAD..=STICKER_BLOB_CHUNK_MAX_PAYLOAD)
+                    .contains(&payload.len())
+                {
+                    return Err(invalid("贴纸分片帧长度无效"));
+                }
+                let seq = u64::from_be_bytes(
+                    payload[0..8].try_into().map_err(|_| invalid("贴纸分片序号无效"))?,
+                );
+                let message_id: [u8; 16] = payload[8..24]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片消息 ID 无效"))?;
+                let hash: [u8; 32] = payload[24..56]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片 hash 无效"))?;
+                let offset = u64::from_be_bytes(
+                    payload[56..64].try_into().map_err(|_| invalid("贴纸分片偏移无效"))?,
+                );
+                let ciphertext = payload[64..].to_vec();
+                Ok(Self::StickerBlobChunk { seq, message_id, hash, offset, ciphertext })
+            }
+            FrameTag::StickerBlobAck => {
+                if payload.len() != 49 {
+                    return Err(invalid("贴纸分片确认帧长度无效"));
+                }
+                let message_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片消息 ID 无效"))?;
+                let hash: [u8; 32] = payload[16..48]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片 hash 无效"))?;
+                let status = StickerBlobStatus::from_u8(payload[48])
+                    .ok_or_else(|| invalid("贴纸分片确认状态无效"))?;
+                Ok(Self::StickerBlobAck { message_id, hash, status })
+            }
+            FrameTag::StickerBlobCancel => {
+                if payload.len() != 49 {
+                    return Err(invalid("贴纸分片取消帧长度无效"));
+                }
+                let message_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片消息 ID 无效"))?;
+                let hash: [u8; 32] = payload[16..48]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片 hash 无效"))?;
+                Ok(Self::StickerBlobCancel { message_id, hash, reason_code: payload[48] })
+            }
+            FrameTag::StickerBlobCredit => {
+                if payload.len() != 52 {
+                    return Err(invalid("贴纸分片额度帧长度无效"));
+                }
+                let message_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片消息 ID 无效"))?;
+                let hash: [u8; 32] = payload[16..48]
+                    .try_into()
+                    .map_err(|_| invalid("贴纸分片 hash 无效"))?;
+                let credits = u32::from_be_bytes(
+                    payload[48..52].try_into().map_err(|_| invalid("贴纸分片额度无效"))?,
+                );
+                if credits == 0 || credits > 64 {
+                    return Err(invalid("贴纸分片额度无效"));
+                }
+                Ok(Self::StickerBlobCredit { message_id, hash, credits })
             }
             FrameTag::ReadReceipt => {
                 if payload.len() != 33 {
@@ -1392,6 +1657,16 @@ fn validate_payload_len(
         if !(MIN_FORMATTED_PAYLOAD..=MAX_FORMATTED_PAYLOAD).contains(&payload_len) {
             return Err(io::Error::new(error_kind, "格式化消息帧长度无效"));
         }
+    } else if tag == FrameTag::StickerMessageEncrypted {
+        if !(STICKER_MESSAGE_MIN_PAYLOAD..=STICKER_MESSAGE_MAX_PAYLOAD).contains(&payload_len) {
+            return Err(io::Error::new(error_kind, "贴纸消息帧长度无效"));
+        }
+    } else if tag == FrameTag::StickerBlobChunk {
+        if !(STICKER_BLOB_CHUNK_MIN_PAYLOAD..=STICKER_BLOB_CHUNK_MAX_PAYLOAD)
+            .contains(&payload_len)
+        {
+            return Err(io::Error::new(error_kind, "贴纸分片帧长度无效"));
+        }
     } else if payload_len > MAX_CONTROL_FRAME_BYTES {
         return Err(io::Error::new(error_kind, "控制帧长度超过安全上限"));
     }
@@ -1434,6 +1709,18 @@ fn parse_header(
     }
     if tag == FrameTag::FormattedMessageEncrypted && version.minor < FORMATTED_MESSAGE_MINOR {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "格式化消息帧版本无效"));
+    }
+    if matches!(
+        tag,
+        FrameTag::StickerMessageEncrypted
+            | FrameTag::StickerMessageAck
+            | FrameTag::StickerBlobChunk
+            | FrameTag::StickerBlobAck
+            | FrameTag::StickerBlobCancel
+            | FrameTag::StickerBlobCredit
+    ) && version.minor < STICKER_MINOR
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "贴纸帧版本无效"));
     }
     if matches!(tag, FrameTag::DeviceRelayControl | FrameTag::DeviceRelayData)
         && version.minor < DEVICE_RELAY_MINOR
@@ -2062,5 +2349,58 @@ mod tests {
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(WireFrame::decode_payload(FrameTag::ImageOffer, &trailing).is_err());
+    }
+
+    #[test]
+    fn sticker_frames_round_trip_and_enforce_limits_and_minor() {
+        let message_id = [0x44; 16];
+        let hash = [0x55; 32];
+        let frames = vec![
+            WireFrame::StickerMessageEncrypted {
+                seq: 3,
+                message_id,
+                ciphertext: vec![0xAB; 32],
+            },
+            WireFrame::StickerMessageAck {
+                message_id,
+                state: StickerAckState::Need,
+            },
+            WireFrame::StickerBlobChunk {
+                seq: 4,
+                message_id,
+                hash,
+                offset: 48 * 1024,
+                ciphertext: vec![0xCD; 64],
+            },
+            WireFrame::StickerBlobAck {
+                message_id,
+                hash,
+                status: StickerBlobStatus::Ok,
+            },
+            WireFrame::StickerBlobCancel {
+                message_id,
+                hash,
+                reason_code: 1,
+            },
+        ];
+        for frame in frames {
+            let encoded = encode_frame(&frame).unwrap();
+            assert_eq!(read_frame(&mut io::Cursor::new(&encoded)).unwrap(), (PROTOCOL_VERSION, frame));
+            let mut old_minor = encoded.clone();
+            old_minor[4..6].copy_from_slice(&(STICKER_MINOR - 1).to_be_bytes());
+            assert!(read_frame(&mut io::Cursor::new(&old_minor)).is_err());
+        }
+        let too_big = WireFrame::StickerBlobChunk {
+            seq: 1,
+            message_id,
+            hash,
+            offset: 0,
+            ciphertext: vec![0; MAX_STICKER_CHUNK_BYTES + 17],
+        };
+        assert!(encode_frame(&too_big).is_err());
+        assert!(WireFrame::decode_payload(FrameTag::StickerMessageAck, &[0u8; 16]).is_err());
+        let mut bad_state = [0u8; 17];
+        bad_state[16] = 9;
+        assert!(WireFrame::decode_payload(FrameTag::StickerMessageAck, &bad_state).is_err());
     }
 }

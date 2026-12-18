@@ -1,0 +1,342 @@
+{
+  "version": 2,
+  "name": "内置表情",
+  "stickers": [
+    {
+      "id": "u263a-fe0f",
+      "title": "Smiling face",
+      "file": "png/u263a-fe0f.png",
+      "mime": "image/png",
+      "sha256": "9f2604ccd3ae823c448fc8e5867c025fcb777a8528d127882725c9ccf568e6b3"
+    },
+    {
+      "id": "u1f600",
+      "title": "Grinning face",
+      "file": "png/u1f600.png",
+      "mime": "image/png",
+      "sha256": "175d214df45fe18f6f106a9a094b695689d98abe6f343295fcbd690a7ee4f0ab"
+    },
+    {
+      "id": "u1f604",
+      "title": "Grinning face with smiling eyes",
+      "file": "png/u1f604.png",
+      "mime": "image/png",
+      "sha256": "4661c4c7f43fc3aeb2e452d4be40782b1957b3ca944b2620886cd22c102dfdcf"
+    },
+    {
+      "id": "u1f602",
+      "title": "Face with tears of joy",
+      "file": "png/u1f602.png",
+      "mime": "image/png",
+      "sha256": "8af20fb0c64c44a8d8c8d047c1410c5e529a37c3158d496832b380198ed2e9c3"
+    },
+    {
+      "id": "u1f642",
+      "title": "Slightly smiling face",
+      "file": "png/u1f642.png",
+      "mime": "image/png",
+      "sha256": "6d7afa319ea9acf5d260ef019434ee37c6333fd20dcfa7a0fef4bb573f84ec1a"
+    },
+    {
+      "id": "u1f609",
+      "title": "Winking face",
+      "file": "png/u1f609.png",
+      "mime": "image/png",
+      "sha256": "f14edbaa23f127ee6ee7c4a17b35969405a3c441b3f79c3356cc6406c1bf9ae4"
+    },
+    {
+      "id": "u1f60d",
+      "title": "Smiling face with heart-eyes",
+      "file": "png/u1f60d.png",
+      "mime": "image/png",
+      "sha256": "2b5ab00dd73673faa86463eac8787b7fc366935c4d82a54451df33443190b9cc"
+    },
+    {
+      "id": "u1f970",
+      "title": "Smiling face with hearts",
+      "file": "png/u1f970.png",
+      "mime": "image/png",
+      "sha256": "2b8c4abe57a81fe3805ec0c271f855984e9f4a7a1d10053050a4db7b6def778e"
+    },
+    {
+      "id": "u1f914",
+      "title": "Thinking face",
+      "file": "png/u1f914.png",
+      "mime": "image/png",
+      "sha256": "cd29da5c3886e1e25726d3cf6ff79faa2f0d631b1c0873b115be287d358fc4be"
+    },
+    {
+      "id": "u1f644",
+      "title": "Face with rolling eyes",
+      "file": "png/u1f644.png",
+      "mime": "image/png",
+      "sha256": "2c1d7babfd5b788a90d960bf3690c39fcdc9cad37b0c7cad6c4b5d6d1b79d8c4"
+    },
+    {
+      "id": "u1f610",
+      "title": "Neutral face",
+      "file": "png/u1f610.png",
+      "mime": "image/png",
+      "sha256": "94e84241cbbf2a5fcceda4c32b0e5a02ea537453791b2bfdadfb99e6891baf9b"
+    },
+    {
+      "id": "u1f60f",
+      "title": "Smirking face",
+      "file": "png/u1f60f.png",
+      "mime": "image/png",
+      "sha256": "bf047787b8a7984d1def106ff6fc92b9178fe32b8c2c2b775daec9bae56165b6"
+    },
+    {
+      "id": "u1f612",
+      "title": "Unamused face",
+      "file": "png/u1f612.png",
+      "mime": "image/png",
+      "sha256": "039b56c0f5713dd1f80d1bbb3b0c18632992f301334f423719973148d5cc8c2d"
+    },
+    {
+      "id": "u1f614",
+      "title": "Pensive face",
+      "file": "png/u1f614.png",
+      "mime": "image/png",
+      "sha256": "61431f47c41035697aa8241c6c8e2d49fd618a9c1857446aa96d4e85c8633c16"
+    },
+    {
+      "id": "u1f60c",
+      "title": "Relieved face",
+      "file": "png/u1f60c.png",
+      "mime": "image/png",
+      "sha256": "847ffd80565cb5762d524f86c93a75ddd91cb32de5e0992b7f8507855fcf1ab5"
+    },
+    {
+      "id": "u1f634",
+      "title": "Sleeping face",
+      "file": "png/u1f634.png",
+      "mime": "image/png",
+      "sha256": "c7d1cd5d04ae7214b6ae92b9802b6c860729c755da0020ccec22c7c8171f18fa"
+    },
+    {
+      "id": "u1f637",
+      "title": "Face with medical mask",
+      "file": "png/u1f637.png",
+      "mime": "image/png",
+      "sha256": "eb7eb9e877dbaf7f530bce6c9eeb0a03c028127cbba0cf98b7b3944e1f97d5b2"
+    },
+    {
+      "id": "u1f62e",
+      "title": "Face with open mouth",
+      "file": "png/u1f62e.png",
+      "mime": "image/png",
+      "sha256": "d625adc79700a83d26f15d602f6e8158598f5f80fa8d839014bc938c06222046"
+    },
+    {
+      "id": "u1f632",
+      "title": "Astonished face",
+      "file": "png/u1f632.png",
+      "mime": "image/png",
+      "sha256": "7b4fd7ff6da369b503ad95c4a33e984f6ba1fbd9e08f7851d9d5ad7e67c7c51f"
+    },
+    {
+      "id": "u1f97a",
+      "title": "Pleading face",
+      "file": "png/u1f97a.png",
+      "mime": "image/png",
+      "sha256": "7dfc89c51118f0adecf886063b5eafce140a613075394ebe22ed9dd2bd9e9c4f"
+    },
+    {
+      "id": "u1f622",
+      "title": "Crying face",
+      "file": "png/u1f622.png",
+      "mime": "image/png",
+      "sha256": "9fb63e831445543e063c675ea3d428feedfe4c66a6630ae0f9223c6f9b17653f"
+    },
+    {
+      "id": "u1f62d",
+      "title": "Loudly crying face",
+      "file": "png/u1f62d.png",
+      "mime": "image/png",
+      "sha256": "9e7b740110d12731e7416c8958b88bfadd75e0e7121ab0245e581e8f70491e02"
+    },
+    {
+      "id": "u1f620",
+      "title": "Angry face",
+      "file": "png/u1f620.png",
+      "mime": "image/png",
+      "sha256": "7e1ae11f16a882e61391c42d860632525290d11d7e9bb5e8ecab02f63d305414"
+    },
+    {
+      "id": "u1f92c",
+      "title": "Face with symbols on mouth",
+      "file": "png/u1f92c.png",
+      "mime": "image/png",
+      "sha256": "94c3b5fe459640d3628667b607cb2b2a0d7df032da7322e3d0595a6b697cece7"
+    },
+    {
+      "id": "u1f44d",
+      "title": "Thumbs up",
+      "file": "png/u1f44d.png",
+      "mime": "image/png",
+      "sha256": "a48dbe89a1a16969593db76f5bec45e9e537e0f090e7609caa8d9a3ff598d1d2"
+    },
+    {
+      "id": "u1f44e",
+      "title": "Thumbs down",
+      "file": "png/u1f44e.png",
+      "mime": "image/png",
+      "sha256": "12020dc8a616138d0ab3daa94008b97d0ed35dbdb1f0d80d5f17657e8aee492f"
+    },
+    {
+      "id": "u1f44f",
+      "title": "Clapping hands",
+      "file": "png/u1f44f.png",
+      "mime": "image/png",
+      "sha256": "54075bd39fd3e1860ba39898d73e61096c0e0e633ac5e9840beefddaf1d75113"
+    },
+    {
+      "id": "u1f44b",
+      "title": "Waving hand",
+      "file": "png/u1f44b.png",
+      "mime": "image/png",
+      "sha256": "fd8d684a2dd4bca71b53eea530ffa226fdd9a17a50b9bebec2788447477f0d39"
+    },
+    {
+      "id": "u1f64f",
+      "title": "Folded hands",
+      "file": "png/u1f64f.png",
+      "mime": "image/png",
+      "sha256": "69090ea19b7741e691f878fe3f1649a8d18f42fc59e1912ea799bf4e35045039"
+    },
+    {
+      "id": "u1f44c",
+      "title": "OK hand",
+      "file": "png/u1f44c.png",
+      "mime": "image/png",
+      "sha256": "cb506278a6b54b1d60b7a9e513f1513aa1d1cd245f9cf7c14e930b3ee8cc8fa1"
+    },
+    {
+      "id": "u270c-fe0f",
+      "title": "Victory hand",
+      "file": "png/u270c-fe0f.png",
+      "mime": "image/png",
+      "sha256": "8b2a28bc1662f54491dec60f2c8ac867aae56784a2cc33e8a7b444942c5c74f1"
+    },
+    {
+      "id": "u1f4aa",
+      "title": "Flexed biceps",
+      "file": "png/u1f4aa.png",
+      "mime": "image/png",
+      "sha256": "c765683c47844d18dd1daa38556f27347d059d7cf54b315a41403326f5af8a38"
+    },
+    {
+      "id": "u1f64c",
+      "title": "Raising hands",
+      "file": "png/u1f64c.png",
+      "mime": "image/png",
+      "sha256": "e645fbc6c7e174cb74ce168e4ad7d360d3aecc56bbadabbcb51a6d80c9375992"
+    },
+    {
+      "id": "u1f91d",
+      "title": "Handshake",
+      "file": "png/u1f91d.png",
+      "mime": "image/png",
+      "sha256": "fd0c3ae54cf208f371636263f4c972b54ac929fef0455b9d15ce72c04fee0f2b"
+    },
+    {
+      "id": "u2764-fe0f",
+      "title": "Red heart",
+      "file": "png/u2764-fe0f.png",
+      "mime": "image/png",
+      "sha256": "7218cb9f08ed1ef38fcd83fe699a1125d07f50725f4c87a68cb7c9f4efb3c32b"
+    },
+    {
+      "id": "u1f494",
+      "title": "Broken heart",
+      "file": "png/u1f494.png",
+      "mime": "image/png",
+      "sha256": "d4f336d4cc70a2dd316ecb546995f9fbae3d80f3c9d236ad69046097bc80befb"
+    },
+    {
+      "id": "u1f496",
+      "title": "Sparkling heart",
+      "file": "png/u1f496.png",
+      "mime": "image/png",
+      "sha256": "c458860ef79e7baedd7346104fb1f6cd27f2be165200c94fb3d7781c75269ae7"
+    },
+    {
+      "id": "u2728",
+      "title": "Sparkles",
+      "file": "png/u2728.png",
+      "mime": "image/png",
+      "sha256": "e4490c9ff74a3fd73a8f99c760d65b6ed51b8a3e4ad28da137fec050b77e1058"
+    },
+    {
+      "id": "u1f525",
+      "title": "Fire",
+      "file": "png/u1f525.png",
+      "mime": "image/png",
+      "sha256": "d56355132d73df1741edcf37cb4e21ad54f1c46eeb76fa17224607abf4128c3f"
+    },
+    {
+      "id": "u1f389",
+      "title": "Party popper",
+      "file": "png/u1f389.png",
+      "mime": "image/png",
+      "sha256": "70a8e2f9daf1646be9e773751b7f3b6b281a2415cf29c3c3aeebd9c923cdc3e0"
+    },
+    {
+      "id": "u1f4af",
+      "title": "Hundred points",
+      "file": "png/u1f4af.png",
+      "mime": "image/png",
+      "sha256": "2c9411a425e60a538a7ee5125d21c9fa2610e827f8d38d0c953e5d8cda8562cf"
+    },
+    {
+      "id": "u2705",
+      "title": "Check mark button",
+      "file": "png/u2705.png",
+      "mime": "image/png",
+      "sha256": "256e3dd950cf1705ab72511ab242472b4bd7db519aa402a6182c1aaf8c58def9"
+    },
+    {
+      "id": "u274c",
+      "title": "Cross mark",
+      "file": "png/u274c.png",
+      "mime": "image/png",
+      "sha256": "2753b89dcd790c7f25fa3c5fd5641821860257364163abd87a2f57bb268466b9"
+    },
+    {
+      "id": "u26a0-fe0f",
+      "title": "Warning",
+      "file": "png/u26a0-fe0f.png",
+      "mime": "image/png",
+      "sha256": "318f534c5d93100443f6e48defc47d76140473d797087af5821587f0feb8003c"
+    },
+    {
+      "id": "u2753",
+      "title": "Red question mark",
+      "file": "png/u2753.png",
+      "mime": "image/png",
+      "sha256": "fb2af4458d9bf975a4a3a841e8368c9d7315dc881a3080b3fcbcf522934d4cca"
+    },
+    {
+      "id": "u2757",
+      "title": "Red exclamation mark",
+      "file": "png/u2757.png",
+      "mime": "image/png",
+      "sha256": "a058bdb1b245cb6134bcc99975722c6093873a5c59e59cd3e2aee8bf0a362f58"
+    },
+    {
+      "id": "u23f0",
+      "title": "Alarm clock",
+      "file": "png/u23f0.png",
+      "mime": "image/png",
+      "sha256": "1aa6929e1baa440db535fd321868dc76ddd888bf3e4f4333d37800ff2ec41c74"
+    },
+    {
+      "id": "u2615",
+      "title": "Hot beverage",
+      "file": "png/u2615.png",
+      "mime": "image/png",
+      "sha256": "edeaa3fca5eace5f2546efcd3b3e42ef1fd389a0c51d374dbf7863731db8f314"
+    }
+  ]
+}

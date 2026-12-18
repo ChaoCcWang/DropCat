@@ -368,6 +368,65 @@ int32_t dropcat_core_recall_message(
     const char *message_id
 );
 
+// 发送本地内置或自定义表情包中的贴纸；格式：32 字节消息 ID（可空）。
+int32_t dropcat_core_send_sticker(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *hash_hex,
+    char *out_message_id_buf,
+    size_t out_message_id_cap
+);
+
+// 以 JSON 数组同步回调当前内置与自定义表情包列表。
+int32_t dropcat_core_sticker_packs_json(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *packs_json),
+    void *context
+);
+
+// 从 zip（is_zip=1）或文件夹导入自定义表情包。
+int32_t dropcat_core_import_sticker_pack(
+    const DropCatCoreHandle *handle,
+    const char *path,
+    uint8_t is_zip
+);
+
+// 删除自定义表情包（内置包不可删除）。
+int32_t dropcat_core_delete_sticker_pack(
+    const DropCatCoreHandle *handle,
+    const char *pack_id
+);
+
+// 将已缓存/内置贴纸加入指定自定义包，或新建表情包。
+int32_t dropcat_core_add_sticker_to_pack(
+    const DropCatCoreHandle *handle,
+    const char *hash_hex,
+    const char *pack_id,
+    const char *pack_name,
+    const char *title
+);
+
+// 读取某条贴纸消息的元数据与本地资源路径。
+// pack_kind: 0=内置，1=自定义；asset_state: 0=缺失，1=等待原图，2=可用。
+int32_t dropcat_core_sticker_message_info(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    const char *message_id,
+    void (*callback)(
+        void *context,
+        const char *hash,
+        const char *mime,
+        int64_t byte_size,
+        uint8_t pack_kind,
+        const char *pack_name,
+        const char *title,
+        uint8_t asset_state,
+        const char *thumb_path,
+        const char *original_path
+    ),
+    void *context
+);
+
 // 撤回/取消图片或文件；已完成普通文件或对端不支持扩展帧时返回 -1。
 int32_t dropcat_core_recall_file(
     const DropCatCoreHandle *handle,

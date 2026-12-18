@@ -38,6 +38,7 @@ fn message() -> Message {
         created_at: 2,
         recalled_at: None,
         read_at: None,
+        sticker: None,
     }
 }
 fn message_with_text(text: &str) -> Message {
@@ -163,7 +164,17 @@ fn history_v8_migration_preserves_existing_messages_and_device_store() {
 
     // Recreate the exact v7 history layout by removing the only v8 column.
     let conn = open_encrypted_file(&db);
-    conn.execute_batch("ALTER TABLE messages DROP COLUMN format; PRAGMA user_version=7;")
+    conn.execute_batch(
+        "ALTER TABLE messages DROP COLUMN format;
+         ALTER TABLE messages DROP COLUMN sticker_hash;
+         ALTER TABLE messages DROP COLUMN sticker_mime;
+         ALTER TABLE messages DROP COLUMN sticker_byte_size;
+         ALTER TABLE messages DROP COLUMN sticker_pack_kind;
+         ALTER TABLE messages DROP COLUMN sticker_pack_name;
+         ALTER TABLE messages DROP COLUMN sticker_title;
+         ALTER TABLE messages DROP COLUMN sticker_asset_state;
+         PRAGMA user_version=7;",
+    )
         .unwrap();
     drop(conn);
 
@@ -1520,6 +1531,7 @@ fn v7_recall_read_state_and_media_cache_round_trip() {
         created_at: 5,
         recalled_at: None,
         read_at: None,
+        sticker: None,
     };
     store.insert_message(&outgoing).unwrap();
 
@@ -1673,4 +1685,34 @@ fn timeline_pagination_orders_messages_and_files_with_keyset_cursor() {
     let active = store.active_file_records("chat").unwrap();
     assert_eq!(active.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["f1"]);
     assert_eq!(store.latest_transfer("f2").unwrap().unwrap().status, TransferStatus::Completed);
+}
+
+#[test]
+fn history_v9_migration_adds_sticker_columns_and_preserves_v8_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let mut store = Storage::open(&db, &test_key()).unwrap();
+    setup(&store);
+    let original = message_with_text("v8 message");
+    store.insert_message(&original).unwrap();
+    drop(store);
+    let conn = open_encrypted_file(&db);
+    conn.execute_batch(
+        "ALTER TABLE messages DROP COLUMN sticker_hash;
+         ALTER TABLE messages DROP COLUMN sticker_mime;
+         ALTER TABLE messages DROP COLUMN sticker_byte_size;
+         ALTER TABLE messages DROP COLUMN sticker_pack_kind;
+         ALTER TABLE messages DROP COLUMN sticker_pack_name;
+         ALTER TABLE messages DROP COLUMN sticker_title;
+         ALTER TABLE messages DROP COLUMN sticker_asset_state;
+         PRAGMA user_version=8;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(db_version(&store.history), HISTORY_SCHEMA_VERSION);
+    let messages = store.messages("chat").unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "v8 message");
+    assert!(messages[0].sticker.is_none());
 }

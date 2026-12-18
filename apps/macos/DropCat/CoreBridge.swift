@@ -340,6 +340,7 @@ enum ChatMessageStatus: UInt8, Equatable, Sendable {
 enum ChatMessageFormat: UInt8, Equatable, Sendable {
     case plain = 0
     case markdown = 1
+    case sticker = 2
 
     func outgoingBody(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -368,6 +369,54 @@ struct ChatMarkdownNode: Decodable, Equatable, Sendable {
     }
 }
 
+struct ChatStickerInfo: Equatable, Sendable {
+    let hash: String
+    let mime: String
+    let byteSize: Int64
+    let packKind: UInt8
+    let packName: String
+    let title: String
+    let assetState: UInt8
+    let thumbPath: String?
+    let originalPath: String?
+
+    var isBuiltin: Bool { packKind == 0 }
+    var isAvailable: Bool { assetState == 2 }
+    var isPending: Bool { assetState == 1 }
+}
+
+struct StickerEntryInfo: Codable, Equatable, Identifiable, Sendable {
+    let hash: String
+    let mime: String
+    let byteSize: Int64
+    let title: String
+    let thumbPath: String?
+    let originalPath: String?
+
+    var id: String { hash }
+    enum CodingKeys: String, CodingKey {
+        case hash, mime, title
+        case byteSize = "byte_size"
+        case thumbPath = "thumb_path"
+        case originalPath = "original_path"
+    }
+}
+
+struct StickerPackInfo: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let author: String?
+    let builtin: Bool
+    let version: UInt32?
+    let coverHash: String?
+    let entries: [StickerEntryInfo]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, author, builtin, version, entries
+        case coverHash = "cover_hash"
+    }
+}
+
 struct ChatMessage: Equatable, Identifiable, Sendable {
     let senderId: String
     let messageId: String
@@ -379,8 +428,10 @@ struct ChatMessage: Equatable, Identifiable, Sendable {
     let readAtMs: Int64?
     var format: ChatMessageFormat = .plain
     var markdown: [ChatMarkdownNode]? = nil
+    var sticker: ChatStickerInfo? = nil
 
     var id: String { "\(senderId):\(messageId)" }
+    var isSticker: Bool { format == .sticker }
 }
 
 enum FileMessageKind: UInt8, Equatable, Sendable {
@@ -759,6 +810,50 @@ private let receivePeerPath: @convention(c) (
             isActive: isActive != 0
         )
     )
+}
+
+private final class StickerInfoReceiver {
+    var info: ChatStickerInfo?
+}
+
+private let receiveStickerInfo: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    Int64,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UInt8,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?
+) -> Void = { context, hash, mime, byteSize, packKind, packName, title, assetState, thumbPath, originalPath in
+    guard let context, let hash, let mime, let packName, let title else { return }
+    let thumb = thumbPath.map { String(cString: $0) }
+    let original = originalPath.map { String(cString: $0) }
+    Unmanaged<StickerInfoReceiver>.fromOpaque(context).takeUnretainedValue().info = ChatStickerInfo(
+        hash: String(cString: hash),
+        mime: String(cString: mime),
+        byteSize: byteSize,
+        packKind: packKind,
+        packName: String(cString: packName),
+        title: String(cString: title),
+        assetState: assetState,
+        thumbPath: thumb?.isEmpty == false ? thumb : nil,
+        originalPath: original?.isEmpty == false ? original : nil
+    )
+}
+
+private final class StickerPacksReceiver {
+    var packs: [StickerPackInfo] = []
+}
+
+private let receiveStickerPacksJSON: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void = { context, json in
+    guard let context, let json else { return }
+    let data = Data(String(cString: json).utf8)
+    if let decoded = try? JSONDecoder().decode([StickerPackInfo].self, from: data) {
+        Unmanaged<StickerPacksReceiver>.fromOpaque(context).takeUnretainedValue().packs = decoded
+    }
 }
 
 private final class ChatMessagesReceiver {
@@ -1603,6 +1698,86 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
+    func sendSticker(path: String, peerId: String, hashHex: String) -> String? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return nil }
+            var buffer = [CChar](repeating: 0, count: 64)
+            let code: Int32 = peerId.withCString { peerPtr in
+                hashHex.withCString { hashPtr in
+                    buffer.withUnsafeMutableBufferPointer { bufPtr in
+                        dropcat_core_send_sticker(active, peerPtr, hashPtr, bufPtr.baseAddress, bufPtr.count)
+                    }
+                }
+            }
+            guard code == 0 else { return nil }
+            let messageId = String(cString: buffer)
+            return messageId.isEmpty ? nil : messageId
+        }
+    }
+
+    private func stickerMessageInfoLocked(_ active: OpaquePointer, peerId: String, messageId: String) -> ChatStickerInfo? {
+        let receiver = StickerInfoReceiver()
+        let context = Unmanaged.passUnretained(receiver).toOpaque()
+        let code = withExtendedLifetime(receiver) {
+            peerId.withCString { peerPtr in
+                messageId.withCString { msgPtr in
+                    dropcat_core_sticker_message_info(active, peerPtr, msgPtr, receiveStickerInfo, context)
+                }
+            }
+        }
+        return code == 0 ? receiver.info : nil
+    }
+
+    func stickerPacks(path: String) -> [StickerPackInfo] {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return [] }
+            let receiver = StickerPacksReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_sticker_packs_json(active, receiveStickerPacksJSON, context)
+            }
+            return code == 0 ? receiver.packs : []
+        }
+    }
+
+    func importStickerPack(path: String, sourcePath: String, isZip: Bool) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return false }
+            return sourcePath.withCString { sourcePtr in
+                dropcat_core_import_sticker_pack(active, sourcePtr, isZip ? 1 : 0) == 0
+            }
+        }
+    }
+
+    func deleteStickerPack(path: String, packId: String) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return false }
+            return packId.withCString { idPtr in
+                dropcat_core_delete_sticker_pack(active, idPtr) == 0
+            }
+        }
+    }
+
+    func addStickerToPack(path: String, hashHex: String, packId: String?, packName: String?, title: String?) -> Bool {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return false }
+            func withOptionalCString(_ value: String?, _ body: (UnsafePointer<CChar>?) -> Int32) -> Int32 {
+                guard let value else { return body(nil) }
+                return value.withCString { body($0) }
+            }
+            return hashHex.withCString { hashPtr in
+                let code = withOptionalCString(packId) { packIdPtr in
+                    withOptionalCString(packName) { packNamePtr in
+                        withOptionalCString(title) { titlePtr in
+                            dropcat_core_add_sticker_to_pack(active, hashPtr, packIdPtr, packNamePtr, titlePtr)
+                        }
+                    }
+                }
+                return code == 0
+            }
+        }
+    }
+
     func markConversationRead(path: String, peerId: String) -> Bool {
         queue.sync {
             guard let active = ensureOpenLocked(path: path) else {
@@ -1679,7 +1854,14 @@ private final class SerialCoreHandle: @unchecked Sendable {
                 }
             }
             guard code == 0 else { return nil }
-            return (receiver.items, hasMore != 0, sequence)
+            var items = receiver.items
+            for index in items.indices {
+                if case .message(var message) = items[index], message.isSticker, message.sticker == nil {
+                    message.sticker = self.stickerMessageInfoLocked(active, peerId: peerId, messageId: message.messageId)
+                    items[index] = .message(message)
+                }
+            }
+            return (items, hasMore != 0, sequence)
         }
     }
 
@@ -1696,7 +1878,12 @@ private final class SerialCoreHandle: @unchecked Sendable {
                     dropcat_core_messages(active, peerPtr, receiveChatMessage, context, &sequence)
                 }
             }
-            return code == 0 ? (receiver.messages, sequence) : nil
+            guard code == 0 else { return nil }
+            var messages = receiver.messages
+            for index in messages.indices where messages[index].isSticker && messages[index].sticker == nil {
+                messages[index].sticker = self.stickerMessageInfoLocked(active, peerId: peerId, messageId: messages[index].messageId)
+            }
+            return (messages, sequence)
         }
     }
 
@@ -4541,6 +4728,85 @@ final class CoreBridge: ObservableObject {
     }
 
     @discardableResult
+    func sendSticker(to peerId: String, hashHex: String, databaseURL: URL? = nil) async -> String? {
+        guard onlineDeviceIDs.contains(peerId) else {
+            chatErrorNotice = "对方当前离线，无法发送表情（不提供离线队列）。"
+            return nil
+        }
+        if let databaseURL { activeDatabaseURL = databaseURL }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let messageId = await Task.detached(priority: .userInitiated) { () -> String? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.sendSticker(path: path.path, peerId: peerId, hashHex: hashHex)
+            } catch { return nil }
+        }.value
+        guard let messageId else {
+            chatErrorNotice = "表情发送失败，请确认对方在线且该表情属于本地表情库。"
+            return nil
+        }
+        chatErrorNotice = nil
+        if selectedChatPeerId == peerId {
+            await refreshActiveChatMessages(databaseURL: targetURL)
+        }
+        return messageId
+    }
+
+    func loadStickerPacks(databaseURL: URL? = nil) async -> [StickerPackInfo]? {
+        if let databaseURL { activeDatabaseURL = databaseURL }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        return await Task.detached(priority: .userInitiated) { () -> [StickerPackInfo]? in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.stickerPacks(path: path.path)
+            } catch { return nil }
+        }.value
+    }
+
+    func importStickerPack(sourcePath: String, isZip: Bool, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL { activeDatabaseURL = databaseURL }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.importStickerPack(path: path.path, sourcePath: sourcePath, isZip: isZip)
+            } catch { return false }
+        }.value
+        chatErrorNotice = ok ? nil : "表情包导入失败：请确认内容为 GIF/APNG/WebP、单张不超过 30 MiB 且路径安全。"
+        return ok
+    }
+
+    func deleteStickerPack(packId: String, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL { activeDatabaseURL = databaseURL }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        return await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.deleteStickerPack(path: path.path, packId: packId)
+            } catch { return false }
+        }.value
+    }
+
+    func addStickerToPack(hashHex: String, title: String?, databaseURL: URL? = nil) async -> Bool {
+        if let databaseURL { activeDatabaseURL = databaseURL }
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let path = try Self.resolveDatabaseURL(targetURL)
+                return handle.addStickerToPack(path: path.path, hashHex: hashHex, packId: nil, packName: "收到的表情", title: title)
+            } catch { return false }
+        }.value
+        if ok, let peerId = selectedChatPeerId {
+            await refreshActiveChatMessages(databaseURL: targetURL)
+        }
+        return ok
+    }
+
     func sendFiles(to peerId: String, fileURLs: [URL], databaseURL: URL? = nil) async -> String? {
         guard !fileURLs.isEmpty else { return nil }
         guard onlineDeviceIDs.contains(peerId) else {

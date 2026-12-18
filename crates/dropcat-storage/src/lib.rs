@@ -1,3 +1,5 @@
+pub mod stickers;
+
 // SQLite stores application history, not private identity keys or session keys.
 // Chat history lives in an SQLCipher database (`history.sqlite`). Pairing and
 // device metadata live in a separate plaintext database (`devices.sqlite`) so a
@@ -18,7 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Schema version of the device store.
 pub const SCHEMA_VERSION: i64 = 8;
 const LEGACY_SCHEMA_VERSION: i64 = 7;
-pub const HISTORY_SCHEMA_VERSION: i64 = 8;
+pub const HISTORY_SCHEMA_VERSION: i64 = 9;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 /// SQLCipher raw-key length. Keys are stored as `PRAGMA key = "x'<hex>'"`.
 pub const DATABASE_KEY_LEN: usize = 32;
@@ -165,7 +167,7 @@ macro_rules! db_enum {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name { $($variant),+ }
         impl $name {
-            fn as_str(self) -> &'static str { match self { $(Self::$variant => $value),+ } }
+            pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $value),+ } }
             fn from_db(value: String, index: usize) -> rusqlite::Result<Self> {
                 match value.as_str() {
                     $($value => Ok(Self::$variant),)+
@@ -178,6 +180,15 @@ macro_rules! db_enum {
 
 db_enum!(Direction { Incoming => "incoming", Outgoing => "outgoing" });
 db_enum!(MessageFormat { Plain => "plain", Markdown => "markdown" });
+db_enum!(StickerPackKind { Builtin => "builtin", Custom => "custom" });
+db_enum!(StickerAssetState { Missing => "missing", Pending => "pending", Available => "available" });
+
+impl StickerPackKind {
+    pub fn parse(value: &str) -> Option<Self> { match value { "builtin" => Some(Self::Builtin), "custom" => Some(Self::Custom), _ => None } }
+}
+impl StickerAssetState {
+    pub fn parse(value: &str) -> Option<Self> { match value { "missing" => Some(Self::Missing), "pending" => Some(Self::Pending), "available" => Some(Self::Available), _ => None } }
+}
 db_enum!(MessageStatus { Pending => "pending", Acknowledged => "acknowledged", Failed => "failed", Unknown => "unknown", Received => "received" });
 db_enum!(TransferStatus { Pending => "pending", Accepted => "accepted", Transferring => "transferring", Completed => "completed", Failed => "failed", Rejected => "rejected" });
 // Persistence for pairing progress. `available` records what the caller stored;
@@ -227,6 +238,18 @@ pub struct Message {
     pub created_at: i64,
     pub recalled_at: Option<i64>,
     pub read_at: Option<i64>,
+    pub sticker: Option<StickerMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerMessage {
+    pub hash: String,
+    pub mime: String,
+    pub byte_size: i64,
+    pub pack_kind: StickerPackKind,
+    pub pack_name: String,
+    pub title: String,
+    pub asset_state: StickerAssetState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +461,13 @@ impl Storage {
         Some(parent.join("media"))
     }
 
+    /// Application data directory containing the history database.
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        let path = self.history_path.as_ref()?;
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        Some(parent.to_path_buf())
+    }
+
     // Inserts must not claim a completed pairing; only update_pairing_state moves
     // trust forward. Conflicts refresh display data and keep the existing state.
     pub fn save_device(&self, device: &Device) -> Result<()> {
@@ -622,24 +652,48 @@ impl Storage {
         let tx = self
             .history
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = tx.query_row("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format FROM messages WHERE sender_id=?1 AND id=?2", params![message.sender_id, message.id], message_row).optional()?;
+        let existing = tx.query_row("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format, sticker_hash, sticker_mime, sticker_byte_size, sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state FROM messages WHERE sender_id=?1 AND id=?2", params![message.sender_id, message.id], message_row).optional()?;
         if let Some(old) = existing {
             if old.conversation_id != message.conversation_id
                 || old.direction != message.direction
                 || old.created_at != message.created_at
                 || (old.recalled_at.is_none() && old.text != message.text)
+                || old.sticker.as_ref().map(|s| s.hash.as_str())
+                    != message.sticker.as_ref().map(|s| s.hash.as_str())
             {
                 return Err(Error::MessageConflict);
             }
             tx.commit()?;
             return Ok(InsertMessage::Duplicate);
         }
-        tx.execute("INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", params![message.sender_id, message.id, message.conversation_id, message.direction.as_str(), message.text, message.status.as_str(), message.created_at, message.recalled_at, message.read_at, message.format.as_str()])?;
+        let sticker = message.sticker.as_ref();
+        tx.execute(
+            "INSERT INTO messages (sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format, sticker_hash, sticker_mime, sticker_byte_size, sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                message.sender_id,
+                message.id,
+                message.conversation_id,
+                message.direction.as_str(),
+                message.text,
+                message.status.as_str(),
+                message.created_at,
+                message.recalled_at,
+                message.read_at,
+                message.format.as_str(),
+                sticker.map(|s| s.hash.as_str()),
+                sticker.map(|s| s.mime.as_str()),
+                sticker.map(|s| s.byte_size),
+                sticker.map(|s| s.pack_kind.as_str()),
+                sticker.map(|s| s.pack_name.as_str()),
+                sticker.map(|s| s.title.as_str()),
+                sticker.map(|s| s.asset_state.as_str()),
+            ],
+        )?;
         tx.commit()?;
         Ok(InsertMessage::Inserted)
     }
     pub fn messages(&self, conversation_id: &str) -> Result<Vec<Message>> {
-        let mut stmt = self.history.prepare_cached("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
+        let mut stmt = self.history.prepare_cached("SELECT sender_id, id, conversation_id, direction, text, status, created_at, recalled_at, read_at, format, sticker_hash, sticker_mime, sticker_byte_size, sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state FROM messages WHERE conversation_id=?1 ORDER BY created_at, sender_id, id")?;
         let messages = stmt
             .query_map([conversation_id], message_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -649,12 +703,48 @@ impl Storage {
         self.history
             .query_row(
                 "SELECT sender_id, id, conversation_id, direction, text, status, created_at,
-                        recalled_at, read_at, format FROM messages WHERE sender_id=?1 AND id=?2",
+                        recalled_at, read_at, format, sticker_hash, sticker_mime, sticker_byte_size,
+                        sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state
+                 FROM messages WHERE sender_id=?1 AND id=?2",
                 params![sender_id, id],
                 message_row,
             )
             .optional()
             .map_err(Error::from)
+    }
+
+    /// Updates the locally-known asset availability for a sticker message.
+    pub fn set_sticker_asset_state(
+        &self,
+        sender_id: &str,
+        id: &str,
+        state: StickerAssetState,
+    ) -> Result<bool> {
+        let changed = self.history.execute(
+            "UPDATE messages SET sticker_asset_state=?3 WHERE sender_id=?1 AND id=?2 AND sticker_hash IS NOT NULL",
+            params![sender_id, id, state.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Returns distinct sticker hashes still referenced by any chat message.
+    pub fn referenced_sticker_hashes(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.history.prepare(
+            "SELECT DISTINCT sticker_hash FROM messages WHERE sticker_hash IS NOT NULL",
+        )?;
+        let hashes = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        Ok(hashes)
+    }
+
+    /// Returns true when any chat history row still references the sticker hash.
+    pub fn sticker_hash_referenced(&self, hash: &str) -> Result<bool> {
+        Ok(self.history.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE sticker_hash=?1)",
+            [hash],
+            |r| r.get(0),
+        )?)
     }
 
     // This only updates outgoing messages. The caller must update to Acknowledged
@@ -879,18 +969,21 @@ impl Storage {
         }
         const BASE: &str = "
             SELECT item_kind, id, conversation_id, direction, created_at, recalled_at, read_at,
-                   text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id, format
+                   text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id, format,
+                   sticker_hash, sticker_mime, sticker_byte_size, sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state
             FROM (
                 SELECT 'message' AS item_kind, id, conversation_id, direction, created_at,
                        recalled_at, read_at, text, status AS message_status,
                        NULL AS file_kind, NULL AS name, NULL AS size, NULL AS digest, NULL AS local_path,
-                       sender_id, NULL AS request_id, format
+                       sender_id, NULL AS request_id, format,
+                       sticker_hash, sticker_mime, sticker_byte_size, sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state
                 FROM messages WHERE conversation_id=?1
                 UNION ALL
                 SELECT 'file' AS item_kind, id, conversation_id, direction, created_at,
                        recalled_at, read_at, NULL AS text, NULL AS message_status,
                        kind AS file_kind, name, size, digest, local_path,
-                       NULL AS sender_id, request_id, NULL
+                       NULL AS sender_id, request_id, NULL,
+                       NULL, NULL, NULL, NULL, NULL, NULL, NULL
                 FROM files WHERE conversation_id=?1
             )";
         let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
@@ -931,18 +1024,21 @@ impl Storage {
     ) -> Result<Option<TimelineEntry>> {
         let mut stmt = self.history.prepare_cached(
             "SELECT item_kind, id, conversation_id, direction, created_at, recalled_at, read_at,
-                    text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id, format
+                    text, message_status, file_kind, name, size, digest, local_path, sender_id, request_id, format,
+                    sticker_hash, sticker_mime, sticker_byte_size, sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state
              FROM (
                  SELECT 'message' AS item_kind, id, conversation_id, direction, created_at,
                         recalled_at, read_at, text, status AS message_status,
                         NULL AS file_kind, NULL AS name, NULL AS size, NULL AS digest, NULL AS local_path,
-                        sender_id, NULL AS request_id, format
+                        sender_id, NULL AS request_id, format,
+                        sticker_hash, sticker_mime, sticker_byte_size, sticker_pack_kind, sticker_pack_name, sticker_title, sticker_asset_state
                  FROM messages WHERE conversation_id=?1
                  UNION ALL
                  SELECT 'file' AS item_kind, id, conversation_id, direction, created_at,
                         recalled_at, read_at, NULL AS text, NULL AS message_status,
                         kind AS file_kind, name, size, digest, local_path,
-                        NULL AS sender_id, request_id, NULL
+                        NULL AS sender_id, request_id, NULL,
+                        NULL, NULL, NULL, NULL, NULL, NULL, NULL
                  FROM files WHERE conversation_id=?1
                    AND (SELECT status FROM transfers t
                         WHERE t.file_id=files.id ORDER BY t.updated_at DESC, t.id DESC LIMIT 1) = 'completed'
@@ -1339,6 +1435,9 @@ fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
         }
         if version < 8 {
             tx.execute_batch(MIGRATION_HISTORY_V8)?;
+        }
+        if version < 9 {
+            tx.execute_batch(MIGRATION_HISTORY_V9)?;
         }
     }
     if version < HISTORY_SCHEMA_VERSION {
@@ -1837,6 +1936,24 @@ fn device_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         pairing_state: PairingState::from_db(r.get(5)?, 5)?,
     })
 }
+fn sticker_from_row_offset(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Option<StickerMessage>> {
+    let hash: Option<String> = r.get(offset)?;
+    let Some(hash) = hash else { return Ok(None); };
+    let mime: String = r.get(offset + 1)?;
+    let byte_size: i64 = r.get(offset + 2)?;
+    let pack_kind: String = r.get(offset + 3)?;
+    let pack_kind = StickerPackKind::parse(&pack_kind).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(offset + 3, rusqlite::types::Type::Text, format!("invalid StickerPackKind: {pack_kind}").into())
+    })?;
+    let pack_name: String = r.get(offset + 4)?;
+    let title: String = r.get(offset + 5)?;
+    let asset_state: String = r.get(offset + 6)?;
+    let asset_state = StickerAssetState::parse(&asset_state).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(offset + 6, rusqlite::types::Type::Text, format!("invalid StickerAssetState: {asset_state}").into())
+    })?;
+    Ok(Some(StickerMessage { hash, mime, byte_size, pack_kind, pack_name, title, asset_state }))
+}
+
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         sender_id: r.get(0)?,
@@ -1849,6 +1966,7 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         created_at: r.get(6)?,
         recalled_at: r.get(7)?,
         read_at: r.get(8)?,
+        sticker: sticker_from_row_offset(r, 10)?,
     })
 }
 
@@ -1883,6 +2001,7 @@ fn timeline_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineEn
             created_at: r.get(4)?,
             recalled_at: r.get(5)?,
             read_at: r.get(6)?,
+            sticker: sticker_from_row_offset(r, 17)?,
         })),
         "file" => Ok(TimelineEntry::File(FileRecord {
             id: r.get(1)?,
@@ -1946,6 +2065,16 @@ INSERT INTO device_relay_settings (id) VALUES (1);
 
 const MIGRATION_HISTORY_V8: &str = "ALTER TABLE messages ADD COLUMN format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown'));";
 
+const MIGRATION_HISTORY_V9: &str = r#"
+ALTER TABLE messages ADD COLUMN sticker_hash TEXT;
+ALTER TABLE messages ADD COLUMN sticker_mime TEXT;
+ALTER TABLE messages ADD COLUMN sticker_byte_size INTEGER;
+ALTER TABLE messages ADD COLUMN sticker_pack_kind TEXT;
+ALTER TABLE messages ADD COLUMN sticker_pack_name TEXT;
+ALTER TABLE messages ADD COLUMN sticker_title TEXT;
+ALTER TABLE messages ADD COLUMN sticker_asset_state TEXT;
+"#;
+
 // Encrypted chat history. Conversation metadata lives in the plaintext device
 // store, so messages/files intentionally carry only a conversation id.
 const HISTORY_SCHEMA: &str = r#"
@@ -1960,6 +2089,13 @@ CREATE TABLE messages (
     recalled_at INTEGER,
     read_at INTEGER,
     format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown')),
+    sticker_hash TEXT,
+    sticker_mime TEXT,
+    sticker_byte_size INTEGER,
+    sticker_pack_kind TEXT,
+    sticker_pack_name TEXT,
+    sticker_title TEXT,
+    sticker_asset_state TEXT,
     PRIMARY KEY(sender_id, id),
     CHECK((direction='incoming' AND status='received') OR
           (direction='outgoing' AND status IN ('pending', 'acknowledged', 'failed', 'unknown')))

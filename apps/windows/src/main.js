@@ -427,6 +427,8 @@ const iconPaths = {
   trash: '<path d="M4 7h16M10 7V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2M6 7l1 13h10l1-13M10 11v5m4-5v5"/>',
   markdown: '<path d="M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm8 0v6h6M8 18v-7l4 4 4-4v7"/>',
   sendUp: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
+  sticker: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c.9 1.2 2.1 1.8 3.5 1.8s2.6-.6 3.5-1.8M9 9.5h.01M15 9.5h.01"/>',
+  heart: '<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10Z"/>',
 };
 
 const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
@@ -477,6 +479,19 @@ const canOpenFile = (file) => file.local_path && (isOutgoing(file) || file.statu
 const canResendFile = (file) => file.local_path && isOutgoing(file) && (file.status === 'failed' || file.status === 'rejected');
 
 const bubbleMenuButton = (id, kind) => `<button type="button" class="bubble-menu-btn" data-action="bubble-menu" data-id="${e(id)}" data-kind="${kind}" aria-label="消息菜单" title="更多">${icon('more')}</button>`;
+const bubbleLoadingSlot = '<span class="bubble-loading" role="status" aria-label="发送中" title="发送中"><span class="bubble-spinner"></span></span>';
+
+const deliveredDotMarkup = '<span class="status-dot" role="img" aria-label="已送达" title="已送达"></span>';
+const readDotsMarkup = '<span class="status-dots" role="img" aria-label="已读" title="已读"><i></i><i></i></span>';
+
+function outgoingStatusMeta(msg, online, busy) {
+  if (!isOutgoing(msg)) return '';
+  if (msg.status === 'pending') return '';
+  if (msg.status === 'acknowledged') {
+    return `<div class="timeline-meta">${msg.read_at_ms ? readDotsMarkup : deliveredDotMarkup}</div>`;
+  }
+  return `<div class="timeline-meta"><span class="meta-warn">${e(messageLabels.get(msg.status) ?? '状态未知')}</span>${online && retryMessageStatus(msg.status) ? button('重试', 'retry-message', { id: msg.message_id, css: 'link', blocked: busy }) : ''}</div>`;
+}
 const messageKey = (message) => JSON.stringify([message.sender_id, message.message_id]);
 const canPreviewMarkdown = (message) => message.format === 'markdown'
   && Array.isArray(message.markdown) && message.markdown.length > 0;
@@ -521,11 +536,40 @@ function renderMarkdown(nodes) {
   try { return children(nodes); } catch { return ''; }
 }
 
+export function renderStickerBubble(msg, online, busy) {
+  const outgoing = isOutgoing(msg);
+  const sticker = msg.sticker;
+  if (!sticker) {
+    return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}"><div class="msg-bubble">[表情]</div></article>`;
+  }
+  if (msg.recalled_at_ms) {
+    return `<article class="timeline-row recalled"><div class="recalled-bubble"><span>${outgoing ? '你撤回了一条表情消息' : '对方撤回了一条表情消息'}</span></div></article>`;
+  }
+  const available = sticker.asset_state === 'available';
+  const previewPath = available ? (sticker.original_path || sticker.thumb_path) : sticker.thumb_path;
+  const placeholder = !previewPath
+    ? `<div class="sticker-placeholder"><strong>${e(sticker.title || '表情')}</strong><span>${sticker.asset_state === 'missing' ? '原始文件未接收' : '正在获取表情…'}</span></div>`
+    : '';
+  const pending = sticker.asset_state === 'pending' && previewPath ? '<span class="sticker-state">正在接收原图…</span>' : '';
+  const menuSlot = outgoing
+    ? (msg.status === 'pending' ? bubbleLoadingSlot : bubbleMenuButton(messageKey(msg), 'message'))
+    : '';
+  return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
+    <div class="timeline-time"><time>${e(formatMessageTime(msg.created_at_ms))}</time></div>
+    <div class="bubble-line sticker-bubble-line">
+      ${menuSlot}
+      <div class="sticker-bubble" data-sticker-hash="${e(sticker.hash)}" title="${e(sticker.pack_name ? `${sticker.pack_name} · ${sticker.title}` : sticker.title)}">
+        ${previewPath ? `<img class="sticker-img" data-sticker-path="${e(previewPath)}" data-sticker-thumb="${e(sticker.thumb_path || '')}" alt="${e(sticker.title || '表情')}">` : ''}
+        ${placeholder}${pending}
+      </div>
+      ${outgoing ? '' : bubbleMenuButton(messageKey(msg), 'message')}
+    </div>
+    ${outgoingStatusMeta(msg, online, busy)}
+  </article>`;
+}
+
 function renderTextBubble(msg, online, busy, sourceMessageKeys) {
   const outgoing = isOutgoing(msg);
-  const retry = retryMessageStatus(msg.status);
-  const read = outgoing && msg.status === 'acknowledged' && msg.read_at_ms;
-  const statusLabel = read ? '已读' : (messageLabels.get(msg.status) ?? '状态未知');
   if (msg.recalled_at_ms) {
     return `<article class="timeline-row recalled">
       <div class="recalled-bubble"><span>${outgoing ? '你撤回了一条消息' : '对方撤回了一条消息'}</span>
@@ -535,17 +579,17 @@ function renderTextBubble(msg, online, busy, sourceMessageKeys) {
   }
   const key = messageKey(msg);
   const rich = !sourceMessageKeys.has(key) && canPreviewMarkdown(msg) ? renderMarkdown(msg.markdown) : '';
+  const menuSlot = outgoing
+    ? (msg.status === 'pending' ? bubbleLoadingSlot : bubbleMenuButton(key, 'message'))
+    : '';
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
     <div class="timeline-time"><time>${e(formatMessageTime(msg.created_at_ms))}</time></div>
     <div class="bubble-line text-bubble-line">
-      ${outgoing ? bubbleMenuButton(key, 'message') : ''}
+      ${menuSlot}
       <div class="msg-bubble${rich ? ' markdown-bubble' : ''}" data-message-key="${e(key)}">${rich || e(msg.text)}</div>
       ${outgoing ? '' : bubbleMenuButton(key, 'message')}
     </div>
-    ${outgoing ? `<div class="timeline-meta">
-      <span class="${retry ? 'meta-warn' : read ? 'meta-read' : ''}">${e(statusLabel)}</span>
-      ${online && retry ? button('重试', 'retry-message', { id: msg.message_id, css: 'link', blocked: busy }) : ''}
-    </div>` : ''}
+    ${outgoingStatusMeta(msg, online, busy)}
   </article>`;
 }
 
@@ -580,6 +624,9 @@ function renderImageBubble(file, busy, rateText) {
   const unfinished = file.status === 'pending' || file.status === 'accepted' || file.status === 'transferring';
   const read = outgoing && file.read_at_ms;
   const statusLabel = unfinished ? '发送中…' : (read ? '已读' : (outgoing ? '已发送' : '收到图片'));
+  const statusMarkup = outgoing && !unfinished && file.status === 'completed'
+    ? (read ? readDotsMarkup : deliveredDotMarkup)
+    : `<span class="${read ? 'meta-read' : ''}">${e(statusLabel)}</span>`;
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
     <div class="timeline-time"><time>${e(formatMessageTime(file.created_at_ms))}</time></div>
     <div class="bubble-line">
@@ -592,7 +639,7 @@ function renderImageBubble(file, busy, rateText) {
       ${outgoing ? '' : bubbleMenuButton(file.file_id, 'file')}
     </div>
     <div class="timeline-meta">
-      <span class="${read ? 'meta-read' : ''}">${e(statusLabel)}</span>${rateText ? ` <span class="file-rate" aria-label="传输速度 ${e(rateText)}">${e(rateText)}</span>` : ''}
+      ${statusMarkup}${rateText ? ` <span class="file-rate" aria-label="传输速度 ${e(rateText)}">${e(rateText)}</span>` : ''}
     </div>
   </article>`;
 }
@@ -639,7 +686,9 @@ export function renderFileBubble(file, online, busy = false, bytesPerSecond = nu
       </div>
       ${outgoing ? '' : bubbleMenuButton(file.file_id, 'file')}
     </div>
-    <div class="timeline-meta"><span class="${outgoing && file.read_at_ms ? 'meta-read' : ''}">${e(outgoing ? (file.read_at_ms ? '发出文件 · 已读' : '发出文件') : '收到文件')}</span></div>
+    <div class="timeline-meta">${outgoing && file.status === 'completed'
+      ? (file.read_at_ms ? readDotsMarkup : deliveredDotMarkup)
+      : `<span class="${outgoing && file.read_at_ms ? 'meta-read' : ''}">${e(outgoing ? (file.read_at_ms ? '发出文件 · 已读' : '发出文件') : '收到文件')}</span>`}</div>
   </article>`;
 }
 
@@ -1020,10 +1069,75 @@ function renderChatTimeline(state) {
   const loadingOlder = chat.loadingOlder ? '<div class="chat-loading-older" role="status">正在加载更早消息…</div>' : '';
   const body = items.length ? items.map(({ type, data }) => type === 'file'
     ? renderFileBubble(data, online, chat.busy, chat.fileTransferRates.get(data.file_id)?.bytesPerSecond)
-    : renderTextBubble(data, online, chat.busy, chat.markdownSourceKeys)).join('')
+    : data.sticker
+      ? renderStickerBubble(data, online, chat.busy)
+      : renderTextBubble(data, online, chat.busy, chat.markdownSourceKeys)).join('')
     : `<p class="chat-empty">${chat.loading ? '正在读取聊天和文件记录…' : `暂无消息或文件记录。${online ? '可将普通文件拖入窗口发送。' : ''}`}</p>`;
   const newMessages = chat.hasNewMessages ? '<button type="button" class="new-messages-pill" data-action="scroll-latest">有新消息</button>' : '';
   return `${loadingOlder}${body}${newMessages}`;
+}
+
+export function renderStickerPanel(state) {
+  if (!state.stickerPickerOpen) return '';
+  const packs = state.stickerPacks;
+  if (!packs) {
+    return `<div class="sticker-picker" role="dialog" aria-label="表情选择器">
+      <div class="sticker-picker-body"><p class="sticker-empty">正在读取表情包…</p></div>
+    </div>`;
+  }
+  const busy = state.busy.has('sticker');
+  const builtin = packs.find((pack) => pack.builtin) || { id: 'builtin', name: '默认表情', entries: [] };
+  const customPacks = packs.filter((pack) => !pack.builtin);
+  const favoritesPack = customPacks.find((pack) => pack.name === '收到的表情');
+  const packTabs = customPacks.filter((pack) => pack !== favoritesPack);
+  const requestedTab = state.stickerActiveTab || 'default';
+  const activeCustom = packTabs.find((pack) => pack.id === requestedTab);
+  const mode = requestedTab === 'favorites' ? 'favorites' : activeCustom ? 'pack' : 'default';
+  const title = mode === 'default' ? '默认表情' : mode === 'favorites' ? '收藏表情' : activeCustom.name;
+  const allEntries = new Map();
+  for (const pack of [builtin, ...customPacks]) {
+    for (const entry of pack.entries || []) {
+      if (!allEntries.has(entry.hash)) allEntries.set(entry.hash, entry);
+    }
+  }
+  const entryButton = (entry) => `<button type="button" class="sticker-pick-item" data-action="send-sticker" data-id="${e(entry.hash)}" title="${e(entry.title)}" aria-label="${e(entry.title)}"${disabled(busy)}>
+    <img data-sticker-thumb-hash="${e(entry.hash)}"${entry.thumb_path ? ` data-sticker-thumb-fallback="${e(entry.thumb_path)}"` : ''} alt="${e(entry.title)}">
+  </button>`;
+  const grid = (entries, emptyText) => entries.length
+    ? `<div class="sticker-grid">${entries.map(entryButton).join('')}</div>`
+    : `<p class="sticker-empty">${e(emptyText)}</p>`;
+  const recentEntries = (state.stickerRecent || []).map((hash) => allEntries.get(hash)).filter(Boolean).slice(0, 12);
+  let body = '';
+  if (mode === 'default') {
+    if (recentEntries.length) {
+      body += `<section class="sticker-section"><h4>最近使用</h4>${grid(recentEntries, '')}</section>`;
+    }
+    body += `<section class="sticker-section"><h4>${e(builtin.name || '默认表情')}</h4>${grid(builtin.entries || [], '暂无内置表情')}</section>`;
+  } else if (mode === 'favorites') {
+    body = grid(favoritesPack?.entries || [], '暂无收藏表情，收到贴纸后点「添加到表情」即可收藏。');
+  } else {
+    body = grid(activeCustom.entries || [], '这个表情包里还没有表情。');
+  }
+  const headerActions = mode === 'pack'
+    ? button('删除表情包', 'delete-sticker-pack', { id: activeCustom.id, css: 'btn-link', blocked: busy })
+    : '';
+  const tabs = [
+    `<button type="button" class="sticker-tab${mode === 'default' ? ' active' : ''}" data-action="select-sticker-tab" data-id="default" title="默认表情" aria-label="默认表情" aria-selected="${mode === 'default'}">${icon('sticker')}</button>`,
+    `<button type="button" class="sticker-tab${mode === 'favorites' ? ' active' : ''}" data-action="select-sticker-tab" data-id="favorites" title="收藏表情" aria-label="收藏表情" aria-selected="${mode === 'favorites'}">${icon('heart')}</button>`,
+    ...packTabs.map((pack) => {
+      const coverHash = pack.cover_hash || pack.entries?.[0]?.hash || '';
+      const active = mode === 'pack' && activeCustom?.id === pack.id;
+      return `<button type="button" class="sticker-tab${active ? ' active' : ''}" data-action="select-sticker-tab" data-id="${e(pack.id)}" title="${e(pack.name)}" aria-label="${e(pack.name)}" aria-selected="${active}">
+        ${coverHash ? `<img data-sticker-thumb-hash="${e(coverHash)}" alt="">` : `<span>${e(pack.name.slice(0, 1))}</span>`}
+      </button>`;
+    }),
+    `<button type="button" class="sticker-tab sticker-tab-add" data-action="import-sticker-folder" title="导入表情包文件夹" aria-label="导入表情包文件夹"${disabled(busy)}>${icon('folder')}</button>`,
+  ].join('');
+  return `<div class="sticker-picker" role="dialog" aria-label="表情选择器">
+    <div class="sticker-picker-head"><strong>${e(title)}</strong><div class="section-actions">${headerActions}</div></div>
+    <div class="sticker-picker-body">${body}</div>
+    <div class="sticker-tabbar" role="tablist" aria-label="表情分类">${tabs}</div>
+  </div>`;
 }
 
 function renderChatComposer(state) {
@@ -1039,17 +1153,20 @@ function renderChatComposer(state) {
     ? '<span class="chat-composer-hint" role="status">当前连接不支持 Markdown，对方将看到源文。</span>'
     : '';
   const replacement = chat.reedit ? `<div class="chat-clear-bar" role="status"><span>撤回消息与当前草稿格式不同。替换会丢弃当前草稿。</span><div class="section-actions">${cancellation('cancel-reedit')}${button('替换草稿', 'confirm-reedit', { css: 'btn-sm btn-danger' })}</div></div>` : '';
-  return online ? `${relayBanner}${replacement}<form class="chat-composer" data-form="message">
+  return online ? `${relayBanner}${replacement}<div class="chat-composer-anchor">${renderStickerPanel(state)}<form class="chat-composer" data-form="message">
     <div class="chat-composer-box">
       <textarea id="chat-text" rows="2" aria-label="消息" placeholder="输入要加密发送的消息…" autocomplete="off">${e(chat.draft)}</textarea>
       <div class="chat-composer-actions">
         <span class="chat-composer-hint">Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件</span>
-        <button type="button" class="chat-format-btn" data-action="toggle-markdown" aria-pressed="${chat.draftFormat === 'markdown'}" aria-label="Markdown" title="仅将当前消息以 Markdown 发送">${icon('markdown')}</button>
-        <button type="submit" class="chat-send-btn" id="send-message-button" aria-label="发送" title="发送"${disabled(blocked)}>${icon('sendUp')}</button>
+        <div class="chat-composer-buttons">
+          <button type="button" class="chat-format-btn" data-action="toggle-sticker-picker" aria-pressed="${state.stickerPickerOpen}" aria-label="表情" title="选择表情">${icon('sticker')}</button>
+          <button type="button" class="chat-format-btn" data-action="toggle-markdown" aria-pressed="${chat.draftFormat === 'markdown'}" aria-label="Markdown" title="仅将当前消息以 Markdown 发送">${icon('markdown')}</button>
+          <button type="submit" class="chat-send-btn" id="send-message-button" aria-label="发送" title="发送"${disabled(blocked)}>${icon('sendUp')}</button>
+        </div>
       </div>
       ${markdownFallback}
     </div>
-  </form>` : '<div class="chat-offline-banner" role="status">设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。</div>';
+  </form></div>` : '<div class="chat-offline-banner" role="status">设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。</div>';
 }
 
 const settingGroup = (title, content) => `<section class="settings-group"><h2>${e(title)}</h2><div class="settings-card">${content}</div></section>`;
@@ -1205,6 +1322,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     nameEditing: false, relayEditing: false, toast: null,
     update: { status: 'idle' },
     dismissedUpdateVersion: dismissedStored,
+    stickerPacks: null, stickerPickerOpen: false, stickerActiveTab: 'default', stickerRecent: [],
   };
 
   if (root.className === 'boot-screen') root.className = '';
@@ -1333,7 +1451,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       else positionContextMenu();
     }
     if (provideFocus) header.querySelector('h1')?.focus({ preventScroll: true });
-    if (chatPage) hydrateChatImages();
+    if (chatPage) { hydrateChatImages(); hydrateStickerImages(); hydrateStickerThumbs(); }
   }
 
   const imageThumbnailCache = new Map();
@@ -1362,6 +1480,101 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       });
     });
   }
+
+  const stickerPreviewCache = new Map();
+  const stickerThumbCache = new Map();
+  let stickerVisibilityObserver;
+
+  function hydrateStickerThumbs() {
+    if (closing) return;
+    root.querySelectorAll('img[data-sticker-thumb-hash]').forEach((img) => {
+      const hash = img.dataset.stickerThumbHash;
+      if (!hash || img.dataset.thumbBound === hash) return;
+      img.dataset.thumbBound = hash;
+      const cached = stickerThumbCache.get(hash);
+      if (cached) { img.src = cached; img.dataset.thumbLoaded = '1'; return; }
+      void call('sticker_thumb', { hashHex: hash }).then((src) => {
+        if (typeof src !== 'string' || !src) return;
+        stickerThumbCache.set(hash, src);
+        if (img.isConnected && img.dataset.thumbBound === hash) {
+          img.src = src;
+          img.dataset.thumbLoaded = '1';
+        }
+      }).catch(() => {
+        const fallback = img.dataset.stickerThumbFallback;
+        if (!fallback) return;
+        void call('image_thumbnail', { path: fallback }).then((src) => {
+          if (typeof src === 'string' && src && img.isConnected) { img.src = src; img.dataset.thumbLoaded = '1'; }
+        }).catch(() => { img.dataset.thumbLoaded = 'error'; });
+      });
+    });
+  }
+
+  function stickerFallbackVisible(img, fallbackPath, fallbackData) {
+    if (fallbackData) { img.src = fallbackData; return; }
+    if (!fallbackPath) return;
+    void call('image_thumbnail', { path: fallbackPath }).then((src) => {
+      if (typeof src === 'string' && src) { img.src = src; }
+    }).catch(() => {});
+  }
+
+  function hydrateStickerImages() {
+    if (closing) return;
+    root.querySelectorAll('img[data-sticker-path]').forEach((img) => {
+      const path = img.dataset.stickerPath;
+      if (!path || img.dataset.stickerBound === path) return;
+      img.dataset.stickerBound = path;
+      if (!stickerVisibilityObserver && typeof hostWindow.IntersectionObserver === 'function') {
+        stickerVisibilityObserver = new hostWindow.IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            const node = entry.target;
+            const target = node.dataset?.stickerPath;
+            if (!target) continue;
+            if (entry.isIntersecting && !hostWindow.document?.hidden) {
+              const data = stickerPreviewCache.get(target);
+              if (data) { node.src = data; node.dataset.stickerPlaying = '1'; }
+            } else if (node.dataset.stickerPlaying === '1') {
+              node.dataset.stickerPlaying = '0';
+              stickerFallbackVisible(node, node.dataset.stickerThumb, imageThumbnailCache.get(node.dataset.stickerThumb || ''));
+            }
+          }
+        });
+      }
+      stickerVisibilityObserver?.observe(img);
+      const cached = stickerPreviewCache.get(path);
+      if (cached) { img.src = cached; img.dataset.stickerPlaying = '1'; img.dataset.loaded = '1'; return; }
+      const thumbCached = imageThumbnailCache.get(img.dataset.stickerThumb || '');
+      if (thumbCached) { img.src = thumbCached; }
+      img.dataset.loaded = 'pending';
+      void call('sticker_preview', { path }).then((src) => {
+        if (typeof src !== 'string' || !src) return;
+        stickerPreviewCache.set(path, src);
+        if (img.isConnected && img.dataset.stickerBound === path) {
+          img.src = src;
+          img.dataset.stickerPlaying = '1';
+          img.dataset.loaded = '1';
+        }
+      }).catch(() => {
+        void call('image_thumbnail', { path }).then((src) => {
+          if (typeof src === 'string' && src && img.isConnected) { img.src = src; img.dataset.loaded = '1'; }
+        }).catch(() => { img.dataset.loaded = 'error'; });
+      });
+    });
+  }
+
+  function pauseStickersForVisibility() {
+    const hidden = Boolean(hostWindow.document?.hidden);
+    root.querySelectorAll('img[data-sticker-path]').forEach((img) => {
+      if (hidden) {
+        img.dataset.stickerPlaying = '0';
+        stickerFallbackVisible(img, img.dataset.stickerThumb, imageThumbnailCache.get(img.dataset.stickerThumb || ''));
+      } else {
+        const data = stickerPreviewCache.get(img.dataset.stickerPath);
+        if (data) { img.src = data; img.dataset.stickerPlaying = '1'; }
+      }
+    });
+  }
+  hostWindow.document?.addEventListener?.('visibilitychange', pauseStickersForVisibility);
 
   function tickCountdown() {
     if (closing || !state.pairingActive) return;
@@ -1933,6 +2146,18 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     return !closing && chat && state.chat === chat && Boolean(onlineInfo(state, chatDevice(state)));
   }
 
+  async function addStickerToFavorites(chat, sticker) {
+    await runChat('无法添加到收藏表情。', async (activeChat) => {
+      await requireSuccess('add_sticker_to_pack', {
+        hashHex: sticker.hash, packId: null, packName: '收到的表情', title: sticker.title ?? null,
+      }, '无法添加到收藏表情。');
+      const packs = await call('sticker_packs').catch(() => null);
+      if (!closing && Array.isArray(packs)) state.stickerPacks = packs;
+      showToast('已收藏表情');
+    }, false);
+    void chat;
+  }
+
   async function runChat(failure, work, requiresOnline = true) {
     const chat = state.chat;
     if (closing || !chat || chat.busy || (requiresOnline && !chatAvailable(chat))) return;
@@ -2295,6 +2520,76 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       }
       case 'confirm-pairing': case 'reject-pairing': case 'clear-pairing': pairingAction(action, id); break;
       case 'pick-offer-dir': case 'accept-offer': case 'reject-offer': offerAction(action, id); break;
+      case 'toggle-sticker-picker': {
+        const opening = !state.stickerPickerOpen;
+        state.stickerPickerOpen = opening;
+        if (opening) {
+          if (!state.stickerActiveTab) state.stickerActiveTab = 'default';
+          void call('sticker_packs').then((packs) => {
+            if (!closing && Array.isArray(packs)) { state.stickerPacks = packs; render(); }
+          }).catch(() => { if (!closing) showToast('无法读取表情包。', true); });
+        }
+        render();
+        break;
+      }
+      case 'select-sticker-tab': {
+        if (!id) break;
+        state.stickerActiveTab = id;
+        render();
+        break;
+      }
+      case 'send-sticker': {
+        if (!id) break;
+        state.stickerPickerOpen = false;
+        state.stickerRecent = [id, ...(state.stickerRecent || []).filter((item) => item !== id)].slice(0, 24);
+        render();
+        void runChat('表情发送失败，请重试。', (chat) => requireSuccess('send_sticker', { peerId: chat.peerId, hashHex: id }, '表情发送失败，请重试。'));
+        break;
+      }
+      case 'import-sticker-folder': {
+        void (async () => {
+          try {
+            const picked = await call('pick_sticker_folder');
+            if (!picked || closing) return;
+            const previousIds = new Set((state.stickerPacks || []).map((pack) => pack.id));
+            state.busy.add('sticker'); render();
+            const packs = await call('import_sticker_pack', { path: picked, isZip: false });
+            if (!closing) {
+              state.stickerPacks = Array.isArray(packs) ? packs : state.stickerPacks;
+              const added = (state.stickerPacks || []).find((pack) => !pack.builtin && !previousIds.has(pack.id));
+              if (added) state.stickerActiveTab = added.id;
+              showToast('表情包已导入');
+            }
+          } catch (error) {
+            if (!closing) showToast(errorText(error, '表情包导入失败。'), true);
+          } finally {
+            if (!closing) { state.busy.delete('sticker'); render(); }
+          }
+        })();
+        break;
+      }
+      case 'delete-sticker-pack': {
+        if (!id) break;
+        void (async () => {
+          try {
+            const packs = await call('delete_sticker_pack', { packId: id });
+            if (!closing) {
+              state.stickerPacks = Array.isArray(packs) ? packs : state.stickerPacks;
+              if (state.stickerActiveTab === id) state.stickerActiveTab = 'default';
+              render();
+            }
+          } catch (error) {
+            if (!closing) showToast(errorText(error, '删除表情包失败。'), true);
+          }
+        })();
+        break;
+      }
+      case 'add-sticker': {
+        if (!id) break;
+        const sticker = state.chat?.messages.find((item) => item.sticker?.hash === id)?.sticker;
+        if (sticker && sticker.pack_kind !== 'builtin') void addStickerToFavorites(state.chat, sticker);
+        break;
+      }
       case 'retry-message': {
         const message = state.chat?.messages.find((item) => String(item.message_id) === id && isOutgoing(item) && retryMessageStatus(item.status));
         if (message) void runChat('重试发送失败。', (chat) => requireSuccess('retry_message', { peerId: chat.peerId, messageId: message.message_id }, '重试发送失败。'));
@@ -2550,6 +2845,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         render();
       } else connectPairing(endpoint.host, endpoint.port);
     } else if (form === 'message') {
+      if (state.stickerPickerOpen) {
+        state.stickerPickerOpen = false;
+        render();
+      }
       if (state.chat?.draft.trim()) void runChat('消息发送失败，请重试。', async (chat) => {
         const { draft, draftFormat: format, draftRevision } = chat;
         const text = format === 'markdown' ? draft : draft.trim();
@@ -2824,6 +3123,15 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       const display = markdownDisplayAction(message);
       if (display) addItem(display.title, display.run);
       addItem(message.format === 'markdown' ? '复制 Markdown 源文' : '复制', () => copyText(message.text));
+      if (message.sticker && !isOutgoing(message)
+          && message.sticker.pack_kind === 'custom'
+          && message.sticker.asset_state === 'available') {
+        addItem('收藏表情', () => {
+          const current = contextMessage(chat, id);
+          if (!current?.sticker || current.sticker.pack_kind === 'builtin') return;
+          void addStickerToFavorites(chat, current.sticker);
+        });
+      }
       if (isOutgoing(message) && message.status === 'acknowledged' && chatAvailable(chat)) {
         addItem('撤回', () => {
           if (contextMessage(chat, id)?.status !== 'acknowledged') return;
@@ -2943,6 +3251,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (closing) return;
     if (event.key === 'Escape') {
       closeContextMenu();
+      if (state.stickerPickerOpen) {
+        state.stickerPickerOpen = false;
+        render();
+      }
       return;
     }
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -2954,6 +3266,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   }
 
   root.addEventListener('click', click);
+  root.ownerDocument.addEventListener('click', (event) => {
+    if (closing || !state.stickerPickerOpen) return;
+    if (event.target.closest?.('.sticker-picker') || event.target.closest?.('button[data-action="toggle-sticker-picker"]')) return;
+    state.stickerPickerOpen = false;
+    render();
+  });
   root.addEventListener('input', input);
   root.addEventListener('change', change);
   root.addEventListener('submit', submitForm);

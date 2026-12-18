@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dropcat_storage::{
     Direction as StoredDirection, EndpointTransport, FileKind as StoredFileKind,
     MessageFormat, MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState,
-    TimelineKind as StoredTimelineKind, TransferStatus as StoredTransferStatus,
+    StickerAssetState as StoredStickerAssetState, StickerMessage as StoredStickerMessage,
+    StickerPackKind as StoredStickerPackKind, TimelineKind as StoredTimelineKind,
+    TransferStatus as StoredTransferStatus,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ConnectionCommon, ServerConnection};
@@ -34,6 +36,10 @@ use crate::service::{
     CoreService, RECALL_OUTCOME_ALREADY_COMPLETED, RECALL_OUTCOME_APPLIED,
     RECALL_OUTCOME_NOT_FOUND, RECALL_OUTCOME_REJECTED, FILE_RESUME_WAITING,
 };
+use crate::sticker::{
+    decode_sticker_plaintext, encode_sticker_plaintext, StickerHash, StickerMime, StickerPlaintext,
+    STICKER_PACK_KIND_BUILTIN, STICKER_PACK_KIND_CUSTOM,
+};
 use crate::tls_identity::{
     build_client_config, build_dynamic_server_config, derive_message_session_from_tls_auto_salt,
     export_tls_secret, extract_authenticated_peer, validate_p256_spki, ExternalP256Signer,
@@ -46,7 +52,8 @@ use crate::wire::{
     WireFrame, LARGE_FILE_CHUNK_BYTES, LARGE_FILE_CHUNK_MINOR, MAX_FILES_PER_OFFER,
     normalize_markdown_source, DeviceRelayControl, DeviceRelayPurpose, DEVICE_RELAY_MINOR,
     FORMATTED_MESSAGE_MINOR, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES, PathSwitchStep,
-    PATH_SWITCH_MINOR,
+    PATH_SWITCH_MINOR, MAX_STICKER_CHUNK_BYTES, STICKER_MINOR, StickerAckState,
+    StickerBlobStatus,
 };
 use crate::{CoreError, DeviceId, MessageId, CRYPTO_PROTOCOL_VERSION};
 
@@ -463,6 +470,34 @@ struct OutgoingFileRequest {
     started: bool,
     resume_until: Option<Instant>,
     cancel: Arc<AtomicBool>,
+}
+
+const STICKER_WINDOW_CHUNKS: u32 = 8;
+const STICKER_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum StickerFlowEvent {
+    Credit(u32),
+    Result(StickerBlobStatus),
+}
+
+struct IncomingStickerBlob {
+    peer_key: String,
+    message_id_hex: String,
+    hash: [u8; 32],
+    expected_size: u64,
+    offset: u64,
+    hasher: Sha256,
+    temp_path: PathBuf,
+    file: Option<File>,
+    received_any: bool,
+}
+
+#[derive(Default)]
+struct StickerRuntimeState {
+    /// key: (conn_id, message_id_hex)
+    incoming: HashMap<(u64, String), IncomingStickerBlob>,
+    /// Outgoing blob sender credit channels, keyed by (conn_id, message_id_hex).
+    flows: HashMap<(u64, String), mpsc::Sender<StickerFlowEvent>>,
 }
 
 #[derive(Default)]
@@ -913,6 +948,7 @@ pub struct LanRuntime {
     pairing: Arc<Mutex<ActivePairingStore>>,
     online_peers: Arc<Mutex<HashMap<String, OnlinePeerEntry>>>,
     file_transfers: Arc<Mutex<FileTransferStore>>,
+    sticker_runtime: Mutex<StickerRuntimeState>,
     file_admission_changed: Condvar,
     transport_registry: TransportRegistry,
     peer_paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
@@ -1055,6 +1091,7 @@ impl LanRuntime {
             pairing: Arc::new(Mutex::new(ActivePairingStore::default())),
             online_peers: Arc::new(Mutex::new(HashMap::new())),
             file_transfers: Arc::new(Mutex::new(FileTransferStore::default())),
+            sticker_runtime: Mutex::default(),
             file_admission_changed: Condvar::new(),
             transport_registry: TransportRegistry::new(),
             peer_paths: Arc::new(Mutex::new(HashMap::new())),
@@ -2098,9 +2135,212 @@ impl LanRuntime {
         Ok(msg_id_hex)
     }
 
+    /// Sends a sticker message from the local built-in or custom library.
+    /// Peers supporting the sticker frame receive a self-contained encrypted
+    /// message (metadata + thumbnail) and fetch the original blob only on Need;
+    /// older peers receive the original as an image or confirmed file instead.
+    pub fn send_sticker_message(
+        self: &Arc<Self>,
+        peer_id: &str,
+        hash_hex: &str,
+    ) -> Result<String, CoreError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::Unavailable);
+        }
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        let (meta, thumb) = self.service.sticker_send_info(hash_hex)?;
+        let (outgoing, crypto, pending_acks, peer_minor) = {
+            let guard = self.online_peers.lock().map_err(|_| CoreError::Unavailable)?;
+            let Some(entry) = guard.get(peer_id) else {
+                return Err(CoreError::Unavailable);
+            };
+            (
+                entry.outgoing.clone(),
+                Arc::clone(&entry.crypto),
+                Arc::clone(&entry.pending_acks),
+                entry.peer_minor,
+            )
+        };
+        let msg_id_bytes = generate_message_id_bytes()?;
+        let msg_id_hex = hex_encode_16(&msg_id_bytes);
+        let created_at_ms = current_unix_millis();
+        let sender_hex = self.local_id.to_string();
+        self.service.prepare_outgoing_sticker_message(
+            &sender_hex,
+            peer_id,
+            &msg_id_hex,
+            meta.clone(),
+            created_at_ms,
+        )?;
+        if peer_minor < STICKER_MINOR {
+            return match self.downgrade_sticker_send(peer_id, hash_hex, meta.byte_size) {
+                Ok(()) => {
+                    let _ = self.service.mark_outgoing_message_status(
+                        &sender_hex,
+                        &msg_id_hex,
+                        StoredMessageStatus::Acknowledged,
+                    );
+                    Ok(msg_id_hex)
+                }
+                Err(err) => {
+                    let _ = self.service.mark_outgoing_message_status(
+                        &sender_hex,
+                        &msg_id_hex,
+                        StoredMessageStatus::Failed,
+                    );
+                    Err(err)
+                }
+            };
+        }
+        let mime = StickerMime::from_str(&meta.mime).ok_or(CoreError::InvalidInput)?;
+        let pack_kind = match meta.pack_kind {
+            StoredStickerPackKind::Builtin => STICKER_PACK_KIND_BUILTIN,
+            StoredStickerPackKind::Custom => STICKER_PACK_KIND_CUSTOM,
+        };
+        let plaintext = encode_sticker_plaintext(&StickerPlaintext {
+            timestamp: created_at_ms,
+            hash,
+            byte_size: meta.byte_size.max(0) as u64,
+            mime,
+            pack_kind,
+            pack_name: meta.pack_name.clone(),
+            title: meta.title.clone(),
+            thumb,
+        })?;
+        if let Ok(mut pending) = pending_acks.lock() {
+            pending.retain(|(id, _)| id != &msg_id_hex);
+            pending.push((msg_id_hex.clone(), Instant::now()));
+        }
+        let send_result = (|| {
+            let mut session = crypto.lock().map_err(|_| CoreError::Unavailable)?;
+            let encrypted = session
+                .encrypt_with_aad(MessageId(msg_id_bytes), &plaintext, MessageAad::Sticker)
+                .map_err(|_| CoreError::Unavailable)?;
+            outgoing
+                .send(WireFrame::StickerMessageEncrypted {
+                    seq: encrypted.seq,
+                    message_id: msg_id_bytes,
+                    ciphertext: encrypted.ciphertext,
+                })
+                .map_err(|_| CoreError::Unavailable)
+        })();
+        if let Err(err) = send_result {
+            if let Ok(mut pending) = pending_acks.lock() {
+                pending.retain(|(id, _)| id != &msg_id_hex);
+            }
+            let _ = self.service.mark_outgoing_message_status(
+                &sender_hex,
+                &msg_id_hex,
+                StoredMessageStatus::Failed,
+            );
+            return Err(err);
+        }
+        Ok(msg_id_hex)
+    }
+
+    fn downgrade_sticker_send(
+        self: &Arc<Self>,
+        peer_id: &str,
+        hash_hex: &str,
+        byte_size: i64,
+    ) -> Result<(), CoreError> {
+        let (path, _) = self.service.sticker_export_path(hash_hex)?;
+        let name_is_image = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_supported_image_name);
+        let size = u64::try_from(byte_size).unwrap_or(u64::MAX);
+        if name_is_image && size > 0 && size <= MAX_IMAGE_BYTES {
+            self.send_images(peer_id, vec![path]).map(|_| ())
+        } else {
+            self.send_files(peer_id, vec![path]).map(|_| ())
+        }
+    }
+
+    fn retry_sticker_message(
+        self: &Arc<Self>,
+        peer_id: &str,
+        message_id_hex: &str,
+        msg_id_bytes: [u8; 16],
+        created_at_ms: i64,
+        sticker: &StoredStickerMessage,
+        outgoing: SessionSender,
+        crypto: Arc<Mutex<MessageCryptoSession>>,
+        pending_acks: Arc<Mutex<Vec<(String, Instant)>>>,
+        peer_minor: u16,
+    ) -> Result<(), CoreError> {
+        let sender_hex = self.local_id.to_string();
+        if peer_minor < STICKER_MINOR {
+            return match self.downgrade_sticker_send(peer_id, &sticker.hash, sticker.byte_size) {
+                Ok(()) => {
+                    let _ = self.service.mark_outgoing_message_status(
+                        &sender_hex,
+                        message_id_hex,
+                        StoredMessageStatus::Acknowledged,
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = self.service.mark_outgoing_message_status(
+                        &sender_hex,
+                        message_id_hex,
+                        StoredMessageStatus::Failed,
+                    );
+                    Err(err)
+                }
+            };
+        }
+        let hash = StickerHash::parse_hex(&sticker.hash).ok_or(CoreError::InvalidInput)?;
+        let mime = StickerMime::from_str(&sticker.mime).ok_or(CoreError::InvalidInput)?;
+        let pack_kind = match sticker.pack_kind {
+            StoredStickerPackKind::Builtin => STICKER_PACK_KIND_BUILTIN,
+            StoredStickerPackKind::Custom => STICKER_PACK_KIND_CUSTOM,
+        };
+        let thumb = self.service.sticker_thumb_for_message(sticker)?;
+        let plaintext = encode_sticker_plaintext(&StickerPlaintext {
+            timestamp: created_at_ms,
+            hash,
+            byte_size: sticker.byte_size.max(0) as u64,
+            mime,
+            pack_kind,
+            pack_name: sticker.pack_name.clone(),
+            title: sticker.title.clone(),
+            thumb,
+        })?;
+        if let Ok(mut pending) = pending_acks.lock() {
+            pending.retain(|(id, _)| id != message_id_hex);
+            pending.push((message_id_hex.to_owned(), Instant::now()));
+        }
+        let send_result = (|| {
+            let mut session = crypto.lock().map_err(|_| CoreError::Unavailable)?;
+            let encrypted = session
+                .encrypt_with_aad(MessageId(msg_id_bytes), &plaintext, MessageAad::Sticker)
+                .map_err(|_| CoreError::Unavailable)?;
+            outgoing
+                .send(WireFrame::StickerMessageEncrypted {
+                    seq: encrypted.seq,
+                    message_id: msg_id_bytes,
+                    ciphertext: encrypted.ciphertext,
+                })
+                .map_err(|_| CoreError::Unavailable)
+        })();
+        if let Err(err) = send_result {
+            if let Ok(mut pending) = pending_acks.lock() {
+                pending.retain(|(id, _)| id != message_id_hex);
+            }
+            let _ = self.service.mark_outgoing_message_status(
+                &sender_hex,
+                message_id_hex,
+                StoredMessageStatus::Failed,
+            );
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// 对处于 Failed/Unknown 状态的历史出站消息沿用原 `message_id` 发起幂等重试；
     /// 始终在当前连接加密上下文中分配全新单调序号与 nonce，绝不复用旧 nonce。
-    pub fn retry_text_message(&self, peer_id: &str, message_id_hex: &str) -> Result<(), CoreError> {
+    pub fn retry_text_message(self: &Arc<Self>, peer_id: &str, message_id_hex: &str) -> Result<(), CoreError> {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(CoreError::Unavailable);
         }
@@ -2125,6 +2365,19 @@ impl LanRuntime {
         let (msg, _) = self
             .service
             .prepare_retry_message(&sender_hex, peer_id, message_id_hex)?;
+        if let Some(sticker) = msg.sticker.clone() {
+            return self.retry_sticker_message(
+                peer_id,
+                message_id_hex,
+                msg_id_bytes,
+                msg.created_at,
+                &sticker,
+                outgoing,
+                crypto,
+                pending_acks,
+                peer_minor,
+            );
+        }
 
         if let Ok(mut pending) = pending_acks.lock() {
             pending.retain(|(id, _)| id != message_id_hex);
@@ -5171,6 +5424,9 @@ fn run_authenticated_session_loop(
                 | WireFrame::FileComplete { .. } | WireFrame::FileProgress { .. }
                 | WireFrame::FileResult { .. } | WireFrame::FileCancel { .. }
                 | WireFrame::FileResume { .. } | WireFrame::FileResumeResponse { .. }
+                | WireFrame::StickerMessageEncrypted { .. } | WireFrame::StickerMessageAck { .. }
+                | WireFrame::StickerBlobChunk { .. } | WireFrame::StickerBlobAck { .. }
+                | WireFrame::StickerBlobCancel { .. } | WireFrame::StickerBlobCredit { .. }
             ) {
                 continue;
             }
@@ -5304,6 +5560,153 @@ fn run_authenticated_session_loop(
                         &msg_id_hex,
                         StoredMessageStatus::Acknowledged,
                     );
+                }
+                WireFrame::StickerMessageEncrypted { seq, message_id, ciphertext } => {
+                    let decrypted = {
+                        let Ok(mut session) = shared_crypto.lock() else {
+                            protocol_error = true;
+                            break;
+                        };
+                        session.decrypt_with_aad(&EncryptedMessageFrame {
+                            seq,
+                            message_id: MessageId(message_id),
+                            ciphertext,
+                        }, MessageAad::Sticker)
+                    };
+                    let Ok(plain) = decrypted else {
+                        protocol_error = true;
+                        break;
+                    };
+                    let Ok(plaintext) = decode_sticker_plaintext(&plain) else {
+                        protocol_error = true;
+                        break;
+                    };
+                    if handle_incoming_sticker_message(
+                        rt,
+                        &peer_key,
+                        conn_id,
+                        message_id,
+                        plaintext,
+                        &tx,
+                    ) {
+                        protocol_error = true;
+                        break;
+                    }
+                }
+                WireFrame::StickerMessageAck { message_id, state } => {
+                    let msg_hex = hex_encode_16(&message_id);
+                    match state {
+                        StickerAckState::Have => {
+                            if let Ok(mut pending) = pending_acks.lock() {
+                                pending.retain(|(id, _)| id != &msg_hex);
+                            }
+                            let _ = rt.service.mark_outgoing_message_status(
+                                &local_key,
+                                &msg_hex,
+                                StoredMessageStatus::Acknowledged,
+                            );
+                        }
+                        StickerAckState::Need => {
+                            if let Ok(Some(message)) = rt.service.message_by_id(&local_key, &msg_hex) {
+                                if let Some(sticker) = message.sticker {
+                                    if let Some(hash) = StickerHash::parse_hex(&sticker.hash) {
+                                        let flow = rt.online_peers.lock().ok().and_then(|peers| {
+                                            peers.get(&peer_key).filter(|e| e.conn_id == conn_id)
+                                                .map(|e| (e.outgoing.clone(), Arc::clone(&e.crypto)))
+                                        });
+                                        if let Some((outgoing, crypto)) = flow {
+                                            start_sticker_blob_send(
+                                                rt,
+                                                conn_id,
+                                                outgoing,
+                                                crypto,
+                                                message_id,
+                                                hash.0,
+                                                sticker.byte_size.max(0) as u64,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                WireFrame::StickerBlobChunk { seq, message_id, hash, offset, ciphertext } => {
+                    let decrypted = {
+                        let Ok(mut session) = shared_crypto.lock() else {
+                            protocol_error = true;
+                            break;
+                        };
+                        session.decrypt_with_aad(&EncryptedMessageFrame {
+                            seq,
+                            message_id: MessageId(message_id),
+                            ciphertext,
+                        }, MessageAad::StickerBlob)
+                    };
+                    let Ok(plaintext) = decrypted else {
+                        protocol_error = true;
+                        break;
+                    };
+                    handle_incoming_sticker_chunk(
+                        rt,
+                        &peer_key,
+                        conn_id,
+                        message_id,
+                        hash,
+                        offset,
+                        plaintext,
+                        &tx,
+                    );
+                }
+                WireFrame::StickerBlobAck { message_id, hash, status } => {
+                    let msg_hex = hex_encode_16(&message_id);
+                    let _ = hash;
+                    if let Ok(mut sticker_state) = rt.sticker_runtime.lock() {
+                        if let Some(sender) = sticker_state.flows.remove(&(conn_id, msg_hex.clone())) {
+                            let _ = sender.send(StickerFlowEvent::Result(status));
+                        }
+                    }
+                    if let Ok(mut pending) = pending_acks.lock() {
+                        pending.retain(|(id, _)| id != &msg_hex);
+                    }
+                    let target_status = if status == StickerBlobStatus::Ok {
+                        StoredMessageStatus::Acknowledged
+                    } else {
+                        StoredMessageStatus::Failed
+                    };
+                    let _ = rt.service.mark_outgoing_message_status(&local_key, &msg_hex, target_status);
+                }
+                WireFrame::StickerBlobCredit { message_id, hash, credits } => {
+                    let msg_hex = hex_encode_16(&message_id);
+                    let _ = hash;
+                    if let Ok(sticker_state) = rt.sticker_runtime.lock() {
+                        if let Some(sender) = sticker_state.flows.get(&(conn_id, msg_hex)) {
+                            let _ = sender.send(StickerFlowEvent::Credit(credits));
+                        }
+                    }
+                }
+                WireFrame::StickerBlobCancel { message_id, hash, reason_code } => {
+                    let _ = reason_code;
+                    let msg_hex = hex_encode_16(&message_id);
+                    let removed = rt.sticker_runtime.lock().ok().and_then(|mut state| {
+                        let key = (conn_id, msg_hex.clone());
+                        let transfer = state.incoming.remove(&key)?;
+                        if transfer.hash == hash {
+                            Some(transfer)
+                        } else {
+                            state.incoming.insert(key, transfer);
+                            None
+                        }
+                    });
+                    if let Some(transfer) = removed {
+                        drop(transfer.file);
+                        let _ = fs::remove_file(&transfer.temp_path);
+                        let _ = rt.service.set_sticker_asset_state(
+                            &transfer.peer_key,
+                            &transfer.message_id_hex,
+                            StoredStickerAssetState::Missing,
+                        );
+                    }
                 }
                 WireFrame::ReadReceipt {
                     created_at_ms,
@@ -5536,6 +5939,7 @@ fn run_authenticated_session_loop(
         // Publish the disconnect only after the retained checkpoints are ready for the next session.
         cleanup_session_file_transfers(rt, &peer_key, conn_id,
             current && supports_resume && !peer_revoked && !rt.shutdown.load(Ordering::Acquire));
+        cleanup_sticker_session(rt, conn_id);
         if current {
             if let Ok(mut map) = rt.peer_paths.lock() {
                 let state = map.entry(peer_key.clone()).or_default();
@@ -7145,6 +7549,352 @@ fn decode_message_plaintext(plain: &[u8]) -> Result<(i64, &str), CoreError> {
         return Err(CoreError::InvalidInput);
     }
     Ok((created_at_ms, text))
+}
+
+
+fn sticker_temp_file(
+    rt: &LanRuntime,
+    conn_id: u64,
+    message_id_hex: &str,
+) -> Result<(PathBuf, File), ()> {
+    let root = rt.service.sticker_root_dir().ok_or(())?;
+    let tmp_dir = root.join("tmp");
+    fs::create_dir_all(&tmp_dir).map_err(|_| ())?;
+    let path = tmp_dir.join(format!("recv-{conn_id}-{message_id_hex}.part"));
+    let _ = fs::remove_file(&path);
+    let file = File::create(&path).map_err(|_| ())?;
+    Ok((path, file))
+}
+
+fn handle_incoming_sticker_message(
+    rt: &LanRuntime,
+    peer_key: &str,
+    conn_id: u64,
+    message_id: [u8; 16],
+    plaintext: StickerPlaintext,
+    tx: &SessionSender,
+) -> bool {
+    let hash_hex = plaintext.hash.to_hex();
+    let msg_hex = hex_encode_16(&message_id);
+    if rt.service.store_sticker_thumb(&hash_hex, &plaintext.thumb).is_err() {
+        return true;
+    }
+    let pack_kind = match plaintext.pack_kind {
+        STICKER_PACK_KIND_BUILTIN => StoredStickerPackKind::Builtin,
+        STICKER_PACK_KIND_CUSTOM => StoredStickerPackKind::Custom,
+        _ => return true,
+    };
+    let has_asset = rt.service.sticker_has_asset(plaintext.hash);
+    let meta = StoredStickerMessage {
+        hash: hash_hex.clone(),
+        mime: plaintext.mime.as_str().to_owned(),
+        byte_size: plaintext.byte_size as i64,
+        pack_kind,
+        pack_name: plaintext.pack_name,
+        title: plaintext.title,
+        asset_state: if has_asset {
+            StoredStickerAssetState::Available
+        } else {
+            StoredStickerAssetState::Pending
+        },
+    };
+    if rt
+        .service
+        .record_incoming_sticker_message(peer_key, &msg_hex, meta, plaintext.timestamp)
+        .is_err()
+    {
+        return true;
+    }
+    let has_asset_now = rt.service.sticker_has_asset(plaintext.hash);
+    if has_asset_now {
+        let _ = rt.service.set_sticker_asset_state(
+            peer_key,
+            &msg_hex,
+            StoredStickerAssetState::Available,
+        );
+        let _ = tx.send(WireFrame::StickerMessageAck {
+            message_id,
+            state: StickerAckState::Have,
+        });
+        return false;
+    }
+    let _ = rt.service.set_sticker_asset_state(
+        peer_key,
+        &msg_hex,
+        StoredStickerAssetState::Pending,
+    );
+    let mut setup_ok = false;
+    if let Ok(mut state) = rt.sticker_runtime.lock() {
+        if let Some(old) = state.incoming.remove(&(conn_id, msg_hex.clone())) {
+            drop(old.file);
+            let _ = fs::remove_file(&old.temp_path);
+        }
+        if let Ok((temp_path, file)) = sticker_temp_file(rt, conn_id, &msg_hex) {
+            state.incoming.insert(
+                (conn_id, msg_hex.clone()),
+                IncomingStickerBlob {
+                    peer_key: peer_key.to_owned(),
+                    message_id_hex: msg_hex.clone(),
+                    hash: plaintext.hash.0,
+                    expected_size: plaintext.byte_size,
+                    offset: 0,
+                    hasher: Sha256::new(),
+                    temp_path,
+                    file: Some(file),
+                    received_any: false,
+                },
+            );
+            setup_ok = true;
+        }
+    }
+    if !setup_ok {
+        let _ = rt.service.set_sticker_asset_state(
+            peer_key,
+            &msg_hex,
+            StoredStickerAssetState::Missing,
+        );
+    }
+    // Receiver always needs the original file when it is not available locally.
+    let _ = tx.send(WireFrame::StickerMessageAck {
+        message_id,
+        state: StickerAckState::Need,
+    });
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_incoming_sticker_chunk(
+    rt: &LanRuntime,
+    peer_key: &str,
+    conn_id: u64,
+    message_id: [u8; 16],
+    hash: [u8; 32],
+    offset: u64,
+    plaintext: Vec<u8>,
+    tx: &SessionSender,
+) {
+    let msg_hex = hex_encode_16(&message_id);
+    let mut failure: Option<StickerBlobStatus> = None;
+    let mut completed: Option<(String, String, u64, PathBuf, StickerHash)> = None;
+    {
+        let Ok(mut state) = rt.sticker_runtime.lock() else {
+            return;
+        };
+        let key = (conn_id, msg_hex.clone());
+        let mut remove = false;
+        let mut send_credit = false;
+        if let Some(transfer) = state.incoming.get_mut(&key) {
+            let end = offset.checked_add(plaintext.len() as u64);
+            let invalid = transfer.hash != hash
+                || offset != transfer.offset
+                || plaintext.is_empty()
+                || end.is_none_or(|end| end > transfer.expected_size);
+            if invalid {
+                failure = Some(StickerBlobStatus::SizeMismatch);
+                remove = true;
+            } else {
+                let write_ok = transfer
+                    .file
+                    .as_mut()
+                    .is_some_and(|file| file.write_all(&plaintext).is_ok());
+                if !write_ok {
+                    failure = Some(StickerBlobStatus::IoError);
+                    remove = true;
+                } else {
+                    transfer.hasher.update(&plaintext);
+                    transfer.offset += plaintext.len() as u64;
+                    transfer.received_any = true;
+                    if transfer.offset == transfer.expected_size {
+                        let _ = transfer.file.take();
+                        completed = Some((
+                            transfer.peer_key.clone(),
+                            transfer.message_id_hex.clone(),
+                            transfer.expected_size,
+                            transfer.temp_path.clone(),
+                            StickerHash(transfer.hash),
+                        ));
+                        remove = true;
+                    } else {
+                        send_credit = true;
+                    }
+                }
+            }
+            if remove {
+                if let Some(old) = state.incoming.remove(&key) {
+                    drop(old.file);
+                    if completed.is_none() {
+                        let _ = fs::remove_file(&old.temp_path);
+                    }
+                }
+            }
+        } else {
+            failure = Some(StickerBlobStatus::IoError);
+        }
+        if send_credit {
+            let _ = tx.send(WireFrame::StickerBlobCredit {
+                message_id,
+                hash,
+                credits: 1,
+            });
+        }
+    }
+    if let Some((peer, msg, expected_size, temp_path, sticker_hash)) = completed {
+        let hash_hex = sticker_hash.to_hex();
+        match rt
+            .service
+            .finalize_received_sticker_blob(&hash_hex, expected_size, &temp_path)
+        {
+            Ok(()) => {
+                let _ = rt.service.set_sticker_asset_state(
+                    &peer,
+                    &msg,
+                    StoredStickerAssetState::Available,
+                );
+                let _ = tx.send(WireFrame::StickerBlobAck {
+                    message_id,
+                    hash,
+                    status: StickerBlobStatus::Ok,
+                });
+            }
+            Err(_) => {
+                let _ = rt.service.set_sticker_asset_state(
+                    &peer,
+                    &msg,
+                    StoredStickerAssetState::Missing,
+                );
+                let _ = tx.send(WireFrame::StickerBlobAck {
+                    message_id,
+                    hash,
+                    status: StickerBlobStatus::HashMismatch,
+                });
+            }
+        }
+    } else if let Some(status) = failure {
+        let _ = rt
+            .service
+            .set_sticker_asset_state(peer_key, &msg_hex, StoredStickerAssetState::Missing);
+        let _ = tx.send(WireFrame::StickerBlobAck {
+            message_id,
+            hash,
+            status,
+        });
+    }
+}
+
+fn start_sticker_blob_send(
+    rt: &LanRuntime,
+    conn_id: u64,
+    outgoing: SessionSender,
+    crypto: Arc<Mutex<MessageCryptoSession>>,
+    message_id: [u8; 16],
+    hash: [u8; 32],
+    byte_size: u64,
+) {
+    let msg_hex = hex_encode_16(&message_id);
+    let (event_tx, event_rx) = mpsc::channel();
+    {
+        let Ok(mut state) = rt.sticker_runtime.lock() else {
+            return;
+        };
+        if state.flows.contains_key(&(conn_id, msg_hex.clone())) {
+            return;
+        }
+        state.flows.insert((conn_id, msg_hex), event_tx);
+    }
+    let service = Arc::clone(&rt.service);
+    let spawn = thread::Builder::new()
+        .name("dropcat-sticker-send".into())
+        .spawn(move || {
+            let Ok(bytes) = service.sticker_asset_bytes(StickerHash(hash)) else {
+                let _ = outgoing.send(WireFrame::StickerBlobCancel {
+                    message_id,
+                    hash,
+                    reason_code: 1,
+                });
+                return;
+            };
+            if bytes.is_empty() || bytes.len() as u64 != byte_size {
+                let _ = outgoing.send(WireFrame::StickerBlobCancel {
+                    message_id,
+                    hash,
+                    reason_code: 2,
+                });
+                return;
+            }
+            let mut credits = STICKER_WINDOW_CHUNKS;
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                while credits == 0 {
+                    match event_rx.recv_timeout(STICKER_CHUNK_TIMEOUT) {
+                        Ok(StickerFlowEvent::Credit(granted)) => {
+                            credits = credits.saturating_add(granted);
+                        }
+                        Ok(StickerFlowEvent::Result(_)) | Err(_) => return,
+                    }
+                }
+                let end = (offset + MAX_STICKER_CHUNK_BYTES).min(bytes.len());
+                let frame = {
+                    let Ok(mut session) = crypto.lock() else {
+                        return;
+                    };
+                    let Ok(encrypted) = session.encrypt_with_aad(
+                        MessageId(message_id),
+                        &bytes[offset..end],
+                        MessageAad::StickerBlob,
+                    ) else {
+                        return;
+                    };
+                    WireFrame::StickerBlobChunk {
+                        seq: encrypted.seq,
+                        message_id,
+                        hash,
+                        offset: offset as u64,
+                        ciphertext: encrypted.ciphertext,
+                    }
+                };
+                if outgoing.send(frame).is_err() {
+                    return;
+                }
+                credits -= 1;
+                offset = end;
+            }
+        });
+    if spawn.is_err() {
+        if let Ok(mut state) = rt.sticker_runtime.lock() {
+            state.flows.remove(&(conn_id, hex_encode_16(&message_id)));
+        }
+    }
+}
+
+fn cleanup_sticker_session(rt: &LanRuntime, conn_id: u64) {
+    let removed: Vec<(String, String)> = {
+        let Ok(mut state) = rt.sticker_runtime.lock() else {
+            return;
+        };
+        state.flows.retain(|(id, _), _| *id != conn_id);
+        let keys: Vec<(u64, String)> = state
+            .incoming
+            .keys()
+            .filter(|(id, _)| *id == conn_id)
+            .cloned()
+            .collect();
+        let mut removed = Vec::new();
+        for key in keys {
+            if let Some(transfer) = state.incoming.remove(&key) {
+                drop(transfer.file);
+                let _ = fs::remove_file(&transfer.temp_path);
+                removed.push((transfer.peer_key, transfer.message_id_hex));
+            }
+        }
+        removed
+    };
+    for (peer_key, message_id_hex) in removed {
+        let _ = rt.service.set_sticker_asset_state(
+            &peer_key,
+            &message_id_hex,
+            StoredStickerAssetState::Missing,
+        );
+    }
 }
 
 fn describe_abort_reason(reason: PairingAbortReason) -> String {
@@ -10059,6 +10809,264 @@ mod tests {
         rt.stop();
     }
 
+    const SAMPLE_GIF: &[u8] = include_bytes!("../tests/fixtures/sample.gif");
+
+    fn sticker_test_gif(seed: u8, pad_bytes: usize) -> Vec<u8> {
+        let mut bytes = SAMPLE_GIF.to_vec();
+        bytes.pop(); // strip GIF trailer to insert a comment extension
+        bytes.extend_from_slice(&[0x21, 0xFE]);
+        let mut remaining = pad_bytes.max(4);
+        let mut value = seed.wrapping_mul(17).wrapping_add(3);
+        while remaining > 0 {
+            let chunk = remaining.min(255);
+            bytes.push(chunk as u8);
+            for _ in 0..chunk {
+                value = value.wrapping_mul(31).wrapping_add(7);
+                bytes.push(value);
+            }
+            remaining -= chunk;
+        }
+        bytes.push(0);
+        bytes.push(0x3B);
+        bytes
+    }
+
+    fn pair_for_sticker_test(rt_a: &Arc<LanRuntime>, rt_b: &Arc<LanRuntime>, addr_b: SocketAddr, svc_a: &Arc<CoreService>, svc_b: &Arc<CoreService>) {
+        svc_a.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        svc_b.enter_pairing_mode(Duration::from_secs(60)).unwrap();
+        rt_a.connect_pairing(addr_b).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+                && rt_b.active_pairing_snapshot().phase == ACTIVE_PAIRING_PHASE_AWAITING_CONFIRMATION
+        }));
+        rt_a.confirm_active_pairing(rt_a.active_pairing_snapshot().attempt_id).unwrap();
+        rt_b.confirm_active_pairing(rt_b.active_pairing_snapshot().attempt_id).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            rt_a.online_peers().len() == 1 && rt_b.online_peers().len() == 1
+        }));
+    }
+
+    #[test]
+    fn sticker_message_missing_asset_transfers_original_and_dedupes_on_have() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+        let rt_a = LanRuntime::start(Arc::clone(&svc_a), Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>, "Mac A".into(), 0).unwrap();
+        let rt_b = LanRuntime::start(Arc::clone(&svc_b), Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>, "Mac B".into(), 0).unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+        pair_for_sticker_test(&rt_a, &rt_b, addr_b, &svc_a, &svc_b);
+
+        // Larger than the 8x48KiB initial credit window to exercise flow control.
+        let large_gif = sticker_test_gif(1, 450 * 1024);
+        let source = dir_a.path().join("pack-src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("big.gif"), &large_gif).unwrap();
+        let imported = svc_a.import_sticker_pack_dir(&source).unwrap();
+        let hash = imported.entries[0].hash.clone();
+        assert_eq!(hash, crate::sticker::StickerHash::of(&large_gif).to_hex());
+
+        let id_a = rt_a.local_device_id().to_string();
+        let id_b = rt_b.local_device_id().to_string();
+        let msg_id = rt_a.send_sticker_message(&id_b, &hash).unwrap();
+        assert!(wait_until(Duration::from_secs(10), || {
+            let a_acked = svc_a.message_by_id(&id_a, &msg_id).ok().flatten()
+                .is_some_and(|m| m.status == StoredMessageStatus::Acknowledged);
+            let b_msg = svc_b.message_by_id(&id_a, &msg_id).ok().flatten();
+            a_acked && b_msg.is_some_and(|m| m.sticker.as_ref().is_some_and(|s| s.asset_state == StoredStickerAssetState::Available))
+        }));
+        let received = svc_b.message_by_id(&id_a, &msg_id).unwrap().unwrap();
+        let sticker = received.sticker.unwrap();
+        assert_eq!(sticker.hash, hash);
+        assert_eq!(sticker.pack_name, "pack-src");
+        assert_eq!(sticker.title, "big");
+        let root_b = svc_b.sticker_root_dir().unwrap();
+        let blob = root_b.join("blobs").join(&hash);
+        assert_eq!(fs::read(&blob).unwrap(), large_gif);
+        assert!(root_b.join("thumbs").join(&hash).is_file());
+
+        // Second send resolves via Have: no new incoming transfer should remain.
+        let msg_id_2 = rt_a.send_sticker_message(&id_b, &hash).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            svc_a.message_by_id(&id_a, &msg_id_2).ok().flatten()
+                .is_some_and(|m| m.status == StoredMessageStatus::Acknowledged)
+                && svc_b.message_by_id(&id_a, &msg_id_2).ok().flatten().is_some()
+        }));
+        assert!(rt_b.sticker_runtime.lock().unwrap().incoming.is_empty());
+
+        // Built-in emoji on identical versions only needs the reference (Have).
+        let builtin_hash = crate::sticker::builtin_pack().stickers[0].hash.to_hex();
+        let msg_id_3 = rt_a.send_sticker_message(&id_b, &builtin_hash).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            svc_a.message_by_id(&id_a, &msg_id_3).ok().flatten()
+                .is_some_and(|m| m.status == StoredMessageStatus::Acknowledged)
+                && svc_b.message_by_id(&id_a, &msg_id_3).ok().flatten().is_some()
+        }));
+        assert!(rt_b.sticker_runtime.lock().unwrap().incoming.is_empty());
+
+        rt_a.stop();
+        rt_b.stop();
+
+        // Offline history still resolves cached sticker metadata and local paths.
+        let offline = svc_b
+            .sticker_message_info_for_peer(&id_a, &msg_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(offline.asset_state, StoredStickerAssetState::Available);
+        assert!(offline.original_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+        assert!(offline.thumb_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+    }
+
+    #[test]
+    fn builtin_sticker_unknown_to_older_peer_uses_same_need_transfer_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Arc::new(CoreService::open(dir.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        svc.with_storage(|store| store.save_device(&StoredDevice {
+            id: "peer-old".into(),
+            public_key: vec![1, 2, 3],
+            name: "Old Peer".into(),
+            note: None,
+            last_known_address: None,
+            pairing_state: PairingState::None,
+        }), true).unwrap();
+        let rt = svc_runtime(&svc);
+        let gif = sticker_test_gif(4, 0);
+        let hash = crate::sticker::StickerHash::of(&gif);
+        let thumb = crate::sticker::generate_sticker_thumbnail(&gif).unwrap();
+        let plaintext = StickerPlaintext {
+            timestamp: 1,
+            hash,
+            byte_size: gif.len() as u64,
+            mime: StickerMime::Gif,
+            pack_kind: STICKER_PACK_KIND_BUILTIN,
+            pack_name: "内置表情".into(),
+            title: "未来新增".into(),
+            thumb,
+        };
+        let (tx, rx) = SessionSender::channel(None);
+        let msg_id = [0x7B; 16];
+        assert!(!handle_incoming_sticker_message(&rt, "peer-old", 7, msg_id, plaintext, &tx));
+        assert_eq!(rx.try_recv().unwrap().frame, WireFrame::StickerMessageAck { message_id: msg_id, state: StickerAckState::Need });
+        handle_incoming_sticker_chunk(&rt, "peer-old", 7, msg_id, hash.0, 0, gif.clone(), &tx);
+        match rx.try_recv().unwrap().frame {
+            WireFrame::StickerBlobAck { status, .. } => assert_eq!(status, StickerBlobStatus::Ok),
+            other => panic!("unexpected {other:?}"),
+        }
+        let message = svc.message_by_id("peer-old", &hex_encode_16(&msg_id)).unwrap().unwrap();
+        let sticker = message.sticker.unwrap();
+        assert_eq!(sticker.pack_kind, StoredStickerPackKind::Builtin);
+        assert_eq!(sticker.asset_state, StoredStickerAssetState::Available);
+        assert!(svc.sticker_has_asset(hash));
+        rt.stop();
+    }
+
+    #[test]
+    fn sticker_old_peer_degrades_to_image_offer() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_a = Arc::new(CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        let svc_b = Arc::new(CoreService::open(dir_b.path().join("b.sqlite"), &crate::test_database_key()).unwrap());
+        let signer_a = TestExternalP256Signer::generate();
+        let signer_b = TestExternalP256Signer::generate();
+        let rt_a = LanRuntime::start(Arc::clone(&svc_a), Arc::clone(&signer_a) as Arc<dyn ExternalP256Signer>, "Mac A".into(), 0).unwrap();
+        let rt_b = LanRuntime::start(Arc::clone(&svc_b), Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>, "Mac B".into(), 0).unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", rt_b.listen_port()).parse().unwrap();
+        pair_for_sticker_test(&rt_a, &rt_b, addr_b, &svc_a, &svc_b);
+        let id_a = rt_a.local_device_id().to_string();
+        let id_b = rt_b.local_device_id().to_string();
+
+        let gif = sticker_test_gif(2, 0);
+        let hash = crate::sticker::StickerHash::of(&gif).to_hex();
+        let root_a = svc_a.sticker_root_dir().unwrap();
+        fs::create_dir_all(root_a.join("blobs")).unwrap();
+        fs::write(root_a.join("blobs").join(&hash), &gif).unwrap();
+        let thumb = crate::sticker::generate_sticker_thumbnail(&gif).unwrap();
+        svc_a.store_sticker_thumb(&hash, &thumb).unwrap();
+        svc_a.add_received_sticker_to_pack(None, Some("包"), &hash, Some("图")).unwrap();
+
+        // Simulate a legacy peer that does not understand sticker frames.
+        rt_a.online_peers.lock().unwrap().get_mut(&id_b).unwrap().peer_minor = 9;
+        let msg_id = rt_a.send_sticker_message(&id_b, &hash).unwrap();
+        assert!(wait_until(Duration::from_secs(8), || {
+            let local = svc_a.message_by_id(&id_a, &msg_id).ok().flatten()
+                .is_some_and(|m| m.status == StoredMessageStatus::Acknowledged && m.sticker.is_some());
+            let file_received = svc_b.files_for_peer(&id_a).map(|(files, _)| {
+                files.iter().any(|f| f.direction == StoredDirection::Incoming && f.kind == StoredFileKind::Image)
+            }).unwrap_or(false);
+            local && file_received
+        }));
+        assert!(svc_b.messages_for_peer(&id_a).unwrap().0.is_empty());
+        rt_a.stop();
+        rt_b.stop();
+    }
+
+    #[test]
+    fn incoming_sticker_chunk_rejects_mismatched_offset_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Arc::new(CoreService::open(dir.path().join("a.sqlite"), &crate::test_database_key()).unwrap());
+        svc.with_storage(|store| store.save_device(&StoredDevice {
+            id: "peer-sticker".into(),
+            public_key: vec![1, 2, 3],
+            name: "Peer".into(),
+            note: None,
+            last_known_address: None,
+            pairing_state: PairingState::None,
+        }), true).unwrap();
+        let gif = sticker_test_gif(3, 0);
+        let hash = crate::sticker::StickerHash::of(&gif);
+        let thumb = crate::sticker::generate_sticker_thumbnail(&gif).unwrap();
+        let plaintext = StickerPlaintext {
+            timestamp: 1,
+            hash,
+            byte_size: gif.len() as u64,
+            mime: StickerMime::Gif,
+            pack_kind: STICKER_PACK_KIND_CUSTOM,
+            pack_name: "包".into(),
+            title: "标题".into(),
+            thumb,
+        };
+        let rt = svc_runtime(&svc);
+        let (tx, rx) = SessionSender::channel(None);
+        let msg_id = [0x7A; 16];
+        assert!(!handle_incoming_sticker_message(&rt, "peer-sticker", 1, msg_id, plaintext.clone(), &tx));
+        assert_eq!(rx.try_recv().unwrap().frame, WireFrame::StickerMessageAck { message_id: msg_id, state: StickerAckState::Need });
+
+        // Wrong offset is rejected and temp file cleaned up.
+        handle_incoming_sticker_chunk(&rt, "peer-sticker", 1, msg_id, hash.0, 1, gif[..10].to_vec(), &tx);
+        match rx.try_recv().unwrap().frame {
+            WireFrame::StickerBlobAck { status, .. } => assert_eq!(status, StickerBlobStatus::SizeMismatch),
+            other => panic!("unexpected {other:?}"),
+        }
+        let temp = svc.sticker_root_dir().unwrap().join("tmp").join(format!("recv-1-{}", hex_encode_16(&msg_id)));
+        assert!(!temp.exists());
+
+        // Re-offer and send valid chunks in multiple pieces.
+        assert!(!handle_incoming_sticker_message(&rt, "peer-sticker", 1, msg_id, plaintext, &tx));
+        let _ = rx.try_recv();
+        let split = gif.len() / 2;
+        handle_incoming_sticker_chunk(&rt, "peer-sticker", 1, msg_id, hash.0, 0, gif[..split].to_vec(), &tx);
+        match rx.try_recv().unwrap().frame {
+            WireFrame::StickerBlobCredit { credits, .. } => assert_eq!(credits, 1),
+            other => panic!("unexpected {other:?}"),
+        }
+        handle_incoming_sticker_chunk(&rt, "peer-sticker", 1, msg_id, hash.0, split as u64, gif[split..].to_vec(), &tx);
+        match rx.try_recv().unwrap().frame {
+            WireFrame::StickerBlobAck { status, .. } => assert_eq!(status, StickerBlobStatus::Ok),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(fs::read(svc.sticker_root_dir().unwrap().join("blobs").join(hash.to_hex())).unwrap(), gif);
+        let message = svc.message_by_id("peer-sticker", &hex_encode_16(&msg_id)).unwrap().unwrap();
+        assert_eq!(message.sticker.unwrap().asset_state, StoredStickerAssetState::Available);
+        rt.stop();
+    }
+
+    fn svc_runtime(svc: &Arc<CoreService>) -> Arc<LanRuntime> {
+        let signer = TestExternalP256Signer::generate();
+        LanRuntime::start(Arc::clone(svc), signer, "Test".into(), 0).unwrap()
+    }
+
     #[test]
     fn chat_extension_frames_are_gated_on_peer_minor() {
         let dir = tempfile::tempdir().unwrap();
@@ -10423,8 +11431,17 @@ mod tests {
 
         // Writable interest is needed only while a write cannot make progress.
         io.set_writable_interest(true).unwrap();
-        io.poll.poll(&mut io.events, Some(Duration::from_millis(500))).unwrap();
-        assert!(io.events.iter().any(|event| event.token() == mio::Token(0) && event.is_writable()));
+        // Windows Mio first surfaces the pending read poll's cancellation with zero events,
+        // then delivers writable readiness on the next poll call.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut saw_writable = false;
+        while Instant::now() < deadline && !saw_writable {
+            io.poll.poll(&mut io.events, Some(Duration::from_millis(100))).unwrap();
+            saw_writable = io.events
+                .iter()
+                .any(|event| event.token() == mio::Token(0) && event.is_writable());
+        }
+        assert!(saw_writable, "enabling writable interest must surface writable readiness");
         io.set_writable_interest(false).unwrap();
         io.poll.poll(&mut io.events, Some(Duration::ZERO)).unwrap();
         io.poll.poll(&mut io.events, Some(Duration::from_millis(60))).unwrap();

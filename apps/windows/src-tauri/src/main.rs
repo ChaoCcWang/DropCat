@@ -24,7 +24,7 @@ use crate::platform::{
 };
 use crate::state::{
     AppSnapshotDto, AppState, ChatFormat, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
-    PairingModeDto, RelayTestResultDto, SettingsDto, TimelineCursorDto, TimelinePageDto,
+    PairingModeDto, RelayTestResultDto, SettingsDto, StickerPackDto, TimelineCursorDto, TimelinePageDto,
 };
 
 #[derive(Clone, serde::Serialize)]
@@ -476,6 +476,110 @@ async fn pick_directory(initial_dir: Option<String>) -> Result<Option<String>, S
 }
 
 #[tauri::command]
+async fn send_sticker(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    hash_hex: String,
+) -> Result<String, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.send_sticker(&peer_id, &hash_hex))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sticker_thumb(
+    state: State<'_, Arc<AppState>>,
+    hash_hex: String,
+) -> Result<String, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.sticker_thumb_data_url(&hash_hex))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sticker_packs(state: State<'_, Arc<AppState>>) -> Result<Vec<StickerPackDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.sticker_packs())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_sticker_pack(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    is_zip: bool,
+) -> Result<Vec<StickerPackDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.import_sticker_pack(&path, is_zip))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_sticker_pack(
+    state: State<'_, Arc<AppState>>,
+    pack_id: String,
+) -> Result<Vec<StickerPackDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.delete_sticker_pack(&pack_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn add_sticker_to_pack(
+    state: State<'_, Arc<AppState>>,
+    hash_hex: String,
+    pack_id: Option<String>,
+    pack_name: Option<String>,
+    title: Option<String>,
+) -> Result<Vec<StickerPackDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.add_sticker_to_pack(&hash_hex, pack_id.as_deref(), pack_name.as_deref(), title.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_sticker_zip() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("导入表情包压缩包")
+            .add_filter("表情包压缩包", &["zip"])
+            .pick_file()
+            .map(|path| path.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_sticker_folder() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("导入表情包文件夹")
+            .pick_folder()
+            .map(|path| path.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sticker_preview(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::sticker_preview_data_url(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn send_images(
     state: State<'_, Arc<AppState>>,
     peer_id: String,
@@ -903,6 +1007,15 @@ fn main() {
             files_list,
             send_files,
             send_images,
+            send_sticker,
+            sticker_thumb,
+            sticker_packs,
+            import_sticker_pack,
+            delete_sticker_pack,
+            add_sticker_to_pack,
+            pick_sticker_zip,
+            pick_sticker_folder,
+            sticker_preview,
             save_pasted_image,
             image_thumbnail,
             pick_files,

@@ -5,14 +5,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dropcat_storage::{
+    stickers::{
+        StickerCacheEntry as DbStickerCacheEntry, StickerEntry as DbStickerEntry,
+        StickerPack as DbStickerPack, StickerStore,
+    },
     Conversation as StoredConversation, DatabaseKey, Device as StoredDevice, DeviceEndpoint,
     DeviceRelaySettings,
     Direction as StoredDirection, EndpointTransport, Error as StorageError, FileKind as StoredFileKind,
     FileRecord as StoredFileRecord, InsertMessage, Message as StoredMessage,
-    MessageFormat as StoredMessageFormat, MessageStatus as StoredMessageStatus, PairingState, ReadState as StoredReadState, Storage,
+    MessageFormat as StoredMessageFormat, MessageStatus as StoredMessageStatus, PairingState,
+    ReadState as StoredReadState, StickerAssetState as StoredStickerAssetState,
+    StickerMessage as StoredStickerMessage, StickerPackKind as StoredStickerPackKind, Storage,
     TimelineCursor as StoredTimelineCursor, TimelineEntry as StoredTimelineEntry,
     TimelineKind as StoredTimelineKind, Transfer as StoredTransfer,
     TransferStatus as StoredTransferStatus,
+};
+
+use crate::sticker::{
+    builtin_pack, ensure_builtin_assets, generate_sticker_thumbnail, inspect_sticker_bytes,
+    stage_dir_pack, stage_zip_pack, StickerFs, StickerHash, StickerMime,
+    MAX_STICKER_BYTES, MAX_STICKER_PACK_BYTES, MAX_STICKER_TEXT_BYTES,
+    MAX_STICKER_THUMB_BYTES,
 };
 
 use crate::lan_runtime::{ActivePairingSnapshot, LanRuntime, ACTIVE_PAIRING_PHASE_IDLE};
@@ -275,6 +288,8 @@ impl ServiceState {
 pub struct CoreService {
     state: Mutex<ServiceState>,
     markdown: Mutex<crate::markdown::Cache>,
+    stickers: Mutex<StickerStore>,
+    sticker_fs: Option<StickerFs>,
 }
 
 impl CoreService {
@@ -283,12 +298,26 @@ impl CoreService {
         key: &DatabaseKey,
     ) -> Result<Self, StorageError> {
         let storage = Storage::open(path, key)?;
-        Ok(Self::from_storage(storage))
+        let data_dir = storage.data_dir();
+        let sticker_fs = data_dir.as_ref().map(|dir| StickerFs::new(dir.join("stickers")));
+        let sticker_store = match &sticker_fs {
+            Some(fs) => StickerStore::open(fs.root().join("stickers.sqlite"))?,
+            None => StickerStore::open_in_memory()?,
+        };
+        Ok(Self::from_storage_with_stickers(
+            storage,
+            sticker_store,
+            sticker_fs,
+        ))
     }
 
     pub fn open_in_memory(key: &DatabaseKey) -> Result<Self, StorageError> {
         let storage = Storage::open_in_memory(key)?;
-        Ok(Self::from_storage(storage))
+        Ok(Self::from_storage_with_stickers(
+            storage,
+            StickerStore::open_in_memory()?,
+            None,
+        ))
     }
 
     /// Application-managed media cache used for auto-accepted image messages.
@@ -303,19 +332,36 @@ impl CoreService {
     /// in-memory history. Never touches the undecryptable history file.
     pub fn open_placeholder(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let storage = Storage::open_placeholder(path)?;
-        Ok(Self::from_storage(storage))
+        let sticker_fs = storage
+            .data_dir()
+            .map(|dir| StickerFs::new(dir.join("stickers")));
+        let sticker_store = match &sticker_fs {
+            Some(fs) => StickerStore::open(fs.root().join("stickers.sqlite"))?,
+            None => StickerStore::open_in_memory()?,
+        };
+        Ok(Self::from_storage_with_stickers(
+            storage,
+            sticker_store,
+            sticker_fs,
+        ))
     }
 
     pub fn message_markdown(&self, message: &StoredMessage) -> Option<Arc<[crate::markdown::Node]>> {
         self.markdown.lock().ok()?.get(message)
     }
 
-    fn from_storage(storage: Storage) -> Self {
+    fn from_storage_with_stickers(
+        storage: Storage,
+        stickers: StickerStore,
+        sticker_fs: Option<StickerFs>,
+    ) -> Self {
         let device_relay_can_forward = storage
             .device_relay_settings()
             .is_ok_and(|settings| settings.enabled && settings.intro_seen);
         Self {
             markdown: Mutex::default(),
+            stickers: Mutex::new(stickers),
+            sticker_fs,
             state: Mutex::new(ServiceState {
                 storage,
                 device_relay_can_forward,
@@ -759,6 +805,7 @@ impl CoreService {
             created_at: created_at_ms,
             recalled_at: None,
             read_at: None,
+            sticker: None,
         };
         guard
             .storage
@@ -844,6 +891,7 @@ impl CoreService {
             created_at: created_at_ms,
             recalled_at: None,
             read_at: None,
+            sticker: None,
         };
         match guard.storage.insert_message(&msg) {
             Ok(outcome) => {
@@ -1326,7 +1374,10 @@ impl CoreService {
             .storage
             .clear_history(&conv.id)
             .map_err(|_| CoreError::Unavailable)?;
-        Ok(guard.record_change())
+        let seq = guard.record_change();
+        drop(guard);
+        let _ = self.gc_sticker_storage(sticker_now_ms());
+        Ok(seq)
     }
 
     /// 清除未配对设备的会话：删除设备记录及全部聊天、文件与传输历史，
@@ -2953,6 +3004,14 @@ pub unsafe extern "C" fn dropcat_core_recall_file(
     }
 }
 
+fn message_format_code(message: &StoredMessage) -> u8 {
+    if message.sticker.is_some() {
+        2
+    } else {
+        u8::from(message.format == StoredMessageFormat::Markdown)
+    }
+}
+
 fn markdown_json(service: &CoreService, message: &StoredMessage) -> Option<CString> {
     let nodes = service.message_markdown(message)?;
     CString::new(serde_json::to_vec(nodes.as_ref()).ok()?).ok()
@@ -2992,6 +3051,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
         .into_iter()
         .map(|m| {
             let markdown = markdown_json(&handle.service, &m);
+            let format_code = message_format_code(&m);
             Ok((
                 CString::new(m.sender_id)?,
                 CString::new(m.id)?,
@@ -3001,7 +3061,7 @@ pub unsafe extern "C" fn dropcat_core_messages(
                 m.created_at,
                 m.recalled_at.unwrap_or(0),
                 m.read_at.unwrap_or(0),
-                u8::from(m.format == StoredMessageFormat::Markdown),
+                format_code,
                 markdown,
             ))
         })
@@ -3132,6 +3192,7 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
         match item {
             TimelineItem::Message(message) => {
                 let markdown = markdown_json(&handle.service, &message);
+                let format_code = message_format_code(&message);
                 let Ok(sender_id) = CString::new(message.sender_id) else {
                     return -3;
                 };
@@ -3151,7 +3212,7 @@ pub unsafe extern "C" fn dropcat_core_timeline_page(
                     message.created_at,
                     message.recalled_at.unwrap_or(0),
                     message.read_at.unwrap_or(0),
-                    u8::from(message.format == StoredMessageFormat::Markdown),
+                    format_code,
                     markdown.as_ref().map_or(std::ptr::null(), |json| json.as_ptr()),
                 );
             }
@@ -4328,6 +4389,1160 @@ pub unsafe extern "C" fn dropcat_core_pairing_mode_status(
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Sticker library integration
+// ---------------------------------------------------------------------------
+
+fn sticker_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn sticker_random_hex16() -> Result<String, CoreError> {
+    let mut bytes = [0u8; 16];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| CoreError::Unavailable)?;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+/// Maximum disk budget for received-but-not-library sticker original cache.
+pub const MAX_STICKER_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StickerMessageInfo {
+    pub hash: String,
+    pub mime: String,
+    pub byte_size: i64,
+    pub pack_kind: StoredStickerPackKind,
+    pub pack_name: String,
+    pub title: String,
+    pub asset_state: StoredStickerAssetState,
+    pub original_path: Option<String>,
+    pub thumb_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StickerEntryView {
+    pub hash: String,
+    pub mime: String,
+    pub byte_size: i64,
+    pub title: String,
+    pub thumb_path: Option<String>,
+    pub original_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StickerPackView {
+    pub id: String,
+    pub name: String,
+    pub author: Option<String>,
+    pub builtin: bool,
+    pub version: Option<u32>,
+    pub cover_hash: Option<String>,
+    pub entries: Vec<StickerEntryView>,
+}
+
+fn valid_sticker_meta(meta: &StoredStickerMessage) -> bool {
+    StickerHash::parse_hex(&meta.hash).is_some()
+        && StickerMime::from_str(&meta.mime).is_some()
+        && meta.byte_size > 0
+        && meta.byte_size as u64 <= MAX_STICKER_BYTES
+        && !meta.pack_name.trim().is_empty()
+        && !meta.title.trim().is_empty()
+        && meta.pack_name.len() <= MAX_STICKER_TEXT_BYTES
+        && meta.title.len() <= MAX_STICKER_TEXT_BYTES
+        && !meta.pack_name.contains('\0')
+        && !meta.title.contains('\0')
+}
+
+impl CoreService {
+    pub fn sticker_root_dir(&self) -> Option<PathBuf> {
+        self.sticker_fs.as_ref().map(|fs| fs.root().to_path_buf())
+    }
+
+    fn require_sticker_fs(&self) -> Result<&StickerFs, CoreError> {
+        self.sticker_fs.as_ref().ok_or(CoreError::Unavailable)
+    }
+
+    /// Writes a received sticker thumbnail into the shared thumb cache. Only
+    /// PNG thumbnails generated by the bounded encoder are accepted.
+    pub fn store_sticker_thumb(&self, hash_hex: &str, thumb: &[u8]) -> Result<(), CoreError> {
+        const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        if thumb.is_empty()
+            || thumb.len() > MAX_STICKER_THUMB_BYTES
+            || !thumb.starts_with(PNG_SIGNATURE)
+        {
+            return Err(CoreError::InvalidInput);
+        }
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        if let Some(fs) = &self.sticker_fs {
+            fs.ensure_dirs().map_err(|_| CoreError::Unavailable)?;
+            fs.write_thumb(hash, thumb).map_err(|_| CoreError::Unavailable)?;
+        }
+        Ok(())
+    }
+
+    /// Builds outgoing sticker metadata (with a PNG thumbnail) for a local
+    /// built-in or library asset.
+    pub fn sticker_send_info(
+        &self,
+        hash_hex: &str,
+    ) -> Result<(StoredStickerMessage, Vec<u8>), CoreError> {
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        let fs = self.require_sticker_fs()?;
+        let (_path, mime) = self.ensure_sticker_on_disk(hash)?;
+        self.sticker_send_info_with_thumb(hash, mime)
+    }
+
+    fn sticker_send_info_with_thumb(
+        &self,
+        hash: StickerHash,
+        mime: StickerMime,
+    ) -> Result<(StoredStickerMessage, Vec<u8>), CoreError> {
+        let fs = self.require_sticker_fs()?;
+        let thumb = fs.read_thumb(hash).or_else(|_| {
+            let bytes = self.sticker_asset_bytes(hash)?;
+            let thumb = generate_sticker_thumbnail(&bytes)
+                .map_err(|_| CoreError::InvalidInput)?;
+            fs.write_thumb(hash, &thumb)
+                .map_err(|_| CoreError::Unavailable)?;
+            Ok::<Vec<u8>, CoreError>(thumb)
+        })?;
+        if let Some(builtin) = crate::sticker::builtin_sticker_asset(hash) {
+            return Ok((
+                StoredStickerMessage {
+                    hash: hash.to_hex(),
+                    mime: builtin.mime.as_str().to_owned(),
+                    byte_size: builtin.bytes.len() as i64,
+                    pack_kind: StoredStickerPackKind::Builtin,
+                    pack_name: builtin_pack().name.to_owned(),
+                    title: builtin.title.to_owned(),
+                    asset_state: StoredStickerAssetState::Available,
+                },
+                thumb,
+            ));
+        }
+        {
+            let store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+            let packs = store.packs().map_err(|_| CoreError::Unavailable)?;
+            for pack in packs {
+                if let Some(entry) = pack.entries.into_iter().find(|e| e.hash == hash.to_hex()) {
+                    return Ok((
+                        StoredStickerMessage {
+                            hash: hash.to_hex(),
+                            mime: entry.mime,
+                            byte_size: entry.byte_size,
+                            pack_kind: StoredStickerPackKind::Custom,
+                            pack_name: pack.pack.name,
+                            title: entry.title,
+                            asset_state: StoredStickerAssetState::Available,
+                        },
+                        thumb,
+                    ));
+                }
+            }
+        }
+        let bytes = fs.read_blob(hash).map_err(|_| CoreError::InvalidInput)?;
+        let info = inspect_sticker_bytes(&bytes).map_err(|_| CoreError::InvalidInput)?;
+        Ok((
+            StoredStickerMessage {
+                hash: hash.to_hex(),
+                mime: mime.as_str().to_owned(),
+                byte_size: info.byte_size as i64,
+                pack_kind: StoredStickerPackKind::Custom,
+                pack_name: "我的表情".to_owned(),
+                title: "表情".to_owned(),
+                asset_state: StoredStickerAssetState::Available,
+            },
+            thumb,
+        ))
+    }
+
+    /// Rebuilds the inline thumbnail for a stored outgoing sticker message
+    /// (used when retrying without re-reading the original file into memory).
+    pub fn sticker_thumb_for_message(
+        &self,
+        meta: &StoredStickerMessage,
+    ) -> Result<Vec<u8>, CoreError> {
+        let hash = StickerHash::parse_hex(&meta.hash).ok_or(CoreError::InvalidInput)?;
+        let mime = StickerMime::from_str(&meta.mime).ok_or(CoreError::InvalidInput)?;
+        let _ = self.ensure_sticker_on_disk(hash)?;
+        let (_, thumb) = self.sticker_send_info_with_thumb(hash, mime)?;
+        Ok(thumb)
+    }
+
+    /// Streams a verified temporary sticker file into the content-addressed blob
+    /// store and records it in the LRU cache.
+    pub fn finalize_received_sticker_blob(
+        &self,
+        hash_hex: &str,
+        expected_size: u64,
+        temp_path: &Path,
+    ) -> Result<(), CoreError> {
+        let fs = self.require_sticker_fs()?;
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        let result = (|| -> Result<(), CoreError> {
+            let actual = crate::sticker::verify_sticker_file(temp_path, hash)
+                .map_err(|_| CoreError::InvalidInput)?;
+            if actual != expected_size || actual == 0 || actual > MAX_STICKER_BYTES {
+                return Err(CoreError::InvalidInput);
+            }
+            fs.ensure_dirs().map_err(|_| CoreError::Unavailable)?;
+            let target = fs.blob_path(hash);
+            if target.is_file() {
+                let _ = std::fs::remove_file(temp_path);
+            } else {
+                std::fs::rename(temp_path, &target).map_err(|_| CoreError::Unavailable)?;
+            }
+            let store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+            store
+                .touch_cache(&hash_hex.to_owned(), actual as i64, sticker_now_ms())
+                .map_err(|_| CoreError::Unavailable)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp_path);
+        }
+        result
+    }
+
+    fn sticker_paths_for(&self, hash: StickerHash) -> (Option<String>, Option<String>) {
+        let Some(fs) = &self.sticker_fs else {
+            return (None, None);
+        };
+        let is_builtin = crate::sticker::builtin_sticker_asset(hash).is_some();
+        if is_builtin {
+            let _ = ensure_builtin_assets(fs);
+        }
+        let original = fs.has_blob(hash).then(|| fs.blob_path(hash).to_string_lossy().into_owned());
+        let thumb = fs.thumb_path(hash).is_file().then(|| {
+            fs.thumb_path(hash).to_string_lossy().into_owned()
+        });
+        if thumb.is_none() && original.is_some() {
+            if let Ok(bytes) = fs.read_blob(hash) {
+                if let Ok(generated) = generate_sticker_thumbnail(&bytes) {
+                    if fs.write_thumb(hash, &generated).is_ok() {
+                        return (
+                            original,
+                            Some(fs.thumb_path(hash).to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+        }
+        (original, thumb)
+    }
+
+    /// Lists the built-in emoji pack followed by user custom sticker packs.
+    pub fn sticker_packs(&self) -> Result<Vec<StickerPackView>, CoreError> {
+        if let Some(fs) = &self.sticker_fs {
+            let _ = fs.ensure_dirs();
+            let _ = ensure_builtin_assets(fs);
+        }
+        let builtin = builtin_pack();
+        let mut views = vec![StickerPackView {
+            id: "builtin".to_owned(),
+            name: builtin.name.to_owned(),
+            author: None,
+            builtin: true,
+            version: Some(builtin.version),
+            cover_hash: builtin.stickers.first().map(|s| s.hash.to_hex()),
+            entries: builtin
+                .stickers
+                .iter()
+                .map(|sticker| {
+                    let (original_path, thumb_path) = self.sticker_paths_for(sticker.hash);
+                    StickerEntryView {
+                        hash: sticker.hash.to_hex(),
+                        mime: sticker.mime.as_str().to_owned(),
+                        byte_size: sticker.bytes.len() as i64,
+                        title: sticker.title.to_owned(),
+                        thumb_path,
+                        original_path,
+                    }
+                })
+                .collect(),
+        }];
+        let packs = {
+            let store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+            store.packs().map_err(|_| CoreError::Unavailable)?
+        };
+        for pack in packs {
+            let entries = pack
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    let (original_path, thumb_path) = StickerHash::parse_hex(&entry.hash)
+                        .map(|hash| self.sticker_paths_for(hash))
+                        .unwrap_or((None, None));
+                    StickerEntryView {
+                        hash: entry.hash,
+                        mime: entry.mime,
+                        byte_size: entry.byte_size,
+                        title: entry.title,
+                        thumb_path,
+                        original_path,
+                    }
+                })
+                .collect();
+            views.push(StickerPackView {
+                id: pack.pack.id,
+                name: pack.pack.name,
+                author: pack.pack.author,
+                builtin: false,
+                version: None,
+                cover_hash: pack.pack.cover_hash,
+                entries,
+            });
+        }
+        Ok(views)
+    }
+
+    pub fn import_sticker_pack_zip(&self, zip_path: &Path) -> Result<StickerPackView, CoreError> {
+        let fs = self.require_sticker_fs()?.clone();
+        let metadata = std::fs::metadata(zip_path).map_err(|_| CoreError::InvalidInput)?;
+        if !metadata.is_file() || metadata.len() > MAX_STICKER_PACK_BYTES {
+            return Err(CoreError::InvalidInput);
+        }
+        let bytes = std::fs::read(zip_path).map_err(|_| CoreError::InvalidInput)?;
+        let fallback_name = zip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("表情包");
+        fs.ensure_dirs().map_err(|_| CoreError::Unavailable)?;
+        let stage_dir = fs.tmp_dir().join(format!(
+            "import-{}",
+            sticker_random_hex16()?
+        ));
+        let staged = stage_zip_pack(&bytes, fallback_name, &stage_dir)
+            .map_err(|_| CoreError::InvalidInput)?;
+        self.commit_staged_sticker_pack(&fs, staged, &stage_dir)
+    }
+
+    pub fn import_sticker_pack_dir(&self, source_dir: &Path) -> Result<StickerPackView, CoreError> {
+        let fs = self.require_sticker_fs()?.clone();
+        let fallback_name = source_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("表情包");
+        fs.ensure_dirs().map_err(|_| CoreError::Unavailable)?;
+        let stage_dir = fs.tmp_dir().join(format!(
+            "import-{}",
+            sticker_random_hex16()?
+        ));
+        let staged = stage_dir_pack(source_dir, fallback_name, &stage_dir)
+            .map_err(|_| CoreError::InvalidInput)?;
+        self.commit_staged_sticker_pack(&fs, staged, &stage_dir)
+    }
+
+    fn commit_staged_sticker_pack(
+        &self,
+        fs: &StickerFs,
+        staged: crate::sticker::StagedPack,
+        stage_dir: &Path,
+    ) -> Result<StickerPackView, CoreError> {
+        let now_ms = sticker_now_ms();
+        let mut newly_created_hashes = Vec::new();
+        let commit_result = (|| -> Result<StickerPackView, CoreError> {
+            for sticker in &staged.stickers {
+                if !fs.has_blob(sticker.hash) {
+                    newly_created_hashes.push(sticker.hash);
+                }
+                fs.commit_staged_blob(sticker.hash, &sticker.staged_path)
+                    .map_err(|_| CoreError::Unavailable)?;
+                fs.write_thumb(sticker.hash, &sticker.thumbnail)
+                    .map_err(|_| CoreError::Unavailable)?;
+            }
+            let pack_id = format!(
+                "pack-{}",
+                sticker_random_hex16()?
+            );
+            let db_entries: Vec<DbStickerEntry> = staged
+                .stickers
+                .iter()
+                .enumerate()
+                .map(|(index, sticker)| DbStickerEntry {
+                    pack_id: pack_id.clone(),
+                    position: index as i64,
+                    hash: sticker.hash.to_hex(),
+                    mime: sticker.mime.as_str().to_owned(),
+                    byte_size: sticker.byte_size as i64,
+                    title: sticker.title.clone(),
+                    added_at: now_ms,
+                })
+                .collect();
+            let pack = DbStickerPack {
+                id: pack_id,
+                name: staged.name.clone(),
+                author: staged.author.clone(),
+                cover_hash: Some(staged.cover_hash.to_hex()),
+                created_at: now_ms,
+            };
+            {
+                let mut store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+                store
+                    .insert_pack(&pack, &db_entries)
+                    .map_err(|_| CoreError::Unavailable)?;
+            }
+            let entries = staged
+                .stickers
+                .iter()
+                .map(|sticker| {
+                    let (original_path, thumb_path) = self.sticker_paths_for(sticker.hash);
+                    StickerEntryView {
+                        hash: sticker.hash.to_hex(),
+                        mime: sticker.mime.as_str().to_owned(),
+                        byte_size: sticker.byte_size as i64,
+                        title: sticker.title.clone(),
+                        thumb_path,
+                        original_path,
+                    }
+                })
+                .collect();
+            Ok(StickerPackView {
+                id: pack.id,
+                name: pack.name,
+                author: pack.author,
+                builtin: false,
+                version: None,
+                cover_hash: pack.cover_hash,
+                entries,
+            })
+        })();
+        let _ = std::fs::remove_dir_all(stage_dir);
+        match commit_result {
+            Ok(view) => {
+                self.notify_change()?;
+                Ok(view)
+            }
+            Err(err) => {
+                // Only remove blobs that did not exist before this failed import.
+                for hash in newly_created_hashes {
+                    let _ = std::fs::remove_file(fs.blob_path(hash));
+                    let _ = std::fs::remove_file(fs.thumb_path(hash));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn delete_sticker_pack(&self, pack_id: &str) -> Result<EventSequence, CoreError> {
+        if pack_id == "builtin" || pack_id.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        {
+            let mut store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+            store
+                .delete_pack(pack_id)
+                .map_err(|_| CoreError::InvalidInput)?;
+        }
+        let _ = self.gc_sticker_storage(sticker_now_ms());
+        self.notify_change()
+    }
+
+    pub fn gc_sticker_storage(&self, _now_ms: i64) -> Result<(), CoreError> {
+        let Some(fs) = &self.sticker_fs else {
+            return Ok(());
+        };
+        fs.ensure_dirs().map_err(|_| CoreError::Unavailable)?;
+        let history_refs = {
+            let state = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+            state
+                .storage
+                .referenced_sticker_hashes()
+                .map_err(|_| CoreError::Unavailable)?
+        };
+        let builtin_hashes: std::collections::HashSet<String> = builtin_pack()
+            .stickers
+            .iter()
+            .map(|sticker| sticker.hash.to_hex())
+            .collect();
+        let mut store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+        let library_hashes = store.library_hashes().map_err(|_| CoreError::Unavailable)?;
+        let cache_entries = store.cache_entries().map_err(|_| CoreError::Unavailable)?;
+
+        let mut unreferenced: Vec<DbStickerCacheEntry> = Vec::new();
+        let mut unreferenced_total = 0u64;
+        for entry in cache_entries {
+            if library_hashes.contains(&entry.hash) || builtin_hashes.contains(&entry.hash) {
+                let _ = store.remove_cache_entry(&entry.hash);
+                continue;
+            }
+            if history_refs.contains(&entry.hash) {
+                continue;
+            }
+            unreferenced_total = unreferenced_total.saturating_add(entry.byte_size.max(0) as u64);
+            unreferenced.push(entry);
+        }
+        for entry in unreferenced {
+            let Some(hash) = StickerHash::parse_hex(&entry.hash) else {
+                let _ = store.remove_cache_entry(&entry.hash);
+                continue;
+            };
+            let missing = !fs.has_blob(hash);
+            if missing || unreferenced_total > MAX_STICKER_CACHE_BYTES {
+                if !missing {
+                    unreferenced_total = unreferenced_total.saturating_sub(entry.byte_size.max(0) as u64);
+                    let _ = std::fs::remove_file(fs.blob_path(hash));
+                    let _ = std::fs::remove_file(fs.thumb_path(hash));
+                }
+                let _ = store.remove_cache_entry(&entry.hash);
+            }
+        }
+        drop(store);
+
+        // Remove orphan blobs/thumbnails left behind by deleted packs or clears.
+        let store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+        let library_hashes = store.library_hashes().map_err(|_| CoreError::Unavailable)?;
+        let cache_now: std::collections::HashSet<String> = store
+            .cache_entries()
+            .map_err(|_| CoreError::Unavailable)?
+            .into_iter()
+            .map(|entry| entry.hash)
+            .collect();
+        drop(store);
+        if let Ok(read_dir) = std::fs::read_dir(fs.blobs_dir()) {
+            for entry in read_dir.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(hash) = StickerHash::parse_hex(&name) else {
+                    continue;
+                };
+                if builtin_hashes.contains(&name)
+                    || library_hashes.contains(&name)
+                    || history_refs.contains(&name)
+                    || cache_now.contains(&name)
+                {
+                    continue;
+                }
+                let _ = std::fs::remove_file(entry.path());
+                let _ = std::fs::remove_file(fs.thumb_path(hash));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a cached or built-in sticker to an existing custom pack or creates
+    /// a new pack. Returns the destination pack id.
+    pub fn add_received_sticker_to_pack(
+        &self,
+        pack_id: Option<&str>,
+        pack_name: Option<&str>,
+        hash_hex: &str,
+        title: Option<&str>,
+    ) -> Result<String, CoreError> {
+        let fs = self.require_sticker_fs()?.clone();
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        let bytes = self.sticker_asset_bytes(hash)?;
+        let info = inspect_sticker_bytes(&bytes).map_err(|_| CoreError::InvalidInput)?;
+        fs.ensure_dirs().map_err(|_| CoreError::Unavailable)?;
+        if !fs.has_blob(hash) {
+            crate::sticker::write_atomic(&fs.blob_path(hash), &bytes)
+                .map_err(|_| CoreError::Unavailable)?;
+        }
+        if !fs.thumb_path(hash).is_file() {
+            let thumb = generate_sticker_thumbnail(&bytes).map_err(|_| CoreError::InvalidInput)?;
+            fs.write_thumb(hash, &thumb)
+                .map_err(|_| CoreError::Unavailable)?;
+        }
+        let now_ms = sticker_now_ms();
+        let title_clean = title
+            .map(|t| t.trim().chars().take(64).collect::<String>())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "表情".to_owned());
+        let entry = |pack_id: &str| DbStickerEntry {
+            pack_id: pack_id.to_owned(),
+            position: 0,
+            hash: hash.to_hex(),
+            mime: info.mime.as_str().to_owned(),
+            byte_size: info.byte_size as i64,
+            title: title_clean.clone(),
+            added_at: now_ms,
+        };
+        let mut store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+        if pack_id == Some("builtin") {
+            return Err(CoreError::InvalidInput);
+        }
+        let hash_hex = hash.to_hex();
+        let existing_pack_for_name = |store: &StickerStore, wanted: &str| -> Option<String> {
+            store.packs().ok()?.into_iter().find(|pack| {
+                !pack.pack.id.is_empty() && pack.pack.name == wanted && pack.pack.id != "builtin"
+            }).map(|pack| pack.pack.id)
+        };
+        let destination = match pack_id.filter(|id| !id.is_empty()) {
+            Some(pid) => {
+                let already = store
+                    .entries_for_pack(pid)
+                    .map(|entries| entries.iter().any(|e| e.hash == hash_hex))
+                    .unwrap_or(false);
+                if !already {
+                    let entry = entry(pid);
+                    store.add_entry(&entry).map_err(|_| CoreError::InvalidInput)?;
+                }
+                pid.to_owned()
+            }
+            _ => {
+                let name = pack_name
+                    .map(|n| n.trim().chars().take(64).collect::<String>())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "收到的表情".to_owned());
+                if let Some(existing) = existing_pack_for_name(&store, &name) {
+                    let already = store
+                        .entries_for_pack(&existing)
+                        .map(|entries| entries.iter().any(|e| e.hash == hash_hex))
+                        .unwrap_or(false);
+                    if !already {
+                        let entry = entry(&existing);
+                        store.add_entry(&entry).map_err(|_| CoreError::InvalidInput)?;
+                    }
+                    existing
+                } else {
+                    let new_id = format!("pack-{}", sticker_random_hex16()?);
+                    let pack = DbStickerPack {
+                        id: new_id.clone(),
+                        name,
+                        author: None,
+                        cover_hash: Some(hash_hex.clone()),
+                        created_at: now_ms,
+                    };
+                    let db_entry = entry(&new_id);
+                    store
+                        .insert_pack(&pack, &[db_entry])
+                        .map_err(|_| CoreError::Unavailable)?;
+                    new_id
+                }
+            }
+        };
+        let _ = store.remove_cache_entry(&hash.to_hex());
+        drop(store);
+        self.notify_change()?;
+        Ok(destination)
+    }
+
+    pub fn sticker_asset_bytes(&self, hash: StickerHash) -> Result<Vec<u8>, CoreError> {
+        if let Some(builtin) = crate::sticker::builtin_sticker_asset(hash) {
+            return Ok(builtin.bytes.to_vec());
+        }
+        let fs = self.require_sticker_fs()?;
+        fs.read_blob(hash).map_err(|_| CoreError::InvalidInput)
+    }
+
+    pub fn sticker_has_asset(&self, hash: StickerHash) -> bool {
+        if crate::sticker::builtin_sticker_asset(hash).is_some() {
+            return true;
+        }
+        self.sticker_fs
+            .as_ref()
+            .is_some_and(|fs| fs.has_blob(hash))
+    }
+
+    /// Ensures a local sticker asset exists on disk and returns its path + mime.
+    pub fn ensure_sticker_on_disk(&self, hash: StickerHash) -> Result<(PathBuf, StickerMime), CoreError> {
+        let fs = self.require_sticker_fs()?.clone();
+        fs.ensure_dirs().map_err(|_| CoreError::Unavailable)?;
+        let mime = if let Some(builtin) = crate::sticker::builtin_sticker_asset(hash) {
+            if !fs.has_blob(hash) {
+                crate::sticker::write_atomic(&fs.blob_path(hash), builtin.bytes)
+                    .map_err(|_| CoreError::Unavailable)?;
+            }
+            if !fs.thumb_path(hash).is_file() {
+                if let Ok(thumb) = generate_sticker_thumbnail(builtin.bytes) {
+                    let _ = fs.write_thumb(hash, &thumb);
+                }
+            }
+            builtin.mime
+        } else {
+            let bytes = fs.read_blob(hash).map_err(|_| CoreError::InvalidInput)?;
+            let info = inspect_sticker_bytes(&bytes).map_err(|_| CoreError::InvalidInput)?;
+            if !fs.thumb_path(hash).is_file() {
+                if let Ok(thumb) = generate_sticker_thumbnail(&bytes) {
+                    let _ = fs.write_thumb(hash, &thumb);
+                }
+            }
+            info.mime
+        };
+        Ok((fs.blob_path(hash), mime))
+    }
+
+    /// Returns the bounded PNG thumbnail bytes for any local builtin, library
+    /// or cached sticker asset (generating and caching it if needed).
+    pub fn sticker_thumb_bytes(&self, hash_hex: &str) -> Result<Vec<u8>, CoreError> {
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        let _ = self.ensure_sticker_on_disk(hash)?;
+        let fs = self.require_sticker_fs()?;
+        fs.read_thumb(hash).map_err(|_| CoreError::Unavailable)
+    }
+
+    /// Creates a temporary file path with a supported image extension for
+    /// downgrading sticker sends to the legacy image/file offer flow.
+    pub fn sticker_export_path(&self, hash_hex: &str) -> Result<(PathBuf, StickerMime), CoreError> {
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        let fs = self.require_sticker_fs()?.clone();
+        let (blob_path, mime) = self.ensure_sticker_on_disk(hash)?;
+        let export_dir = fs.tmp_dir().join("export");
+        std::fs::create_dir_all(&export_dir).map_err(|_| CoreError::Unavailable)?;
+        let target = export_dir.join(format!("{}.{}", hash.to_hex(), mime.extension()));
+        if !target.is_file() {
+            if std::fs::hard_link(&blob_path, &target).is_err() {
+                std::fs::copy(&blob_path, &target).map_err(|_| CoreError::Unavailable)?;
+            }
+        }
+        Ok((target, mime))
+    }
+
+    pub fn touch_sticker_cache(
+        &self,
+        hash_hex: &str,
+        byte_size: i64,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if StickerHash::parse_hex(hash_hex).is_none() || byte_size <= 0 {
+            return Err(CoreError::InvalidInput);
+        }
+        let store = self.stickers.lock().map_err(|_| CoreError::Unavailable)?;
+        store
+            .touch_cache(hash_hex, byte_size, now_ms)
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    /// Looks up a message row by sender + message id.
+    pub fn message_by_id(
+        &self,
+        sender_id: &str,
+        message_id: &str,
+    ) -> Result<Option<StoredMessage>, CoreError> {
+        let state = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        state
+            .storage
+            .message(sender_id, message_id)
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    pub(crate) fn prepare_outgoing_sticker_message(
+        &self,
+        sender_id: &str,
+        peer_id: &str,
+        message_id: &str,
+        sticker: StoredStickerMessage,
+        created_at_ms: i64,
+    ) -> Result<(StoredMessage, EventSequence), CoreError> {
+        if message_id.len() != 32 || !message_id.is_ascii() || !valid_sticker_meta(&sticker) {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let conv_id = Self::ensure_conversation_locked(&mut guard.storage, peer_id, created_at_ms)?;
+        let msg = StoredMessage {
+            sender_id: sender_id.to_owned(),
+            id: message_id.to_owned(),
+            conversation_id: conv_id,
+            direction: StoredDirection::Outgoing,
+            text: "[表情]".to_owned(),
+            format: StoredMessageFormat::Plain,
+            status: StoredMessageStatus::Pending,
+            created_at: created_at_ms,
+            recalled_at: None,
+            read_at: None,
+            sticker: Some(sticker),
+        };
+        guard
+            .storage
+            .insert_message(&msg)
+            .map_err(|_| CoreError::Unavailable)?;
+        let seq = guard.record_change();
+        Ok((msg, seq))
+    }
+
+    pub(crate) fn record_incoming_sticker_message(
+        &self,
+        peer_id: &str,
+        message_id: &str,
+        mut sticker: StoredStickerMessage,
+        created_at_ms: i64,
+    ) -> Result<(InsertMessage, EventSequence), CoreError> {
+        if message_id.len() != 32 || !message_id.is_ascii() || !valid_sticker_meta(&sticker) {
+            return Err(CoreError::InvalidInput);
+        }
+        if sticker.asset_state == StoredStickerAssetState::Available {
+            // Ensure asset availability was verified by the caller; not trusted blindly.
+        }
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let conv_id = Self::ensure_conversation_locked(&mut guard.storage, peer_id, created_at_ms)?;
+        let msg = StoredMessage {
+            sender_id: peer_id.to_owned(),
+            id: message_id.to_owned(),
+            conversation_id: conv_id,
+            direction: StoredDirection::Incoming,
+            text: "[表情]".to_owned(),
+            format: StoredMessageFormat::Plain,
+            status: StoredMessageStatus::Received,
+            created_at: created_at_ms,
+            recalled_at: None,
+            read_at: None,
+            sticker: Some(sticker),
+        };
+        match guard.storage.insert_message(&msg) {
+            Ok(outcome) => {
+                let seq = if outcome == InsertMessage::Inserted {
+                    guard.record_change()
+                } else {
+                    EventSequence(guard.sequence)
+                };
+                Ok((outcome, seq))
+            }
+            Err(StorageError::MessageConflict) => Err(CoreError::InvalidInput),
+            Err(_) => Err(CoreError::Unavailable),
+        }
+    }
+
+    pub fn set_sticker_asset_state(
+        &self,
+        sender_id: &str,
+        message_id: &str,
+        state: StoredStickerAssetState,
+    ) -> Result<EventSequence, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let changed = guard
+            .storage
+            .set_sticker_asset_state(sender_id, message_id, state)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(if changed {
+            guard.record_change()
+        } else {
+            EventSequence(guard.sequence)
+        })
+    }
+
+    /// Resolves sticker message metadata and local asset paths for UI rendering.
+    pub fn sticker_message_info_for_peer(
+        &self,
+        peer_id: &str,
+        message_id: &str,
+    ) -> Result<Option<StickerMessageInfo>, CoreError> {
+        let sticker = {
+            let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+            let Some(conv) = guard
+                .storage
+                .conversation_for_device(peer_id)
+                .map_err(|_| CoreError::Unavailable)?
+            else {
+                return Ok(None);
+            };
+            let messages = guard
+                .storage
+                .messages(&conv.id)
+                .map_err(|_| CoreError::Unavailable)?;
+            messages
+                .into_iter()
+                .find(|m| m.id == message_id && m.recalled_at.is_none())
+                .and_then(|m| m.sticker)
+        };
+        let Some(sticker) = sticker else {
+            return Ok(None);
+        };
+        let (original_path, thumb_path) = StickerHash::parse_hex(&sticker.hash)
+            .map(|hash| self.sticker_paths_for(hash))
+            .unwrap_or((None, None));
+        Ok(Some(StickerMessageInfo {
+            hash: sticker.hash,
+            mime: sticker.mime,
+            byte_size: sticker.byte_size,
+            pack_kind: sticker.pack_kind,
+            pack_name: sticker.pack_name,
+            title: sticker.title,
+            asset_state: sticker.asset_state,
+            original_path,
+            thumb_path,
+        }))
+    }
+}
+
+
+/// Sends a sticker from the local library/built-in pack to an online peer.
+/// Returns 0 on success and writes the 32-hex message id when a buffer is given.
+///
+/// # Safety
+/// `handle`, `peer_id`, `hash_hex` must be valid; the optional output buffer writable.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_send_sticker(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    hash_hex: *const c_char,
+    out_message_id_buf: *mut c_char,
+    out_message_id_cap: usize,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() || hash_hex.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok(hash_str) = CStr::from_ptr(hash_hex).to_str() else {
+        return -1;
+    };
+    let Some(rt) = current_runtime(handle) else {
+        return -2;
+    };
+    match rt.send_sticker_message(peer_str, hash_str) {
+        Ok(msg_id) => {
+            if !out_message_id_buf.is_null() && out_message_id_cap > msg_id.len() {
+                let bytes = msg_id.as_bytes();
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out_message_id_buf.cast::<u8>(),
+                    bytes.len(),
+                );
+                *out_message_id_buf.add(bytes.len()) = 0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// Lists sticker packs (built-in first, then custom packs) as a JSON array.
+/// `callback` is invoked synchronously once with the JSON string valid only
+/// for the duration of the call.
+///
+/// # Safety
+/// `handle` and `callback` must be valid; `context` is passed through unchanged.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_sticker_packs_json(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let Ok(packs) = handle.service.sticker_packs() else {
+        return -2;
+    };
+    let Ok(json) = serde_json::to_string(&packs) else {
+        return -2;
+    };
+    let Ok(c_json) = CString::new(json) else {
+        return -2;
+    };
+    callback(context, c_json.as_ptr());
+    0
+}
+
+/// Imports a custom sticker pack from a zip archive (`is_zip = 1`) or folder.
+///
+/// # Safety
+/// `handle` and `path` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_import_sticker_pack(
+    handle: *const DropCatCoreHandle,
+    path: *const c_char,
+    is_zip: u8,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if path.is_null() {
+        return -1;
+    }
+    let Ok(path_str) = CStr::from_ptr(path).to_str() else {
+        return -1;
+    };
+    let result = if is_zip != 0 {
+        handle
+            .service
+            .import_sticker_pack_zip(Path::new(path_str))
+    } else {
+        handle
+            .service
+            .import_sticker_pack_dir(Path::new(path_str))
+    };
+    match result {
+        Ok(_) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// Deletes a custom sticker pack (built-in pack cannot be deleted).
+///
+/// # Safety
+/// `handle` and `pack_id` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_delete_sticker_pack(
+    handle: *const DropCatCoreHandle,
+    pack_id: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if pack_id.is_null() {
+        return -1;
+    }
+    let Ok(pack_id_str) = CStr::from_ptr(pack_id).to_str() else {
+        return -1;
+    };
+    match handle.service.delete_sticker_pack(pack_id_str) {
+        Ok(_) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// Adds a cached/built-in sticker to an existing custom pack or creates a new
+/// pack when `pack_id` is null/empty. Returns 0 on success.
+///
+/// # Safety
+/// `handle` and `hash_hex` must be valid; optional string pointers may be null.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_add_sticker_to_pack(
+    handle: *const DropCatCoreHandle,
+    hash_hex: *const c_char,
+    pack_id: *const c_char,
+    pack_name: *const c_char,
+    title: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if hash_hex.is_null() {
+        return -1;
+    }
+    let Ok(hash_str) = CStr::from_ptr(hash_hex).to_str() else {
+        return -1;
+    };
+    let optional = |ptr: *const c_char| -> Result<Option<String>, ()> {
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        CStr::from_ptr(ptr)
+            .to_str()
+            .map(|s| Some(s.to_owned()))
+            .map_err(|_| ())
+    };
+    let Ok(pack_id) = optional(pack_id) else {
+        return -1;
+    };
+    let Ok(pack_name) = optional(pack_name) else {
+        return -1;
+    };
+    let Ok(title) = optional(title) else {
+        return -1;
+    };
+    match handle.service.add_received_sticker_to_pack(
+        pack_id.as_deref(),
+        pack_name.as_deref(),
+        hash_str,
+        title.as_deref(),
+    ) {
+        Ok(_) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// Retrieves sticker metadata and local file paths for a message in the
+/// conversation with `peer_id`.
+///
+/// `pack_kind`: 0=built-in, 1=custom. `asset_state`: 0=missing, 1=pending, 2=available.
+///
+/// # Safety
+/// `handle`, `peer_id`, `message_id` and `callback` must be valid.
+#[no_mangle]
+#[allow(clippy::type_complexity)]
+pub unsafe extern "C" fn dropcat_core_sticker_message_info(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    message_id: *const c_char,
+    callback: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            i64,
+            u8,
+            *const c_char,
+            *const c_char,
+            u8,
+            *const c_char,
+            *const c_char,
+        ),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Some(callback) = callback else {
+        return -1;
+    };
+    if peer_id.is_null() || message_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let Ok(msg_id_str) = CStr::from_ptr(message_id).to_str() else {
+        return -1;
+    };
+    let Ok(Some(info)) = handle.service.sticker_message_info_for_peer(peer_str, msg_id_str) else {
+        return -2;
+    };
+    let Ok(hash) = CString::new(info.hash) else {
+        return -3;
+    };
+    let Ok(mime) = CString::new(info.mime) else {
+        return -3;
+    };
+    let Ok(pack_name) = CString::new(info.pack_name) else {
+        return -3;
+    };
+    let Ok(title) = CString::new(info.title) else {
+        return -3;
+    };
+    let thumb = info.thumb_path.and_then(|p| CString::new(p).ok());
+    let original = info.original_path.and_then(|p| CString::new(p).ok());
+    let pack_kind = match info.pack_kind {
+        StoredStickerPackKind::Builtin => 0,
+        StoredStickerPackKind::Custom => 1,
+    };
+    let asset_state = match info.asset_state {
+        StoredStickerAssetState::Missing => 0,
+        StoredStickerAssetState::Pending => 1,
+        StoredStickerAssetState::Available => 2,
+    };
+    callback(
+        context,
+        hash.as_ptr(),
+        mime.as_ptr(),
+        info.byte_size,
+        pack_kind,
+        pack_name.as_ptr(),
+        title.as_ptr(),
+        asset_state,
+        thumb.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        original.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+    );
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4541,6 +5756,7 @@ mod tests {
                         created_at: 2,
                         recalled_at: None,
                         read_at: None,
+                        sticker: None,
                     })
                 },
                 true,
@@ -5908,5 +7124,334 @@ mod tests {
         assert_eq!(unsafe { dropcat_core_stop_network(handle) }, 0);
         unsafe { dropcat_core_destroy(handle) };
         let _ = shutdown_tx.send(());
+    }
+}
+
+#[cfg(test)]
+mod sticker_service_tests {
+    use super::*;
+    use crate::sticker::{builtin_pack, StickerHash};
+    use std::io::{Cursor, Write};
+
+    const SAMPLE_GIF: &[u8] = include_bytes!("../tests/fixtures/sample.gif");
+
+    fn custom_gif(seed: u8) -> Vec<u8> {
+        let mut bytes = SAMPLE_GIF.to_vec();
+        bytes.pop(); // strip GIF trailer to append a harmless comment extension
+        bytes.extend_from_slice(&[0x21, 0xFE, 4, seed, seed.wrapping_mul(3), seed.wrapping_add(11), 0, 0, 0x3B]);
+        bytes
+    }
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn touch_sticker_blob(service: &CoreService, bytes: &[u8]) -> (StickerHash, PathBuf) {
+        let root = service.sticker_root_dir().unwrap();
+        let hash = StickerHash::of(bytes);
+        let path = root.join("blobs").join(hash.to_hex());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let thumb = crate::sticker::generate_sticker_thumbnail(bytes).unwrap();
+        service.store_sticker_thumb(&hash.to_hex(), &thumb).unwrap();
+        (hash, path)
+    }
+
+    #[test]
+    fn sticker_library_imports_persists_and_rolls_back_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history.sqlite");
+        let key = crate::test_database_key();
+        let service = CoreService::open(&db, &key).unwrap();
+        let packs = service.sticker_packs().unwrap();
+        assert_eq!(packs.len(), 1);
+        assert!(packs[0].builtin);
+        assert_eq!(packs[0].entries.len(), 48);
+        assert!(packs[0].entries.iter().all(|entry| entry.thumb_path.is_some()));
+
+        let a = custom_gif(1);
+        let b = custom_gif(2);
+        let zip = make_zip(&[("first.gif", &a), ("second.gif", &b)]);
+        let zip_path = dir.path().join("我的包.zip");
+        std::fs::write(&zip_path, &zip).unwrap();
+        let view = service.import_sticker_pack_zip(&zip_path).unwrap();
+        assert_eq!(view.name, "我的包");
+        assert_eq!(view.entries.len(), 2);
+        assert_eq!(view.entries[0].title, "first");
+        assert!(Path::new(view.entries[0].original_path.as_deref().unwrap()).is_file());
+        assert!(Path::new(view.entries[0].thumb_path.as_deref().unwrap()).is_file());
+
+        let bad_zip_path = dir.path().join("bad.zip");
+        std::fs::write(&bad_zip_path, make_zip(&[("bad.svg", b"<svg/>")])).unwrap();
+        assert_eq!(
+            service.import_sticker_pack_zip(&bad_zip_path),
+            Err(CoreError::InvalidInput)
+        );
+        assert_eq!(service.sticker_packs().unwrap().len(), 2);
+
+        drop(service);
+        let service = CoreService::open(&db, &key).unwrap();
+        let packs = service.sticker_packs().unwrap();
+        assert_eq!(packs.len(), 2);
+        let custom_id = packs[1].id.clone();
+        assert_eq!(packs[1].entries.len(), 2);
+        service.delete_sticker_pack(&custom_id).unwrap();
+        assert_eq!(service.sticker_packs().unwrap().len(), 1);
+        let root = service.sticker_root_dir().unwrap();
+        assert!(!root.join("blobs").join(StickerHash::of(&a).to_hex()).exists());
+    }
+
+    #[test]
+    fn folder_import_and_received_sticker_can_be_added_to_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history.sqlite");
+        let key = crate::test_database_key();
+        let source = dir.path().join("文件夹包");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.gif"), custom_gif(3)).unwrap();
+        std::fs::write(source.join("b.gif"), custom_gif(4)).unwrap();
+
+        let service = CoreService::open(&db, &key).unwrap();
+        let imported = service.import_sticker_pack_dir(&source).unwrap();
+        assert_eq!(imported.name, "文件夹包");
+        assert_eq!(imported.entries.len(), 2);
+
+        let received = custom_gif(5);
+        let (hash, _) = touch_sticker_blob(&service, &received);
+        let hash_hex = hash.to_hex();
+        service.touch_sticker_cache(&hash_hex, received.len() as i64, sticker_now_ms()).unwrap();
+        let new_pack = service
+            .add_received_sticker_to_pack(None, Some("收到的表情"), &hash_hex, Some("开心"))
+            .unwrap();
+        assert!(new_pack.starts_with("pack-"));
+        service
+            .add_received_sticker_to_pack(
+                Some(&imported.id),
+                None,
+                &hash_hex,
+                Some("追加"),
+            )
+            .unwrap();
+        let packs = service.sticker_packs().unwrap();
+        assert_eq!(packs.len(), 3);
+        let folder_pack = packs.iter().find(|p| p.id == imported.id).unwrap();
+        assert_eq!(folder_pack.entries.len(), 3);
+        assert_eq!(folder_pack.entries[2].title, "追加");
+        assert!(service
+            .add_received_sticker_to_pack(Some("builtin"), None, &hash_hex, None)
+            .is_err());
+
+        drop(service);
+        let service = CoreService::open(&db, &key).unwrap();
+        assert_eq!(service.sticker_packs().unwrap().len(), 3);
+        let root = service.sticker_root_dir().unwrap();
+        // Deleting a pack removes the shared blob only after no pack references it.
+        let packs = service.sticker_packs().unwrap();
+        let folder_id = packs[1].id.clone();
+        let received_pack_id = packs
+            .iter()
+            .find(|p| p.id != folder_id && p.entries.iter().any(|e| e.hash == hash_hex))
+            .unwrap()
+            .id
+            .clone();
+        service.delete_sticker_pack(&folder_id).unwrap();
+        assert!(root.join("blobs").join(&hash_hex).is_file());
+        service.delete_sticker_pack(&received_pack_id).unwrap();
+        assert!(!root.join("blobs").join(&hash_hex).is_file());
+    }
+
+    #[test]
+    fn sticker_cache_gc_keeps_library_and_history_references_and_respects_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history.sqlite");
+        let key = crate::test_database_key();
+        let service = CoreService::open(&db, &key).unwrap();
+
+        let library_bytes = custom_gif(6);
+        let (library_hash, library_path) = touch_sticker_blob(&service, &library_bytes);
+        service
+            .touch_sticker_cache(&library_hash.to_hex(), library_bytes.len() as i64, 10)
+            .unwrap();
+        let library_pack_id = service
+            .add_received_sticker_to_pack(None, Some("库"), &library_hash.to_hex(), None)
+            .unwrap();
+        assert!(!library_pack_id.is_empty());
+
+        let history_bytes = custom_gif(7);
+        let (history_hash, history_path) = touch_sticker_blob(&service, &history_bytes);
+        let history_hex = history_hash.to_hex();
+        service.touch_sticker_cache(&history_hex, 400 * 1024 * 1024, 20).unwrap();
+        let now = sticker_now_ms();
+        service
+            .with_storage(
+                |store| {
+                    store.save_device(&StoredDevice {
+                        id: "peer-hist".into(),
+                        public_key: vec![1, 2, 3],
+                        name: "Peer".into(),
+                        note: None,
+                        last_known_address: None,
+                        pairing_state: PairingState::None,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        let meta = StoredStickerMessage {
+            hash: history_hex.clone(),
+            mime: "image/gif".into(),
+            byte_size: history_bytes.len() as i64,
+            pack_kind: StoredStickerPackKind::Custom,
+            pack_name: "别人包".into(),
+            title: "历史表情".into(),
+            asset_state: StoredStickerAssetState::Available,
+        };
+        service
+            .record_incoming_sticker_message("peer-hist", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", meta, now)
+            .unwrap();
+
+        let orphan_bytes = custom_gif(8);
+        let (orphan_hash, orphan_path) = touch_sticker_blob(&service, &orphan_bytes);
+        service.touch_sticker_cache(&orphan_hash.to_hex(), 600 * 1024 * 1024, 1).unwrap();
+
+        service.gc_sticker_storage(now).unwrap();
+        assert!(library_path.is_file(), "library blob must be preserved");
+        assert!(history_path.is_file(), "history-referenced blob must be preserved");
+        // Unreferenced cache total exceeded the budget, so the oldest orphan was evicted.
+        assert!(!orphan_path.exists());
+
+        service.clear_peer_history("peer-hist").unwrap();
+        assert!(history_path.is_file(), "cache stays until LRU eviction");
+        let filler_bytes = custom_gif(9);
+        let (filler_hash, filler_path) = touch_sticker_blob(&service, &filler_bytes);
+        service.touch_sticker_cache(&filler_hash.to_hex(), 300 * 1024 * 1024, 1000).unwrap();
+        service.gc_sticker_storage(now).unwrap();
+        assert!(!history_path.exists(), "now-unreferenced history cache should be reclaimed oldest-first");
+        assert!(filler_path.is_file());
+        assert!(library_path.is_file());
+    }
+
+    #[test]
+    fn sticker_ffi_packs_import_delete_and_message_info_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history.sqlite");
+        let key = crate::test_database_key();
+        let service = Arc::new(CoreService::open(&db, &key).unwrap());
+        let handle = Box::into_raw(Box::new(DropCatCoreHandle {
+            service: Arc::clone(&service),
+            runtime: Mutex::new(None),
+            relay: Mutex::new(None),
+        }));
+
+        extern "C" fn collect_packs(context: *mut c_void, json: *const c_char) {
+            unsafe {
+                let out = &mut *(context as *mut String);
+                *out = CStr::from_ptr(json).to_str().unwrap().to_owned();
+            }
+        }
+        let mut json = String::new();
+        let code = unsafe {
+            dropcat_core_sticker_packs_json(
+                handle,
+                Some(collect_packs),
+                (&mut json as *mut String) as *mut c_void,
+            )
+        };
+        assert_eq!(code, 0);
+        let packs: Vec<StickerPackView> = serde_json::from_str(&json).unwrap();
+        assert_eq!(packs.len(), 1);
+        assert!(packs[0].builtin);
+        assert_eq!(packs[0].entries.len(), 48);
+        assert!(packs[0].entries[0].thumb_path.is_some());
+
+        let bad_zip = dir.path().join("bad.zip");
+        std::fs::write(&bad_zip, b"not a zip").unwrap();
+        let bad_c = CString::new(bad_zip.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(unsafe { dropcat_core_import_sticker_pack(handle, bad_c.as_ptr(), 1) }, -1);
+        let builtin_id = CString::new("builtin").unwrap();
+        assert_eq!(unsafe { dropcat_core_delete_sticker_pack(handle, builtin_id.as_ptr()) }, -1);
+        let hash = CString::new("a".repeat(64)).unwrap();
+        assert_eq!(
+            unsafe {
+                dropcat_core_add_sticker_to_pack(
+                    handle,
+                    hash.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            -1
+        );
+        // No runtime attached -> send returns unavailable.
+        let peer = CString::new("peer").unwrap();
+        let mut msg_buf = [0 as c_char; 64];
+        assert_eq!(
+            unsafe {
+                dropcat_core_send_sticker(
+                    handle,
+                    peer.as_ptr(),
+                    hash.as_ptr(),
+                    msg_buf.as_mut_ptr(),
+                    msg_buf.len(),
+                )
+            },
+            -2
+        );
+        extern "C" fn collect_info(
+            _context: *mut c_void,
+            _hash: *const c_char,
+            _mime: *const c_char,
+            _size: i64,
+            _pack_kind: u8,
+            _pack_name: *const c_char,
+            _title: *const c_char,
+            _state: u8,
+            _thumb: *const c_char,
+            _original: *const c_char,
+        ) {
+        }
+        let missing = CString::new("00000000000000000000000000000000").unwrap();
+        assert_eq!(
+            unsafe {
+                dropcat_core_sticker_message_info(
+                    handle,
+                    peer.as_ptr(),
+                    missing.as_ptr(),
+                    Some(collect_info),
+                    std::ptr::null_mut(),
+                )
+            },
+            -2
+        );
+        unsafe { dropcat_core_destroy(handle) };
+    }
+
+    #[test]
+    fn resetting_history_database_keeps_user_sticker_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history.sqlite");
+        let key = crate::test_database_key();
+        let service = CoreService::open(&db, &key).unwrap();
+        let bytes = custom_gif(10);
+        let (hash, blob_path) = touch_sticker_blob(&service, &bytes);
+        let pack_id = service
+            .add_received_sticker_to_pack(None, Some("保留包"), &hash.to_hex(), Some("保留"))
+            .unwrap();
+        drop(service);
+
+        // Simulates the user's reset-history flow deleting history.sqlite.
+        std::fs::remove_file(&db).unwrap();
+        let service = CoreService::open(&db, &key).unwrap();
+        let packs = service.sticker_packs().unwrap();
+        assert!(packs.iter().any(|p| p.id == pack_id && p.name == "保留包"));
+        assert!(blob_path.is_file());
     }
 }

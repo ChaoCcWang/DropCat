@@ -707,6 +707,110 @@ pub fn image_thumbnail_data_url(path: &Path) -> Result<String, String> {
     Ok(format!("data:image/png;base64,{encoded}"))
 }
 
+/// Produces a display-compressed preview for sticker bubbles: animated GIFs
+/// are downscaled and frame-rate limited; other supported formats fall back to
+/// a static PNG preview. The original file on disk is never modified.
+pub fn sticker_preview_data_url(path: &Path) -> Result<String, String> {
+    use base64::Engine as _;
+    use std::io::Cursor;
+
+    const MAX_DISPLAY_EDGE: u32 = 160;
+    const MAX_FRAMES: usize = 120;
+    const MIN_DELAY_MS: u64 = 50;
+
+    static STICKER_DECODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let metadata = std::fs::metadata(path).map_err(|e| format!("无法读取表情：{e}"))?;
+    if metadata.len() == 0 || metadata.len() > 30 * 1024 * 1024 {
+        return Err("表情文件大小无效。".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("无法读取表情：{e}"))?;
+    let _guard = STICKER_DECODE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let animated_other_mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        // APNG: presence of an acTL chunk before IEND.
+        let mut offset = 8usize;
+        let mut apng = false;
+        while offset + 12 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4])) as usize;
+            let kind = &bytes[offset + 4..offset + 8];
+            if kind == b"acTL" { apng = true; break; }
+            if kind == b"IEND" { break; }
+            offset = match offset.checked_add(12).and_then(|o| o.checked_add(len)) { Some(next) => next, None => break };
+        }
+        apng.then_some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        // Animated WebP: ANMF frame chunks or VP8X animation flag.
+        let mut offset = 12usize;
+        let mut animated = false;
+        while offset + 8 <= bytes.len() {
+            let kind = &bytes[offset..offset + 4];
+            let len = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap_or([0; 4])) as usize;
+            if kind == b"ANMF" { animated = true; break; }
+            if kind == b"VP8X" && bytes.get(offset + 8).is_some_and(|flag| flag & 0x02 != 0) { animated = true; break; }
+            offset = match offset.checked_add(8).and_then(|o| o.checked_add(len + (len & 1))) { Some(next) => next, None => break };
+        }
+        animated.then_some("image/webp")
+    } else {
+        None
+    };
+    if let Some(mime) = animated_other_mime {
+        // Let WebView2 animate small APNG/WebP natively; larger files fall back to a static compressed PNG.
+        if bytes.len() <= 8 * 1024 * 1024 {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            return Ok(format!("data:{mime};base64,{encoded}"));
+        }
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+        use image::{AnimationDecoder, Delay, Frame};
+        let decoder = GifDecoder::new(Cursor::new(&bytes))
+            .map_err(|e| format!("无法解码表情：{e}"))?;
+        let frames = decoder
+            .into_frames()
+            .collect_frames()
+            .map_err(|e| format!("无法解码表情帧：{e}"))?;
+        if frames.is_empty() || frames.len() > 500 {
+            return Err("表情帧数无效。".into());
+        }
+        let mut out = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut out);
+            encoder
+                .set_repeat(Repeat::Infinite)
+                .map_err(|e| format!("无法生成预览：{e}"))?;
+            for frame in frames.into_iter().take(MAX_FRAMES) {
+                let (num, den) = frame.delay().numer_denom_ms();
+                let delay_ms = if den == 0 {
+                    MIN_DELAY_MS
+                } else {
+                    ((u64::from(num) * 1000) / u64::from(den)).max(MIN_DELAY_MS)
+                };
+                let buffer = frame.into_buffer();
+                let resized = image::DynamicImage::ImageRgba8(buffer).thumbnail(MAX_DISPLAY_EDGE, MAX_DISPLAY_EDGE);
+                let rgba = resized.to_rgba8();
+                let preview = Frame::from_parts(
+                    rgba,
+                    0,
+                    0,
+                    Delay::from_saturating_duration(std::time::Duration::from_millis(delay_ms)),
+                );
+                encoder
+                    .encode_frame(preview)
+                    .map_err(|e| format!("无法生成预览：{e}"))?;
+            }
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(out);
+        return Ok(format!("data:image/gif;base64,{encoded}"));
+    }
+    let image = image::load_from_memory(&bytes).map_err(|_| "无法解码表情。".to_owned())?;
+    let resized = image.thumbnail(MAX_DISPLAY_EDGE, MAX_DISPLAY_EDGE);
+    let mut png = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("无法生成预览：{e}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    Ok(format!("data:image/png;base64,{encoded}"))
+}
+
 /// Registers a Start Menu shortcut carrying the app's AppUserModelID so Windows
 /// toast notifications work for both installed and portable builds.
 #[cfg(target_os = "windows")]

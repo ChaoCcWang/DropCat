@@ -260,10 +260,46 @@ pub struct ChatMessageDto {
     pub format: ChatFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<Arc<[dropcat_core::markdown::Node]>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<StickerMessageDto>,
     pub status: String,
     pub created_at_ms: i64,
     pub recalled_at_ms: Option<i64>,
     pub read_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StickerMessageDto {
+    pub hash: String,
+    pub mime: String,
+    pub byte_size: i64,
+    pub pack_kind: String,
+    pub pack_name: String,
+    pub title: String,
+    pub asset_state: String,
+    pub thumb_path: Option<String>,
+    pub original_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StickerEntryDto {
+    pub hash: String,
+    pub mime: String,
+    pub byte_size: i64,
+    pub title: String,
+    pub thumb_path: Option<String>,
+    pub original_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StickerPackDto {
+    pub id: String,
+    pub name: String,
+    pub author: Option<String>,
+    pub builtin: bool,
+    pub version: Option<u32>,
+    pub cover_hash: Option<String>,
+    pub entries: Vec<StickerEntryDto>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1121,7 +1157,7 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         Ok(msgs
             .into_iter()
-            .map(|message| chat_message_dto(&self.service, message))
+            .map(|message| chat_message_dto(&self.service, peer_id, message))
             .collect())
     }
 
@@ -1165,7 +1201,7 @@ impl AppState {
             .into_iter()
             .map(|item| match item {
                 TimelineItem::Message(message) => {
-                    TimelineItemDto::Message(chat_message_dto(&self.service, message))
+                    TimelineItemDto::Message(chat_message_dto(&self.service, peer_id, message))
                 }
                 TimelineItem::File(file) => TimelineItemDto::File(file_transfer_dto(file)),
             })
@@ -1210,6 +1246,60 @@ impl AppState {
             .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
         rt.send_message_with_format(peer_id, &body, format)
             .map_err(|_| "对方当前离线或未完成认证，无法发送消息（不提供离线队列）。".to_owned())
+    }
+
+    pub fn send_sticker(&self, peer_id: &str, hash_hex: &str) -> Result<String, String> {
+        let rt = self
+            .current_runtime()
+            .ok_or_else(|| "局域网运行时未启动。".to_owned())?;
+        rt.send_sticker_message(peer_id, hash_hex).map_err(|_| {
+            "无法发送表情，请确认对方在线且该表情属于本地表情库。".to_owned()
+        })
+    }
+
+    pub fn sticker_thumb_data_url(&self, hash_hex: &str) -> Result<String, String> {
+        let bytes = self
+            .service
+            .sticker_thumb_bytes(hash_hex)
+            .map_err(|_| "无法生成表情缩略图。".to_owned())?;
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        Ok(format!("data:image/png;base64,{encoded}"))
+    }
+
+    pub fn sticker_packs(&self) -> Result<Vec<StickerPackDto>, String> {
+        let packs = self.service.sticker_packs().map_err(|e| e.to_string())?;
+        Ok(packs.into_iter().map(sticker_pack_dto).collect())
+    }
+
+    pub fn import_sticker_pack(&self, path: &str, is_zip: bool) -> Result<Vec<StickerPackDto>, String> {
+        let source = std::path::Path::new(path);
+        let result = if is_zip {
+            self.service.import_sticker_pack_zip(source)
+        } else {
+            self.service.import_sticker_pack_dir(source)
+        };
+        result.map_err(|_| "表情包导入失败：请确认文件为 GIF/APNG/WebP、单张不超过 30 MiB 且路径安全。".to_owned())?;
+        self.sticker_packs()
+    }
+
+    pub fn delete_sticker_pack(&self, pack_id: &str) -> Result<Vec<StickerPackDto>, String> {
+        self.service
+            .delete_sticker_pack(pack_id)
+            .map_err(|_| "无法删除该表情包。".to_owned())?;
+        self.sticker_packs()
+    }
+
+    pub fn add_sticker_to_pack(
+        &self,
+        hash_hex: &str,
+        pack_id: Option<&str>,
+        pack_name: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<Vec<StickerPackDto>, String> {
+        self.service
+            .add_received_sticker_to_pack(pack_id, pack_name, hash_hex, title)
+            .map_err(|_| "无法将表情添加到表情库。".to_owned())?;
+        self.sticker_packs()
     }
 
     pub fn retry_message(&self, peer_id: &str, message_id: &str) -> Result<bool, String> {
@@ -1572,7 +1662,29 @@ fn direction_str(direction: StoredDirection) -> &'static str {
     }
 }
 
-fn chat_message_dto(service: &CoreService, m: StoredMessage) -> ChatMessageDto {
+fn chat_message_dto(service: &CoreService, peer_id: &str, m: StoredMessage) -> ChatMessageDto {
+    let sticker = service
+        .sticker_message_info_for_peer(peer_id, &m.id)
+        .ok()
+        .flatten()
+        .map(|info| StickerMessageDto {
+            hash: info.hash,
+            mime: info.mime,
+            byte_size: info.byte_size,
+            pack_kind: match info.pack_kind {
+                dropcat_storage::StickerPackKind::Builtin => "builtin".to_owned(),
+                dropcat_storage::StickerPackKind::Custom => "custom".to_owned(),
+            },
+            pack_name: info.pack_name,
+            title: info.title,
+            asset_state: match info.asset_state {
+                dropcat_storage::StickerAssetState::Missing => "missing".to_owned(),
+                dropcat_storage::StickerAssetState::Pending => "pending".to_owned(),
+                dropcat_storage::StickerAssetState::Available => "available".to_owned(),
+            },
+            thumb_path: info.thumb_path,
+            original_path: info.original_path,
+        });
     ChatMessageDto {
         markdown: service.message_markdown(&m),
         sender_id: m.sender_id,
@@ -1583,10 +1695,34 @@ fn chat_message_dto(service: &CoreService, m: StoredMessage) -> ChatMessageDto {
             StoredMessageFormat::Plain => ChatFormat::Plain,
             StoredMessageFormat::Markdown => ChatFormat::Markdown,
         },
+        sticker,
         status: message_status_str(m.status).to_owned(),
         created_at_ms: m.created_at,
         recalled_at_ms: m.recalled_at,
         read_at_ms: m.read_at,
+    }
+}
+
+fn sticker_pack_dto(pack: dropcat_core::service::StickerPackView) -> StickerPackDto {
+    StickerPackDto {
+        id: pack.id,
+        name: pack.name,
+        author: pack.author,
+        builtin: pack.builtin,
+        version: pack.version,
+        cover_hash: pack.cover_hash,
+        entries: pack
+            .entries
+            .into_iter()
+            .map(|entry| StickerEntryDto {
+                hash: entry.hash,
+                mime: entry.mime,
+                byte_size: entry.byte_size,
+                title: entry.title,
+                thumb_path: entry.thumb_path,
+                original_path: entry.original_path,
+            })
+            .collect(),
     }
 }
 
