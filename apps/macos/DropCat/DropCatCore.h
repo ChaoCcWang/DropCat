@@ -75,11 +75,20 @@ DropCatCoreHandle *dropcat_core_create_ex(
 void dropcat_core_destroy(DropCatCoreHandle *handle);
 
 // 读取完整设备快照及当前事件序号；字符串指针仅在同步回调期间有效。
+// pinned_at_ms 为 0 表示未置顶，大于 0 表示置顶 Unix 毫秒时间戳。
 // 返回 0 成功，-1 参数无效，-2 存储或内部错误，-3 字段包含 NUL。
 int32_t dropcat_core_snapshot_devices(
     const DropCatCoreHandle *handle,
-    void (*callback)(void *context, const char *id, const char *name, const char *note, const char *address, uint8_t pairing_state),
+    void (*callback)(void *context, const char *id, const char *name, const char *note, const char *address, uint8_t pairing_state, int64_t pinned_at_ms),
     void *context,
+    uint64_t *out_sequence
+);
+
+// 设置或取消已存在设备的置顶状态并递增事件序号；pinned 非 0 表示置顶，0 表示取消置顶。
+int32_t dropcat_core_set_device_pinned(
+    const DropCatCoreHandle *handle,
+    const char *device_id,
+    uint8_t pinned,
     uint64_t *out_sequence
 );
 

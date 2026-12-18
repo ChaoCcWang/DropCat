@@ -62,23 +62,37 @@ struct HistoricalDevice: Equatable, Identifiable {
     let note: String?
     let address: String?
     let pairingState: StoredPairingState
+    let pinnedAtMs: Int64?
 
     init(
         id: String,
         name: String,
         note: String?,
         address: String?,
-        pairingState: StoredPairingState = .none
+        pairingState: StoredPairingState = .none,
+        pinnedAtMs: Int64? = nil
     ) {
         self.id = id
         self.name = name
         self.note = note
         self.address = address
         self.pairingState = pairingState
+        self.pinnedAtMs = pinnedAtMs
+    }
+
+    var isPinned: Bool {
+        (pinnedAtMs ?? 0) > 0
     }
 
     func withName(_ name: String) -> Self {
-        Self(id: id, name: name, note: note, address: address, pairingState: pairingState)
+        Self(
+            id: id,
+            name: name,
+            note: note,
+            address: address,
+            pairingState: pairingState,
+            pinnedAtMs: pinnedAtMs
+        )
     }
 
     /// 展示用地址：AWDL 桥接持久化的回环地址在重启后已不可直连，改写为「AWDL 点对点（上次连接）」。
@@ -1271,8 +1285,9 @@ private let receiveSnapshotDevice: @convention(c) (
     UnsafePointer<CChar>?,
     UnsafePointer<CChar>?,
     UnsafePointer<CChar>?,
-    UInt8
-) -> Void = { context, id, name, note, address, state in
+    UInt8,
+    Int64
+) -> Void = { context, id, name, note, address, state, pinnedAtMs in
     guard let context, let id, let name, let note, let address else { return }
     let noteValue = String(cString: note)
     let addressValue = String(cString: address)
@@ -1282,7 +1297,8 @@ private let receiveSnapshotDevice: @convention(c) (
             name: String(cString: name),
             note: noteValue.isEmpty ? nil : noteValue,
             address: addressValue.isEmpty ? nil : addressValue,
-            pairingState: StoredPairingState(rawCode: state)
+            pairingState: StoredPairingState(rawCode: state),
+            pinnedAtMs: pinnedAtMs > 0 ? pinnedAtMs : nil
         )
     )
 }
@@ -2310,6 +2326,19 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
+    func setDevicePinned(path: String, deviceId: String, pinned: Bool) -> (Bool, UInt64?) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return (false, nil)
+            }
+            var sequence: UInt64 = 0
+            let code = deviceId.withCString { idPtr in
+                dropcat_core_set_device_pinned(active, idPtr, pinned ? 1 : 0, &sequence)
+            }
+            return code == 0 ? (true, sequence) : (false, nil)
+        }
+    }
+
     func updateDeviceNote(path: String, deviceId: String, note: String?) -> (Bool, UInt64?) {
         queue.sync {
             guard let active = ensureOpenLocked(path: path) else {
@@ -2425,6 +2454,7 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var peerPathsByDevice: [String: [PeerTransportPath]] = [:]
     @Published private(set) var runtimeNotice: String?
     @Published private(set) var selectedChatPeerId: String?
+    private var activeChatSessionToken: UUID?
     @Published private(set) var activeChatMessages: [ChatMessage] = []
     @Published private(set) var activeChatFiles: [FileTransferItem] = []
     @Published private(set) var fileTransferRates: [String: UInt64] = [:]
@@ -3374,6 +3404,32 @@ final class CoreBridge: ObservableObject {
         // listenPort == 0; always try to start the runtime after a reset.
         _ = await startNetworkRuntime(databaseURL: targetURL)
         return true
+    }
+
+    func setDevicePinned(deviceId: String, pinned: Bool, databaseURL: URL? = nil) async -> Bool {
+        let targetURL = databaseURL ?? activeDatabaseURL
+        let handle = coreHandle
+        let (ok, seq) = await Task.detached(priority: .userInitiated) { () -> (Bool, UInt64?) in
+            do {
+                let path: URL
+                if let targetURL {
+                    path = targetURL
+                } else {
+                    let directory = try Self.defaultAppSupportDirectory()
+                    path = directory.appendingPathComponent("history.sqlite")
+                }
+                return handle.setDevicePinned(path: path.path, deviceId: deviceId, pinned: pinned)
+            } catch {
+                return (false, nil)
+            }
+        }.value
+        if ok {
+            if let seq {
+                lastEventSequence = seq
+            }
+            refreshHistory(databaseURL: targetURL, showLoading: false)
+        }
+        return ok
     }
 
     func updateDeviceNote(deviceId: String, note: String?, databaseURL: URL? = nil) async -> Bool {
@@ -4342,7 +4398,7 @@ final class CoreBridge: ObservableObject {
         app.dockTile.badgeLabel = total > 0 ? (total > 99 ? "99+" : "\(total)") : nil
     }
 
-    func openChat(peerId: String, databaseURL: URL? = nil) async {
+    func openChat(peerId: String, sessionToken: UUID? = nil, databaseURL: URL? = nil) async {
         if let databaseURL {
             activeDatabaseURL = databaseURL
         }
@@ -4353,6 +4409,7 @@ final class CoreBridge: ObservableObject {
             lastChatSequence = 0
         }
         selectedChatPeerId = peerId
+        activeChatSessionToken = sessionToken
         chatErrorNotice = nil
         chatTransportNotice = nil
         chatHasLoadedTimeline = false
@@ -4360,9 +4417,16 @@ final class CoreBridge: ObservableObject {
         await refreshActiveChatMessages(databaseURL: databaseURL)
     }
 
-    func closeChat() {
+    func closeChat(peerId: String? = nil, sessionToken: UUID? = nil) {
+        if let peerId, selectedChatPeerId != peerId {
+            return
+        }
+        if let sessionToken, activeChatSessionToken != sessionToken {
+            return
+        }
         chatGeneration &+= 1
         selectedChatPeerId = nil
+        activeChatSessionToken = nil
         chatHasLoadedTimeline = false
         chatNeedsReadReceipt = false
         applyChatTimeline([])

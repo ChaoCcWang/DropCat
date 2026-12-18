@@ -3,12 +3,234 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum Page {
+private enum CompactPage: Equatable {
     case devices
-    case chat(HistoricalDevice)
+    case chat
     case discovery
     case manualConnect
     case settings
+}
+
+private enum DesktopDetail: Equatable {
+    case chat
+    case discovery
+    case manualConnect
+    case settings
+}
+
+private enum ActiveDetailPane {
+    case devices
+    case chat(HistoricalDevice)
+    case emptyChat
+    case discovery
+    case manualConnect
+    case settings
+}
+
+enum SessionListSorter {
+    static func formattedTitle(_ device: HistoricalDevice) -> String {
+        if let note = device.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            return "\(note) (\(device.name))"
+        }
+        return device.name
+    }
+
+    /// 置顶会话排在普通会话上方；置顶区内按最新消息时间倒序浮起，无消息或时间相同时按置顶时间倒序，
+    /// 其次按展示标题字典序；普通区按最新消息时间倒序 → 展示标题字典序。
+    static func sort(
+        _ devices: [HistoricalDevice],
+        summaries: [String: DeviceConversationSummary]
+    ) -> [HistoricalDevice] {
+        devices.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned {
+                return lhs.isPinned
+            }
+            let leftTs = summaries[lhs.id]?.latestTimestampMs ?? 0
+            let rightTs = summaries[rhs.id]?.latestTimestampMs ?? 0
+            if leftTs != rightTs {
+                return leftTs > rightTs
+            }
+            if lhs.isPinned && rhs.isPinned {
+                let leftPin = lhs.pinnedAtMs ?? 0
+                let rightPin = rhs.pinnedAtMs ?? 0
+                if leftPin != rightPin {
+                    return leftPin > rightPin
+                }
+            }
+            let leftTitle = formattedTitle(lhs)
+            let rightTitle = formattedTitle(rhs)
+            if leftTitle != rightTitle {
+                return leftTitle < rightTitle
+            }
+            return lhs.id < rhs.id
+        }
+    }
+}
+
+/// 悬停在会话项右上角联通图标上时弹出不抢焦点的悬浮卡片，展示完整联通方式。
+private struct TransportBadgeHoverPopover: NSViewRepresentable {
+    let title: String
+    let subtitle: String?
+
+    func makeNSView(context: Context) -> TransportHoverNSView {
+        let view = TransportHoverNSView()
+        view.updateContent(title: title, subtitle: subtitle)
+        return view
+    }
+
+    func updateNSView(_ view: TransportHoverNSView, context: Context) {
+        view.updateContent(title: title, subtitle: subtitle)
+    }
+}
+
+private final class TransportHoverNSView: NSView {
+    private var trackingAreaRef: NSTrackingArea?
+    private var popover: NSPopover?
+    private var titleText: String = ""
+    private var subtitleText: String?
+    private var isHovered = false
+
+    func updateContent(title: String, subtitle: String?) {
+        let changed = title != titleText || subtitle != subtitleText
+        titleText = title
+        subtitleText = subtitle
+        if let subtitle, !subtitle.isEmpty {
+            toolTip = "\(title)\n\(subtitle)"
+        } else {
+            toolTip = title
+        }
+        if changed, isHovered, let popover, popover.isShown {
+            popover.contentViewController = makeHostingController()
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef {
+            removeTrackingArea(trackingAreaRef)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            closePopover()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        showPopover()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        closePopover()
+    }
+
+    private func makeHostingController() -> NSHostingController<AnyView> {
+        let title = titleText
+        let subtitle = subtitleText
+        let content = AnyView(
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: true, vertical: true)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: true, vertical: true)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+        )
+        return NSHostingController(rootView: content)
+    }
+
+    private func showPopover() {
+        guard window != nil, !bounds.isEmpty else { return }
+        closePopover()
+        let pop = NSPopover()
+        pop.behavior = .applicationDefined
+        pop.animates = false
+        pop.contentViewController = makeHostingController()
+        pop.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
+        popover = pop
+    }
+
+    private func closePopover() {
+        popover?.close()
+        popover = nil
+    }
+
+    deinit {
+        popover?.close()
+    }
+}
+
+/// 参考 VS Code 顶部布局控件的桌面/精简双模式切换器。
+private struct LayoutModeSwitchControl: View {
+    let currentMode: AppLayoutMode
+    let onSelect: (AppLayoutMode) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            modeButton(
+                mode: .desktop,
+                systemImage: "sidebar.left",
+                label: "桌面模式（左右分栏）"
+            )
+            modeButton(
+                mode: .compact,
+                systemImage: "rectangle",
+                label: "精简模式（单栏）"
+            )
+        }
+        .padding(2)
+        .background(Color(nsColor: .quaternaryLabelColor).opacity(0.22))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private func modeButton(mode: AppLayoutMode, systemImage: String, label: String) -> some View {
+        let selected = currentMode == mode
+        Button {
+            if !selected {
+                onSelect(mode)
+            }
+        } label: {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                .foregroundColor(selected ? .accentColor : .secondary)
+                .frame(width: 26, height: 22)
+                .background(selected ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
 }
 
 private struct ChatToast: Equatable {
@@ -66,12 +288,27 @@ private final class HoverTrackingNSView: NSView {
 }
 
 struct RootView: View {
-    @State private var page: Page = .devices
     @ObservedObject var core: CoreBridge
     @ObservedObject var updater: AppUpdater
+    @Binding var layoutMode: AppLayoutMode
     let openSystemPermissions: () -> Void
+    @State private var selectedDeviceId: String?
+    @State private var compactPage: CompactPage = .devices
+    @State private var desktopDetail: DesktopDetail = .chat
     @State private var toast: ChatToast?
     @State private var toastGeneration = 0
+
+    init(
+        core: CoreBridge,
+        updater: AppUpdater,
+        layoutMode: Binding<AppLayoutMode> = .constant(.desktop),
+        openSystemPermissions: @escaping () -> Void
+    ) {
+        self.core = core
+        self.updater = updater
+        self._layoutMode = layoutMode
+        self.openSystemPermissions = openSystemPermissions
+    }
 
     private func showToast(_ text: String, error: Bool = false) {
         toastGeneration &+= 1
@@ -84,12 +321,486 @@ struct RootView: View {
         }
     }
 
-    private func resolvedDevice(fallback: HistoricalDevice) -> HistoricalDevice {
-        if case .loaded(let devices) = core.deviceHistory,
-           let live = devices.first(where: { $0.id == fallback.id }) {
-            return live
+    private var selectedDevice: HistoricalDevice? {
+        guard let selectedDeviceId,
+              case .loaded(let devices) = core.deviceHistory else {
+            return nil
         }
-        return fallback
+        return devices.first(where: { $0.id == selectedDeviceId })
+    }
+
+    /// 桌面模式与精简模式共用同一组内容分支，避免模式切换时 SwiftUI 销毁并重建
+    /// `ChatView` 导致旧视图延迟触发 `onDisappear` 清空消息列表或丢失输入草稿。
+    private var activeDetailPane: ActiveDetailPane {
+        if layoutMode == .desktop {
+            switch desktopDetail {
+            case .chat:
+                if let device = selectedDevice {
+                    return .chat(device)
+                }
+                return .emptyChat
+            case .discovery:
+                return .discovery
+            case .manualConnect:
+                return .manualConnect
+            case .settings:
+                return .settings
+            }
+        } else {
+            switch compactPage {
+            case .devices:
+                return .devices
+            case .chat:
+                if let device = selectedDevice {
+                    return .chat(device)
+                }
+                return .devices
+            case .discovery:
+                return .discovery
+            case .manualConnect:
+                return .manualConnect
+            case .settings:
+                return .settings
+            }
+        }
+    }
+
+    private func switchLayoutMode(to nextMode: AppLayoutMode) {
+        guard nextMode != layoutMode else { return }
+        if nextMode == .compact {
+            switch desktopDetail {
+            case .discovery:
+                compactPage = .discovery
+            case .manualConnect:
+                compactPage = .manualConnect
+            case .settings:
+                compactPage = .settings
+            case .chat:
+                compactPage = selectedDevice != nil ? .chat : .devices
+            }
+        } else {
+            switch compactPage {
+            case .discovery:
+                desktopDetail = .discovery
+            case .manualConnect:
+                desktopDetail = .manualConnect
+            case .settings:
+                desktopDetail = .settings
+            case .devices, .chat:
+                desktopDetail = .chat
+            }
+        }
+        withAnimation(.easeInOut(duration: 0.24)) {
+            layoutMode = nextMode
+        }
+    }
+
+    private func openChat(for device: HistoricalDevice) {
+        selectedDeviceId = device.id
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if layoutMode == .desktop {
+                desktopDetail = .chat
+            } else {
+                compactPage = .chat
+            }
+        }
+    }
+
+    private func openDiscoveryPage() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            if layoutMode == .desktop {
+                desktopDetail = (desktopDetail == .discovery || desktopDetail == .manualConnect) ? .chat : .discovery
+            } else {
+                compactPage = .discovery
+            }
+        }
+    }
+
+    private func openManualConnectPage() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if layoutMode == .desktop {
+                desktopDetail = .manualConnect
+            } else {
+                compactPage = .manualConnect
+            }
+        }
+    }
+
+    private func openSettingsPage() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            if layoutMode == .desktop {
+                desktopDetail = desktopDetail == .settings ? .chat : .settings
+            } else {
+                compactPage = .settings
+            }
+        }
+    }
+
+    private var localIdentityTooltip: String {
+        var lines: [String] = ["抛猫 · 局域网端到端加密消息与文件"]
+        if case .ready(let identity) = core.localIdentity {
+            lines.append("本机指纹：\(identity.deviceId.prefix(24))…")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    @ViewBuilder
+    private var windowTopBar: some View {
+        let isDiscoveryActive = (layoutMode == .desktop && (desktopDetail == .discovery || desktopDetail == .manualConnect))
+            || (layoutMode == .compact && (compactPage == .discovery || compactPage == .manualConnect))
+        let isSettingsActive = (layoutMode == .desktop && desktopDetail == .settings)
+            || (layoutMode == .compact && compactPage == .settings)
+        HStack(spacing: 10) {
+            Text("抛猫")
+                .font(.system(size: 15, weight: .bold))
+                .help(localIdentityTooltip)
+
+            if core.pairingModeActive {
+                HStack(spacing: 5) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.accentColor)
+                    Text("配对中 \(formatCountdown(core.pairingRemainingSeconds))")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.10))
+                .clipShape(Capsule())
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: openDiscoveryPage) {
+                Image(systemName: "plus.circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(isDiscoveryActive ? .accentColor : .secondary)
+                    .frame(width: 28, height: 26)
+                    .background(isDiscoveryActive ? Color.accentColor.opacity(0.12) : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("发现并配对新设备")
+            .accessibilityLabel("配对新设备")
+
+            LayoutModeSwitchControl(currentMode: layoutMode, onSelect: switchLayoutMode)
+
+            Button(action: openSettingsPage) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(isSettingsActive ? .accentColor : .secondary)
+                    .frame(width: 28, height: 26)
+                    .background(isSettingsActive ? Color.accentColor.opacity(0.12) : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("设置")
+            .accessibilityLabel("设置")
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 42)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private func makeDevicesPane(isSidebar: Bool) -> some View {
+        DevicesView(
+            isSidebar: isSidebar,
+            selectedDeviceId: isSidebar && desktopDetail == .chat ? selectedDeviceId : nil,
+            openSettings: openSettingsPage,
+            openDiscovery: openDiscoveryPage,
+            openManualConnect: openManualConnectPage,
+            openChat: openChat,
+            status: core.status,
+            localIdentity: core.localIdentity,
+            listenPort: core.listenPort,
+            history: core.deviceHistory,
+            databaseIssue: core.databaseIssue,
+            resetLocalHistory: { await core.resetLocalHistory() },
+            onlineDevices: core.onlineDevices,
+            onlineDeviceIDs: core.onlineDeviceIDs,
+            relayCandidates: core.relayCandidates,
+            conversationSummaries: core.conversationSummaries,
+            unreadCounts: core.unreadCounts,
+            runtimeNotice: core.runtimeNotice,
+            pairingModeActive: core.pairingModeActive,
+            pairingRemainingSeconds: core.pairingRemainingSeconds,
+            exitPairingMode: { Task { await core.exitPairingMode() } },
+            refreshHistory: { core.refreshHistory() },
+            connectPaired: { deviceId in
+                Task { await core.connectPaired(deviceId: deviceId) }
+            },
+            unpairDevice: { deviceId in
+                Task { await core.unpairDevice(deviceId: deviceId) }
+            },
+            clearSession: { deviceId in
+                Task {
+                    if await core.clearSession(deviceId: deviceId) {
+                        if selectedDeviceId == deviceId {
+                            selectedDeviceId = nil
+                            core.closeChat(peerId: deviceId)
+                            if layoutMode == .compact && compactPage == .chat {
+                                compactPage = .devices
+                            }
+                        }
+                    }
+                }
+            },
+            setDevicePinned: { deviceId, pinned in
+                let ok = await core.setDevicePinned(deviceId: deviceId, pinned: pinned)
+                if !ok {
+                    showToast("无法更新置顶状态，请重试", error: true)
+                }
+            },
+            updateDeviceNote: { deviceId, note in
+                let ok = await core.updateDeviceNote(deviceId: deviceId, note: note)
+                showToast(ok ? "备注已保存" : "无法保存备注，请重试", error: !ok)
+                return ok
+            },
+            updateBannerRelease: updater.visibleBannerRelease,
+            updateInstallState: updater.installState,
+            startUpdateInstall: { release in updater.startInstallation(release) },
+            cancelUpdateInstall: { updater.cancelInstallation() },
+            dismissUpdateInstallError: { updater.dismissInstallError() },
+            openUpdateDownload: { release in updater.openDownload(release) },
+            openUpdateDetails: openSettingsPage,
+            dismissUpdateBanner: { version in updater.dismissBanner(for: version) }
+        )
+    }
+
+    @ViewBuilder
+    private func makeChatPane(for device: HistoricalDevice, showsBackButton: Bool) -> some View {
+        let isOnline = device.pairingState == .available && core.onlineDeviceIDs.contains(device.id)
+        let onlineInfo = core.onlinePeerInfo(for: device.id)
+        let availablePaths = core.availablePaths(for: device.id)
+        ChatView(
+            device: device,
+            isOnline: isOnline,
+            onlineInfo: onlineInfo,
+            availablePaths: availablePaths,
+            messages: core.activeChatMessages,
+            files: core.activeChatFiles,
+            timeline: core.chatTimeline,
+            fileTransferRates: core.fileTransferRates,
+            hasMoreOlder: core.chatHasMoreOlder,
+            isLoadingOlder: core.chatIsLoadingOlder,
+            loadOlder: {
+                Task { await core.loadOlderChatMessages() }
+            },
+            errorNotice: core.chatErrorNotice,
+            isSwitchingTransport: core.isSwitchingTransport,
+            transportNotice: core.chatTransportNotice,
+            goBack: {
+                core.closeChat(peerId: device.id)
+                compactPage = .devices
+            },
+            onOpenChat: {},
+            onCloseChat: {},
+            sendMessage: { text, format in
+                await core.sendMessage(to: device.id, text: text, format: format)
+            },
+            sendSticker: { hash in
+                await core.sendSticker(to: device.id, hashHex: hash)
+            },
+            loadStickerPacks: {
+                await core.loadStickerPacks()
+            },
+            importStickerPack: { path, isZip in
+                await core.importStickerPack(sourcePath: path, isZip: isZip)
+            },
+            addStickerToPack: { hash, title in
+                await core.addStickerToPack(hashHex: hash, title: title)
+            },
+            deleteStickerPack: { packId in
+                await core.deleteStickerPack(packId: packId)
+            },
+            sendFiles: { urls in
+                _ = await core.sendFiles(to: device.id, fileURLs: urls)
+            },
+            sendImages: { urls in
+                _ = await core.sendImages(to: device.id, fileURLs: urls)
+            },
+            retryMessage: { messageId in
+                Task { await core.retryMessage(peerId: device.id, messageId: messageId) }
+            },
+            recallMessage: { messageId in
+                Task { await core.recallMessage(peerId: device.id, messageId: messageId) }
+            },
+            recallFile: { fileId in
+                Task { await core.recallFile(peerId: device.id, fileId: fileId) }
+            },
+            clearHistory: {
+                Task { await core.clearHistory(peerId: device.id) }
+            },
+            clearSession: {
+                Task {
+                    if await core.clearSession(deviceId: device.id) {
+                        if selectedDeviceId == device.id {
+                            selectedDeviceId = nil
+                        }
+                        core.closeChat(peerId: device.id)
+                        if layoutMode == .compact {
+                            compactPage = .devices
+                        }
+                    }
+                }
+            },
+            connectPaired: {
+                Task { await core.connectPaired(deviceId: device.id) }
+            },
+            switchTransport: { path in
+                await core.switchPeerTransport(deviceId: device.id, to: path)
+            },
+            showsBackButton: showsBackButton,
+            onOpenChatSession: { token in
+                Task { await core.openChat(peerId: device.id, sessionToken: token) }
+            },
+            onCloseChatSession: { token in
+                core.closeChat(peerId: device.id, sessionToken: token)
+            }
+        )
+        .id(device.id)
+    }
+
+    @ViewBuilder
+    private func makeDiscoveryPane(goBack: @escaping () -> Void) -> some View {
+        DiscoveryView(
+            goBack: goBack,
+            openManualConnect: openManualConnectPage,
+            openSettings: openSettingsPage,
+            openSystemPermissions: openSystemPermissions,
+            pairingModeActive: core.pairingModeActive,
+            pairingRemainingSeconds: core.pairingRemainingSeconds,
+            discoveryStatus: core.discoveryStatus,
+            awdlP2PEnabled: core.awdlP2PEnabled,
+            awdlState: core.awdlState,
+            candidates: core.discoveredCandidates,
+            scanPlan: core.discoveryScanPlan,
+            runtimeNotice: core.runtimeNotice,
+            pairingConnectionInProgress: core.activePairing.phase == .handshaking,
+            relayStatus: core.relayStatus,
+            relayEnabled: core.appSettings.relayEnabled,
+            relayPairingAvailable: core.relayPairingAvailable,
+            relayPairingPeers: core.relayPairingPeers,
+            deviceRelayPairingPeers: core.deviceRelayPairingCandidates,
+            deviceRelayLabel: { core.deviceRelayLabel(via: $0) },
+            localPrefix: core.localDeviceIDPrefix,
+            enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
+            exitPairingMode: { Task { await core.exitPairingMode() } },
+            refreshScanPlan: { core.refreshDiscoveryScanPlan() },
+            onSelectCandidate: { candidate in
+                Task { await core.connectToCandidate(candidate) }
+            },
+            onSelectRelayPeer: { prefix in
+                Task { await core.connectPairingViaRelay(prefix: prefix) }
+            },
+            onSelectDeviceRelayPeer: { candidate in
+                Task { await core.connectPairingViaDeviceRelay(candidate) }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func makeManualConnectPane(goBack: @escaping () -> Void) -> some View {
+        ManualConnectView(
+            goBack: goBack,
+            openDiscovery: openDiscoveryPage,
+            pairingModeActive: core.pairingModeActive,
+            pairingRemainingSeconds: core.pairingRemainingSeconds,
+            runtimeNotice: core.runtimeNotice,
+            enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
+            connectPairing: { endpoint in
+                await core.connectPairing(endpoint: endpoint)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func makeSettingsPane(goBack: @escaping () -> Void) -> some View {
+        SettingsView(
+            goBack: goBack,
+            networkInfo: core.networkInfo,
+            hostname: core.hostname,
+            deviceName: core.deviceName,
+            listenPort: core.listenPort,
+            localIdentity: core.localIdentity,
+            appSettings: core.appSettings,
+            effectiveDownloadDir: core.effectiveDownloadDirectoryURL.path,
+            downloadDirectoryNotice: core.downloadDirectoryNotice,
+            logFileURL: core.logFileURL,
+            loginItemStatus: core.loginItemStatus,
+            openSystemPermissions: openSystemPermissions,
+            refreshNetwork: core.refreshNetwork,
+            refreshIdentity: { core.refreshIdentity() },
+            refreshSettings: { Task { await core.refreshSettings() } },
+            saveSettings: { updated in
+                let ok = await core.saveSettings(updated)
+                showToast(ok ? "已保存" : "保存失败，请重试", error: !ok)
+                return ok
+            },
+            awdlP2PEnabled: core.awdlP2PEnabled,
+            awdlState: core.awdlState,
+            setAwdlP2PEnabled: { enabled in core.setAwdlP2PEnabled(enabled) },
+            isSavingDeviceRelaySettings: core.isSavingDeviceRelaySettings,
+            setDeviceRelayEnabled: { enabled in
+                Task {
+                    let ok = await core.saveDeviceRelaySettings(enabled: enabled)
+                    showToast(ok ? "已保存" : "无法保存设备中继设置，请重试", error: !ok)
+                }
+            },
+            relayStatus: core.relayStatus,
+            relayTestOutcome: core.relayTestOutcome,
+            isTestingRelay: core.isTestingRelay,
+            saveRelaySettings: { enabled, url in
+                let ok = await core.saveRelaySettings(enabled: enabled, url: url)
+                showToast(ok ? "已保存" : "保存失败，请重试", error: !ok)
+                return ok
+            },
+            testRelayConnection: { url in
+                Task { _ = await core.testRelayConnection(url: url) }
+            },
+            setLaunchAtLogin: { enabled in Task { await core.setLaunchAtLogin(enabled) } },
+            setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
+            appVersion: updater.currentVersion,
+            updateState: updater.state,
+            updateInstallState: updater.installState,
+            checkForUpdates: { updater.checkForUpdatesManually() },
+            startUpdateInstall: { release in updater.startInstallation(release) },
+            cancelUpdateInstall: { updater.cancelInstallation() },
+            dismissUpdateInstallError: { updater.dismissInstallError() },
+            openReleasePage: { url in updater.openReleasePage(url) },
+            openUpdateDownload: { release in updater.openDownload(release) }
+        )
+    }
+
+    @ViewBuilder
+    private var desktopEmptyChatPane: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.system(size: 36, weight: .light))
+                .foregroundColor(.secondary.opacity(0.6))
+            Text("选择一个会话开始聊天")
+                .font(.headline)
+                .foregroundColor(.primary)
+            Text("在左侧列表中点击已配对设备，或配对新设备建立安全连接。")
+                .font(.callout)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 300)
+            Button {
+                openDiscoveryPage()
+            } label: {
+                Label("配对新设备", systemImage: "plus.circle")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     /// 配对确认与文件接收确认以浮层形式覆盖在主窗口之上，并带半透明蒙版阻挡底层交互。
@@ -145,240 +856,68 @@ struct RootView: View {
     }
 
     var body: some View {
+        let showsDesktopSidebar = layoutMode == .desktop && desktopDetail == .chat
         VStack(spacing: 0) {
-            switch page {
-            case .devices:
-                DevicesView(
-                    openSettings: { page = .settings },
-                    openDiscovery: { page = .discovery },
-                    openManualConnect: { page = .manualConnect },
-                    openChat: { device in
-                        page = .chat(device)
-                    },
-                    status: core.status,
-                    localIdentity: core.localIdentity,
-                    listenPort: core.listenPort,
-                    history: core.deviceHistory,
-                    databaseIssue: core.databaseIssue,
-                    resetLocalHistory: { await core.resetLocalHistory() },
-                    onlineDevices: core.onlineDevices,
-                    onlineDeviceIDs: core.onlineDeviceIDs,
-                    relayCandidates: core.relayCandidates,
-                    conversationSummaries: core.conversationSummaries,
-                    unreadCounts: core.unreadCounts,
-                    runtimeNotice: core.runtimeNotice,
-                    pairingModeActive: core.pairingModeActive,
-                    pairingRemainingSeconds: core.pairingRemainingSeconds,
-                    exitPairingMode: { Task { await core.exitPairingMode() } },
-                    refreshHistory: { core.refreshHistory() },
-                    connectPaired: { deviceId in
-                        Task { await core.connectPaired(deviceId: deviceId) }
-                    },
-                    unpairDevice: { deviceId in
-                        Task { await core.unpairDevice(deviceId: deviceId) }
-                    },
-                    clearSession: { deviceId in
-                        Task { _ = await core.clearSession(deviceId: deviceId) }
-                    },
-                    updateDeviceNote: { deviceId, note in
-                        let ok = await core.updateDeviceNote(deviceId: deviceId, note: note)
-                        showToast(ok ? "备注已保存" : "无法保存备注，请重试", error: !ok)
-                        return ok
-                    },
-                    updateBannerRelease: updater.visibleBannerRelease,
-                    updateInstallState: updater.installState,
-                    startUpdateInstall: { release in updater.startInstallation(release) },
-                    cancelUpdateInstall: { updater.cancelInstallation() },
-                    dismissUpdateInstallError: { updater.dismissInstallError() },
-                    openUpdateDownload: { release in updater.openDownload(release) },
-                    openUpdateDetails: { page = .settings },
-                    dismissUpdateBanner: { version in updater.dismissBanner(for: version) }
-                )
-            case .chat(let fallbackDevice):
-                let device = resolvedDevice(fallback: fallbackDevice)
-                let isOnline = device.pairingState == .available && core.onlineDeviceIDs.contains(device.id)
-                let onlineInfo = core.onlinePeerInfo(for: device.id)
-                let availablePaths = core.availablePaths(for: device.id)
-                ChatView(
-                    device: device,
-                    isOnline: isOnline,
-                    onlineInfo: onlineInfo,
-                    availablePaths: availablePaths,
-                    messages: core.activeChatMessages,
-                    files: core.activeChatFiles,
-                    timeline: core.chatTimeline,
-                    fileTransferRates: core.fileTransferRates,
-                    hasMoreOlder: core.chatHasMoreOlder,
-                    isLoadingOlder: core.chatIsLoadingOlder,
-                    loadOlder: {
-                        Task { await core.loadOlderChatMessages() }
-                    },
-                    errorNotice: core.chatErrorNotice,
-                    isSwitchingTransport: core.isSwitchingTransport,
-                    transportNotice: core.chatTransportNotice,
-                    goBack: {
-                        core.closeChat()
-                        page = .devices
-                    },
-                    onOpenChat: {
-                        Task { await core.openChat(peerId: device.id) }
-                    },
-                    onCloseChat: {
-                        core.closeChat()
-                    },
-                    sendMessage: { text, format in
-                        await core.sendMessage(to: device.id, text: text, format: format)
-                    },
-                    sendSticker: { hash in
-                        await core.sendSticker(to: device.id, hashHex: hash)
-                    },
-                    loadStickerPacks: {
-                        await core.loadStickerPacks()
-                    },
-                    importStickerPack: { path, isZip in
-                        await core.importStickerPack(sourcePath: path, isZip: isZip)
-                    },
-                    addStickerToPack: { hash, title in
-                        await core.addStickerToPack(hashHex: hash, title: title)
-                    },
-                    deleteStickerPack: { packId in
-                        await core.deleteStickerPack(packId: packId)
-                    },
-                    sendFiles: { urls in
-                        _ = await core.sendFiles(to: device.id, fileURLs: urls)
-                    },
-                    sendImages: { urls in
-                        _ = await core.sendImages(to: device.id, fileURLs: urls)
-                    },
-                    retryMessage: { messageId in
-                        Task { await core.retryMessage(peerId: device.id, messageId: messageId) }
-                    },
-                    recallMessage: { messageId in
-                        Task { await core.recallMessage(peerId: device.id, messageId: messageId) }
-                    },
-                    recallFile: { fileId in
-                        Task { await core.recallFile(peerId: device.id, fileId: fileId) }
-                    },
-                    clearHistory: {
-                        Task { await core.clearHistory(peerId: device.id) }
-                    },
-                    clearSession: {
-                        Task {
-                            if await core.clearSession(deviceId: device.id) {
-                                page = .devices
+            windowTopBar
+            Divider()
+
+            HStack(spacing: 0) {
+                if showsDesktopSidebar {
+                    makeDevicesPane(isSidebar: true)
+                        .frame(width: 276)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+
+                    Divider()
+                        .transition(.opacity)
+                }
+
+                Group {
+                    switch activeDetailPane {
+                    case .devices:
+                        makeDevicesPane(isSidebar: false)
+                    case .chat(let device):
+                        makeChatPane(for: device, showsBackButton: layoutMode == .compact)
+                    case .emptyChat:
+                        desktopEmptyChatPane
+                    case .discovery:
+                        makeDiscoveryPane(goBack: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if layoutMode == .desktop {
+                                    desktopDetail = .chat
+                                } else {
+                                    compactPage = .devices
+                                }
                             }
-                        }
-                    },
-                    connectPaired: {
-                        Task { await core.connectPaired(deviceId: device.id) }
-                    },
-                    switchTransport: { path in
-                        await core.switchPeerTransport(deviceId: device.id, to: path)
+                        })
+                    case .manualConnect:
+                        makeManualConnectPane(goBack: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if layoutMode == .desktop {
+                                    desktopDetail = .discovery
+                                } else {
+                                    compactPage = .discovery
+                                }
+                            }
+                        })
+                    case .settings:
+                        makeSettingsPane(goBack: {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                if layoutMode == .desktop {
+                                    desktopDetail = .chat
+                                } else {
+                                    compactPage = .devices
+                                }
+                            }
+                        })
                     }
-                )
-                .id(device.id)
-            case .discovery:
-                DiscoveryView(
-                    goBack: { page = .devices },
-                    openManualConnect: { page = .manualConnect },
-                    openSettings: { page = .settings },
-                    openSystemPermissions: openSystemPermissions,
-                    pairingModeActive: core.pairingModeActive,
-                    pairingRemainingSeconds: core.pairingRemainingSeconds,
-                    discoveryStatus: core.discoveryStatus,
-                    awdlP2PEnabled: core.awdlP2PEnabled,
-                    awdlState: core.awdlState,
-                    candidates: core.discoveredCandidates,
-                    scanPlan: core.discoveryScanPlan,
-                    runtimeNotice: core.runtimeNotice,
-                    pairingConnectionInProgress: core.activePairing.phase == .handshaking,
-                    relayStatus: core.relayStatus,
-                    relayEnabled: core.appSettings.relayEnabled,
-                    relayPairingAvailable: core.relayPairingAvailable,
-                    relayPairingPeers: core.relayPairingPeers,
-                    deviceRelayPairingPeers: core.deviceRelayPairingCandidates,
-                    deviceRelayLabel: { core.deviceRelayLabel(via: $0) },
-                    localPrefix: core.localDeviceIDPrefix,
-                    enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
-                    exitPairingMode: { Task { await core.exitPairingMode() } },
-                    refreshScanPlan: { core.refreshDiscoveryScanPlan() },
-                    onSelectCandidate: { candidate in
-                        Task { await core.connectToCandidate(candidate) }
-                    },
-                    onSelectRelayPeer: { prefix in
-                        Task { await core.connectPairingViaRelay(prefix: prefix) }
-                    },
-                    onSelectDeviceRelayPeer: { candidate in
-                        Task { await core.connectPairingViaDeviceRelay(candidate) }
-                    }
-                )
-            case .manualConnect:
-                ManualConnectView(
-                    goBack: { page = .devices },
-                    openDiscovery: { page = .discovery },
-                    pairingModeActive: core.pairingModeActive,
-                    pairingRemainingSeconds: core.pairingRemainingSeconds,
-                    runtimeNotice: core.runtimeNotice,
-                    enterPairingMode: { Task { await core.enterPairingMode(durationSeconds: 180) } },
-                    connectPairing: { endpoint in
-                        await core.connectPairing(endpoint: endpoint)
-                    }
-                )
-            case .settings:
-                SettingsView(
-                    goBack: { page = .devices },
-                    networkInfo: core.networkInfo,
-                    hostname: core.hostname,
-                    deviceName: core.deviceName,
-                    localIdentity: core.localIdentity,
-                    appSettings: core.appSettings,
-                    effectiveDownloadDir: core.effectiveDownloadDirectoryURL.path,
-                    downloadDirectoryNotice: core.downloadDirectoryNotice,
-                    logFileURL: core.logFileURL,
-                    loginItemStatus: core.loginItemStatus,
-                    openSystemPermissions: openSystemPermissions,
-                    refreshNetwork: core.refreshNetwork,
-                    refreshIdentity: { core.refreshIdentity() },
-                    refreshSettings: { Task { await core.refreshSettings() } },
-                    saveSettings: { updated in
-                        let ok = await core.saveSettings(updated)
-                        showToast(ok ? "已保存" : "保存失败，请重试", error: !ok)
-                        return ok
-                    },
-                    awdlP2PEnabled: core.awdlP2PEnabled,
-                    awdlState: core.awdlState,
-                    setAwdlP2PEnabled: { enabled in core.setAwdlP2PEnabled(enabled) },
-                    isSavingDeviceRelaySettings: core.isSavingDeviceRelaySettings,
-                    setDeviceRelayEnabled: { enabled in
-                        Task {
-                            let ok = await core.saveDeviceRelaySettings(enabled: enabled)
-                            showToast(ok ? "已保存" : "无法保存设备中继设置，请重试", error: !ok)
-                        }
-                    },
-                    relayStatus: core.relayStatus,
-                    relayTestOutcome: core.relayTestOutcome,
-                    isTestingRelay: core.isTestingRelay,
-                    saveRelaySettings: { enabled, url in
-                        let ok = await core.saveRelaySettings(enabled: enabled, url: url)
-                        showToast(ok ? "已保存" : "保存失败，请重试", error: !ok)
-                        return ok
-                    },
-                    testRelayConnection: { url in
-                        Task { _ = await core.testRelayConnection(url: url) }
-                    },
-                    setLaunchAtLogin: { enabled in Task { await core.setLaunchAtLogin(enabled) } },
-                    setCustomDownloadDirectory: { url in Task { await core.setCustomDownloadDirectory(url) } },
-                    appVersion: updater.currentVersion,
-                    updateState: updater.state,
-                    updateInstallState: updater.installState,
-                    checkForUpdates: { updater.checkForUpdatesManually() },
-                    startUpdateInstall: { release in updater.startInstallation(release) },
-                    cancelUpdateInstall: { updater.cancelInstallation() },
-                    dismissUpdateInstallError: { updater.dismissInstallError() },
-                    openReleasePage: { url in updater.openReleasePage(url) },
-                    openUpdateDownload: { release in updater.openDownload(release) }
-                )
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .animation(.easeInOut(duration: 0.24), value: layoutMode)
+            .animation(.easeInOut(duration: 0.22), value: desktopDetail)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -397,9 +936,13 @@ struct RootView: View {
             }
         }
         .onChange(of: core.activePairing.phase) { phase in
-            // 双方确认完成后自动关闭配对确认面板并回到设备列表。
+            // 双方确认完成后自动关闭配对确认面板并回到会话主视图。
             guard phase == .completed else { return }
-            page = .devices
+            if layoutMode == .desktop {
+                desktopDetail = .chat
+            } else {
+                compactPage = .devices
+            }
             Task { await core.clearActivePairing() }
         }
         .onChange(of: core.notificationTargetPeerId) { targetPeerId in
@@ -407,11 +950,17 @@ struct RootView: View {
             core.clearNotificationTargetPeerId()
             if case .loaded(let devices) = core.deviceHistory,
                let target = devices.first(where: { $0.id == targetPeerId }) {
-                page = .chat(target)
+                openChat(for: target)
             }
         }
         .onChange(of: updater.openSettingsSignal) { _ in
-            page = .settings
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if layoutMode == .desktop {
+                    desktopDetail = .settings
+                } else {
+                    compactPage = .settings
+                }
+            }
         }
     }
 }
@@ -450,6 +999,8 @@ private func updateInstallStatusText(_ state: UpdateInstallState) -> String? {
 
 private struct DevicesView: View {
     @State private var confirmingResetHistory = false
+    let isSidebar: Bool
+    let selectedDeviceId: String?
     let openSettings: () -> Void
     let openDiscovery: () -> Void
     let openManualConnect: () -> Void
@@ -473,6 +1024,7 @@ private struct DevicesView: View {
     let connectPaired: (String) -> Void
     let unpairDevice: (String) -> Void
     let clearSession: (String) -> Void
+    let setDevicePinned: (String, Bool) async -> Void
     let updateDeviceNote: (String, String?) async -> Bool
     let updateBannerRelease: AppReleaseInfo?
     let updateInstallState: UpdateInstallState
@@ -485,14 +1037,12 @@ private struct DevicesView: View {
 
     @State private var editingNoteDeviceId: String?
     @State private var draftNoteText = ""
+    @State private var hoveredDeviceId: String?
     @State private var confirmUnpairDevice: HistoricalDevice?
     @State private var confirmClearSessionDevice: HistoricalDevice?
 
     private func formattedDeviceTitle(_ device: HistoricalDevice) -> String {
-        if let note = device.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-            return "\(note) (\(device.name))"
-        }
-        return device.name
+        SessionListSorter.formattedTitle(device)
     }
 
     private func formatShortTime(_ ms: Int64) -> String {
@@ -502,483 +1052,518 @@ private struct DevicesView: View {
         if Calendar.current.isDateInToday(date) {
             formatter.dateFormat = "HH:mm"
         } else {
-            formatter.dateFormat = "M/d HH:mm"
+            formatter.dateFormat = "M/d"
         }
         return formatter.string(from: date)
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("抛猫")
-                        .font(.system(size: 24, weight: .bold))
-                    HStack(spacing: 8) {
-                        Text("DropCat · 局域网文件与消息")
-                            .font(.callout)
-                            .foregroundColor(.secondary)
-                        if listenPort > 0 {
-                            Text("本机监听端口：\(listenPort)")
-                                .font(.caption2)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.12))
-                                .foregroundColor(.accentColor)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    if case .ready(let identity) = localIdentity {
-                        Text("本机指纹：\(identity.deviceId.prefix(16))…")
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
+    private func transportBadgeSpec(
+        for device: HistoricalDevice,
+        isOnline: Bool,
+        onlineInfo: OnlinePeerInfo?,
+        relayCandidateCount: Int
+    ) -> (symbol: String, tint: Color, title: String, subtitle: String?) {
+        if device.pairingState != .available {
+            return (
+                "exclamationmark.triangle",
+                .orange,
+                device.pairingState.displayLabel,
+                "仅可只读浏览本地历史，可在右键菜单清理会话"
+            )
+        }
+        if isOnline, let onlineInfo {
+            let tint: Color = onlineInfo.transportKind.isRelay ? .orange : .green
+            return (
+                onlineInfo.transportKind.systemImageName,
+                tint,
+                "联通方式：\(onlineInfo.transportBadgeLabel)",
+                "已认证在线 · 端到端加密"
+            )
+        }
+        if relayCandidateCount > 0 {
+            return (
+                "network",
+                .accentColor,
+                "离线 · 公网中继发现 \(relayCandidateCount) 个候选地址",
+                "右键可尝试重新连接"
+            )
+        }
+        let addrText = device.displayAddress.map { "最后已知地址：\($0)" } ?? "暂无已知地址"
+        return (
+            "wifi.slash",
+            Color(nsColor: .secondaryLabelColor),
+            "离线 · \(addrText)",
+            device.address != nil ? "右键可尝试重新连接" : nil
+        )
+    }
+
+    @ViewBuilder
+    private func sessionRow(_ device: HistoricalDevice) -> some View {
+        let isOnline = device.pairingState == .available && onlineDeviceIDs.contains(device.id)
+        let onlineInfo = onlineDevices.first(where: { $0.deviceId == device.id })
+        let summary = conversationSummaries[device.id]
+        let unread = unreadCounts[device.id] ?? 0
+        let deviceRelayCandidates = relayCandidates.filter { $0.deviceId == device.id }
+        let isSelected = selectedDeviceId == device.id
+        let isHovered = hoveredDeviceId == device.id
+        let canReconnect = device.pairingState == .available
+            && !isOnline
+            && (device.address != nil || !deviceRelayCandidates.isEmpty)
+        let badge = transportBadgeSpec(
+            for: device,
+            isOnline: isOnline,
+            onlineInfo: onlineInfo,
+            relayCandidateCount: deviceRelayCandidates.count
+        )
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 5) {
+                Circle()
+                    .fill(isOnline ? Color.green : Color(nsColor: .tertiaryLabelColor))
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel(isOnline ? "在线" : "离线")
+
+                if device.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundColor(.accentColor.opacity(0.85))
+                        .accessibilityLabel("已置顶")
                 }
-                Spacer()
-                Button(action: openSettings) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+
+                Text(formattedDeviceTitle(device))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if let summary, summary.latestTimestampMs > 0 {
+                    Text(formatShortTime(summary.latestTimestampMs))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize()
                 }
-                .buttonStyle(.plain)
-                .help("设置")
-                .accessibilityLabel("设置")
+
+                Image(systemName: badge.symbol)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(badge.tint)
+                    .frame(width: 20, height: 20)
+                    .background(badge.tint.opacity(0.13))
+                    .clipShape(Circle())
+                    .overlay(
+                        TransportBadgeHoverPopover(title: badge.title, subtitle: badge.subtitle)
+                    )
+                    .accessibilityLabel(badge.title)
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 20)
+
+            if editingNoteDeviceId == device.id {
+                HStack(spacing: 5) {
+                    TextField("输入备注（留空清除）", text: $draftNoteText)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .onExitCommand { editingNoteDeviceId = nil }
+                        .onSubmit {
+                            let clean = draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let id = device.id
+                            Task {
+                                if await updateDeviceNote(id, clean.isEmpty ? nil : clean) {
+                                    editingNoteDeviceId = nil
+                                }
+                            }
+                        }
+                    Button {
+                        let clean = draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let id = device.id
+                        Task {
+                            if await updateDeviceNote(id, clean.isEmpty ? nil : clean) {
+                                editingNoteDeviceId = nil
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.accentColor)
+                    .help("保存")
+                    .accessibilityLabel("保存备注")
+                    Button {
+                        editingNoteDeviceId = nil
+                    } label: {
+                        Image(systemName: "xmark.circle")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.secondary)
+                    .help("取消")
+                    .accessibilityLabel("取消编辑备注")
+                }
+            } else {
+                HStack(alignment: .center, spacing: 5) {
+                    if let summary, !summary.latestPreview.isEmpty {
+                        HStack(spacing: 2) {
+                            Text(summary.latestIsIncoming ? "对方：" : "我：")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(summary.latestIsIncoming ? .accentColor : .secondary)
+                                .fixedSize()
+                            Text(summary.latestPreview)
+                                .font(.system(size: 11.5, weight: unread > 0 ? .medium : .regular))
+                                .foregroundColor(unread > 0 ? .primary : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    } else if device.pairingState != .available {
+                        Text(device.pairingState.displayLabel)
+                            .font(.system(size: 11))
+                            .foregroundColor(.orange)
+                            .lineLimit(1)
+                    } else {
+                        Text("暂无消息")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary.opacity(0.75))
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if unread > 0 {
+                        Text(unread > 99 ? "99+" : "\(unread)")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red)
+                            .clipShape(Capsule())
+                            .accessibilityLabel("未读消息 \(unread) 条")
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(
+                    isSelected
+                        ? Color.accentColor.opacity(0.14)
+                        : isHovered
+                            ? Color.primary.opacity(0.075)
+                            : device.isPinned
+                                ? Color.accentColor.opacity(0.08)
+                                : Color.primary.opacity(0.04)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(
+                    isSelected
+                        ? Color.accentColor.opacity(0.45)
+                        : isHovered
+                            ? Color(nsColor: .separatorColor).opacity(0.75)
+                            : device.isPinned
+                                ? Color.accentColor.opacity(0.22)
+                                : Color(nsColor: .separatorColor).opacity(0.45),
+                    lineWidth: isSelected ? 1 : 0.75
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onHover { hovering in
+            if hovering {
+                hoveredDeviceId = device.id
+            } else if hoveredDeviceId == device.id {
+                hoveredDeviceId = nil
+            }
+        }
+        .onTapGesture {
+            if editingNoteDeviceId != device.id {
+                openChat(device)
+            }
+        }
+        .contextMenu {
+            Button {
+                let id = device.id
+                let nextPinned = !device.isPinned
+                Task { await setDevicePinned(id, nextPinned) }
+            } label: {
+                Label(device.isPinned ? "取消置顶" : "置顶会话", systemImage: device.isPinned ? "pin.slash" : "pin")
+            }
+
+            Button {
+                draftNoteText = device.note ?? ""
+                editingNoteDeviceId = device.id
+            } label: {
+                Label("修改备注", systemImage: "pencil")
+            }
 
             Divider()
 
+            if device.pairingState == .available {
+                if canReconnect {
+                    Button {
+                        connectPaired(device.id)
+                    } label: {
+                        Label("重新连接", systemImage: "arrow.clockwise")
+                    }
+                }
+                Button(role: .destructive) {
+                    confirmUnpairDevice = device
+                } label: {
+                    Label("解除配对", systemImage: "xmark.circle")
+                }
+            } else {
+                Button(role: .destructive) {
+                    confirmClearSessionDevice = device
+                } label: {
+                    Label("清理会话", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
             if pairingModeActive {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.caption)
                         .foregroundColor(.accentColor)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text("配对模式已开启")
-                            .font(.callout.weight(.semibold))
-                        Text("剩余 \(formatCountdown(pairingRemainingSeconds))，到期自动停止发现未知设备")
-                            .font(.caption)
+                            .font(.caption.weight(.semibold))
+                        Text("剩余 \(formatCountdown(pairingRemainingSeconds))")
+                            .font(.caption2)
                             .foregroundColor(.secondary)
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button("退出", action: exitPairingMode)
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.mini)
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
                 .background(Color.accentColor.opacity(0.08))
 
                 Divider()
             }
 
+            HStack(spacing: 6) {
+                Text("会话")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.secondary)
+                if case .loaded(let devices) = history, !devices.isEmpty {
+                    Text("\(devices.count)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color(nsColor: .quaternaryLabelColor).opacity(0.3))
+                        .clipShape(Capsule())
+                }
+                Spacer()
+                Button(action: refreshHistory) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(history == .loading)
+                .help("刷新设备列表")
+                .accessibilityLabel("刷新")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 8) {
                     if let release = updateBannerRelease {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .center, spacing: 8) {
                                 Image(systemName: updateInstallState == .idle ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
+                                    .font(.caption)
                                     .foregroundColor(updateInstallState.isFailed ? .orange : .accentColor)
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 1) {
                                     Text(updateInstallState == .idle ? "发现新版本 v\(release.version)" : "抛猫更新")
-                                        .font(.callout.weight(.semibold))
+                                        .font(.caption.weight(.semibold))
                                     if let statusText = updateInstallStatusText(updateInstallState) {
                                         Text(statusText)
-                                            .font(.caption)
+                                            .font(.caption2)
                                             .foregroundColor(updateInstallState.isFailed ? .red : .secondary)
                                             .fixedSize(horizontal: false, vertical: true)
-                                    } else {
-                                        Text(release.canAutoInstall
-                                             ? "可下载 .pkg 并自动完成安装，全程需要一次管理员授权。"
-                                             : "来自 GitHub Release，可手动下载最新安装包。")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
                                     }
                                 }
                                 Spacer(minLength: 4)
-
-                                switch updateInstallState {
-                                case .idle:
-                                    if release.canAutoInstall {
-                                        Button("下载并安装") {
-                                            startUpdateInstall(release)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                    }
-                                    Button("手动下载") {
-                                        openUpdateDownload(release)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    Button("详情", action: openUpdateDetails)
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                if updateInstallState == .idle {
                                     Button {
                                         dismissUpdateBanner(release.version)
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.caption)
+                                            .font(.caption2)
                                             .foregroundColor(.secondary)
                                     }
                                     .buttonStyle(.plain)
                                     .help("暂不提醒此版本")
-                                    .accessibilityLabel("暂不提醒此版本")
-                                case .downloading:
-                                    Button("取消下载", action: cancelUpdateInstall)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                switch updateInstallState {
+                                case .idle:
+                                    if release.canAutoInstall {
+                                        Button("下载并安装") { startUpdateInstall(release) }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.mini)
+                                    }
+                                    Button("详情", action: openUpdateDetails)
                                         .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .controlSize(.mini)
+                                case .downloading:
+                                    Button("取消", action: cancelUpdateInstall)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                 case .verifying, .installing, .relaunching:
                                     EmptyView()
                                 case .failed:
-                                    Button("重试") {
-                                        startUpdateInstall(release)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                    Button("手动下载") {
-                                        openUpdateDownload(release)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    Button("重试") { startUpdateInstall(release) }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.mini)
+                                    Button("手动下载") { openUpdateDownload(release) }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                     Button("忽略", action: dismissUpdateInstallError)
                                         .buttonStyle(.plain)
-                                        .controlSize(.small)
+                                        .controlSize(.mini)
                                 }
                             }
-
                             if case .downloading = updateInstallState {
                                 ProgressView(value: updateInstallState.progressFraction)
                                     .progressViewStyle(.linear)
                                     .tint(.accentColor)
                             } else if case .verifying = updateInstallState {
-                                ProgressView()
-                                    .controlSize(.small)
+                                ProgressView().controlSize(.mini)
                             } else if case .installing = updateInstallState {
-                                ProgressView()
-                                    .controlSize(.small)
+                                ProgressView().controlSize(.mini)
                             }
                         }
-                        .padding(10)
+                        .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background((updateInstallState.isFailed ? Color.orange : Color.accentColor).opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
                     if let runtimeNotice {
                         Text(runtimeNotice)
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundColor(.secondary)
-                            .padding(10)
+                            .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color.accentColor.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
                     if let databaseIssue {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: "lock.trianglebadge.exclamationmark")
+                                    .font(.caption)
                                     .foregroundColor(.orange)
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text("本地历史无法读取")
-                                        .font(.callout.weight(.semibold))
+                                        .font(.caption.weight(.semibold))
                                     Text(databaseIssue.userMessage)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Text("重置只会删除无法解密的本地历史记录，不会更改设备身份或配对状态。")
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Spacer(minLength: 8)
+                            }
+                            HStack(spacing: 6) {
                                 if confirmingResetHistory {
                                     Button("取消") { confirmingResetHistory = false }
                                         .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .controlSize(.mini)
                                     Button("确认重置") {
                                         confirmingResetHistory = false
                                         Task { _ = await resetLocalHistory() }
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .tint(.red)
-                                    .controlSize(.small)
+                                    .controlSize(.mini)
                                 } else {
                                     Button("重置本地历史…") { confirmingResetHistory = true }
                                         .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .controlSize(.mini)
                                 }
                             }
                         }
-                        .padding(10)
+                        .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.orange.opacity(0.10))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    HStack(spacing: 8) {
-                        Text("设备列表")
-                            .font(.headline)
-                        Spacer()
-                        Button(action: openDiscovery) {
-                            Label("配对", systemImage: "plus.circle")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("发现并配对新设备")
-
-                        Button("刷新", action: refreshHistory)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(history == .loading)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
                     switch history {
                     case .loading:
                         Text("正在读取本地设备记录…")
+                            .font(.callout)
                             .foregroundColor(.secondary)
+                            .padding(.vertical, 8)
                     case .failed:
                         Text("无法读取本地设备记录，请检查数据目录并重试。")
+                            .font(.callout)
                             .foregroundColor(.secondary)
+                            .padding(.vertical, 8)
                     case .loaded(let devices):
-                        let sortedDevices = devices.sorted { lhs, rhs in
-                            let leftTs = conversationSummaries[lhs.id]?.latestTimestampMs ?? 0
-                            let rightTs = conversationSummaries[rhs.id]?.latestTimestampMs ?? 0
-                            if leftTs != rightTs {
-                                return leftTs > rightTs
-                            }
-                            return formattedDeviceTitle(lhs) < formattedDeviceTitle(rhs)
-                        }
+                        let sortedDevices = SessionListSorter.sort(devices, summaries: conversationSummaries)
+                        let pinnedDevices = sortedDevices.filter(\.isPinned)
+                        let normalDevices = sortedDevices.filter { !$0.isPinned }
                         if devices.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 Text("暂无已配对或历史设备。")
+                                    .font(.callout)
                                     .foregroundColor(.secondary)
-                                Text("点击右上角“配对”按钮可进入发现或手动连接页面。")
+                                Text("点击顶部“+”按钮可发现并配对新设备。")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
+                            .padding(12)
                             .background(Color(nsColor: .textBackgroundColor))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.75)
                             )
                         } else {
-                            VStack(spacing: 10) {
-                                ForEach(sortedDevices) { device in
-                                    let isOnline = device.pairingState == .available && onlineDeviceIDs.contains(device.id)
-                                    let onlineInfo = onlineDevices.first(where: { $0.deviceId == device.id })
-                                    let summary = conversationSummaries[device.id]
-                                    let unread = unreadCounts[device.id] ?? 0
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack(alignment: .center, spacing: 6) {
-                                            Circle()
-                                                .fill(isOnline ? Color.green : Color(nsColor: .tertiaryLabelColor))
-                                                .frame(width: 8, height: 8)
-                                                .accessibilityLabel(isOnline ? "在线" : "离线")
-                                                .help(isOnline ? "已认证在线" : "离线")
-                                            Text(formattedDeviceTitle(device))
-                                                .font(.headline)
-                                                .foregroundColor(.primary)
-                                                .lineLimit(1)
-
-                                            Button {
-                                                if editingNoteDeviceId == device.id {
-                                                    editingNoteDeviceId = nil
-                                                } else {
-                                                    draftNoteText = device.note ?? ""
-                                                    editingNoteDeviceId = device.id
-                                                }
-                                            } label: {
-                                                Image(systemName: "pencil")
-                                                    .font(.system(size: 12, weight: .medium))
-                                                    .foregroundColor(.secondary)
-                                                    .frame(width: 22, height: 22)
-                                                    .contentShape(Rectangle())
-                                            }
-                                            .buttonStyle(.borderless)
-                                            .help("修改备注")
-                                            .accessibilityLabel("修改备注")
-
-                                            Spacer(minLength: 4)
-
-                                            if unread > 0 {
-                                                Text(unread > 99 ? "99+" : "\(unread)")
-                                                    .font(.system(size: 11, weight: .bold))
-                                                    .foregroundColor(.white)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.red)
-                                                    .clipShape(Capsule())
-                                                    .accessibilityLabel("未读消息 \(unread) 条")
-                                            }
-
-                                        }
-
-                                        if editingNoteDeviceId == device.id {
-                                            HStack(spacing: 6) {
-                                                TextField("输入备注（留空清除）", text: $draftNoteText)
-                                                    .textFieldStyle(.roundedBorder)
-                                                    .controlSize(.small)
-                                                    .onExitCommand { editingNoteDeviceId = nil }
-                                                Button {
-                                                    let clean = draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                    let id = device.id
-                                                    Task {
-                                                        if await updateDeviceNote(id, clean.isEmpty ? nil : clean) {
-                                                            editingNoteDeviceId = nil
-                                                        }
-                                                    }
-                                                } label: {
-                                                    Image(systemName: "checkmark.circle.fill")
-                                                }
-                                                .buttonStyle(.plain)
-                                                .foregroundColor(.accentColor)
-                                                .help("保存")
-                                                .accessibilityLabel("保存备注")
-                                                Button {
-                                                    editingNoteDeviceId = nil
-                                                } label: {
-                                                    Image(systemName: "xmark.circle")
-                                                }
-                                                .buttonStyle(.plain)
-                                                .foregroundColor(.secondary)
-                                                .help("取消")
-                                                .accessibilityLabel("取消编辑备注")
-                                            }
-                                        }
-
-                                        if let summary, !summary.latestPreview.isEmpty {
-                                            HStack(spacing: 4) {
-                                                Text(summary.latestIsIncoming ? "对方：" : "我：")
-                                                    .font(.callout.weight(.medium))
-                                                    .foregroundColor(summary.latestIsIncoming ? .accentColor : .secondary)
-                                                Text(summary.latestPreview)
-                                                    .font(.callout)
-                                                    .fontWeight(unread > 0 ? .medium : .regular)
-                                                    .foregroundColor(unread > 0 ? .primary : .secondary)
-                                                    .lineLimit(1)
-                                                Spacer(minLength: 4)
-                                                if summary.latestTimestampMs > 0 {
-                                                    Text(formatShortTime(summary.latestTimestampMs))
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
-                                                }
-                                            }
-                                        }
-
-                                        let deviceRelayCandidates = relayCandidates.filter { $0.deviceId == device.id }
-                                        HStack(alignment: .center, spacing: 8) {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                if isOnline, let onlineInfo {
-                                                    HStack(spacing: 4) {
-                                                        Image(systemName: onlineInfo.transportKind.systemImageName)
-                                                            .font(.caption2)
-                                                            .foregroundColor(.accentColor)
-                                                        Text("联通方式：\(onlineInfo.transportBadgeLabel)")
-                                                            .font(.caption)
-                                                            .foregroundColor(.secondary)
-                                                    }
-                                                } else if !deviceRelayCandidates.isEmpty {
-                                                    HStack(spacing: 4) {
-                                                        Image(systemName: "network")
-                                                            .font(.caption2)
-                                                            .foregroundColor(.accentColor)
-                                                        Text("中继发现：\(deviceRelayCandidates.count) 个候选地址")
-                                                            .font(.caption)
-                                                            .foregroundColor(.secondary)
-                                                    }
-                                                } else {
-                                                    Text(device.displayAddress.map { "最后已知地址：\($0)" } ?? "暂无已知地址")
-                                                        .font(.caption)
-                                                        .foregroundColor(.secondary)
-                                                }
-                                                if device.pairingState != .available {
-                                                    Text(device.pairingState.displayLabel)
-                                                        .font(.caption2)
-                                                        .foregroundColor(.orange)
-                                                }
-                                            }
-
-                                            Spacer(minLength: 6)
-
-                                            if device.pairingState == .available {
-                                                if !isOnline && (device.address != nil || !deviceRelayCandidates.isEmpty) {
-                                                    Button {
-                                                        connectPaired(device.id)
-                                                    } label: {
-                                                        Image(systemName: "arrow.clockwise")
-                                                            .font(.system(size: 13, weight: .medium))
-                                                            .foregroundColor(.accentColor)
-                                                            .frame(width: 26, height: 26)
-                                                            .contentShape(Rectangle())
-                                                    }
-                                                    .buttonStyle(.borderless)
-                                                    .help("重新连接")
-                                                    .accessibilityLabel("重新连接")
-                                                }
-
-                                                Button {
-                                                    confirmUnpairDevice = device
-                                                } label: {
-                                                    Image(systemName: "xmark.circle")
-                                                        .font(.system(size: 14, weight: .medium))
-                                                        .foregroundColor(.red.opacity(0.85))
-                                                        .frame(width: 26, height: 26)
-                                                        .contentShape(Rectangle())
-                                                }
-                                                .buttonStyle(.borderless)
-                                                .help("解除配对")
-                                                .accessibilityLabel("解除配对")
-                                            } else {
-                                                Button {
-                                                    confirmClearSessionDevice = device
-                                                } label: {
-                                                    Image(systemName: "trash")
-                                                        .font(.system(size: 13, weight: .medium))
-                                                        .foregroundColor(.red.opacity(0.85))
-                                                        .frame(width: 26, height: 26)
-                                                        .contentShape(Rectangle())
-                                                }
-                                                .buttonStyle(.borderless)
-                                                .help("清除会话")
-                                                .accessibilityLabel("清除会话")
-                                            }
-
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundColor(.secondary.opacity(0.6))
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(14)
-                                    .background(Color(nsColor: .textBackgroundColor))
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 12)
-                                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                                    )
-                                    .contentShape(RoundedRectangle(cornerRadius: 12))
-                                    .onTapGesture {
-                                        if editingNoteDeviceId != device.id {
-                                            openChat(device)
-                                        }
-                                    }
+                            VStack(spacing: 7) {
+                                ForEach(pinnedDevices) { device in
+                                    sessionRow(device)
+                                }
+                                if !pinnedDevices.isEmpty && !normalDevices.isEmpty {
+                                    Divider()
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                }
+                                ForEach(normalDevices) { device in
+                                    sessionRow(device)
                                 }
                             }
                         }
                     }
-
-                    Text(status.map { "核心协议 \($0.protocolMajor).\($0.protocolMinor)，\(listenPort > 0 ? "双向 TLS 1.3 运行时就绪（端口 \(listenPort)）" : "正在准备安全运行时")" } ?? "核心状态：正在检查…")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.top, 4)
                 }
-                .padding(20)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 10)
             }
+
+            Divider()
+
+            Text(status.map { "协议 \($0.protocolMajor).\($0.protocolMinor) · \(listenPort > 0 ? "TLS 1.3 就绪" : "准备安全运行时")" } ?? "正在检查核心状态…")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
         }
         .alert(
             "解除配对",
@@ -998,7 +1583,7 @@ private struct DevicesView: View {
             Text("解除与“\(formattedDeviceTitle(target))”的配对授权后将立即断开连接，但会保留本地历史消息与已接收文件。")
         }
         .alert(
-            "清除会话",
+            "清理会话",
             isPresented: Binding(
                 get: { confirmClearSessionDevice != nil },
                 set: { if !$0 { confirmClearSessionDevice = nil } }
@@ -1006,7 +1591,7 @@ private struct DevicesView: View {
             presenting: confirmClearSessionDevice
         ) { target in
             Button("取消", role: .cancel) { confirmClearSessionDevice = nil }
-            Button("清除会话", role: .destructive) {
+            Button("清理会话", role: .destructive) {
                 let id = target.id
                 confirmClearSessionDevice = nil
                 clearSession(id)
@@ -1899,7 +2484,11 @@ struct ChatView: View {
     let clearSession: () -> Void
     let connectPaired: () -> Void
     let switchTransport: (PeerTransportPath) async -> Bool
+    var showsBackButton: Bool = true
+    var onOpenChatSession: ((UUID) -> Void)? = nil
+    var onCloseChatSession: ((UUID) -> Void)? = nil
 
+    @State private var chatSessionToken = UUID()
     @State private var draft = ChatComposerDraft()
     @State private var pendingReedit: ChatMessage?
     @State private var showReeditAlert = false
@@ -2830,15 +3419,17 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button(action: goBack) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                if showsBackButton {
+                    Button(action: goBack) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("返回设备列表")
+                    .accessibilityLabel("返回设备列表")
                 }
-                .buttonStyle(.plain)
-                .help("返回设备列表")
-                .accessibilityLabel("返回设备列表")
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(deviceTitle)
@@ -2902,7 +3493,7 @@ struct ChatView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 } else {
-                    Button("清除会话", role: .destructive) {
+                    Button("清理会话", role: .destructive) {
                         showClearSessionAlert = true
                     }
                     .buttonStyle(.bordered)
@@ -2910,7 +3501,7 @@ struct ChatView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.vertical, 10)
 
             Divider()
 
@@ -3056,8 +3647,20 @@ struct ChatView: View {
                     .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
             }
         }
-        .onAppear { onOpenChat() }
-        .onDisappear { onCloseChat() }
+        .onAppear {
+            if let onOpenChatSession {
+                onOpenChatSession(chatSessionToken)
+            } else {
+                onOpenChat()
+            }
+        }
+        .onDisappear {
+            if let onCloseChatSession {
+                onCloseChatSession(chatSessionToken)
+            } else {
+                onCloseChat()
+            }
+        }
         .alert("替换当前草稿？", isPresented: $showReeditAlert, presenting: pendingReedit) { message in
             Button("取消", role: .cancel) { pendingReedit = nil }
             Button("替换草稿", role: .destructive) {
@@ -3073,9 +3676,9 @@ struct ChatView: View {
         } message: {
             Text("仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。")
         }
-        .alert("清除会话", isPresented: $showClearSessionAlert) {
+        .alert("清理会话", isPresented: $showClearSessionAlert) {
             Button("取消", role: .cancel) {}
-            Button("清除会话", role: .destructive, action: clearSession)
+            Button("清理会话", role: .destructive, action: clearSession)
         } message: {
             Text("将删除与“\(deviceTitle)”的全部聊天与文件记录（磁盘文件保留），并从设备列表移除。此操作不可撤销。")
         }
@@ -3267,34 +3870,34 @@ private struct FileDocIcon: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 9)
+            RoundedRectangle(cornerRadius: 7)
                 .fill(Color(nsColor: .textBackgroundColor))
-                .frame(width: 46, height: 56)
+                .frame(width: 34, height: 40)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 9)
+                    RoundedRectangle(cornerRadius: 7)
                         .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 1)
                 )
-            VStack(alignment: .trailing, spacing: 4) {
+            VStack(alignment: .trailing, spacing: 3) {
                 ForEach(0..<3, id: \.self) { _ in
                     RoundedRectangle(cornerRadius: 1)
                         .fill(Color(nsColor: .separatorColor).opacity(0.45))
-                        .frame(width: 13, height: 4)
+                        .frame(width: 10, height: 3)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.trailing, 8)
+            .padding(.trailing, 6)
             Text(label)
-                .font(.system(size: label.count > 3 ? 8 : 10, weight: .bold))
+                .font(.system(size: label.count > 3 ? 7 : 8.5, weight: .bold))
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 4)
-                .frame(minWidth: 28, maxWidth: 38)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color(red: 0.56, green: 0.61, blue: 0.73)))
-                .offset(x: -5)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2.5)
+                .frame(minWidth: 22, maxWidth: 30)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color(red: 0.56, green: 0.61, blue: 0.73)))
+                .offset(x: -4)
         }
-        .frame(width: 46, height: 56)
+        .frame(width: 34, height: 40)
     }
 }
 
@@ -3364,31 +3967,31 @@ private struct FileMessageBubble: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 10) {
             FileDocIcon(label: extText)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(file.fileName)
-                    .font(.system(size: 15))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundColor(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(file.fileName)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(metaText)
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         if let path = file.localPath, (file.status == .completed || isOutgoing) {
                             Button {
                                 onOpenFolder(path)
                             } label: {
                                 Image(systemName: "folder")
-                                    .font(.system(size: 15))
-                                    .frame(width: 24, height: 24)
+                                    .font(.system(size: 13.5))
+                                    .frame(width: 20, height: 20)
                             }
                             .buttonStyle(.plain)
                             .foregroundColor(.secondary)
@@ -3402,8 +4005,8 @@ private struct FileMessageBubble: View {
                                 onResend(path)
                             } label: {
                                 Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 15))
-                                    .frame(width: 24, height: 24)
+                                    .font(.system(size: 13.5))
+                                    .frame(width: 20, height: 20)
                             }
                             .buttonStyle(.plain)
                             .foregroundColor(.secondary)
@@ -3429,14 +4032,14 @@ private struct FileMessageBubble: View {
                                 .frame(width: max(6, geo.size.width * progressFraction))
                         }
                     }
-                    .frame(height: 5)
+                    .frame(height: 4)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(minWidth: 250, maxWidth: 330, alignment: .leading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .frame(minWidth: 240, maxWidth: 320, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 14)
                 .fill(isOutgoing ? Color(nsColor: .textBackgroundColor) : Color(nsColor: .separatorColor).opacity(0.30))
@@ -4419,6 +5022,7 @@ private struct SettingsView: View {
     let networkInfo: NetworkInfoState
     let hostname: String?
     let deviceName: String?
+    let listenPort: UInt16
     let localIdentity: LocalIdentityState
     let appSettings: AppSettingsModel
     let effectiveDownloadDir: String
@@ -4483,6 +5087,21 @@ private struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     SettingsSection(title: "设备") {
                         IdentitySettingRow(state: localIdentity, refresh: refreshIdentity)
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "network")
+                                .frame(width: 20)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("本机监听端口")
+                                Text(verbatim: listenPort > 0 ? String(listenPort) : "未启动")
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: "megaphone")
                                 .frame(width: 20)

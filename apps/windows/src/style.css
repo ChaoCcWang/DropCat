@@ -26,12 +26,9 @@ input {
   font: inherit;
 }
 
-button:focus-visible,
-input:focus-visible,
-h1:focus-visible,
-[tabindex]:focus-visible {
-  outline: 2px solid #2d6cdf;
-  outline-offset: 2px;
+*:focus,
+*:focus-visible {
+  outline: none;
 }
 
 button:disabled {
@@ -48,11 +45,272 @@ button:disabled {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 720px;
-  margin: 0 auto;
   height: 100%;
   min-height: 0;
   background: #f3f5f9;
+}
+
+.shell[data-layout="compact"] {
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+/* VS Code-style unified slim window top bar */
+.window-topbar {
+  flex: none;
+  height: 42px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.window-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.window-brand {
+  font-size: 15px;
+  font-weight: 700;
+  color: #182437;
+  letter-spacing: -0.01em;
+}
+
+.window-pairing-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #eaf2ff;
+  color: #255bc2;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.window-pairing-pill svg {
+  width: 13px;
+  height: 13px;
+}
+
+.window-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.icon-btn.active {
+  background: #e8f0fe;
+  color: #2d6cdf;
+}
+
+.layout-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: #edf1f6;
+  border: 1px solid #dbe3ee;
+}
+
+.layout-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #607085;
+  cursor: pointer;
+  transition: background-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.layout-mode-btn:hover:not(.active) {
+  color: #182437;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.layout-mode-btn.active {
+  background: #ffffff;
+  color: #2d6cdf;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.layout-mode-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Workspace split */
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  width: 100%;
+  overflow: hidden;
+}
+
+.sidebar-pane {
+  width: 272px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #ffffff;
+  border-right: 1px solid #e2e8f0;
+  opacity: 1;
+  transform: translateX(0);
+  overflow: hidden;
+  transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              opacity 0.2s ease,
+              transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 0.2s ease;
+}
+
+.shell[data-layout="compact"] .sidebar-pane,
+.sidebar-pane[data-collapsed="1"],
+.sidebar-pane:empty {
+  width: 0;
+  opacity: 0;
+  transform: translateX(-10px);
+  border-right-color: transparent;
+  border-right-width: 0;
+  pointer-events: none;
+}
+
+.shell[data-switching="1"] .page-host {
+  animation: layout-pane-fade 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes layout-pane-fade {
+  from {
+    opacity: 0.72;
+    transform: translateX(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.session-pane-inner {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.session-pane-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px 5px;
+}
+
+.session-pane-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-pane-title h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #607085;
+}
+
+.session-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e5ebf3;
+  color: #52637a;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.session-pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.session-page-scroll {
+  padding: 0 !important;
+  overflow: hidden !important;
+  background: #ffffff;
+}
+
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.session-group-divider {
+  height: 1px;
+  margin: 5px 8px;
+  background: #dfe6f0;
+}
+
+.desktop-empty-state {
+  height: 100%;
+  min-height: 320px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  padding: 24px;
+  color: #52637a;
+}
+
+.desktop-empty-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: #eaf1fe;
+  color: #2d6cdf;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.desktop-empty-icon svg {
+  width: 24px;
+  height: 24px;
+}
+
+.desktop-empty-state h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #182437;
+}
+
+.desktop-empty-state p {
+  margin: 0 0 6px;
+  max-width: 300px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #6b7c93;
 }
 
 /* Floating modal layer (pairing confirmation & incoming file offers) */
@@ -808,33 +1066,39 @@ button:disabled {
   gap: 10px;
 }
 
-/* Device card */
+/* Compact session item */
 .device-card {
-  background: #ffffff;
-  border: 1px solid #d9e1ec;
-  border-radius: 12px;
-  padding: 12px 13px;
+  position: relative;
+  background: #f4f6fa;
+  border: 1px solid #e4eaf3;
+  border-radius: 8px;
+  padding: 7px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
   cursor: pointer;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.device-card.pinned {
+  background: #eef4fe;
+  border-color: #d4e2fa;
 }
 
 .device-card:hover {
-  border-color: #b7c8df;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  background: #eaeff7;
+  border-color: #cfd9e7;
 }
 
-.device-card.online {
-  border-color: #7cc99a;
+.device-card.selected {
+  background: #e3edfe;
+  border-color: #9ec0f8;
 }
 
 .status-dot {
   flex: none;
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #c3ccd8;
 }
@@ -843,20 +1107,29 @@ button:disabled {
   background: #34c759;
 }
 
-.device-card.online:hover {
-  border-color: #4eb678;
+.pin-indicator {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: #2d6cdf;
+}
+
+.pin-indicator svg {
+  width: 11px;
+  height: 11px;
 }
 
 .device-card-top {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
 }
 
 .device-title-wrap {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
 }
@@ -868,12 +1141,114 @@ button:disabled {
   text-align: left;
   cursor: pointer;
   min-width: 0;
-  font-size: 14px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
   color: #182437;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.device-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.session-transport-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  flex: none;
+  cursor: default;
+}
+
+.session-transport-badge svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 2.05;
+}
+
+.session-transport-badge.tone-online {
+  background: rgba(52, 199, 89, 0.14);
+  color: #1a8a48;
+}
+
+.session-transport-badge.tone-warning {
+  background: rgba(235, 149, 45, 0.15);
+  color: #b86211;
+}
+
+.session-transport-badge.tone-accent {
+  background: rgba(45, 108, 223, 0.13);
+  color: #2d6cdf;
+}
+
+.session-transport-badge.tone-offline {
+  background: rgba(148, 163, 184, 0.16);
+  color: #7c8b9e;
+}
+
+.session-transport-tooltip {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 40;
+  min-width: 156px;
+  max-width: 230px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: #182437;
+  color: #ffffff;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.22);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.1s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  white-space: normal;
+}
+
+.session-transport-tooltip strong {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.session-transport-tooltip span {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.78);
+  line-height: 1.35;
+}
+
+.session-transport-badge:hover .session-transport-tooltip,
+.session-transport-badge:focus-visible .session-transport-tooltip {
+  opacity: 1;
+  visibility: visible;
+}
+
+.device-preview-main {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.device-preview.muted {
+  color: #93a1b5;
+}
+
+.device-preview.warning {
+  color: #b86211;
 }
 
 .device-card-bottom {
@@ -1030,6 +1405,12 @@ button:disabled {
 .context-menu-item:disabled {
   color: #9aa0a6;
   cursor: default;
+}
+
+.context-menu-divider {
+  height: 1px;
+  margin: 3px 6px;
+  background: #e6ecf4;
 }
 
 .empty-card {
@@ -2294,18 +2675,18 @@ progress.file-progress::-moz-progress-bar {
   background: #b3bcc8;
 }
 
-/* File message bubble (reference card layout) */
+/* File message bubble (compact card layout) */
 .file-bubble {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 12px;
-  width: min(330px, calc(100% - var(--bubble-menu-size) - var(--bubble-menu-gap)));
+  gap: 10px;
+  width: min(320px, calc(100% - var(--bubble-menu-size) - var(--bubble-menu-gap)));
   min-width: 0;
-  padding: 12px 14px;
+  padding: 8px 11px;
   background: #ffffff;
   border: 1px solid #e1e6ee;
-  border-radius: 14px;
+  border-radius: 11px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
 }
 .timeline-row.outgoing .file-bubble {
@@ -2319,27 +2700,27 @@ progress.file-progress::-moz-progress-bar {
 .file-doc-icon {
   position: relative;
   flex: none;
-  width: 46px;
-  height: 56px;
+  width: 34px;
+  height: 40px;
   display: inline-grid;
   place-items: center;
 }
 .file-doc-svg {
-  width: 46px;
-  height: 56px;
+  width: 34px;
+  height: 40px;
   display: block;
 }
 .file-doc-badge {
   position: absolute;
-  left: 4px;
-  top: 17px;
-  min-width: 26px;
-  max-width: 38px;
-  padding: 3px 4px;
-  border-radius: 6px;
+  left: 2px;
+  top: 12px;
+  min-width: 22px;
+  max-width: 30px;
+  padding: 2px 3px;
+  border-radius: 4px;
   background: #8f9bbb;
   color: #ffffff;
-  font-size: 10px;
+  font-size: 8.5px;
   font-weight: 700;
   line-height: 1.1;
   letter-spacing: 0.1px;
@@ -2353,7 +2734,7 @@ progress.file-progress::-moz-progress-bar {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 .file-name {
   display: block;
@@ -2361,17 +2742,17 @@ progress.file-progress::-moz-progress-bar {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 15px;
-  font-weight: 400;
+  font-size: 13.5px;
+  font-weight: 500;
   color: #182437;
-  line-height: 1.35;
+  line-height: 1.3;
   user-select: text;
 }
 .file-subline {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 .file-size {
@@ -2379,23 +2760,23 @@ progress.file-progress::-moz-progress-bar {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: 11.5px;
   color: #6b7b90;
 }
 .file-actions {
   display: inline-flex;
   align-items: center;
   flex: none;
-  gap: 6px;
+  gap: 4px;
 }
 .file-action-btn {
   display: inline-grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 5px;
   background: transparent;
   color: #3f4d63;
   cursor: pointer;
@@ -2404,8 +2785,8 @@ progress.file-progress::-moz-progress-bar {
   background: #eef2f8;
 }
 .file-action-btn svg {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
 }
 .file-bubble .file-error {
   font-size: 11px;

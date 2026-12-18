@@ -22,6 +22,7 @@ import {
   fitStickerDisplaySize,
   renderStickerBubble,
   renderStickerPanel,
+  sortDevices,
   splitDisplayFileName,
   updateFileTransferRates,
   validateManualEndpoint,
@@ -541,7 +542,13 @@ function createHarness(overrides = {}) {
       case 'save_image_as':
       case 'close_image_viewer':
       case 'open_release_url':
+      case 'set_window_layout_mode':
         return true;
+      case 'set_device_pinned': {
+        const target = state.devices.find((d) => d.id === args.deviceId);
+        if (target) target.pinned_at_ms = args.pinned ? Date.now() : null;
+        return Boolean(target);
+      }
       case 'fetch_update_resource':
         return { status: 404, url: args.url, body: '', rate_limit_reset: null };
       case 'download_and_open_update':
@@ -676,11 +683,11 @@ test('navigation flow (devices -> discovery -> chat -> settings), unauthenticate
   await h.app.ready;
   await flush();
 
-  const body = h.root.querySelector('.page-scroll');
-  assert.match(body.innerHTML, /\+ 配对/);
-  assert.match(body.innerHTML, /客厅笔记本 \(MacBook\)/);
-  assert.doesNotMatch(body.innerHTML, /Unknown<script>/);
-  assert.match(body.innerHTML, /Unknown&lt;script&gt;/);
+  const sidebar = h.root.querySelector('.sidebar-pane');
+  assert.ok(h.root.querySelector('button[data-action="discovery"]'));
+  assert.match(sidebar.innerHTML, /客厅笔记本 \(MacBook\)/);
+  assert.doesNotMatch(sidebar.innerHTML, /Unknown<script>/);
+  assert.match(sidebar.innerHTML, /Unknown&lt;script&gt;/);
 
   const unauthCard = h.root.querySelector('[data-device="dev-unauth"]');
   assert.equal(unauthCard.className.includes('online'), false);
@@ -724,9 +731,7 @@ test('navigation flow (devices -> discovery -> chat -> settings), unauthenticate
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'send_files' && c.args.peerId === 'dev-online' && c.args.paths[0] === 'C:\\dropped\\demo.txt'));
 
-  // Back to devices -> open offline chat -> read-only enforced
-  h.root.querySelector('button[data-action="devices"]').dispatch('click');
-  await flush();
+  // Switch directly to offline chat from desktop sidebar -> read-only enforced
   h.root.querySelector('[data-device="dev-offline"]').dispatch('click');
   await flush();
   const offlineFooter = h.root.querySelector('.page-footer').innerHTML;
@@ -737,9 +742,7 @@ test('navigation flow (devices -> discovery -> chat -> settings), unauthenticate
   await flush();
   assert.equal(h.calls.filter((c) => c.cmd === 'send_files').length, sendFilesCountBefore);
 
-  // Back to devices -> open settings
-  h.root.querySelector('button[data-action="devices"]').dispatch('click');
-  await flush();
+  // Open settings directly from top bar
   h.root.querySelector('button[data-action="settings"]').dispatch('click');
   await flush();
   assert.equal(h.root.querySelector('.page-host').dataset.page, 'settings');
@@ -924,12 +927,13 @@ test('loading older incoming items preserves the viewport without marking them a
   assert.doesNotMatch(body.innerHTML, /有新消息/);
 });
 
-test('inline device note edit & inline unpair do not navigate into chat', async () => {
+test('inline device note edit & inline unpair via context menu do not navigate into chat', async () => {
   const h = createHarness();
   await h.app.ready;
   await flush();
 
-  h.root.querySelector('button[data-action="edit-note"][data-id="dev-online"]').dispatch('click');
+  h.root.querySelector('[data-device="dev-online"]').dispatch('contextmenu', { clientX: 60, clientY: 90 });
+  h.doc.body.querySelector('button[data-menu-action="edit-note"]').dispatch('click');
   assert.equal(h.root.querySelector('.page-host').dataset.page, 'devices');
   const noteInput = h.root.querySelector('#device-note');
   noteInput.value = '新备注';
@@ -937,9 +941,10 @@ test('inline device note edit & inline unpair do not navigate into chat', async 
   h.root.querySelector('form[data-form="note"]').dispatch('submit');
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'update_device_note' && c.args.deviceId === 'dev-online' && c.args.note === '新备注'));
-  assert.match(h.root.querySelector('.page-scroll').innerHTML, /新备注 \(MacBook\)/);
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /新备注 \(MacBook\)/);
 
-  h.root.querySelector('button[data-action="ask-unpair"][data-id="dev-offline"]').dispatch('click');
+  h.root.querySelector('[data-device="dev-offline"]').dispatch('contextmenu', { clientX: 60, clientY: 140 });
+  h.doc.body.querySelector('button[data-menu-action="ask-unpair"]').dispatch('click');
   assert.equal(h.root.querySelector('.page-host').dataset.page, 'devices');
   h.root.querySelector('button[data-action="unpair"][data-id="dev-offline"]').dispatch('click');
   await flush();
@@ -1112,10 +1117,10 @@ test('device list displays latest preview, unread red dot, system notification, 
   await h.app.ready;
   await flush();
 
-  let scrollHtml = h.root.querySelector('.page-scroll').innerHTML;
-  assert.match(scrollHtml, /早安，抛猫/);
+  let listHtml = h.root.querySelector('.sidebar-pane').innerHTML;
+  assert.match(listHtml, /早安，抛猫/);
   // Initial baseline should not show unread badge
-  assert.doesNotMatch(scrollHtml, /unread-badge/);
+  assert.doesNotMatch(listHtml, /unread-badge/);
 
   // New incoming message arrives while on devices list
   h.state.devices[0].latest_preview = '收到一条未读新消息';
@@ -1124,9 +1129,9 @@ test('device list displays latest preview, unread red dot, system notification, 
   h.emit('dropcat-state-changed', { sequence: 10 });
   await flush();
 
-  scrollHtml = h.root.querySelector('.page-scroll').innerHTML;
-  assert.match(scrollHtml, /unread-badge[^>]*>1</);
-  assert.match(scrollHtml, /收到一条未读新消息/);
+  listHtml = h.root.querySelector('.sidebar-pane').innerHTML;
+  assert.match(listHtml, /unread-badge[^>]*>1</);
+  assert.match(listHtml, /收到一条未读新消息/);
   // 新消息应发送系统通知，而不是页内横幅
   assert.equal(h.root.querySelector('.inline-panel-host').innerHTML, '');
   assert.equal(h.win.notifications.length, 1);
@@ -1136,9 +1141,7 @@ test('device list displays latest preview, unread red dot, system notification, 
   // Opening chat clears the unread badge
   h.root.querySelector('[data-device="dev-online"]').dispatch('click');
   await flush();
-  h.root.querySelector('button[data-action="devices"]').dispatch('click');
-  await flush();
-  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /unread-badge/);
+  assert.doesNotMatch(h.root.querySelector('.sidebar-pane').innerHTML, /unread-badge/);
 
   h.win.triggerBeforeUnload();
 });
@@ -1206,7 +1209,7 @@ test('an open chat sends read receipts for new incoming messages and completed t
   await flush();
   assert.deepEqual(receipts().slice(initial), ['dev-online', 'dev-online']);
 
-  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
   h.state.messages['dev-online'].push({ ...incoming, message_id: 'not-open' });
   h.emit('dropcat-state-changed');
   await flush();
@@ -1232,10 +1235,14 @@ test('an open chat defers read receipts and keeps unread counts while the window
   assert.equal(receipts().length, initial);
 
   // Leaving the chat before returning to the foreground must not send a receipt for it.
-  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
   h.win.setFocused(true);
-  assert.match(h.root.querySelector('.page-scroll').innerHTML, /unread-badge[^>]*>1</);
+  assert.equal(h.root.querySelector('.sidebar-pane').dataset.collapsed, '1');
   assert.equal(receipts().length, initial);
+
+  // Return to device list so the sidebar is visible again.
+  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /unread-badge[^>]*>1</);
 
   h.win.setHidden(true);
   h.root.querySelector('[data-device="dev-online"]').dispatch('click');
@@ -1253,8 +1260,9 @@ test('an open chat defers read receipts and keeps unread counts while the window
   assert.equal(receipts().length, initial + 1);
   h.win.setFocused(true);
   assert.deepEqual(receipts().slice(initial), ['dev-online', 'dev-online'], 'refocusing the same chat sends the deferred receipt');
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
   h.root.querySelector('button[data-action="devices"]').dispatch('click');
-  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /unread-badge/);
+  assert.doesNotMatch(h.root.querySelector('.sidebar-pane').innerHTML, /unread-badge/);
 });
 
 test('GitHub release updater parses semver, validates URLs, shows banner and opens release download', async () => {
@@ -1307,8 +1315,8 @@ test('GitHub release updater parses semver, validates URLs, shows banner and ope
   await flush();
 
   assert.equal(fetchCount, 1);
-  // Devices view shows update banner
-  assert.match(h.root.querySelector('.page-scroll').innerHTML, /发现新版本 v0\.2\.0/);
+  // Devices sidebar shows update banner
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /发现新版本 v0\.2\.0/);
   h.root.querySelector('button[data-action="open-update-download"]').dispatch('click');
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'download_and_open_update'
@@ -1358,7 +1366,7 @@ test('update check prefers latest.json and resolves the Windows asset from expan
   await flush();
 
   assert.deepEqual(requests, [GITHUB_LATEST_MANIFEST_URL, `${GITHUB_EXPANDED_ASSETS_URL}v0.2.0`]);
-  assert.match(h.root.querySelector('.page-scroll').innerHTML, /发现新版本 v0\.2\.0/);
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /发现新版本 v0\.2\.0/);
   h.root.querySelector('button[data-action="open-update-download"]').dispatch('click');
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'download_and_open_update'
@@ -1393,7 +1401,7 @@ test('update check falls back to the releases/latest redirect when latest.json i
     GITHUB_LATEST_RELEASE_PAGE_URL,
     `${GITHUB_EXPANDED_ASSETS_URL}v0.2.0`,
   ]);
-  assert.match(h.root.querySelector('.page-scroll').innerHTML, /发现新版本 v0\.2\.0/);
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /发现新版本 v0\.2\.0/);
   assert.equal(extractReleaseTagFromUrl(finalUrl), 'v0.2.0');
   assert.equal(extractReleaseTagFromUrl('https://evil.example.com/ChaoCcWang/DropCat/releases/tag/v0.2.0'), null);
   assert.equal(parseReleaseAssetsHtml('<a href="/Other/Repo/releases/download/v1/a.exe">').length, 0);
@@ -1789,9 +1797,9 @@ test('relay settings, connection test, relay badge and 200MB error message work'
   await h.app.ready;
   await flush();
 
-  const homeHtml = h.root.querySelector('.page-scroll').innerHTML;
+  const homeHtml = h.root.querySelector('.sidebar-pane').innerHTML;
   assert.match(homeHtml, /联通方式：公网中继（小文件）/);
-  assert.match(homeHtml, /中继发现：1 个候选地址/);
+  assert.match(homeHtml, /中继发现 1 个候选地址/);
 
   // Navigate to chat and verify relay small-file banner + 200 MB error notice
   h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
@@ -1801,9 +1809,7 @@ test('relay settings, connection test, relay badge and 200MB error message work'
   await flush();
   assert.match(h.root.querySelector('.page-notice').innerHTML, /超过中继小文件上限（200 MB），请改用直连、AWDL 或有线/);
 
-  // Navigate to settings and verify Relay URL config and connection test
-  h.root.querySelector('button[data-action="devices"]').dispatch('click');
-  await flush();
+  // Navigate to settings directly from top bar
   h.root.querySelector('button[data-action="settings"]').dispatch('click');
   await flush();
   h.root.querySelector('button[data-action="edit-relay"]').dispatch('click');
@@ -1980,7 +1986,7 @@ test('chat updates the file speed from snapshots and stops sampling when leaving
   h.emit('dropcat-state-changed');
   await flush();
   assert.equal(h.win.activeTimerCount, 1);
-  h.root.querySelector('button[data-action="devices"]').dispatch('click');
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
   assert.equal(h.win.activeTimerCount, 0);
 });
 
@@ -2237,18 +2243,131 @@ test('formatMessageTime omits date for today and includes YYYY-MM-DD for other d
   h.win.triggerBeforeUnload();
 });
 
-test('unpaired device session can be cleared and removed from the device list', async () => {
+test('unpaired device session can be cleared via context menu and removed from the device list', async () => {
   const h = createHarness({ handlers: { clear_session: () => true } });
   h.state.devices[1].pairing_state = 'none';
   await h.app.ready;
   await flush();
-  h.root.querySelector('button[data-action="ask-clear-session"][data-id="dev-offline"]').dispatch('click');
+  h.root.querySelector('[data-device="dev-offline"]').dispatch('contextmenu', { clientX: 60, clientY: 140 });
+  const clearItem = h.doc.body.querySelector('button[data-menu-action="ask-clear-session"]');
+  assert.ok(clearItem, 'unpaired device context menu should show 清理会话');
+  assert.equal(clearItem.textContent, '清理会话');
+  clearItem.dispatch('click');
   await flush();
   const confirm = h.root.querySelector('button[data-action="confirm-clear-session"][data-id="dev-offline"]');
   assert.ok(confirm, 'clear session confirmation should be rendered');
   confirm.dispatch('click');
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'clear_session' && c.args.peerId === 'dev-offline'));
+  h.win.triggerBeforeUnload();
+});
+
+test('desktop and compact layout modes switch from top bar, persist, and toggle sidebar/back button', async () => {
+  const h = createHarness();
+  await h.app.ready;
+  await flush();
+
+  // Default mode is desktop split view
+  assert.equal(h.root.querySelector('.shell').dataset.layout, 'desktop');
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /dev-online/);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /选择一个会话开始聊天/);
+
+  // Open a chat in desktop mode: chat header hides back button, sidebar remains populated
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.top-bar').querySelector('button[data-action="devices"]'), null);
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /device-card online selected/);
+
+  // Switch to compact mode from top bar: chat stays open with back button, sidebar clears
+  h.root.querySelector('button[data-action="layout-compact"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.shell').dataset.layout, 'compact');
+  assert.equal(h.root.querySelector('.sidebar-pane').innerHTML, '');
+  assert.ok(h.root.querySelector('.top-bar').querySelector('button[data-action="devices"]'));
+  assert.ok(h.calls.some((c) => c.cmd === 'set_window_layout_mode' && c.args.mode === 'compact'));
+
+  // Navigate back to device list in compact mode: session list renders inside page-scroll
+  h.root.querySelector('.top-bar').querySelector('button[data-action="devices"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /dev-online/);
+
+  // Switch back to desktop mode
+  h.root.querySelector('button[data-action="layout-desktop"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.shell').dataset.layout, 'desktop');
+  assert.ok(h.calls.some((c) => c.cmd === 'set_window_layout_mode' && c.args.mode === 'desktop'));
+
+  // Listen port is not shown in the main top bar, and is displayed in Settings
+  assert.doesNotMatch(h.root.querySelector('.window-topbar').innerHTML, /47890/);
+
+  // Opening settings in desktop mode hides the session sidebar and displays listen port
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.sidebar-pane').innerHTML, '');
+  assert.equal(h.root.querySelector('.sidebar-pane').dataset.collapsed, '1');
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /本机监听端口[\s\S]*47890/);
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /dev-online/);
+  assert.equal(h.root.querySelector('.sidebar-pane').dataset.collapsed, '0');
+
+  // Opening pairing/discovery in desktop mode also hides the session sidebar
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.sidebar-pane').innerHTML, '');
+  assert.equal(h.root.querySelector('.sidebar-pane').dataset.collapsed, '1');
+  h.root.querySelector('button[data-action="discovery"]').dispatch('click');
+  await flush();
+  assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /dev-online/);
+  assert.equal(h.root.querySelector('.sidebar-pane').dataset.collapsed, '0');
+
+  h.win.triggerBeforeUnload();
+});
+
+test('sortDevices orders pinned items by latest message time then pinned time, and context menu supports pin & reconnect', async () => {
+  const ordered = sortDevices([
+    { id: 'n-hot', name: 'Hot', note: null, latest_timestamp_ms: 9000, pinned_at_ms: null },
+    { id: 'p-old-msg', name: 'Alpha', note: null, latest_timestamp_ms: 1000, pinned_at_ms: 500 },
+    { id: 'p-new-msg', name: 'Beta', note: null, latest_timestamp_ms: 2000, pinned_at_ms: 100 },
+    { id: 'p-no-msg-old', name: 'Delta', note: null, latest_timestamp_ms: 0, pinned_at_ms: 300 },
+    { id: 'p-no-msg-new', name: 'Gamma', note: null, latest_timestamp_ms: 0, pinned_at_ms: 800 },
+    { id: 'n-cold', name: 'Cold', note: null, latest_timestamp_ms: 0, pinned_at_ms: null },
+  ]);
+  assert.deepEqual(
+    ordered.map((d) => d.id),
+    ['p-new-msg', 'p-old-msg', 'p-no-msg-new', 'p-no-msg-old', 'n-hot', 'n-cold'],
+  );
+
+  const h = createHarness();
+  await h.app.ready;
+  await flush();
+
+  // Offline paired device context menu exposes 置顶会话, 修改备注, 重新连接, 解除配对
+  h.root.querySelector('[data-device="dev-offline"]').dispatch('contextmenu', { clientX: 60, clientY: 140 });
+  const menuActions = h.doc.body.querySelectorAll('.context-menu-item').map((el) => el.dataset.menuAction);
+  assert.deepEqual(menuActions, ['toggle-pin', 'edit-note', 'reconnect', 'ask-unpair']);
+
+  // Trigger pin via context menu
+  h.doc.body.querySelector('button[data-menu-action="toggle-pin"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'set_device_pinned' && c.args.deviceId === 'dev-offline' && c.args.pinned === true));
+  const sidebarHtml = h.root.querySelector('.sidebar-pane').innerHTML;
+  assert.ok(sidebarHtml.indexOf('dev-offline') < sidebarHtml.indexOf('dev-online'));
+  assert.match(sidebarHtml, /session-group-divider/);
+
+  // Reopen context menu on pinned offline device -> label is 取消置顶, reconnect works
+  h.root.querySelector('[data-device="dev-offline"]').dispatch('contextmenu', { clientX: 60, clientY: 90 });
+  assert.equal(h.doc.body.querySelector('button[data-menu-action="toggle-pin"]').textContent, '取消置顶');
+  h.doc.body.querySelector('button[data-menu-action="reconnect"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'connect_paired' && c.args.deviceId === 'dev-offline'));
+
+  // Online device context menu omits 重新连接 and renders hover transport tooltip
+  h.root.querySelector('[data-device="dev-online"]').dispatch('contextmenu', { clientX: 60, clientY: 140 });
+  const onlineActions = h.doc.body.querySelectorAll('.context-menu-item').map((el) => el.dataset.menuAction);
+  assert.deepEqual(onlineActions, ['toggle-pin', 'edit-note', 'ask-unpair']);
+  assert.match(sidebarHtml, /session-transport-tooltip[\s\S]*联通方式：/);
+
   h.win.triggerBeforeUnload();
 });
 

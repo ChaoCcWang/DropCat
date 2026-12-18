@@ -430,6 +430,17 @@ const iconPaths = {
   sendUp: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
   sticker: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c.9 1.2 2.1 1.8 3.5 1.8s2.6-.6 3.5-1.8M9 9.5h.01M15 9.5h.01"/>',
   heart: '<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10Z"/>',
+  plus: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8m-4-4h8"/>',
+  layoutDesktop: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9.5 4v16"/>',
+  layoutCompact: '<rect x="5" y="4" width="14" height="16" rx="2"/>',
+  pin: '<path d="M14.5 4.5 19.5 9.5l-2 2-1.5-.5L12.5 14.5l.5 2-1.5 1.5L8 14.5 4.5 18l3.5-3.5L4.5 11 6 9.5l2 .5L11.5 6.5 11 5l2-2Z"/>',
+  wifi: '<path d="M2.5 9a13.5 13.5 0 0 1 19 0M5.8 12.6a8.8 8.8 0 0 1 12.4 0M9.2 16.2a4.2 4.2 0 0 1 5.6 0"/><circle cx="12" cy="19.3" r="1.35" fill="currentColor" stroke="none"/>',
+  wifiOff: '<path d="M3 3 21 21M2.5 9a13.5 13.5 0 0 1 6.7-3.4M14.3 5.4a13.5 13.5 0 0 1 7.2 3.6M5.8 12.6a8.8 8.8 0 0 1 6.4-2.6M16.2 11.2a8.8 8.8 0 0 1 2 1.4M9.2 16.2a4.2 4.2 0 0 1 5.6 0"/><circle cx="12" cy="19.3" r="1.35" fill="currentColor" stroke="none"/>',
+  globe: '<circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19M12 2.5a13.5 13.5 0 0 1 0 19M12 2.5a13.5 13.5 0 0 0 0 19"/>',
+  cloud: '<path d="M6.5 18.5h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 6.3 8.1 4.2 4.2 0 0 0 6.5 18.5Z"/>',
+  deviceRelay: '<circle cx="5.5" cy="18" r="2.2"/><circle cx="18.5" cy="18" r="2.2"/><circle cx="12" cy="5.5" r="2.2"/><path d="M7 16 10.6 7.6M17 16 13.4 7.6M7.7 18h8.6"/>',
+  alert: '<path d="M12 3.5 2.5 19.5h19L12 3.5Zm0 6v4.5m0 3.2h.01"/>',
+  chatEmpty: '<path d="M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-4 3v-3H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"/>',
 };
 
 const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
@@ -455,6 +466,15 @@ const dateFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute
 function formatTime(ms) {
   const date = new Date(Number(ms));
   return Number.isFinite(date.getTime()) ? dateFormatter.format(date) : '—';
+}
+
+function formatSessionShortTime(ms, now = new Date()) {
+  const date = new Date(Number(ms));
+  if (!Number.isFinite(date.getTime()) || Number(ms) <= 0) return '';
+  if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()) {
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  }
+  return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
 const pad2 = (n) => String(n).padStart(2, '0');
@@ -838,84 +858,211 @@ function relayCandidatesForDevice(state, deviceId) {
   return (state.snapshot?.relay_candidates ?? []).filter((item) => item.device_id === deviceId);
 }
 
-function renderDevice(device, state) {
+const isDevicePinned = (device) => Number(device?.pinned_at_ms ?? 0) > 0;
+
+export function sortDevices(devices) {
+  if (!Array.isArray(devices)) return [];
+  return [...devices].sort((left, right) => {
+    const leftPinned = isDevicePinned(left);
+    const rightPinned = isDevicePinned(right);
+    if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
+    const leftTs = Number(left.latest_timestamp_ms ?? 0);
+    const rightTs = Number(right.latest_timestamp_ms ?? 0);
+    if (leftTs !== rightTs) return rightTs - leftTs;
+    if (leftPinned && rightPinned) {
+      const leftPin = Number(left.pinned_at_ms ?? 0);
+      const rightPin = Number(right.pinned_at_ms ?? 0);
+      if (leftPin !== rightPin) return rightPin - leftPin;
+    }
+    const leftTitle = formatDeviceTitle(left);
+    const rightTitle = formatDeviceTitle(right);
+    if (leftTitle !== rightTitle) return leftTitle.localeCompare(rightTitle);
+    return String(left.id ?? '').localeCompare(String(right.id ?? ''));
+  });
+}
+
+function transportBadgeSpec(state, device, online, relayCands) {
+  if (device.pairing_state !== 'available') {
+    const label = pairingLabels.get(device.pairing_state) ?? '未建立信任';
+    return {
+      glyph: 'alert',
+      tone: 'warning',
+      title: label,
+      subtitle: '仅可只读浏览本地历史，可在右键菜单清理会话',
+    };
+  }
+  if (online) {
+    const kind = online.transport_kind || 'lan';
+    const glyph = kind === 'awdl' ? 'radio'
+      : kind === 'ipv6_direct' ? 'globe'
+        : kind === 'device_relay' ? 'deviceRelay'
+          : kind === 'relay' ? 'cloud' : 'wifi';
+    const tone = kind === 'relay' || kind === 'device_relay' ? 'warning' : 'online';
+    return {
+      glyph,
+      tone,
+      title: `联通方式：${formatTransportBadge(state, online)}`,
+      subtitle: '已认证在线 · 端到端加密',
+    };
+  }
+  if (relayCands.length > 0) {
+    return {
+      glyph: 'globe',
+      tone: 'accent',
+      title: `离线 · 公网中继发现 ${relayCands.length} 个候选地址`,
+      subtitle: '右键可尝试重新连接',
+    };
+  }
+  const addr = device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
+  return {
+    glyph: 'wifiOff',
+    tone: 'offline',
+    title: `离线 · ${addr}`,
+    subtitle: device.last_known_address ? '右键可尝试重新连接' : '',
+  };
+}
+
+function renderDevice(device, state, { activeId = null } = {}) {
   const { id, pairing_state: pairingState } = device;
   const online = onlineInfo(state, device);
   const relayCands = relayCandidatesForDevice(state, id);
+  const pinned = isDevicePinned(device);
+  const selected = activeId != null && activeId === id;
   const editable = state.note?.id === id;
   const removing = state.unpairId === id;
   const clearing = state.clearSessionId === id;
-  const address = online
-    ? `联通方式：${formatTransportBadge(state, online)}`
-    : relayCands.length > 0
-      ? `公网中继发现：${relayCands.length} 个候选地址`
-      : device.last_known_address ? `最后已知地址：${device.last_known_address}` : '暂无已知地址';
   const label = formatDeviceTitle(device);
   const unread = state.unreadCounts?.get(id) ?? 0;
   const preview = device.latest_preview ? String(device.latest_preview) : '';
-  const previewTime = device.latest_timestamp_ms > 0 ? formatTime(device.latest_timestamp_ms) : '';
+  const previewTime = device.latest_timestamp_ms > 0 ? formatSessionShortTime(device.latest_timestamp_ms) : '';
   const previewSender = preview ? (Number(device.latest_is_incoming) ? '对方：' : '我：') : '';
-  return `<article class="device-card${online ? ' online' : ''}" data-device="${e(id)}">
-    <div class="device-card-top"><div class="device-title-wrap">
-      <span class="status-dot ${online ? 'online' : 'offline'}" role="img" aria-label="${online ? '在线' : '离线'}" title="${online ? '已认证在线' : '离线'}"></span>
-      <button class="device-title" type="button" ${dataAction('chat', id)} title="${e(label)}">${e(label)}</button>
-      ${iconButton('修改备注', 'pencil', 'edit-note', { id, css: 'sm', blocked: state.busy.has('note') })}
-    </div><div class="device-badges">
-      ${unread > 0 ? `<span class="unread-badge" aria-label="未读消息 ${unread} 条">${unread > 99 ? '99+' : unread}</span>` : ''}
-    </div></div>
+  const badge = transportBadgeSpec(state, device, online, relayCands);
+  const badgeTitleAttr = badge.subtitle ? `${badge.title} · ${badge.subtitle}` : badge.title;
+  const classes = [
+    'device-card',
+    online ? 'online' : '',
+    pinned ? 'pinned' : '',
+    selected ? 'selected' : '',
+  ].filter(Boolean).join(' ');
+  const previewLine = preview
+    ? `<span class="device-preview-sender${Number(device.latest_is_incoming) ? ' incoming' : ''}">${e(previewSender)}</span><span class="device-preview${unread > 0 ? ' unread' : ''}" title="${e(preview)}">${e(preview)}</span>`
+    : pairingState !== 'available'
+      ? `<span class="device-preview warning">${e(pairingLabels.get(pairingState) ?? '未建立信任')}</span>`
+      : '<span class="device-preview muted">暂无消息</span>';
+  return `<article class="${classes}" data-device="${e(id)}">
+    <div class="device-card-top">
+      <div class="device-title-wrap">
+        <span class="status-dot ${online ? 'online' : 'offline'}" role="img" aria-label="${online ? '在线' : '离线'}"></span>
+        ${pinned ? `<span class="pin-indicator" aria-label="已置顶" title="已置顶">${icon('pin')}</span>` : ''}
+        <button class="device-title" type="button" ${dataAction('chat', id)} title="${e(label)}">${e(label)}</button>
+      </div>
+      <div class="device-top-right">
+        ${previewTime ? `<span class="device-preview-time">${e(previewTime)}</span>` : ''}
+        <span class="session-transport-badge tone-${e(badge.tone)}" tabindex="0" role="img" aria-label="${e(badgeTitleAttr)}" title="${e(badgeTitleAttr)}">
+          ${icon(badge.glyph)}
+          <span class="session-transport-tooltip" role="tooltip">
+            <strong>${e(badge.title)}</strong>
+            ${badge.subtitle ? `<span>${e(badge.subtitle)}</span>` : ''}
+          </span>
+        </span>
+      </div>
+    </div>
     ${editable ? `<form class="inline-editor" data-form="note" data-id="${e(id)}">
       <input class="text-input" id="device-note" aria-label="备注" placeholder="输入备注（留空清除）" value="${e(state.note.text)}">${submitIcon('保存', state.busy.has('note'))}${iconButton('取消', 'close', 'cancel-note', { css: 'sm' })}
-    </form>` : ''}
-    ${preview ? `<div class="device-preview-row"><span class="device-preview-sender${Number(device.latest_is_incoming) ? ' incoming' : ''}">${e(previewSender)}</span><span class="device-preview${unread > 0 ? ' unread' : ''}" title="${e(preview)}">${e(preview)}</span>${previewTime ? `<span class="device-preview-time">${e(previewTime)}</span>` : ''}</div>` : ''}
-    <div class="device-card-bottom"><div class="device-meta">
-      <div class="device-address" title="${e(address)}">${e(address)}</div>
-      ${pairingState !== 'available' ? `<div class="device-warning">${e(pairingLabels.get(pairingState) ?? '未建立信任')}</div>` : ''}
-    </div><div class="device-actions">
-      ${pairingState === 'available' && !online && (device.last_known_address || relayCands.length > 0) ? iconButton('重新连接', 'refresh', 'reconnect', { id, blocked: state.busy.has('reconnect') }) : ''}
-      ${pairingState === 'available' ? iconButton('解除配对', 'close', 'ask-unpair', { id, css: 'danger', blocked: state.busy.has('unpair') }) : iconButton('清除会话', 'trash', 'ask-clear-session', { id, css: 'danger', blocked: state.busy.has('clear-session') })}
-      <span class="chevron-icon">${icon('forward')}</span>
-    </div></div>
+    </form>` : `<div class="device-preview-row">
+      <div class="device-preview-main">${previewLine}</div>
+      ${unread > 0 ? `<span class="unread-badge" aria-label="未读消息 ${unread} 条">${unread > 99 ? '99+' : unread}</span>` : ''}
+    </div>`}
     ${removing ? `<div class="inline-confirm" role="group" aria-label="确认解除配对"><p>解除与“${e(label)}”的配对授权后将立即断开连接，但会保留本地历史消息与已接收文件。</p><div class="inline-confirm-actions">
       ${cancellation('cancel-unpair')}${button('确认解除', 'unpair', { id, css: danger, blocked: state.busy.has('unpair') })}
     </div></div>` : ''}
-    ${clearing ? `<div class="inline-confirm" role="group" aria-label="确认清除会话"><p>将删除与“${e(label)}”的全部聊天与文件记录（不会删除磁盘文件），并从设备列表移除。此操作不可撤销。</p><div class="inline-confirm-actions">
-      ${cancellation('cancel-clear-session')}${button('确认清除', 'confirm-clear-session', { id, css: danger, blocked: state.busy.has('clear-session') })}
+    ${clearing ? `<div class="inline-confirm" role="group" aria-label="确认清理会话"><p>将删除与“${e(label)}”的全部聊天与文件记录（不会删除磁盘文件），并从设备列表移除。此操作不可撤销。</p><div class="inline-confirm-actions">
+      ${cancellation('cancel-clear-session')}${button('确认清理', 'confirm-clear-session', { id, css: danger, blocked: state.busy.has('clear-session') })}
     </div></div>` : ''}
   </article>`;
 }
 
-function renderHomeHeader(state) {
-  const port = state.snapshot?.listen_port;
+function renderWindowTopBar(state, seconds) {
   const identity = state.snapshot?.identity;
-  return `<div class="top-bar-left"><div class="brand-header-text"><h1 tabindex="-1">抛猫</h1><div class="brand-sub-row">
-    <span class="brand-subtitle">DropCat · 局域网文件与消息</span>${port > 0 ? pill(`本机监听端口：${port}`, 'accent') : ''}</div>
-    ${identity?.status === 'ready' && identity.device_id ? `<div class="brand-fingerprint mono">本机指纹：${e(identity.device_id.slice(0, 16))}…</div>` : ''}
-  </div></div>${iconButton('设置', 'settings', 'settings', { css: 'bordered' })}`;
+  const tipLines = ['抛猫 · 局域网端到端加密文件与消息'];
+  if (identity?.status === 'ready' && identity.device_id) {
+    tipLines.push(`本机指纹：${identity.device_id.slice(0, 24)}…`);
+  }
+  const desktop = state.layoutMode === 'desktop';
+  const discoveryActive = state.page === 'discovery';
+  const settingsActive = state.page === 'settings';
+  return `<div class="window-topbar-left" title="${e(tipLines.join('\n'))}">
+    <span class="window-brand">抛猫</span>
+    ${state.pairingActive ? `<span class="window-pairing-pill">${icon('radio')}<span>配对中 <span data-countdown>${e(timerText(seconds))}</span></span></span>` : ''}
+  </div>
+  <div class="window-topbar-actions">
+    ${iconButton('发现并配对新设备', 'plus', 'discovery', { css: `sm${discoveryActive ? ' active' : ''}` })}
+    <div class="layout-mode-switch" role="group" aria-label="界面模式切换">
+      <button type="button" class="layout-mode-btn${desktop ? ' active' : ''}" ${dataAction('layout-desktop')} aria-pressed="${desktop ? 'true' : 'false'}" title="桌面模式（左右分栏）" aria-label="桌面模式（左右分栏）">${icon('layoutDesktop')}</button>
+      <button type="button" class="layout-mode-btn${!desktop ? ' active' : ''}" ${dataAction('layout-compact')} aria-pressed="${!desktop ? 'true' : 'false'}" title="精简模式（单栏）" aria-label="精简模式（单栏）">${icon('layoutCompact')}</button>
+    </div>
+    ${iconButton('设置', 'settings', 'settings', { css: `sm${settingsActive ? ' active' : ''}` })}
+  </div>`;
 }
 
-function renderDevices(state) {
-  const { core, snapshot, devices } = state;
+function renderDesktopEmpty() {
+  return `<div class="desktop-empty-state">
+    <div class="desktop-empty-icon">${icon('chatEmpty')}</div>
+    <h2>选择一个会话开始聊天</h2>
+    <p>在左侧列表中点击已配对设备，或配对新设备建立安全连接。</p>
+    ${button('配对新设备', 'discovery', { css: 'btn-primary', glyph: 'plus' })}
+  </div>`;
+}
+
+function renderDevices(state, { isSidebar = false } = {}) {
+  const { core, snapshot } = state;
+  const devices = state.devices ? sortDevices(state.devices) : null;
   const port = snapshot?.listen_port;
   const status = core ?? snapshot;
-  const statusText = status ? `核心协议 ${status.protocol_major}.${status.protocol_minor}，${port > 0 ? `双向 TLS 1.3 运行时就绪（端口 ${port}）` : status.available === false ? '安全运行时不可用' : '正在准备安全运行时'}`
+  const statusText = status ? `协议 ${status.protocol_major}.${status.protocol_minor} · ${port > 0 ? 'TLS 1.3 就绪' : status.available === false ? '安全运行时不可用' : '准备安全运行时'}`
     : state.coreError ? '核心状态：无法连接' : '核心状态：正在检查…';
   const unavailable = state.deviceError ? '无法读取本地设备记录，请重试。' : !devices ? '正在读取本地设备记录…' : '暂无已配对或历史设备。';
   const bannerRelease = state.update?.status === 'available' && state.dismissedUpdateVersion !== state.update.release.version
     ? state.update.release : null;
-  const updateBanner = bannerRelease ? `<div class="update-banner" role="status">
-    <div class="update-banner-text"><strong>发现新版本 v${e(bannerRelease.version)}</strong><span>来自 GitHub Release，可自动下载并打开安装包。</span></div>
+  const updateBanner = bannerRelease ? `<div class="update-banner compact" role="status">
+    <div class="update-banner-text"><strong>发现新版本 v${e(bannerRelease.version)}</strong><span>来自 GitHub Release</span></div>
     <div class="update-banner-actions">
       ${button('安装更新', 'open-update-download', { css: 'btn-primary btn-sm', blocked: state.busy.has('update-install') })}
       ${button('详情', 'settings', { css: small })}
       ${iconButton('暂不提醒此版本', 'close', 'dismiss-update', { id: bannerRelease.version, css: 'sm' })}
     </div>
   </div>` : '';
-  return `${updateBanner}<div class="section-header"><h2>设备列表</h2><div class="section-actions">
-    ${button('+ 配对', 'discovery', { css: small })}${button('刷新', 'refresh-devices', { css: small })}
-  </div></div>
-  ${devices?.length ? `<div class="card-stack">${devices.map((item) => renderDevice(item, state)).join('')}</div>` : `<div class="empty-card"><strong>${e(unavailable)}</strong>${devices ? '<p>点击右上角“配对”按钮进入发现或手动连接页面。</p>' : ''}</div>`}
-  ${state.deviceError && devices?.length ? notice({ text: unavailable, error: true }) : ''}
-  <p class="core-footer" role="status">${e(statusText)}</p>`;
+  const activeId = isSidebar && state.page === 'chat' ? state.chat?.peerId ?? null : null;
+  const pinnedDevices = devices ? devices.filter(isDevicePinned) : [];
+  const normalDevices = devices ? devices.filter((item) => !isDevicePinned(item)) : [];
+  const listMarkup = devices?.length
+    ? `<div class="session-list">
+        ${pinnedDevices.map((item) => renderDevice(item, state, { activeId })).join('')}
+        ${pinnedDevices.length && normalDevices.length ? '<div class="session-group-divider" role="separator"></div>' : ''}
+        ${normalDevices.map((item) => renderDevice(item, state, { activeId })).join('')}
+      </div>`
+    : `<div class="empty-card"><strong>${e(unavailable)}</strong>${devices ? '<p>点击顶部“+”按钮可发现并配对新设备。</p>' : ''}</div>`;
+  const countBadge = devices?.length ? `<span class="session-count">${devices.length}</span>` : '';
+  const pairingBanner = state.pairingActive ? `<div class="pairing-strip compact"><div class="pairing-strip-info"><strong>配对模式已开启</strong>
+    <span>剩余 <span data-countdown>${e(timerText(remainingSecondsPlaceholder(state)))}</span></span></div>
+    ${button('退出', 'exit-mode', { css: small, blocked: state.busy.has('pairing-mode') })}</div>` : '';
+  return `<div class="session-pane-inner">
+    ${pairingBanner}
+    <div class="session-pane-head">
+      <div class="session-pane-title"><h2>会话</h2>${countBadge}</div>
+      ${iconButton('刷新设备列表', 'refresh', 'refresh-devices', { css: 'sm' })}
+    </div>
+    <div class="session-pane-scroll">
+      ${updateBanner}
+      ${listMarkup}
+      ${state.deviceError && devices?.length ? notice({ text: unavailable, error: true }) : ''}
+    </div>
+    <p class="core-footer" role="status">${e(statusText)}</p>
+  </div>`;
+}
+
+function remainingSecondsPlaceholder(state) {
+  return state._remainingSeconds ?? 0;
 }
 
 function renderHistoryRecovery(state) {
@@ -1060,18 +1207,18 @@ function chatDevice(state) {
   return state.devices?.find((item) => item.id === state.chat?.peerId);
 }
 
-function renderChatHeader(state) {
+function renderChatHeader(state, { showBack = true } = {}) {
   const device = chatDevice(state);
   const online = onlineInfo(state, device);
   const title = device ? formatDeviceTitle(device) : state.chat.title;
-  return `<div class="top-bar-left">${backButton()}<div class="page-title-group">
+  return `<div class="top-bar-left">${showBack ? backButton() : ''}<div class="page-title-group">
     <h1 tabindex="-1" title="${e(title)}">${e(title)}</h1>
     <div class="page-title-sub">${online
       ? `<button class="transport-badge-btn" type="button" ${dataAction('toggle-transport-panel')} title="查看或切换联通方式（仅本次会话生效）">${pill(formatTransportBadge(state, online), 'success')} <span aria-hidden="true">▾</span></button>`
       : pill('离线 · 只读', 'neutral')}</div>
   </div></div><div class="top-bar-actions">${reconnectButton(device, Boolean(online), state.busy.has('reconnect'))}
     ${device && device.pairing_state !== 'available'
-      ? button('清除会话', 'ask-clear-session', { id: device.id, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })
+      ? button('清理会话', 'ask-clear-session', { id: device.id, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })
       : button('清空记录', 'ask-clear', { css: 'btn-sm btn-danger', blocked: state.chat.busy })}
   </div>`;
 }
@@ -1273,7 +1420,9 @@ function renderSettings(state) {
       </form>`
     : `<div class="setting-readonly"><span>${e(settings?.device_name || '使用系统名')}</span>${iconButton('编辑', 'pencil', 'edit-name', { css: 'sm', blocked: !settings || settingsBusy })}</div>`;
   const networkControls = button('刷新', 'refresh-network', { css: small, blocked: state.networkLoading });
+  const listenPort = snapshot?.listen_port;
   const deviceGroup = settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
+    + settingRow('本机监听端口', settingText(listenPort > 0 ? String(listenPort) : '未启动', listenPort > 0 ? 'mono' : ''))
     + settingRow('广播展示名称（留空使用系统名）', nameControl)
     + settingRow('系统主机名', settingText(network.hostname || (state.networkLoading ? '正在读取…' : '不可用')))
     + settingRow('网络接口与 IP', settingList(network.addresses, (item) => `${item.interface_name}: ${item.address}/${item.prefix_length}${item.is_loopback ? '（回环）' : ''}`, '未发现网络地址', network.addressError), networkControls);
@@ -1366,9 +1515,38 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const dismissedStored = (() => {
     try { return hostWindow?.localStorage?.getItem('dropcat.updater.dismissedVersion') || null; } catch { return null; }
   })();
+  const initialLayoutMode = (() => {
+    try {
+      const saved = hostWindow?.localStorage?.getItem('dropcat.ui.layoutMode');
+      return saved === 'compact' ? 'compact' : 'desktop';
+    } catch {
+      return 'desktop';
+    }
+  })();
+  function loadSavedWindowSize(mode) {
+    try {
+      const raw = hostWindow?.localStorage?.getItem(`dropcat.ui.windowSize.${mode}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (Number(parsed?.width) > 0 && Number(parsed?.height) > 0) {
+        return { width: Number(parsed.width), height: Number(parsed.height) };
+      }
+    } catch {}
+    return null;
+  }
+  function saveCurrentWindowSize(mode) {
+    try {
+      const width = Number(hostWindow?.innerWidth ?? 0);
+      const height = Number(hostWindow?.innerHeight ?? 0);
+      if (width >= 320 && height >= 400) {
+        hostWindow?.localStorage?.setItem(`dropcat.ui.windowSize.${mode}`, JSON.stringify({ width, height }));
+      }
+    } catch {}
+  }
   const state = {
+    layoutMode: initialLayoutMode,
     page: 'devices', view: {}, core: null, snapshot: null, devices: null, candidates: [], scan: null, chat: null,
-    pairingActive: false, deadline: 0, manual: { open: false, host: '', port: '47890' },
+    pairingActive: false, deadline: 0, _remainingSeconds: 0, manual: { open: false, host: '', port: '47890' },
     clearSessionId: null,
     settings: null, deviceRelay: {}, network: {}, offerChoice: null, busy: new Set(),
     unreadCounts: new Map(),
@@ -1379,13 +1557,16 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   };
 
   if (root.className === 'boot-screen') root.className = '';
-  root.innerHTML = `<main class="shell" id="main-content"><div class="inline-panel-host"></div><div class="page-host">
-    <header class="top-bar"></header><div class="device-relay-intro-host"></div><div class="page-strip"></div><div class="page-notice"></div>
+  root.innerHTML = `<main class="shell" id="main-content" data-layout="${e(initialLayoutMode)}"><div class="inline-panel-host"></div><header class="window-topbar"></header><div class="device-relay-intro-host"></div><div class="workspace"><aside class="sidebar-pane" aria-label="会话列表"></aside><div class="page-host">
+    <header class="top-bar"></header><div class="page-strip"></div><div class="page-notice"></div>
     <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div>
-  </div></main><div class="toast-host" role="status" aria-live="polite"></div>`;
-  const regions = Object.fromEntries(['inline-panel-host', 'page-host', 'top-bar', 'device-relay-intro-host', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'toast-host']
+  </div></div></main><div class="toast-host" role="status" aria-live="polite"></div>`;
+  const regions = Object.fromEntries(['shell', 'inline-panel-host', 'window-topbar', 'sidebar-pane', 'page-host', 'top-bar', 'device-relay-intro-host', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'toast-host']
     .map((key) => [key, root.querySelector(`.${key}`)]));
+  const shellEl = regions['shell'];
   const panel = regions['inline-panel-host'];
+  const windowTopBar = regions['window-topbar'];
+  const sidebarPane = regions['sidebar-pane'];
   const header = regions['top-bar'];
   const introHost = regions['device-relay-intro-host'];
   const strip = regions['page-strip'];
@@ -1393,9 +1574,14 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const body = regions['page-scroll'];
   const footer = regions['page-footer'];
   const toastHost = regions['toast-host'];
+  if (initialLayoutMode === 'compact') {
+    const saved = loadSavedWindowSize('compact');
+    void call('set_window_layout_mode', { mode: 'compact', width: saved?.width ?? null, height: saved?.height ?? null }).catch(() => {});
+  }
   const rendered = new Map();
   let displayedView;
   let toastTimer;
+  let layoutAnimTimer;
   let activeContextMenu = null;
   let bubbleMenuPress = null;
 
@@ -1461,6 +1647,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const provideFocus = changed && displayedView !== undefined;
     displayedView = state.view;
     const seconds = remainingSeconds();
+    state._remainingSeconds = seconds;
+    const desktop = state.layoutMode === 'desktop';
+    shellEl.dataset.layout = state.layoutMode;
     const historyError = state.snapshot?.history_error;
     const pairing = state.snapshot?.active_pairing;
     const offer = firstOffer(state);
@@ -1468,30 +1657,35 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     patch(panel, historyError ? '' : pairing && pairing.phase !== phase.idle
       ? renderPairing(pairing, state.busy.has('pairing'), state.panelNotice)
       : offer ? renderOffer(offer, chosenDir, state.busy.has('offer'), state.panelNotice) : '');
+    patch(windowTopBar, renderWindowTopBar(state, seconds), !changed);
+    const showSidebar = !historyError && desktop && state.page !== 'settings' && state.page !== 'discovery';
+    sidebarPane.dataset.collapsed = showSidebar ? '0' : '1';
+    patch(sidebarPane, showSidebar ? renderDevices(state, { isSidebar: true }) : '', !changed);
     const chat = state.chat;
     const chatPage = state.page === 'chat';
+    const devicesPage = state.page === 'devices';
     regions['page-host'].dataset.page = state.page;
-    body.className = chatPage ? 'page-scroll chat-timeline' : 'page-scroll';
+    body.className = chatPage ? 'page-scroll chat-timeline' : (devicesPage && !desktop ? 'page-scroll session-page-scroll' : 'page-scroll');
     body.setAttribute('aria-label', chatPage ? '聊天与文件记录' : '页面内容');
-    patch(header, historyError ? '<div class="top-bar-left"><h1 tabindex="-1">抛猫</h1></div>' : chatPage ? renderChatHeader(state) : state.page === 'devices' ? renderHomeHeader(state)
+    const showPageHeader = !historyError && !devicesPage;
+    header.hidden = !showPageHeader;
+    patch(header, !showPageHeader ? '' : chatPage ? renderChatHeader(state, { showBack: !desktop })
       : subpageHeader(state.page === 'settings' ? '设置' : '发现并配对设备'), !changed);
     patch(strip, historyError ? '' : chatPage && chat && state.clearSessionId === chat.peerId
       ? `<div class="chat-clear-bar"><span>将删除该设备的全部聊天与文件记录，并从设备列表移除（不会删除磁盘文件）。</span><div class="section-actions">
-        ${cancellation('cancel-clear-session')}${button('确认清除', 'confirm-clear-session', { id: chat.peerId, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })}</div></div>`
+        ${cancellation('cancel-clear-session')}${button('确认清理', 'confirm-clear-session', { id: chat.peerId, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })}</div></div>`
       : chatPage && chat.confirmClear ? `<div class="chat-clear-bar"><span>仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。</span><div class="section-actions">
       ${cancellation('cancel-clear')}${button('确认清空', 'clear-history', { css: 'btn-sm btn-danger', blocked: chat.busy })}</div></div>`
-      : chatPage && chat.showTransportPanel ? renderTransportStrip(state)
-      : state.page === 'devices' && state.pairingActive ? `<div class="pairing-strip"><div class="pairing-strip-info"><strong>配对模式已开启</strong>
-      <span>剩余 <span data-countdown>${e(timerText(seconds))}</span>，到期自动停止发现未知设备</span></div>
-      ${button('退出', 'exit-mode', { css: small, blocked: state.busy.has('pairing-mode') })}</div>` : '', !changed);
+      : chatPage && chat.showTransportPanel ? renderTransportStrip(state) : '', !changed);
     patch(feedback, notice(state.view.notice), !changed);
     patch(toastHost, renderToast(), !changed);
     const jumpToLatest = changed || chat?.scrollToLatest;
     const preserve = jumpToLatest ? null : chat?.preserveScroll;
     const followLatest = jumpToLatest || (atEnd && !preserve);
     if (chatPage && chat && followLatest) chat.hasNewMessages = false;
-    patch(body, historyError ? renderHistoryRecovery(state) : chatPage ? renderChatTimeline(state) : state.page === 'devices' ? renderDevices(state)
-      : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
+    patch(body, historyError ? renderHistoryRecovery(state) : chatPage ? renderChatTimeline(state)
+      : devicesPage ? (desktop ? renderDesktopEmpty() : renderDevices(state, { isSidebar: false }))
+        : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
     syncDeviceRelayIntro();
     patch(footer, historyError ? '' : chatPage ? renderChatComposer(state) : '', !changed);
     if (chatPage && chat) {
@@ -1786,10 +1980,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const dev = state.devices?.find((item) => item.id === peerId);
     const count = Number(dev?.incoming_count ?? 0);
     readIncoming.set(peerId, count);
-    state.unreadCounts.delete(peerId);
+    const hadUnread = state.unreadCounts.delete(peerId);
     if (chat.needsReadReceipt) {
       chat.needsReadReceipt = false;
       void call('mark_conversation_read', { peerId }).catch(() => {});
+    }
+    if (hadUnread && state.layoutMode === 'desktop') {
+      render();
     }
   }
 
@@ -2508,8 +2705,46 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (event.target.closest('[data-device]') && action !== 'chat') event.stopPropagation();
     const device = id && state.devices?.find((item) => item.id === id);
     switch (action) {
-      case 'devices': case 'discovery': case 'settings': navigate(action); break;
+      case 'layout-desktop':
+      case 'layout-compact': {
+        const nextMode = action === 'layout-desktop' ? 'desktop' : 'compact';
+        if (state.layoutMode !== nextMode) {
+          saveCurrentWindowSize(state.layoutMode);
+          state.layoutMode = nextMode;
+          shellEl.dataset.switching = '1';
+          if (layoutAnimTimer !== undefined) hostWindow.clearTimeout?.(layoutAnimTimer);
+          layoutAnimTimer = hostWindow.setTimeout?.(() => {
+            layoutAnimTimer = undefined;
+            if (!closing) shellEl.dataset.switching = '0';
+          }, 260);
+          try { hostWindow?.localStorage?.setItem('dropcat.ui.layoutMode', nextMode); } catch {}
+          const saved = loadSavedWindowSize(nextMode);
+          void call('set_window_layout_mode', {
+            mode: nextMode,
+            width: saved?.width ?? null,
+            height: saved?.height ?? null,
+          }).catch(() => {});
+          render();
+        }
+        break;
+      }
+      case 'devices': case 'discovery': case 'settings':
+        if (state.layoutMode === 'desktop' && action === state.page && (action === 'discovery' || action === 'settings')) {
+          navigate('devices');
+        } else {
+          navigate(action);
+        }
+        break;
       case 'chat': if (device) navigate('chat', device); break;
+      case 'toggle-pin':
+        if (device) {
+          const nextPinned = !isDevicePinned(device);
+          void perform('pin', '无法更新置顶状态，请重试。', async () => {
+            await requireSuccess('set_device_pinned', { deviceId: id, pinned: nextPinned }, '无法更新置顶状态，请重试。');
+            await refreshState();
+          });
+        }
+        break;
       case 'refresh-devices': void refreshState(); break;
       case 'refresh-scan': void refreshScan(); break;
       case 'refresh-network': void refreshNetwork(); break;
@@ -2996,6 +3231,14 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     closeContextMenu();
     clearCountdown();
     clearFileRateTimer();
+    if (layoutAnimTimer !== undefined) {
+      hostWindow.clearTimeout?.(layoutAnimTimer);
+      layoutAnimTimer = undefined;
+    }
+    if (toastTimer !== undefined) {
+      hostWindow.clearTimeout?.(toastTimer);
+      toastTimer = undefined;
+    }
     if (stateRefreshTimer !== undefined && stateRefreshTimer >= 0) {
       hostWindow.clearTimeout?.(stateRefreshTimer);
     }
@@ -3282,16 +3525,99 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     });
   }
 
+  function openDeviceContextMenu(event, card) {
+    closeContextMenu();
+    const id = card?.dataset?.device;
+    const device = id && state.devices?.find((item) => item.id === id);
+    if (!device) return;
+    const doc = root.ownerDocument;
+    const online = onlineInfo(state, device);
+    const relayCands = relayCandidatesForDevice(state, id);
+    const pinned = isDevicePinned(device);
+    const canReconnect = device.pairing_state === 'available'
+      && !online
+      && Boolean(device.last_known_address || relayCands.length > 0);
+    const menu = doc.createElement('div');
+    menu.className = 'context-menu';
+    menu.setAttribute('role', 'menu');
+    const addItem = (label, menuAction, handler, danger = false) => {
+      const item = doc.createElement('button');
+      item.setAttribute('type', 'button');
+      item.className = `context-menu-item${danger ? ' danger' : ''}`;
+      item.setAttribute('data-menu-action', menuAction);
+      item.textContent = label;
+      item.addEventListener('click', (menuEvent) => {
+        menuEvent.preventDefault?.();
+        menuEvent.stopPropagation?.();
+        closeContextMenu();
+        handler();
+      });
+      menu.appendChild(item);
+    };
+    const addDivider = () => {
+      const divider = doc.createElement('div');
+      divider.className = 'context-menu-divider';
+      divider.setAttribute('role', 'separator');
+      menu.appendChild(divider);
+    };
+    addItem(pinned ? '取消置顶' : '置顶会话', 'toggle-pin', () => {
+      void perform('pin', '无法更新置顶状态，请重试。', async () => {
+        await requireSuccess('set_device_pinned', { deviceId: id, pinned: !pinned }, '无法更新置顶状态，请重试。');
+        await refreshState();
+      });
+    });
+    addItem('修改备注', 'edit-note', () => {
+      const current = state.devices?.find((item) => item.id === id);
+      if (!current) return;
+      state.note = { id, text: current.note ?? '' };
+      render();
+      root.querySelector('#device-note')?.focus();
+    });
+    addDivider();
+    if (device.pairing_state === 'available') {
+      if (canReconnect) {
+        addItem('重新连接', 'reconnect', () => {
+          const failure = '重新连接失败，请确认对端在线且地址可达。';
+          void perform('reconnect', failure, async () => {
+            await requireSuccess('connect_paired', { deviceId: id, ipPort: null }, failure);
+            await refreshState();
+          });
+        });
+      }
+      addItem('解除配对', 'ask-unpair', () => {
+        state.unpairId = id;
+        state.clearSessionId = null;
+        render();
+      }, true);
+    } else {
+      addItem('清理会话', 'ask-clear-session', () => {
+        state.clearSessionId = id;
+        state.unpairId = null;
+        render();
+      }, true);
+    }
+    const x = Number(event.clientX) || 0;
+    const y = Number(event.clientY) || 0;
+    showContextMenu(menu, { left: x, right: x, top: y },
+      () => Boolean(state.devices?.some((item) => item.id === id)));
+  }
+
   function contextMenu(event) {
     if (closing) return;
     const bubble = event.target?.closest?.('.msg-bubble');
-    if (!bubble) {
-      closeContextMenu();
+    if (bubble) {
       event.preventDefault?.();
+      openContextMenu(event, bubble);
       return;
     }
+    const deviceCard = event.target?.closest?.('[data-device]');
+    if (deviceCard) {
+      event.preventDefault?.();
+      openDeviceContextMenu(event, deviceCard);
+      return;
+    }
+    closeContextMenu();
     event.preventDefault?.();
-    openContextMenu(event, bubble);
   }
 
   function openChatImage(file) {

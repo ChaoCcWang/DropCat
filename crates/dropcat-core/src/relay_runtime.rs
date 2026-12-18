@@ -2585,6 +2585,7 @@ mod tests {
                         note: Some("private-note-must-not-leak".to_string()),
                         last_known_address: None,
                         pairing_state: dropcat_storage::PairingState::None,
+                        pinned_at: None,
                     })?;
                     s.update_pairing_state(
                         peer_id,

@@ -569,6 +569,27 @@ impl CoreService {
         Ok(guard.record_change())
     }
 
+    pub fn set_device_pinned(
+        &self,
+        device_id: &str,
+        pinned: bool,
+    ) -> Result<EventSequence, CoreError> {
+        if device_id.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        let pinned_at = if pinned {
+            Some(sticker_now_ms().max(1))
+        } else {
+            None
+        };
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        match guard.storage.set_device_pinned(device_id, pinned_at) {
+            Ok(()) => Ok(guard.record_change()),
+            Err(dropcat_storage::Error::NotFound) => Err(CoreError::InvalidInput),
+            Err(_) => Err(CoreError::Unavailable),
+        }
+    }
+
     pub fn poll_changes(&self, last_seen: EventSequence) -> Result<PollResult, CoreError> {
         let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
         Ok(guard.poll(last_seen))
@@ -1893,7 +1914,15 @@ pub unsafe extern "C" fn dropcat_core_destroy(handle: *mut DropCatCoreHandle) {
 pub unsafe extern "C" fn dropcat_core_snapshot_devices(
     handle: *const DropCatCoreHandle,
     callback: Option<
-        extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, *const c_char, u8),
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            u8,
+            i64,
+        ),
     >,
     context: *mut c_void,
     out_sequence: *mut u64,
@@ -1917,6 +1946,7 @@ pub unsafe extern "C" fn dropcat_core_snapshot_devices(
                 CString::new(device.note.unwrap_or_default())?,
                 CString::new(device.last_known_address.unwrap_or_default())?,
                 pairing_state_code(device.pairing_state),
+                device.pinned_at.unwrap_or(0),
             ))
         })
         .collect::<Result<_, std::ffi::NulError>>();
@@ -1926,7 +1956,7 @@ pub unsafe extern "C" fn dropcat_core_snapshot_devices(
     if !out_sequence.is_null() {
         *out_sequence = snapshot.sequence.0;
     }
-    for (id, name, note, address, state) in rows {
+    for (id, name, note, address, state, pinned_at_ms) in rows {
         callback(
             context,
             id.as_ptr(),
@@ -1934,9 +1964,43 @@ pub unsafe extern "C" fn dropcat_core_snapshot_devices(
             note.as_ptr(),
             address.as_ptr(),
             state,
+            pinned_at_ms,
         );
     }
     0
+}
+
+/// 设置或取消已存在设备的置顶状态并递增事件序号；`pinned` 非 0 表示置顶，0 表示取消置顶。
+/// 返回 0 成功，-1 参数无效或设备不存在，-2 数据库失败。
+///
+/// # Safety
+/// `handle` 与 `device_id` 必须有效；`out_sequence` 可选。
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_set_device_pinned(
+    handle: *const DropCatCoreHandle,
+    device_id: *const c_char,
+    pinned: u8,
+    out_sequence: *mut u64,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if device_id.is_null() {
+        return -1;
+    }
+    let Ok(device_id) = CStr::from_ptr(device_id).to_str() else {
+        return -1;
+    };
+    match handle.service.set_device_pinned(device_id, pinned != 0) {
+        Ok(seq) => {
+            if !out_sequence.is_null() {
+                *out_sequence = seq.0;
+            }
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
 }
 
 /// 更新已存在设备的备注并递增事件序号；`note` 为 NULL 或空串表示清除备注。
@@ -5670,6 +5734,7 @@ mod tests {
                         note: None,
                         last_known_address: Some("192.168.1.9:7777".into()),
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -5740,6 +5805,7 @@ mod tests {
                         note: None,
                         last_known_address: Some("192.168.1.9:7777".into()),
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })?;
                     store.create_conversation(&StoredConversation {
                         id: "chat-1".into(),
@@ -5784,6 +5850,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })?;
                     store.update_pairing_state("peer-2", PairingState::PendingConfirmation)?;
                     store.update_pairing_state("peer-2", PairingState::CommitUncertain)?;
@@ -5808,10 +5875,19 @@ mod tests {
             note: *const c_char,
             address: *const c_char,
             state: u8,
+            pinned_at_ms: i64,
         ) {
-            let rows = unsafe { &mut *(context as *mut Vec<(String, String, String, String, u8)>) };
+            let rows =
+                unsafe { &mut *(context as *mut Vec<(String, String, String, String, u8, i64)>) };
             let copy = |ptr| unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
-            rows.push((copy(id), copy(name), copy(note), copy(address), state));
+            rows.push((
+                copy(id),
+                copy(name),
+                copy(note),
+                copy(address),
+                state,
+                pinned_at_ms,
+            ));
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -5825,6 +5901,7 @@ mod tests {
                 note: None,
                 last_known_address: Some("10.0.0.5:8080".into()),
                 pairing_state: PairingState::None,
+                pinned_at: None,
             })
             .unwrap();
         store
@@ -5840,7 +5917,7 @@ mod tests {
         assert!(!handle.is_null());
 
         let mut seq = 99u64;
-        let mut rows: Vec<(String, String, String, String, u8)> = Vec::new();
+        let mut rows: Vec<(String, String, String, String, u8, i64)> = Vec::new();
         let code = unsafe {
             dropcat_core_snapshot_devices(
                 handle,
@@ -5854,6 +5931,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "peer-a");
         assert_eq!(rows[0].4, PAIRING_STATE_COMMIT_UNCERTAIN);
+        assert_eq!(rows[0].5, 0);
 
         let peer_c = CString::new("peer-a").unwrap();
         let note_c = CString::new("主力机").unwrap();
@@ -5881,6 +5959,44 @@ mod tests {
             unsafe { dropcat_core_poll_changes(handle, 1, &mut current) },
             0
         );
+
+        let mut pin_seq = 0u64;
+        assert_eq!(
+            unsafe { dropcat_core_set_device_pinned(handle, peer_c.as_ptr(), 1, &mut pin_seq) },
+            0
+        );
+        assert_eq!(pin_seq, 2);
+        rows.clear();
+        assert_eq!(
+            unsafe {
+                dropcat_core_snapshot_devices(
+                    handle,
+                    Some(collect),
+                    (&mut rows as *mut Vec<_>).cast(),
+                    &mut seq,
+                )
+            },
+            0
+        );
+        assert!(rows[0].5 > 0);
+        assert_eq!(
+            unsafe { dropcat_core_set_device_pinned(handle, peer_c.as_ptr(), 0, &mut pin_seq) },
+            0
+        );
+        assert_eq!(pin_seq, 3);
+        rows.clear();
+        assert_eq!(
+            unsafe {
+                dropcat_core_snapshot_devices(
+                    handle,
+                    Some(collect),
+                    (&mut rows as *mut Vec<_>).cast(),
+                    &mut seq,
+                )
+            },
+            0
+        );
+        assert_eq!(rows[0].5, 0);
         assert_eq!(
             unsafe { dropcat_core_poll_changes(handle, 99, &mut current) },
             2
@@ -5915,7 +6031,7 @@ mod tests {
             0
         );
         assert!(remaining_ms > 100_000 && remaining_ms <= 120_000);
-        assert_eq!(updated_seq, 2);
+        assert_eq!(updated_seq, 4);
 
         assert_eq!(
             unsafe { dropcat_core_pairing_mode_status(handle, &mut active, &mut remaining_ms) },
@@ -5928,7 +6044,7 @@ mod tests {
             unsafe { dropcat_core_exit_pairing_mode(handle, &mut updated_seq) },
             0
         );
-        assert_eq!(updated_seq, 3);
+        assert_eq!(updated_seq, 5);
         assert_eq!(
             unsafe { dropcat_core_pairing_mode_status(handle, &mut active, &mut remaining_ms) },
             0
@@ -6166,6 +6282,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -6218,6 +6335,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -6313,6 +6431,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -6422,6 +6541,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -7300,6 +7420,7 @@ mod sticker_service_tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,

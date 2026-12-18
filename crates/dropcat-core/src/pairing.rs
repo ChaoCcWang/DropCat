@@ -250,6 +250,7 @@ impl PairingSession {
             note: None,
             last_known_address,
             pairing_state: PairingState::None,
+            pinned_at: None,
         };
         if let Err(err) = storage.save_device(&stored) {
             let reason = map_storage_error(err);

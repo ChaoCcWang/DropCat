@@ -17,6 +17,7 @@ fn device() -> Device {
         note: Some("work".into()),
         last_known_address: Some("192.0.2.1:1234".into()),
         pairing_state: PairingState::None,
+        pinned_at: None,
     }
 }
 fn conversation() -> Conversation {
@@ -925,6 +926,70 @@ fn device_endpoints_crud_rejects_loopback_and_enforces_lru_cap() {
         store.list_device_endpoints(&dev.id).unwrap().len(),
         MAX_ENDPOINTS_PER_DEVICE - 1
     );
+}
+
+#[test]
+fn device_pinning_migrates_from_v9_survives_history_reset_and_clears_on_unpair() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history.sqlite");
+    let key = test_key();
+    let store = Storage::open(&history, &key).unwrap();
+    setup(&store);
+    store
+        .update_pairing_state("peer", PairingState::PendingConfirmation)
+        .unwrap();
+    store
+        .update_pairing_state("peer", PairingState::CommitUncertain)
+        .unwrap();
+    store
+        .update_pairing_state("peer", PairingState::Available)
+        .unwrap();
+
+    // Simulate a v9 devices.sqlite without the pinned_at column.
+    store
+        .devices
+        .execute_batch("ALTER TABLE devices DROP COLUMN pinned_at; PRAGMA user_version=9;")
+        .unwrap();
+    drop(store);
+
+    let store = Storage::open(&history, &key).unwrap();
+    assert_eq!(db_version(&store.devices), SCHEMA_VERSION);
+    assert_eq!(store.device("peer").unwrap().unwrap().pinned_at, None);
+
+    store.set_device_pinned("peer", Some(1_700_000_000_000)).unwrap();
+    assert_eq!(
+        store.device("peer").unwrap().unwrap().pinned_at,
+        Some(1_700_000_000_000)
+    );
+    // save_device refresh must preserve existing pinned_at.
+    let mut refreshed = store.device("peer").unwrap().unwrap();
+    refreshed.name = "Renamed Laptop".into();
+    refreshed.pinned_at = None;
+    store.save_device(&refreshed).unwrap();
+    assert_eq!(
+        store.device("peer").unwrap().unwrap().pinned_at,
+        Some(1_700_000_000_000)
+    );
+    drop(store);
+
+    // Deleting history.sqlite preserves devices.sqlite pinned state.
+    fs::remove_file(&history).unwrap();
+    let store = Storage::open(&history, &key).unwrap();
+    assert_eq!(
+        store.device("peer").unwrap().unwrap().pinned_at,
+        Some(1_700_000_000_000)
+    );
+
+    // Unpairing automatically clears pinned_at.
+    store.unpair_device("peer").unwrap();
+    let unpaired = store.device("peer").unwrap().unwrap();
+    assert_eq!(unpaired.pairing_state, PairingState::None);
+    assert_eq!(unpaired.pinned_at, None);
+
+    assert!(matches!(
+        store.set_device_pinned("missing", Some(123)),
+        Err(Error::NotFound)
+    ));
 }
 
 #[test]

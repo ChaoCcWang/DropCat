@@ -349,6 +349,14 @@ private struct MainWindowHostView: View {
     @State private var relayIntroPresented = false
     @State private var relayIntroSaveFailed = false
     @State private var relayIntroDisableFailed = false
+    @AppStorage(AppLayoutMode.userDefaultsKey) private var storedLayoutModeRaw: String = AppLayoutMode.desktop.rawValue
+
+    private var layoutModeBinding: Binding<AppLayoutMode> {
+        Binding(
+            get: { AppLayoutMode(rawValue: storedLayoutModeRaw) ?? .desktop },
+            set: { storedLayoutModeRaw = $0.rawValue }
+        )
+    }
 
     private var windowActivityChanges: Publishers.MergeMany<NotificationCenter.Publisher> {
         Publishers.MergeMany([
@@ -440,9 +448,14 @@ private struct MainWindowHostView: View {
     var body: some View {
         let presentation = hasPriorityContent ? nil : permissions.presentation
         let showsOnboarding = presentation != nil || showsRelayIntro
-        RootView(core: core, updater: updater, openSystemPermissions: {
-            if !hasPriorityContent { permissions.openFromSettings() }
-        })
+        RootView(
+            core: core,
+            updater: updater,
+            layoutMode: layoutModeBinding,
+            openSystemPermissions: {
+                if !hasPriorityContent { permissions.openFromSettings() }
+            }
+        )
             .onChange(of: shouldSaveRelayIntro) { shouldSave in
                 guard shouldSave else { return }
                 Task {
@@ -478,7 +491,7 @@ private struct MainWindowHostView: View {
                 if priority { permissions.yieldToMainContent() }
             }
             .background(
-                WindowConfigurator { window in
+                WindowConfigurator(layoutMode: layoutModeBinding.wrappedValue) { window in
                     appDelegate.registerMainWindow(window)
                 }
             )

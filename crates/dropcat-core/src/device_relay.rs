@@ -1381,6 +1381,7 @@ mod tests {
                             note: None,
                             last_known_address: None,
                             pairing_state: PairingState::PendingConfirmation,
+                            pinned_at: None,
                         })?;
                         store.update_pairing_state(&key, PairingState::CommitUncertain)?;
                         store.update_pairing_state(&key, PairingState::Available)
@@ -1479,6 +1480,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::PendingConfirmation,
+                        pinned_at: None,
                     })?;
                     store.update_pairing_state(&id, PairingState::CommitUncertain)?;
                     store.update_pairing_state(&id, PairingState::Available)

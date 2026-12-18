@@ -333,7 +333,7 @@ final class WindowLayoutTests: XCTestCase {
     @MainActor
     func testStartupPagesKeepSameHeaderAndActionsOutsideScrollingBody() throws {
         let permissions = PermissionOnboarding()
-        for size in [WindowLayout.minimumContentSize, WindowLayout.defaultContentSize] {
+        for size in [WindowLayout.compactMinimumContentSize, WindowLayout.compactDefaultContentSize, WindowLayout.desktopDefaultContentSize] {
             func viewport<Page: View>(for page: Page) throws -> CGRect {
                 let host = NSHostingView(rootView: page.frame(width: size.width, height: size.height))
                 host.frame.size = size
@@ -562,7 +562,7 @@ final class WindowLayoutTests: XCTestCase {
 
     @MainActor
     func testChatShowsLatestHistoryWithoutScrollingWhenOpened() async throws {
-        let size = WindowLayout.defaultContentSize
+        let size = WindowLayout.compactDefaultContentSize
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         let host = NSHostingView(rootView: hostedChat(nil))
         window.contentView = host
@@ -603,7 +603,7 @@ final class WindowLayoutTests: XCTestCase {
 
     @MainActor
     func testChatBackgroundStaysUniformAfterSendingAndReadReceipt() async throws {
-        let size = WindowLayout.defaultContentSize
+        let size = WindowLayout.compactDefaultContentSize
         let sent = chatMessage("hello", direction: .outgoing)
         let read = chatMessage("hello", direction: .outgoing, readAtMs: 100)
         let stages = [("空会话", []), ("已发送", [sent]), ("已读", [read])]
@@ -700,18 +700,23 @@ final class WindowLayoutTests: XCTestCase {
                                          followsBottom: followsBottom, restoringHistory: restoringHistory)
     }
 
-    func testUsesDefaultContentSizeAndCentersInVisibleFrame() {
+    func testUsesDefaultDesktopContentSizeAndCentersInVisibleFrame() {
         let screen = NSRect(x: 100, y: 50, width: 1440, height: 1200)
-        let frame = WindowLayout.initialFrame(in: screen, frameInsets: NSSize(width: 0, height: 28))
+        let desktopFrame = WindowLayout.initialFrame(in: screen, frameInsets: NSSize(width: 0, height: 28))
 
-        XCTAssertEqual(frame.size, NSSize(width: 440, height: 708))
-        XCTAssertEqual(frame.midX, screen.midX)
-        XCTAssertEqual(frame.midY, screen.midY)
+        XCTAssertEqual(desktopFrame.size, NSSize(width: 960, height: 708))
+        XCTAssertEqual(desktopFrame.midX, screen.midX)
+        XCTAssertEqual(desktopFrame.midY, screen.midY)
+
+        let compactFrame = WindowLayout.initialFrame(for: .compact, in: screen, frameInsets: NSSize(width: 0, height: 28))
+        XCTAssertEqual(compactFrame.size, NSSize(width: 440, height: 708))
+        XCTAssertEqual(compactFrame.midX, screen.midX)
+        XCTAssertEqual(compactFrame.midY, screen.midY)
     }
 
     func testSmallScreenConstrainsWindowToVisibleArea() {
         let screen = NSRect(x: -800, y: 50, width: 400, height: 600)
-        let frame = WindowLayout.initialFrame(in: screen, frameInsets: NSSize(width: 0, height: 28))
+        let frame = WindowLayout.initialFrame(for: .compact, in: screen, frameInsets: NSSize(width: 0, height: 28))
 
         XCTAssertEqual(frame, screen)
         XCTAssertTrue(screen.contains(frame))
@@ -719,11 +724,71 @@ final class WindowLayoutTests: XCTestCase {
 
     func testOnlyConstrainedDimensionIsReduced() {
         let screen = NSRect(x: 0, y: 0, width: 1920, height: 640)
-        let frame = WindowLayout.initialFrame(in: screen, frameInsets: NSSize(width: 0, height: 28))
+        let frame = WindowLayout.initialFrame(for: .desktop, in: screen, frameInsets: NSSize(width: 0, height: 28))
 
-        XCTAssertEqual(frame.width, 440)
+        XCTAssertEqual(frame.width, 960)
         XCTAssertEqual(frame.height, 640)
         XCTAssertTrue(screen.contains(frame))
+    }
+
+    func testTransitionedFrameClampsInsideVisibleFrameAcrossModes() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let insets = NSSize(width: 0, height: 28)
+        let desktop = NSRect(x: 240, y: 120, width: 960, height: 708)
+
+        let compact = WindowLayout.transitionedFrame(from: desktop, to: .compact, in: screen, frameInsets: insets)
+        XCTAssertEqual(compact.width, 440)
+        XCTAssertEqual(compact.height, 708)
+        XCTAssertTrue(screen.contains(compact))
+
+        let backToDesktop = WindowLayout.transitionedFrame(from: compact, to: .desktop, in: screen, frameInsets: insets)
+        XCTAssertEqual(backToDesktop.width, 960)
+        XCTAssertTrue(screen.contains(backToDesktop))
+    }
+
+    func testSessionListSorterOrdersPinnedByLatestMessageThenPinnedTime() {
+        let pOldMsg = HistoricalDevice(id: "p1", name: "Alpha", note: nil, address: nil, pairingState: .available, pinnedAtMs: 500)
+        let pNewMsg = HistoricalDevice(id: "p2", name: "Beta", note: nil, address: nil, pairingState: .available, pinnedAtMs: 100)
+        let pNoMsgNewPin = HistoricalDevice(id: "p3", name: "Gamma", note: nil, address: nil, pairingState: .available, pinnedAtMs: 900)
+        let pNoMsgOldPin = HistoricalDevice(id: "p4", name: "Delta", note: nil, address: nil, pairingState: .available, pinnedAtMs: 400)
+        let normalHot = HistoricalDevice(id: "n1", name: "Hot", note: nil, address: nil, pairingState: .available, pinnedAtMs: nil)
+        let normalCold = HistoricalDevice(id: "n2", name: "Cold", note: nil, address: nil, pairingState: .available, pinnedAtMs: nil)
+
+        let summaries: [String: DeviceConversationSummary] = [
+            "p1": DeviceConversationSummary(deviceId: "p1", latestPreview: "old", latestTimestampMs: 1000, latestIsIncoming: true, incomingCount: 1),
+            "p2": DeviceConversationSummary(deviceId: "p2", latestPreview: "new", latestTimestampMs: 2000, latestIsIncoming: true, incomingCount: 1),
+            "n1": DeviceConversationSummary(deviceId: "n1", latestPreview: "hot", latestTimestampMs: 9999, latestIsIncoming: true, incomingCount: 1),
+        ]
+
+        let sorted = SessionListSorter.sort([normalCold, pNoMsgOldPin, normalHot, pOldMsg, pNoMsgNewPin, pNewMsg], summaries: summaries)
+        XCTAssertEqual(sorted.map(\.id), ["p2", "p1", "p3", "p4", "n1", "n2"])
+    }
+
+    @MainActor
+    func testStaleChatDisappearTokenDoesNotClearReopenedChatSession() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dropcat-session-token-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("history.sqlite")
+
+        let key = Data(repeating: 0x33, count: 32)
+        let keyStore = InMemoryDatabaseKeyStore(initialKey: key)
+        let bridge = CoreBridge(databaseKeyStore: keyStore)
+        defer { bridge.stop() }
+
+        let tokenA = UUID()
+        let tokenB = UUID()
+        await bridge.openChat(peerId: "peer-1", sessionToken: tokenA, databaseURL: dbURL)
+        await bridge.openChat(peerId: "peer-1", sessionToken: tokenB, databaseURL: dbURL)
+
+        // 模拟动画切换时旧视图实例延迟触发 onDisappear，不得关闭新会话。
+        bridge.closeChat(peerId: "peer-1", sessionToken: tokenA)
+        XCTAssertEqual(bridge.selectedChatPeerId, "peer-1")
+
+        // 只有当前会话 token 关闭时才会清理会话状态。
+        bridge.closeChat(peerId: "peer-1", sessionToken: tokenB)
+        XCTAssertNil(bridge.selectedChatPeerId)
     }
 
     func testFileTransferRateUsesProgressDeltasAndClearsStaleSpeed() {

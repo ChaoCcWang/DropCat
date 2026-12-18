@@ -132,6 +132,83 @@ async fn devices_snapshot(state: State<'_, Arc<AppState>>) -> Result<Vec<DeviceD
 }
 
 #[tauri::command]
+async fn set_device_pinned(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+    pinned: bool,
+) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.set_device_pinned(&device_id, pinned))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_window_layout_mode(
+    window: tauri::WebviewWindow,
+    mode: String,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<bool, String> {
+    let compact = mode == "compact";
+    let (min_w, min_h, max_w, default_w, default_h) = if compact {
+        (340.0, 420.0, Some(720.0), COMPACT_DEFAULT_WIDTH, COMPACT_DEFAULT_HEIGHT)
+    } else {
+        (760.0, 480.0, None, DESKTOP_DEFAULT_WIDTH, DESKTOP_DEFAULT_HEIGHT)
+    };
+    if compact && window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
+    let _ = window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(min_w, min_h))));
+    if let Some(max_w) = max_w {
+        let _ = window.set_max_size(Some(tauri::Size::Logical(LogicalSize::new(max_w, 10000.0))));
+    } else {
+        let _ = window.set_max_size(None::<tauri::Size>);
+    }
+    let _ = window.set_maximizable(!compact);
+
+    let monitor = match window.current_monitor().ok().flatten() {
+        Some(m) => Some(m),
+        None => window.primary_monitor().ok().flatten(),
+    };
+    let mut target_w = width.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default_w);
+    let mut target_h = height.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default_h);
+    target_w = target_w.max(min_w);
+    if let Some(max_w) = max_w {
+        target_w = target_w.min(max_w);
+    }
+    target_h = target_h.max(min_h);
+
+    if let Some(monitor) = monitor {
+        let work_area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let max_work_w = (work_area.size.width as f64 / scale - 32.0).max(1.0);
+        let max_work_h = (work_area.size.height as f64 / scale - 64.0).max(1.0);
+        target_w = target_w.min(max_work_w);
+        target_h = target_h.min(max_work_h);
+        if !window.is_maximized().unwrap_or(false) {
+            let _ = window.set_size(LogicalSize::new(target_w, target_h));
+            if let Ok(pos) = window.outer_position() {
+                let win_w_px = (target_w * scale) as i32;
+                let win_h_px = (target_h * scale) as i32;
+                let min_x = work_area.position.x;
+                let min_y = work_area.position.y;
+                let max_x = (work_area.position.x + work_area.size.width as i32 - win_w_px).max(min_x);
+                let max_y = (work_area.position.y + work_area.size.height as i32 - win_h_px).max(min_y);
+                let clamped_x = pos.x.clamp(min_x, max_x);
+                let clamped_y = pos.y.clamp(min_y, max_y);
+                if clamped_x != pos.x || clamped_y != pos.y {
+                    let _ = window.set_position(PhysicalPosition::new(clamped_x, clamped_y));
+                }
+            }
+        }
+    } else if !window.is_maximized().unwrap_or(false) {
+        let _ = window.set_size(LogicalSize::new(target_w, target_h));
+    }
+    Ok(true)
+}
+
+#[tauri::command]
 async fn update_device_note(
     state: State<'_, Arc<AppState>>,
     device_id: String,
@@ -1009,8 +1086,10 @@ async fn network_addresses() -> Result<Vec<NetworkAddress>, String> {
         .map_err(|error| error.to_string())
 }
 
-const DEFAULT_WIDTH: f64 = 440.0;
-const DEFAULT_HEIGHT: f64 = 680.0;
+const DESKTOP_DEFAULT_WIDTH: f64 = 960.0;
+const DESKTOP_DEFAULT_HEIGHT: f64 = 680.0;
+const COMPACT_DEFAULT_WIDTH: f64 = 440.0;
+const COMPACT_DEFAULT_HEIGHT: f64 = 680.0;
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -1131,6 +1210,8 @@ fn main() {
             core_status,
             app_snapshot,
             devices_snapshot,
+            set_device_pinned,
+            set_window_layout_mode,
             update_device_note,
             unpair_device,
             connect_paired,
@@ -1199,14 +1280,12 @@ fn main() {
             system_hostname
         ])
         .setup(move |app| {
-            // 1. 适配桌面可用工作区并居中展示 440×680 单栏窗口
+            // 1. 默认以桌面模式（960×680 左右分栏）启动并适配桌面可用工作区
             if let Some(window) = app.get_webview_window("main") {
-                // 窗口宽度上下限与禁用最大化：既限制布局不被拉得过宽，也移除全屏/最大化入口。
                 let _ =
-                    window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(340.0, 420.0))));
-                let _ = window
-                    .set_max_size(Some(tauri::Size::Logical(LogicalSize::new(720.0, 10000.0))));
-                let _ = window.set_maximizable(false);
+                    window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(760.0, 480.0))));
+                let _ = window.set_max_size(None::<tauri::Size>);
+                let _ = window.set_maximizable(true);
                 let monitor = match window.current_monitor()? {
                     Some(monitor) => Some(monitor),
                     None => window.primary_monitor()?,
@@ -1214,10 +1293,10 @@ fn main() {
                 if let Some(monitor) = monitor {
                     let work_area = monitor.work_area();
                     let scale = monitor.scale_factor();
-                    let width =
-                        DEFAULT_WIDTH.min((work_area.size.width as f64 / scale - 32.0).max(1.0));
-                    let height =
-                        DEFAULT_HEIGHT.min((work_area.size.height as f64 / scale - 64.0).max(1.0));
+                    let width = DESKTOP_DEFAULT_WIDTH
+                        .min((work_area.size.width as f64 / scale - 32.0).max(1.0));
+                    let height = DESKTOP_DEFAULT_HEIGHT
+                        .min((work_area.size.height as f64 / scale - 64.0).max(1.0));
                     window.set_size(LogicalSize::new(width, height))?;
                     let x = work_area.position.x
                         + ((work_area.size.width as f64 - width * scale) / 2.0).max(0.0) as i32;

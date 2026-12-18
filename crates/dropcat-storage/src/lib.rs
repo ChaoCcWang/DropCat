@@ -18,7 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Schema version of the device store.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 const LEGACY_SCHEMA_VERSION: i64 = 7;
 pub const HISTORY_SCHEMA_VERSION: i64 = 9;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
@@ -217,6 +217,8 @@ pub struct Device {
     pub note: Option<String>,
     pub last_known_address: Option<String>,
     pub pairing_state: PairingState,
+    /// Unix 毫秒置顶时间戳，`None` 表示未置顶。
+    pub pinned_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -475,10 +477,10 @@ impl Storage {
             return Err(Error::InvalidPairingTransition);
         }
         let changed = self.devices.execute(
-            "INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO devices (id, public_key, name, note, last_known_address, paired, pairing_state, pinned_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, note=excluded.note, last_known_address=excluded.last_known_address
              WHERE devices.public_key = excluded.public_key",
-            params![device.id, device.public_key, device.name, device.note, device.last_known_address, device.pairing_state == PairingState::Available, device.pairing_state.as_str()],
+            params![device.id, device.public_key, device.name, device.note, device.last_known_address, device.pairing_state == PairingState::Available, device.pairing_state.as_str(), device.pinned_at],
         )?;
         if changed == 0 {
             return Err(Error::IdentityMismatch);
@@ -487,14 +489,25 @@ impl Storage {
     }
 
     pub fn device(&self, id: &str) -> Result<Option<Device>> {
-        Ok(self.devices.query_row("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices WHERE id=?1", [id], device_row).optional()?)
+        Ok(self.devices.query_row("SELECT id, public_key, name, note, last_known_address, pairing_state, pinned_at FROM devices WHERE id=?1", [id], device_row).optional()?)
     }
     pub fn devices(&self) -> Result<Vec<Device>> {
-        let mut stmt = self.devices.prepare_cached("SELECT id, public_key, name, note, last_known_address, pairing_state FROM devices ORDER BY name, id")?;
+        let mut stmt = self.devices.prepare_cached("SELECT id, public_key, name, note, last_known_address, pairing_state, pinned_at FROM devices ORDER BY name, id")?;
         let devices = stmt
             .query_map([], device_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(devices)
+    }
+
+    pub fn set_device_pinned(&self, id: &str, pinned_at: Option<i64>) -> Result<()> {
+        let changed = self.devices.execute(
+            "UPDATE devices SET pinned_at = ?2 WHERE id = ?1",
+            params![id, pinned_at],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
     }
     /// 删除设备及其全部本地会话数据（会话、消息、文件、传输记录与端点），
     /// 只会删除 SQLite 记录，绝不删除磁盘上已保存的文件。
@@ -546,9 +559,10 @@ impl Storage {
     }
 
     // Retain the device and all history; caller handles best-effort remote notification.
+    // Unpairing also clears any pinned flag so revoked devices do not stay pinned at the top.
     pub fn unpair_device(&self, id: &str) -> Result<()> {
         let changed = self.devices.execute(
-            "UPDATE devices SET pairing_state='none', paired=0 WHERE id=?1",
+            "UPDATE devices SET pairing_state='none', paired=0, pinned_at=NULL WHERE id=?1",
             [id],
         )?;
         if changed == 0 {
@@ -1399,11 +1413,26 @@ fn initialize_devices(conn: &mut Connection) -> Result<()> {
     if version > 0 && version < 9 {
         tx.execute_batch(MIGRATION_DEVICES_V9)?;
     }
+    if version > 0 && version < 10 && !table_has_column(&tx, "devices", "pinned_at")? {
+        tx.execute_batch(MIGRATION_DEVICES_V10)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
     Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn open_history_store(path: &Path, key: &DatabaseKey) -> Result<Connection> {
@@ -1937,6 +1966,7 @@ fn device_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         note: r.get(3)?,
         last_known_address: r.get(4)?,
         pairing_state: PairingState::from_db(r.get(5)?, 5)?,
+        pinned_at: r.get(6)?,
     })
 }
 fn sticker_from_row_offset(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Option<StickerMessage>> {
@@ -2038,7 +2068,8 @@ CREATE TABLE devices (
     note TEXT,
     last_known_address TEXT,
     paired INTEGER NOT NULL CHECK(paired IN (0, 1)),
-    pairing_state TEXT NOT NULL DEFAULT 'none' CHECK(pairing_state IN ('none', 'pending_confirmation', 'commit_uncertain', 'available'))
+    pairing_state TEXT NOT NULL DEFAULT 'none' CHECK(pairing_state IN ('none', 'pending_confirmation', 'commit_uncertain', 'available')),
+    pinned_at INTEGER
 );
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
@@ -2082,6 +2113,8 @@ DROP TABLE device_endpoints;
 ALTER TABLE device_endpoints_v9 RENAME TO device_endpoints;
 CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_verified_ms DESC, updated_ms DESC);
 "#;
+
+const MIGRATION_DEVICES_V10: &str = "ALTER TABLE devices ADD COLUMN pinned_at INTEGER;";
 
 const MIGRATION_HISTORY_V8: &str = "ALTER TABLE messages ADD COLUMN format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown'));";
 

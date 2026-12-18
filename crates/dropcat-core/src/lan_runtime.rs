@@ -8805,7 +8805,7 @@ mod tests {
         let peer = "peer";
         service.with_storage(|store| store.save_device(&StoredDevice {
             id: peer.into(), public_key: vec![1, 2, 3], name: "Peer".into(), note: None,
-            last_known_address: None, pairing_state: PairingState::None,
+            last_known_address: None, pairing_state: PairingState::None, pinned_at: None,
         }), true).unwrap();
         let conn_id = 1;
         let request = [1; 16];
@@ -8974,7 +8974,7 @@ mod tests {
         let peer = "peer";
         service.with_storage(|store| store.save_device(&StoredDevice {
             id: peer.into(), public_key: vec![1, 2, 3], name: "Peer".into(), note: None,
-            last_known_address: None, pairing_state: PairingState::None,
+            last_known_address: None, pairing_state: PairingState::None, pinned_at: None,
         }), true).unwrap();
         let request_id = [1; 16];
         let request_hex = hex_encode_16(&request_id);
@@ -11166,7 +11166,7 @@ mod tests {
         service.with_storage(|store| {
             store.save_device(&StoredDevice {
                 id: legacy_key.clone(), public_key: legacy_spki, name: "Legacy".into(),
-                note: None, last_known_address: None, pairing_state: PairingState::PendingConfirmation,
+                note: None, last_known_address: None, pairing_state: PairingState::PendingConfirmation, pinned_at: None,
             })?;
             store.update_pairing_state(&legacy_key, PairingState::CommitUncertain)?;
             store.update_pairing_state(&legacy_key, PairingState::Available)
@@ -11332,6 +11332,7 @@ mod tests {
             note: None,
             last_known_address: None,
             pairing_state: PairingState::None,
+            pinned_at: None,
         }), true).unwrap();
         let rt = svc_runtime(&svc);
         let gif = sticker_test_gif(4, 0);
@@ -11415,6 +11416,7 @@ mod tests {
             note: None,
             last_known_address: None,
             pairing_state: PairingState::None,
+            pinned_at: None,
         }), true).unwrap();
         let gif = sticker_test_gif(3, 0);
         let hash = crate::sticker::StickerHash::of(&gif);
@@ -11541,6 +11543,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -11635,6 +11638,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -11710,6 +11714,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
@@ -12037,6 +12042,7 @@ mod tests {
                         note: None,
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })?;
                     s.update_pairing_state(&id_b_str, PairingState::PendingConfirmation)?;
                     s.update_pairing_state(&id_b_str, PairingState::CommitUncertain)?;

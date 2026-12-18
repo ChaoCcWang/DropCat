@@ -15,13 +15,12 @@
       {
         "label": "main",
         "title": "抛猫",
-        "width": 440,
+        "width": 960,
         "height": 680,
-        "minWidth": 340,
-        "maxWidth": 720,
-        "minHeight": 420,
+        "minWidth": 760,
+        "minHeight": 480,
         "resizable": true,
-        "maximizable": false,
+        "maximizable": true,
         "visible": false
       }
     ],

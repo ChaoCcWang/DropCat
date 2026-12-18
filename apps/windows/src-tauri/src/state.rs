@@ -245,6 +245,7 @@ pub struct DeviceDto {
     pub note: Option<String>,
     pub last_known_address: Option<String>,
     pub pairing_state: String,
+    pub pinned_at_ms: Option<i64>,
     pub latest_preview: Option<String>,
     pub latest_timestamp_ms: i64,
     pub latest_is_incoming: bool,
@@ -842,6 +843,7 @@ impl AppState {
                             .unwrap_or(true)
                     }),
                     pairing_state: pairing_state_str(d.pairing_state).to_owned(),
+                    pinned_at_ms: d.pinned_at.filter(|ts| *ts > 0),
                     latest_preview: summary
                         .map(|s| s.latest_preview.clone())
                         .filter(|p| !p.is_empty()),
@@ -860,12 +862,32 @@ impl AppState {
                 .to_owned()
         };
         devices.sort_by(|left, right| {
-            right
-                .latest_timestamp_ms
-                .cmp(&left.latest_timestamp_ms)
+            let left_pinned = left.pinned_at_ms.unwrap_or(0) > 0;
+            let right_pinned = right.pinned_at_ms.unwrap_or(0) > 0;
+            right_pinned
+                .cmp(&left_pinned)
+                .then_with(|| right.latest_timestamp_ms.cmp(&left.latest_timestamp_ms))
+                .then_with(|| {
+                    if left_pinned && right_pinned {
+                        right
+                            .pinned_at_ms
+                            .unwrap_or(0)
+                            .cmp(&left.pinned_at_ms.unwrap_or(0))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| title(left).cmp(&title(right)))
+                .then_with(|| left.id.cmp(&right.id))
         });
         Ok(devices)
+    }
+
+    pub fn set_device_pinned(&self, device_id: &str, pinned: bool) -> Result<bool, String> {
+        self.service
+            .set_device_pinned(device_id, pinned)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     pub fn update_device_note(
@@ -2239,6 +2261,7 @@ mod tests {
                         note: Some("note".into()),
                         last_known_address: None,
                         pairing_state: PairingState::None,
+                        pinned_at: None,
                     })
                 },
                 true,
