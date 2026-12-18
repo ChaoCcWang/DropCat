@@ -672,6 +672,244 @@ pub fn clipboard_image_path() -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+/// Full-resolution image payload returned to the built-in image viewer.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ViewerImagePayload {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: u64,
+    pub format: String,
+    pub file_name: String,
+}
+
+const MAX_VIEWER_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_VIEWER_DIMENSION: u32 = 16_384;
+const MAX_VIEWER_PIXELS: u64 = 64_000_000;
+
+/// Loads a full-resolution image for the built-in image viewer.
+/// Web-native formats (PNG, JPEG, GIF, WebP, BMP) are passed through without
+/// re-encoding so original quality and GIF/WebP/APNG animations are preserved.
+pub fn load_viewer_image(path: &Path) -> Result<ViewerImagePayload, String> {
+    use base64::Engine as _;
+    use std::io::Cursor;
+
+    let metadata = std::fs::metadata(path).map_err(|_| "图片文件不存在或已被移动。".to_owned())?;
+    if !metadata.is_file() {
+        return Err("图片路径不是有效文件。".into());
+    }
+    let byte_size = metadata.len();
+    if byte_size == 0 {
+        return Err("图片文件为空。".into());
+    }
+    if byte_size > MAX_VIEWER_IMAGE_BYTES {
+        return Err("图片体积超过 64 MiB，无法在内置浏览器中打开。".into());
+    }
+
+    let bytes = std::fs::read(path).map_err(|e| format!("无法读取图片：{e}"))?;
+    let reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式：{e}"))?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "无法识别的图片格式。".to_owned())?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("无法读取图片尺寸：{e}"))?;
+    if width == 0
+        || height == 0
+        || width > MAX_VIEWER_DIMENSION
+        || height > MAX_VIEWER_DIMENSION
+        || u64::from(width).saturating_mul(u64::from(height)) > MAX_VIEWER_PIXELS
+    {
+        return Err("图片尺寸超出安全显示范围。".into());
+    }
+
+    let format_label = match format {
+        image::ImageFormat::Png => "PNG",
+        image::ImageFormat::Jpeg => "JPEG",
+        image::ImageFormat::Gif => "GIF",
+        image::ImageFormat::WebP => "WEBP",
+        image::ImageFormat::Bmp => "BMP",
+        image::ImageFormat::Tiff => "TIFF",
+        _ => "IMAGE",
+    }
+    .to_owned();
+
+    let (mime, payload_bytes) = match format {
+        image::ImageFormat::Png => ("image/png", std::borrow::Cow::Borrowed(bytes.as_slice())),
+        image::ImageFormat::Jpeg => ("image/jpeg", std::borrow::Cow::Borrowed(bytes.as_slice())),
+        image::ImageFormat::Gif => ("image/gif", std::borrow::Cow::Borrowed(bytes.as_slice())),
+        image::ImageFormat::WebP => ("image/webp", std::borrow::Cow::Borrowed(bytes.as_slice())),
+        image::ImageFormat::Bmp => ("image/bmp", std::borrow::Cow::Borrowed(bytes.as_slice())),
+        _ => {
+            let decoded = image::load_from_memory_with_format(&bytes, format)
+                .map_err(|e| format!("无法解码图片：{e}"))?;
+            let mut png = Vec::new();
+            decoded
+                .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|e| format!("无法转换图片预览：{e}"))?;
+            ("image/png", std::borrow::Cow::Owned(png))
+        }
+    };
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload_bytes.as_ref());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("图片")
+        .to_owned();
+
+    Ok(ViewerImagePayload {
+        data_url: format!("data:{mime};base64,{encoded}"),
+        width,
+        height,
+        byte_size,
+        format: format_label,
+        file_name,
+    })
+}
+
+/// Encodes an RGBA8 image buffer into a 32-bit bottom-up Win32 CF_DIB (BITMAPINFOHEADER + BGRA pixels).
+fn rgba_to_dib_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "图片尺寸溢出。".to_owned())?;
+    if width == 0 || height == 0 || rgba.len() < pixel_bytes {
+        return Err("无效的图片像素缓冲。".into());
+    }
+    let image_size = u32::try_from(pixel_bytes).map_err(|_| "图片过大，无法写入剪贴板。".to_owned())?;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&image_size.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let row_stride = (width as usize) * 4;
+    for y in (0..height as usize).rev() {
+        let row = &rgba[y * row_stride..(y + 1) * row_stride];
+        for px in row.chunks_exact(4) {
+            // Convert RGBA to BGRA
+            dib.push(px[2]);
+            dib.push(px[1]);
+            dib.push(px[0]);
+            dib.push(px[3]);
+        }
+    }
+    Ok(dib)
+}
+
+/// Copies an image file to the system clipboard as both PNG and CF_DIB on Windows.
+#[cfg(target_os = "windows")]
+pub fn copy_image_to_clipboard(path: &Path) -> Result<(), String> {
+    use std::io::Cursor;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Ole::CF_DIB;
+
+    let decoded = image::open(path).map_err(|e| format!("无法读取图片：{e}"))?;
+    let rgba = decoded.to_rgba8();
+    let dib = rgba_to_dib_bytes(rgba.width(), rgba.height(), rgba.as_raw())?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("无法编码剪贴板图片：{e}"))?;
+
+    unsafe fn set_global_clipboard_data(format: u32, data: &[u8]) -> Result<(), String> {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if hmem.is_null() {
+            return Err("无法分配剪贴板内存。".into());
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return Err("无法锁定剪贴板内存。".into());
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(format, hmem).is_null() {
+            GlobalFree(hmem);
+            return Err("无法写入系统剪贴板。".into());
+        }
+        Ok(())
+    }
+
+    let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+    let png_format = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
+
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return Err("系统剪贴板正被其他程序占用，请稍后重试。".into());
+    }
+    let result = (|| {
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err("无法清空系统剪贴板。".into());
+        }
+        if png_format != 0 {
+            unsafe { set_global_clipboard_data(png_format, &png)? };
+        }
+        unsafe { set_global_clipboard_data(u32::from(CF_DIB), &dib)? };
+        Ok(())
+    })();
+    unsafe { CloseClipboard() };
+    result
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn copy_image_to_clipboard(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("图片文件不存在。".into());
+    }
+    Err("当前平台不支持 Windows 剪贴板图片写入。".into())
+}
+
+/// Prompts the user for a destination path and copies the original image bytes verbatim.
+pub fn save_image_as(source: &Path, suggested_name: Option<&str>) -> Result<bool, String> {
+    if !source.is_file() {
+        return Err("原始图片文件不存在或已被移动。".into());
+    }
+    let default_name = suggested_name
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "image.png".to_owned());
+
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("图片另存为")
+        .set_file_name(&default_name);
+    if let Some(ext) = source.extension().and_then(|e| e.to_str()) {
+        let clean = ext.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            dialog = dialog.add_filter("图片文件", &[clean.as_str()]);
+        }
+    }
+    let Some(dest) = dialog.save_file() else {
+        return Ok(false);
+    };
+    if dest == source {
+        return Ok(true);
+    }
+    std::fs::copy(source, &dest).map_err(|e| format!("保存图片失败：{e}"))?;
+    Ok(true)
+}
+
 /// Renders a small PNG thumbnail as a data URL for the chat timeline.
 pub fn image_thumbnail_data_url(path: &Path) -> Result<String, String> {
     use base64::Engine as _;
@@ -946,5 +1184,43 @@ mod tests {
 
         let png = dib_to_png_bytes(&dib).expect("valid DIB should convert to PNG");
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+    }
+
+    #[test]
+    fn rgba_to_dib_bytes_roundtrips_through_dib_to_png() {
+        // 2x2 RGBA pixels with distinct colors.
+        let rgba: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 10, 20, 30, 255,
+        ];
+        let dib = rgba_to_dib_bytes(2, 2, &rgba).expect("encode 32-bit DIB");
+        assert_eq!(dib.len(), 40 + 16);
+        let png = dib_to_png_bytes(&dib).expect("decode generated DIB back to PNG");
+        let decoded = image::load_from_memory(&png).expect("decode PNG").to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+        assert_eq!(decoded.get_pixel(1, 1).0, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn load_viewer_image_preserves_original_gif_and_rejects_missing_or_invalid() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/dropcat-core/tests/fixtures/animated.gif");
+        let payload = load_viewer_image(&fixture).expect("load animated gif");
+        assert!(payload.data_url.starts_with("data:image/gif;base64,"));
+        assert!(payload.width > 0 && payload.height > 0);
+        assert!(payload.byte_size > 0);
+        assert_eq!(payload.format, "GIF");
+        assert_eq!(payload.file_name, "animated.gif");
+
+        let missing = load_viewer_image(Path::new("/nonexistent/dropcat-missing.png"));
+        assert!(missing.is_err());
+
+        let tmp = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(tmp.path(), b"not an image").expect("write junk");
+        let invalid = load_viewer_image(tmp.path());
+        assert!(invalid.is_err());
     }
 }

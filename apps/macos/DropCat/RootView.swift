@@ -1952,6 +1952,22 @@ struct ChatView: View {
         pasteboard.writeObjects([image])
     }
 
+    private func openImageViewer(for file: FileTransferItem) {
+        let gallery = ChatImageGallery.items(from: files)
+        if gallery.contains(where: { $0.id == file.fileId }) {
+            ImageViewerWindowController.shared.open(items: gallery, initialId: file.fileId)
+        } else if let path = file.localPath, !path.isEmpty {
+            let fallback = ImageViewerItem(
+                id: file.fileId,
+                fileName: file.fileName,
+                localPath: path,
+                totalBytes: file.totalBytes,
+                createdAtMs: file.createdAtMs
+            )
+            ImageViewerWindowController.shared.open(items: [fallback], initialId: file.fileId)
+        }
+    }
+
     @ViewBuilder
     private func hoverMenuLabel(isVisible: Bool) -> some View {
         Image(systemName: "ellipsis.circle")
@@ -2005,6 +2021,15 @@ struct ChatView: View {
     private func fileHoverMenu(_ file: FileTransferItem) -> some View {
         let unfinished = file.status == .pending || file.status == .accepted || file.status == .transferring || file.status == .waitingForResume
         Menu {
+            if file.kind == .image,
+               file.localPath != nil,
+               file.status != .failed,
+               file.status != .rejected,
+               file.direction == .outgoing || file.status == .completed {
+                Button("查看图片") {
+                    openImageViewer(for: file)
+                }
+            }
             if let path = file.localPath {
                 Button("打开目录") {
                     let url = URL(fileURLWithPath: path)
@@ -2475,10 +2500,7 @@ struct ChatView: View {
                             ImageMessageBubble(
                                 localPath: path,
                                 onOpen: {
-                                    let url = URL(fileURLWithPath: path)
-                                    if FileManager.default.fileExists(atPath: path) {
-                                        NSWorkspace.shared.open(url)
-                                    }
+                                    openImageViewer(for: file)
                                 }
                             )
                         } else {

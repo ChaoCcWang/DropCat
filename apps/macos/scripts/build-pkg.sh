@@ -41,6 +41,7 @@ set_component_key() {
 }
 
 set_component_key BundleIsRelocatable bool false
+set_component_key BundleIsVersionChecked bool false
 set_component_key BundleHasStrictIdentifier bool true
 set_component_key BundleOverwriteAction string upgrade
 
@@ -73,10 +74,20 @@ if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" !
   /usr/bin/sudo -u "${CONSOLE_USER}" /usr/bin/killall Dock 2>/dev/null
   echo "killall Dock exit=$?"
 
-  # 强制退出旧进程后，以登录用户身份重新打开应用。
-  /usr/bin/sudo -u "${CONSOLE_USER}" /usr/bin/pkill -x DropCat 2>/dev/null
+  # 强制退出旧进程并等待完全退出，避免新进程触发单实例检测而退回旧进程。
+  /usr/bin/pkill -x DropCat 2>/dev/null
   echo "pkill exit=$?"
-  /bin/sleep 1
+  for _ in 1 2 3 4 5 6; do
+    if ! /usr/bin/pgrep -x DropCat >/dev/null 2>&1; then
+      break
+    fi
+    /bin/sleep 0.5
+  done
+  if /usr/bin/pgrep -x DropCat >/dev/null 2>&1; then
+    /usr/bin/pkill -9 -x DropCat 2>/dev/null
+    echo "pkill -9 exit=$?"
+    /bin/sleep 0.5
+  fi
   /usr/bin/sudo -u "${CONSOLE_USER}" /usr/bin/open -a "${APP_TARGET}"
   echo "open exit=$?"
   /bin/sleep 2

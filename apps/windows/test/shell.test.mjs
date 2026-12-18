@@ -26,6 +26,15 @@ import {
   updateFileTransferRates,
   validateManualEndpoint,
 } from '../src/main.js';
+import {
+  clampPan,
+  collectViewableImages,
+  computeAnchoredPan,
+  computeFitScale,
+  mountImageViewer,
+  orientedDimensions,
+  stepZoom,
+} from '../src/image-viewer.js';
 
 const flush = async () => {
   await new Promise((resolve) => setImmediate(resolve));
@@ -527,6 +536,10 @@ function createHarness(overrides = {}) {
       case 'accept_file_offer':
       case 'reject_file_offer':
       case 'open_in_explorer':
+      case 'open_image_viewer':
+      case 'copy_image_to_clipboard':
+      case 'save_image_as':
+      case 'close_image_viewer':
       case 'open_release_url':
         return true;
       case 'fetch_update_resource':
@@ -2315,4 +2328,182 @@ test('custom sticker display size caps at 100px, preserves ratio and center-crop
   assert.deepEqual(fitStickerDisplaySize(1000, 200), { width: 100, height: 50 });
   assert.deepEqual(fitStickerDisplaySize(200, 1000), { width: 50, height: 100 });
   assert.deepEqual(fitStickerDisplaySize(0, 0), { width: 32, height: 32 });
+});
+
+test('image viewer geometry helpers compute fit scale, rotation, zoom steps, anchored zoom, and pan clamp', () => {
+  assert.deepEqual(orientedDimensions(2000, 1000, 0), { width: 2000, height: 1000 });
+  assert.deepEqual(orientedDimensions(2000, 1000, 90), { width: 1000, height: 2000 });
+  assert.deepEqual(orientedDimensions(2000, 1000, -90), { width: 1000, height: 2000 });
+
+  assert.ok(Math.abs(computeFitScale(2000, 1000, 0, 1064, 664, 32) - 0.5) < 0.001);
+  assert.ok(Math.abs(computeFitScale(2000, 1000, 90, 1064, 664, 32) - 0.3) < 0.001);
+  // Small images stay at 100% rather than upscaling blurry.
+  assert.equal(computeFitScale(200, 150, 0, 800, 600, 32), 1.0);
+
+  assert.equal(stepZoom(1.0, true), 1.25);
+  assert.equal(stepZoom(1.0, false), 0.75);
+  assert.equal(stepZoom(8.0, true), 8.0);
+  assert.equal(stepZoom(0.1, false), 0.1);
+
+  assert.deepEqual(computeAnchoredPan({ x: 0, y: 0 }, 1.0, 2.0, 100, -50), { x: -100, y: 50 });
+  assert.deepEqual(clampPan({ x: 120, y: -80 }, 300, 200, 0, 1.0, 800, 600), { x: 0, y: 0 });
+  assert.deepEqual(clampPan({ x: 500, y: -500 }, 1000, 800, 0, 1.0, 600, 400), { x: 200, y: -200 });
+});
+
+test('collectViewableImages filters non-image, recalled, failed, and incomplete incoming files', () => {
+  const items = collectViewableImages([
+    { file_id: 'late', kind: 'image', direction: 'incoming', status: 'completed', name: 'late.png', local_path: 'C:\\late.png', total_bytes: 200, created_at_ms: 3000 },
+    { file_id: 'doc', kind: 'file', direction: 'incoming', status: 'completed', name: 'a.pdf', local_path: 'C:\\a.pdf', total_bytes: 100, created_at_ms: 1500 },
+    { file_id: 'recalled', kind: 'image', direction: 'outgoing', status: 'completed', name: 'r.png', local_path: 'C:\\r.png', total_bytes: 100, created_at_ms: 1200, recalled_at_ms: 2000 },
+    { file_id: 'failed', kind: 'image', direction: 'outgoing', status: 'failed', name: 'f.png', local_path: 'C:\\f.png', total_bytes: 100, created_at_ms: 1100 },
+    { file_id: 'inc-pending', kind: 'image', direction: 'incoming', status: 'transferring', name: 'p.png', local_path: 'C:\\p.png', total_bytes: 100, created_at_ms: 1300 },
+    { file_id: 'out-sending', kind: 'image', direction: 'outgoing', status: 'transferring', name: 's.png', local_path: 'C:\\s.png', total_bytes: 100, created_at_ms: 2000 },
+    { file_id: 'first', kind: 'image', direction: 'incoming', status: 'completed', name: 'first.png', local_path: 'C:\\first.png', total_bytes: 100, created_at_ms: 1000 },
+  ]);
+  assert.deepEqual(items.map((item) => item.file_id), ['first', 'out-sending', 'late']);
+});
+
+test('clicking a chat image opens the built-in image viewer with conversation gallery instead of explorer', async (t) => {
+  const h = createHarness({
+    handlers: {
+      image_thumbnail: () => 'data:image/png;base64,AA==',
+    },
+  });
+  t.after(() => h.win.triggerBeforeUnload());
+  h.state.files['dev-online'].push(
+    {
+      file_id: 'img-1', request_id: 'r-img-1', direction: 'incoming', kind: 'image',
+      name: 'cat.png', total_bytes: 4096, transferred_bytes: 4096, status: 'completed',
+      local_path: 'C:\\Users\\Alice\\Pictures\\cat.png', created_at_ms: 5000,
+    },
+    {
+      file_id: 'img-2', request_id: 'r-img-2', direction: 'outgoing', kind: 'image',
+      name: 'dog.jpg', total_bytes: 8192, transferred_bytes: 8192, status: 'completed',
+      local_path: 'C:\\Users\\Alice\\Pictures\\dog.jpg', created_at_ms: 6000,
+    },
+  );
+  await h.app.ready;
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+
+  const imgBtn = h.root.querySelector('button[data-action="open-image"][data-id="img-2"]');
+  assert.ok(imgBtn, 'image bubble renders open-image button');
+  imgBtn.dispatch('click');
+  await flush();
+
+  const openViewerCall = h.calls.find((c) => c.cmd === 'open_image_viewer');
+  assert.ok(openViewerCall, 'clicking image invokes open_image_viewer');
+  assert.equal(openViewerCall.args.initialFileId, 'img-2');
+  assert.deepEqual(openViewerCall.args.items.map((i) => i.file_id), ['img-1', 'img-2']);
+  assert.equal(h.calls.filter((c) => c.cmd === 'open_in_explorer').length, 0);
+
+  // Image hover menu includes 查看图片 and 复制图片.
+  h.root.querySelector('button[data-kind="file"][data-id="img-1"]').dispatch('click');
+  const menu = h.root.ownerDocument.body.querySelector('.context-menu');
+  const labels = menu.querySelectorAll('.context-menu-item').map((el) => el.textContent);
+  assert.ok(labels.includes('查看图片'));
+  assert.ok(labels.includes('复制图片'));
+  assert.ok(labels.includes('打开目录'));
+  menu.querySelectorAll('.context-menu-item').find((el) => el.textContent === '复制图片').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'copy_image_to_clipboard' && c.args.path === 'C:\\Users\\Alice\\Pictures\\cat.png'));
+});
+
+test('mountImageViewer loads full-res images, navigates gallery, transforms, handles errors, and triggers native actions', async () => {
+  const doc = new FakeNode('#document', null);
+  doc.body = new FakeNode('body', doc);
+  doc.appendChild(doc.body);
+  const root = new FakeNode('div', doc);
+  doc.body.appendChild(root);
+
+  const winListeners = new Map();
+  const win = {
+    document: doc,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
+    setTimeout(fn) { return setImmediate(fn); },
+    clearTimeout(id) { clearImmediate(id); },
+  };
+
+  const events = new Map();
+  const calls = [];
+  const session = {
+    current_index: 1,
+    items: [
+      { file_id: 'img-1', file_name: 'first.png', local_path: 'C:\\pics\\first.png', total_bytes: 1200, created_at_ms: 1000 },
+      { file_id: 'img-2', file_name: 'second.gif', local_path: 'C:\\pics\\second.gif', total_bytes: 4096, created_at_ms: 2000 },
+      { file_id: 'img-3', file_name: 'missing.png', local_path: 'C:\\pics\\missing.png', total_bytes: 500, created_at_ms: 3000 },
+    ],
+  };
+
+  const viewer = mountImageViewer(root, {
+    window: win,
+    listen: async (name, handler) => {
+      events.set(name, handler);
+      return () => { events.delete(name); };
+    },
+    invoke: async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === 'get_image_viewer_session') return structuredClone(session);
+      if (cmd === 'load_viewer_image') {
+        if (args.path === 'C:\\pics\\missing.png') throw '图片文件不存在或已被移动。';
+        if (args.path === 'C:\\pics\\second.gif') {
+          return { data_url: 'data:image/gif;base64,R0lGOD==', width: 1600, height: 800, byte_size: 4096, format: 'GIF', file_name: 'second.gif' };
+        }
+        return { data_url: 'data:image/png;base64,iVBORw==', width: 400, height: 300, byte_size: 1200, format: 'PNG', file_name: 'first.png' };
+      }
+      if (cmd === 'image_thumbnail') return 'data:image/png;base64,thumb==';
+      if (cmd === 'copy_image_to_clipboard' || cmd === 'save_image_as' || cmd === 'open_in_explorer' || cmd === 'close_image_viewer') return true;
+      throw new Error(`Unexpected viewer command: ${cmd}`);
+    },
+  });
+
+  await viewer.ready;
+  await flush();
+
+  assert.match(root.querySelector('.iv-topbar').innerHTML, /second\.gif/);
+  assert.match(root.querySelector('.iv-topbar').innerHTML, /1600 × 800/);
+  assert.match(root.querySelector('.iv-topbar').innerHTML, /2 \/ 3/);
+  assert.match(root.querySelector('.iv-stage').innerHTML, /data:image\/gif;base64,R0lGOD==/);
+
+  // Zoom in, rotate right, actual size.
+  root.querySelector('button[data-action="actual"]').dispatch('click');
+  assert.equal(viewer.state.zoom, 1.0);
+  root.querySelector('button[data-action="zoom-in"]').dispatch('click');
+  assert.equal(viewer.state.zoom, 1.25);
+  root.querySelector('button[data-action="rotate-right"]').dispatch('click');
+  assert.equal(viewer.state.rotation, 90);
+
+  // Copy, Save As, and Open Folder invoke native commands.
+  root.querySelector('button[data-action="copy"]').dispatch('click');
+  root.querySelector('button[data-action="save"]').dispatch('click');
+  root.querySelector('button[data-action="open-folder"]').dispatch('click');
+  await flush();
+  assert.ok(calls.some((c) => c.cmd === 'copy_image_to_clipboard' && c.args.path === 'C:\\pics\\second.gif'));
+  assert.ok(calls.some((c) => c.cmd === 'save_image_as' && c.args.path === 'C:\\pics\\second.gif' && c.args.fileName === 'second.gif'));
+  assert.ok(calls.some((c) => c.cmd === 'open_in_explorer' && c.args.path === 'C:\\pics\\second.gif'));
+
+  // Navigate to previous image via ArrowLeft resets rotation and updates counter.
+  doc.dispatch('keydown', { key: 'ArrowLeft' });
+  await flush();
+  assert.equal(viewer.state.currentIndex, 0);
+  assert.equal(viewer.state.rotation, 0);
+  assert.match(root.querySelector('.iv-topbar').innerHTML, /first\.png/);
+  assert.match(root.querySelector('.iv-topbar').innerHTML, /1 \/ 3/);
+
+  // Navigate to missing image via thumbnail click shows error state with open-folder fallback.
+  root.querySelector('button[data-action="select-thumb"][data-index="2"]').dispatch('click');
+  await flush();
+  assert.match(root.querySelector('.iv-stage').innerHTML, /图片文件不存在或已被移动/);
+  assert.ok(root.querySelector('.iv-stage').querySelector('button[data-action="open-folder"]'));
+
+  // Escape closes the image viewer window.
+  doc.dispatch('keydown', { key: 'Escape' });
+  await flush();
+  assert.ok(calls.some((c) => c.cmd === 'close_image_viewer'));
+
+  viewer.close();
 });

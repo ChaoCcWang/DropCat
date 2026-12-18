@@ -91,6 +91,7 @@ final class DropCatAppDelegate: NSObject, NSApplicationDelegate, ObservableObjec
             window.canBecomeMain
                 && !(window is NSPanel)
                 && window.level == .normal
+                && window.identifier?.rawValue != ImageViewerWindowID.viewer
         }
         if let byId = candidates.first(where: { $0.identifier?.rawValue == MainWindowID.main }) {
             return byId

@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
+import { collectViewableImages, mountImageViewer } from './image-viewer.js';
 
 const htmlEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export function escapeHtml(value) {
@@ -658,7 +659,7 @@ function renderImageBubble(file, busy, rateText, peerName = '') {
     <div class="bubble-line">
       ${outgoing ? bubbleMenuButton(file.file_id, 'file') : ''}
       <div class="chat-image-wrap">
-        <button type="button" class="chat-image-button" data-action="open-file" data-id="${e(file.file_id)}"${disabled(busy)} aria-label="打开图片">
+        <button type="button" class="chat-image-button" data-action="open-image" data-id="${e(file.file_id)}"${disabled(busy)} aria-label="查看图片" title="查看图片">
           <img class="chat-image" data-image-path="${e(file.local_path)}" alt="图片">
         </button>
       </div>
@@ -719,7 +720,7 @@ export function renderFileBubble(file, online, busy = false, bytesPerSecond = nu
   const actions = openAction + resendAction;
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
     ${timelineHeader(file.created_at_ms, outgoing, peerName)}
-    <div class="bubble-line">
+    <div class="bubble-line file-bubble-line">
       ${outgoing ? bubbleMenuButton(file.file_id, 'file') : ''}
       <div class="file-bubble">
         ${fileDocIcon(badgeLabel)}
@@ -1313,7 +1314,7 @@ function renderSettings(state) {
       button('重试读取', 'refresh-device-relay', { css: small, blocked: deviceRelay.loading })) : '');
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.17';
+  const appVersion = state.core?.app_version || '0.1.18';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -2453,7 +2454,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.17';
+    const currentVersion = state.core?.app_version || '0.1.18';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -2747,6 +2748,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'scroll-latest': {
         if (state.chat) state.chat.scrollToLatest = true;
         render();
+        break;
+      }
+      case 'open-image': {
+        const file = state.chat?.files.find((item) => String(item.file_id) === id);
+        if (file && file.local_path) openChatImage(file);
         break;
       }
       case 'open-file': case 'resend-file': {
@@ -3228,11 +3234,23 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         }, true);
       }
     } else if (file) {
+      if (file.kind === 'image' && file.local_path && !file.recalled_at_ms
+          && file.status !== 'failed' && file.status !== 'rejected'
+          && (isOutgoing(file) || file.status === 'completed')) {
+        addItem('查看图片', () => openChatImage(file));
+      }
       if (file.local_path) {
         addItem('打开目录', () => {
           void runChat('无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: file.local_path }, '无法打开文件目录。'), false);
         });
         addItem('复制路径', () => copyText(file.local_path));
+      }
+      if (file.kind === 'image' && file.local_path) {
+        addItem('复制图片', () => {
+          void call('copy_image_to_clipboard', { path: file.local_path })
+            .then(() => showToast('已复制图片'))
+            .catch(() => showToast('复制图片失败', true));
+        });
       }
       if (recallBlocked) {
         addItem('撤回', null);
@@ -3273,6 +3291,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
     event.preventDefault?.();
     openContextMenu(event, bubble);
+  }
+
+  function openChatImage(file) {
+    const gallery = collectViewableImages(state.chat?.files ?? []);
+    const fileId = String(file.file_id);
+    const items = gallery.some((item) => item.file_id === fileId)
+      ? gallery
+      : [{
+          file_id: fileId,
+          file_name: String(file.name || '图片'),
+          local_path: String(file.local_path),
+          total_bytes: Number(file.total_bytes) || 0,
+          created_at_ms: Number(file.created_at_ms) || 0,
+        }];
+    void runChat('无法打开图片浏览器。', () => requireSuccess('open_image_viewer', { items, initialFileId: fileId }, '无法打开图片浏览器。'), false);
   }
 
   function insertChatText(target, text) {
@@ -3418,6 +3451,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
 const app = globalThis.document?.querySelector('#app');
 if (app) {
-  mountApp(app);
+  const isViewer = new URLSearchParams(globalThis.location?.search ?? '').get('viewer') === '1';
+  if (isViewer) mountImageViewer(app);
+  else mountApp(app);
   globalThis.__dropcatMounted = true;
 }

@@ -8,7 +8,7 @@ mod state;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem};
@@ -19,8 +19,10 @@ use tauri_plugin_notification::NotificationExt;
 use crate::discovery::DiscoveredCandidateDto;
 use crate::identity::IdentitySnapshot;
 use crate::platform::{
-    open_in_file_manager, open_release_url as open_release_link, pick_regular_files,
-    pick_save_directory, LoginItemStatusDto,
+    copy_image_to_clipboard as copy_image_file_to_clipboard,
+    load_viewer_image as load_viewer_image_file, open_in_file_manager,
+    open_release_url as open_release_link, pick_regular_files, pick_save_directory,
+    save_image_as as save_image_file_as, LoginItemStatusDto, ViewerImagePayload,
 };
 use crate::state::{
     AppSnapshotDto, AppState, ChatFormat, ChatMessageDto, DeviceDto, DiscoveryScanPlanDto, FileTransferDto,
@@ -48,6 +50,28 @@ struct FileDropPayload {
 #[derive(Clone, serde::Serialize)]
 struct OpenChatPayload {
     peer_id: String,
+}
+
+const IMAGE_VIEWER_WINDOW_LABEL: &str = "image-viewer";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ImageViewerItemDto {
+    file_id: String,
+    file_name: String,
+    local_path: String,
+    total_bytes: u64,
+    created_at_ms: i64,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ImageViewerSessionDto {
+    items: Vec<ImageViewerItemDto>,
+    current_index: usize,
+}
+
+#[derive(Default)]
+struct ImageViewerState {
+    session: Mutex<Option<ImageViewerSessionDto>>,
 }
 
 #[derive(serde::Serialize)]
@@ -627,6 +651,135 @@ async fn open_in_explorer(path: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn open_image_viewer(
+    app: tauri::AppHandle,
+    viewer_state: State<'_, Arc<ImageViewerState>>,
+    items: Vec<ImageViewerItemDto>,
+    initial_file_id: String,
+) -> Result<bool, String> {
+    if items.is_empty() {
+        return Err("没有可预览的图片。".into());
+    }
+    let current_index = items
+        .iter()
+        .position(|item| item.file_id == initial_file_id)
+        .unwrap_or(0);
+    let initial_title = items[current_index].file_name.clone();
+    let session = ImageViewerSessionDto {
+        items,
+        current_index,
+    };
+    {
+        let mut guard = viewer_state
+            .session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *guard = Some(session.clone());
+    }
+
+    if let Some(window) = app.get_webview_window(IMAGE_VIEWER_WINDOW_LABEL) {
+        let title = if initial_title.trim().is_empty() {
+            "图片浏览器".to_owned()
+        } else {
+            format!("{initial_title} - 图片浏览器")
+        };
+        let _ = window.set_title(&title);
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit("dropcat-image-viewer-updated", &session);
+        return Ok(true);
+    }
+
+    let (init_w, init_h) = app
+        .get_webview_window("main")
+        .and_then(|main_win| main_win.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|monitor| {
+            let work = monitor.work_area();
+            let scale = monitor.scale_factor().max(1.0);
+            let avail_w = (work.size.width as f64 / scale).max(560.0);
+            let avail_h = (work.size.height as f64 / scale).max(440.0);
+            (
+                (avail_w * 0.82).clamp(560.0, 1060.0),
+                (avail_h * 0.82).clamp(440.0, 740.0),
+            )
+        })
+        .unwrap_or((920.0, 680.0));
+
+    let title = if initial_title.trim().is_empty() {
+        "图片浏览器".to_owned()
+    } else {
+        format!("{initial_title} - 图片浏览器")
+    };
+    let builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        IMAGE_VIEWER_WINDOW_LABEL,
+        tauri::WebviewUrl::App("index.html?viewer=1".into()),
+    )
+    .title(&title)
+    .inner_size(init_w, init_h)
+    .min_inner_size(520.0, 400.0)
+    .resizable(true)
+    .maximizable(true)
+    .center();
+
+    let window = builder
+        .build()
+        .map_err(|e| format!("无法打开图片浏览器窗口：{e}"))?;
+    #[cfg(windows)]
+    configure_windows_webview(&window);
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(true)
+}
+
+#[tauri::command]
+async fn get_image_viewer_session(
+    viewer_state: State<'_, Arc<ImageViewerState>>,
+) -> Result<Option<ImageViewerSessionDto>, String> {
+    let guard = viewer_state
+        .session
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn load_viewer_image(path: String) -> Result<ViewerImagePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || load_viewer_image_file(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_image_to_clipboard(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_image_file_to_clipboard(Path::new(&path))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_image_as(path: String, file_name: Option<String>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_image_file_as(Path::new(&path), file_name.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn close_image_viewer(app: tauri::AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window(IMAGE_VIEWER_WINDOW_LABEL) {
+        let _ = window.close();
+    }
+    Ok(true)
+}
+
+#[tauri::command]
 async fn open_release_url(url: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         open_release_link(&url)?;
@@ -967,10 +1120,13 @@ fn main() {
     let state_for_window = Arc::clone(&app_state);
     let stop_for_exit = Arc::clone(&stop_poller);
     let state_for_exit = Arc::clone(&app_state);
+    let viewer_state = Arc::new(ImageViewerState::default());
+    let viewer_state_for_window = Arc::clone(&viewer_state);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(app_state)
+        .manage(viewer_state)
         .invoke_handler(tauri::generate_handler![
             core_status,
             app_snapshot,
@@ -1023,6 +1179,12 @@ fn main() {
             accept_file_offer,
             reject_file_offer,
             open_in_explorer,
+            open_image_viewer,
+            get_image_viewer_session,
+            load_viewer_image,
+            copy_image_to_clipboard,
+            save_image_as,
+            close_image_viewer,
             open_release_url,
             open_chat_url,
             fetch_update_resource,
@@ -1172,31 +1334,49 @@ fn main() {
 
             Ok(())
         })
-        .on_window_event(move |window, event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
-                if state_for_window.background_on_close() {
-                    api.prevent_close();
-                    let _ = window.hide();
-                } else {
-                    stop_for_exit.store(true, Ordering::SeqCst);
-                    state_for_exit.shutdown();
+        .on_window_event(move |window, event| {
+            if window.label() == IMAGE_VIEWER_WINDOW_LABEL {
+                if matches!(event, WindowEvent::Destroyed) {
+                    let mut guard = viewer_state_for_window
+                        .session
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    *guard = None;
                 }
+                return;
             }
-            WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
-                let path_strings: Vec<String> = paths
-                    .iter()
-                    .filter_map(|p| p.to_str().map(str::to_owned))
-                    .collect();
-                if !path_strings.is_empty() {
-                    let _ = window.emit(
-                        "dropcat-file-drop",
-                        FileDropPayload {
-                            paths: path_strings,
-                        },
-                    );
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if state_for_window.background_on_close() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        if let Some(viewer) = window.app_handle().get_webview_window(IMAGE_VIEWER_WINDOW_LABEL) {
+                            let _ = viewer.close();
+                        }
+                        stop_for_exit.store(true, Ordering::SeqCst);
+                        state_for_exit.shutdown();
+                    }
                 }
+                WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                    let path_strings: Vec<String> = paths
+                        .iter()
+                        .filter_map(|p| p.to_str().map(str::to_owned))
+                        .collect();
+                    if !path_strings.is_empty() {
+                        let _ = window.emit(
+                            "dropcat-file-drop",
+                            FileDropPayload {
+                                paths: path_strings,
+                            },
+                        );
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         })
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| report_startup_failure(&format!("启动窗口失败：{err}")));
