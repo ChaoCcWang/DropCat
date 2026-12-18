@@ -3100,7 +3100,7 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("联通方式（仅本次会话生效）")
                     .font(.headline)
-                Text("自动优选：AWDL > 局域网 > 设备中继 > 公网中继。在线时双方空闲才自动切换，手动选择在断开后恢复自动。")
+                Text("自动优选：AWDL > 局域网 > IPv6 直连 > 设备中继 > 公网中继。在线时双方空闲才自动切换，手动选择在断开后恢复自动。")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }

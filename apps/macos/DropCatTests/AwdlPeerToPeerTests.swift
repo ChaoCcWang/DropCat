@@ -421,6 +421,30 @@ final class AwdlPeerToPeerTests: XCTestCase {
         wait(for: [closedExp], timeout: 3.0)
     }
 
+    func testBidirectionalBytePumpClosesHalfClosedBlackholedBridgeWithinHalfCloseTimeout() throws {
+        let (appLeft, pumpLeft) = try makeConnectedLoopbackPair()
+        let (pumpRight, appRight) = try makeConnectedLoopbackPair()
+        defer {
+            appLeft.cancel()
+            appRight.cancel()
+        }
+
+        let closedExp = expectation(description: "half-closed pump closes within halfCloseTimeout")
+        let pump = BidirectionalBytePump(
+            left: pumpLeft,
+            right: pumpRight,
+            chunkSize: 4096,
+            idleTimeout: 30.0,
+            halfCloseTimeout: 0.25,
+            onClosed: { closedExp.fulfill() }
+        )
+        pump.start()
+
+        // Local side sends EOF while remote side stays silently open (blackholed AWDL peer).
+        XCTAssertNil(sendAllBytes(to: appLeft, data: Data(), isComplete: true))
+        wait(for: [closedExp], timeout: 2.0)
+    }
+
     // Task 2.2: 入站桥接只连向本地 Rust 监听端口且受并发上限约束
     func testInboundBridgeConnectsOnlyToRustListenPortAndEnforcesConcurrencyLimit() throws {
         final class RecordedPorts: @unchecked Sendable {

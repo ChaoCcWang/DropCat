@@ -934,6 +934,7 @@ impl AppState {
                 transport_kind: match ep.transport_kind {
                     dropcat_storage::EndpointTransport::Awdl => "awdl".to_owned(),
                     dropcat_storage::EndpointTransport::Lan => "lan".to_owned(),
+                    dropcat_storage::EndpointTransport::Ipv6Direct => "ipv6_direct".to_owned(),
                     dropcat_storage::EndpointTransport::Relay => "relay".to_owned(),
                 },
                 address: ep.address,

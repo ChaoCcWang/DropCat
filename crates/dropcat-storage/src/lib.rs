@@ -18,7 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Schema version of the device store.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 const LEGACY_SCHEMA_VERSION: i64 = 7;
 pub const HISTORY_SCHEMA_VERSION: i64 = 9;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
@@ -194,7 +194,7 @@ db_enum!(TransferStatus { Pending => "pending", Accepted => "accepted", Transfer
 // Persistence for pairing progress. `available` records what the caller stored;
 // the stored state alone never proves the peer completed its side.
 db_enum!(PairingState { None => "none", PendingConfirmation => "pending_confirmation", CommitUncertain => "commit_uncertain", Available => "available" });
-db_enum!(EndpointTransport { Awdl => "awdl", Lan => "lan", Relay => "relay" });
+db_enum!(EndpointTransport { Awdl => "awdl", Lan => "lan", Ipv6Direct => "ipv6_direct", Relay => "relay" });
 db_enum!(FileKind { File => "file", Image => "image" });
 db_enum!(TimelineKind { Message => "message", File => "file" });
 
@@ -1339,7 +1339,7 @@ impl Storage {
              FROM device_endpoints
              WHERE device_id = ?1
              ORDER BY
-               CASE transport_kind WHEN 'awdl' THEN 0 WHEN 'lan' THEN 1 ELSE 2 END,
+               CASE transport_kind WHEN 'awdl' THEN 0 WHEN 'lan' THEN 1 WHEN 'ipv6_direct' THEN 2 ELSE 3 END,
                COALESCE(last_verified_ms, -1) DESC,
                COALESCE(last_rtt_ms, 2147483647) ASC,
                updated_ms DESC,
@@ -1395,6 +1395,9 @@ fn initialize_devices(conn: &mut Connection) -> Result<()> {
     }
     if version < 8 {
         tx.execute_batch(MIGRATION_DEVICES_V8)?;
+    }
+    if version > 0 && version < 9 {
+        tx.execute_batch(MIGRATION_DEVICES_V9)?;
     }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -2044,7 +2047,7 @@ CREATE TABLE conversations (
 );
 CREATE TABLE device_endpoints (
     device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    transport_kind TEXT NOT NULL CHECK(transport_kind IN ('awdl', 'lan', 'relay')),
+    transport_kind TEXT NOT NULL CHECK(transport_kind IN ('awdl', 'lan', 'ipv6_direct', 'relay')),
     address TEXT NOT NULL CHECK(length(address)>0),
     last_verified_ms INTEGER,
     last_rtt_ms INTEGER CHECK(last_rtt_ms IS NULL OR last_rtt_ms >= 0),
@@ -2061,6 +2064,23 @@ CREATE TABLE device_relay_settings (
     intro_seen INTEGER NOT NULL DEFAULT 0 CHECK(intro_seen IN (0, 1))
 );
 INSERT INTO device_relay_settings (id) VALUES (1);
+"#;
+
+const MIGRATION_DEVICES_V9: &str = r#"
+CREATE TABLE device_endpoints_v9 (
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    transport_kind TEXT NOT NULL CHECK(transport_kind IN ('awdl', 'lan', 'ipv6_direct', 'relay')),
+    address TEXT NOT NULL CHECK(length(address)>0),
+    last_verified_ms INTEGER,
+    last_rtt_ms INTEGER CHECK(last_rtt_ms IS NULL OR last_rtt_ms >= 0),
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY(device_id, transport_kind, address)
+);
+INSERT INTO device_endpoints_v9 (device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms)
+SELECT device_id, transport_kind, address, last_verified_ms, last_rtt_ms, updated_ms FROM device_endpoints;
+DROP TABLE device_endpoints;
+ALTER TABLE device_endpoints_v9 RENAME TO device_endpoints;
+CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_verified_ms DESC, updated_ms DESC);
 "#;
 
 const MIGRATION_HISTORY_V8: &str = "ALTER TABLE messages ADD COLUMN format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown'));";

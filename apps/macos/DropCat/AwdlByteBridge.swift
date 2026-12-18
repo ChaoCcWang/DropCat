@@ -638,6 +638,7 @@ final class BidirectionalBytePump: @unchecked Sendable {
     private let right: AwdlByteChannel
     private let chunkSize: Int
     private let idleTimeout: TimeInterval
+    private let halfCloseTimeout: TimeInterval
     private let queue = DispatchQueue(label: "com.dropcat.awdl.pump")
 
     private var onClosed: (@Sendable () -> Void)?
@@ -651,12 +652,14 @@ final class BidirectionalBytePump: @unchecked Sendable {
         right: AwdlByteChannel,
         chunkSize: Int = 64 * 1024,
         idleTimeout: TimeInterval = 300.0,
+        halfCloseTimeout: TimeInterval = 5.0,
         onClosed: (@Sendable () -> Void)? = nil
     ) {
         self.left = left
         self.right = right
         self.chunkSize = max(1024, chunkSize)
         self.idleTimeout = max(0.05, idleTimeout)
+        self.halfCloseTimeout = max(0.05, min(self.idleTimeout, halfCloseTimeout))
         self.onClosed = onClosed
     }
 
@@ -715,8 +718,8 @@ final class BidirectionalBytePump: @unchecked Sendable {
                                 self.closeBothLocked()
                                 return
                             }
-                            self.noteActivityLocked()
                             self.directions[index].inFlight -= 1
+                            self.noteActivityLocked()
                             if self.directions[0].finished && self.directions[1].finished {
                                 self.closeBothLocked()
                             } else {
@@ -731,7 +734,13 @@ final class BidirectionalBytePump: @unchecked Sendable {
     }
 
     private func noteActivityLocked() {
-        idleDeadline = .now() + idleTimeout
+        let isHalfClosed = directions[0].finished != directions[1].finished
+        let timeout = isHalfClosed ? halfCloseTimeout : idleTimeout
+        let nextDeadline = DispatchTime.now() + timeout
+        idleDeadline = nextDeadline
+        if isHalfClosed {
+            idleTimer?.schedule(deadline: nextDeadline)
+        }
     }
 
     private func closeBothLocked() {

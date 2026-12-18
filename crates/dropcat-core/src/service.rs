@@ -2694,6 +2694,7 @@ pub unsafe extern "C" fn dropcat_core_peer_paths(
                 transport_kind: match ep.transport_kind {
                     EndpointTransport::Awdl => TransportKind::Awdl,
                     EndpointTransport::Lan => TransportKind::Lan,
+                    EndpointTransport::Ipv6Direct => TransportKind::Ipv6Direct,
                     EndpointTransport::Relay => TransportKind::Relay,
                 },
                 address: ep.address,

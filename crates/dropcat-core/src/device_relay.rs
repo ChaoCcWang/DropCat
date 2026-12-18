@@ -1402,6 +1402,7 @@ mod tests {
                 peer_minor: crate::wire::DEVICE_RELAY_MINOR,
                 switch_binding: None,
                 outgoing,
+                liveness: Arc::new(crate::lan_runtime::SessionLiveness::new(Instant::now())),
                 crypto: Arc::new(Mutex::new(
                     MessageCryptoSession::from_exporter_secret(
                         &[1; 32],

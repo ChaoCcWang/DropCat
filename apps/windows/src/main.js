@@ -822,6 +822,7 @@ function deviceRelayLabel(state, via) {
 function formatTransportPathTitle(state, path) {
   const kind = path.transport_kind || 'lan';
   if (kind === 'awdl') return 'AWDL 点对点';
+  if (kind === 'ipv6_direct') return path.address ? `IPv6 直连 · ${path.address}` : 'IPv6 直连';
   if (kind === 'device_relay') return deviceRelayLabel(state, path.address);
   if (kind === 'relay') return '公网中继（小文件）';
   return path.address ? `局域网 · ${path.address}` : '局域网';
@@ -1104,7 +1105,7 @@ function renderTransportStrip(state) {
   </div>` : '';
   return `<div class="transport-panel" role="region" aria-label="联通方式切换">
     <div class="transport-panel-header">
-      <div><strong>联通方式（仅本次会话生效）</strong><div class="transport-path-meta">默认按 AWDL > 局域网 > 设备中继 > 公网中继自动优选，断开重连后恢复。</div></div>
+      <div><strong>联通方式（仅本次会话生效）</strong><div class="transport-path-meta">默认按 AWDL > 局域网 > IPv6 直连 > 设备中继 > 公网中继自动优选，断开重连后恢复。</div></div>
       ${button('收起', 'toggle-transport-panel', { css: 'btn-sm' })}
     </div>
     <div class="transport-path-list">${rows}</div>

@@ -2507,3 +2507,52 @@ test('mountImageViewer loads full-res images, navigates gallery, transforms, han
 
   viewer.close();
 });
+
+test('ipv6_direct transport renders badge, supports manual switch, and hides relay file cap banner', async () => {
+  const h = createHarness({
+    handlers: {
+      switch_peer_transport(args) {
+        h.state.snapshot.online_devices[0].transport_kind = args.transportKind;
+        h.state.snapshot.online_devices[0].address = args.ipPort;
+        h.state.snapshot.online_devices[0].manual_override = true;
+        h.state.snapshot.online_devices[0].paths = h.state.snapshot.online_devices[0].paths.map((p) => ({
+          ...p,
+          is_active: p.transport_kind === args.transportKind && p.address === args.ipPort,
+        }));
+        return true;
+      },
+    },
+  });
+  h.state.snapshot.online_devices = [{
+    device_id: 'dev-online',
+    display_name: 'MacBook',
+    address: 'relay',
+    transport_kind: 'relay',
+    manual_override: false,
+    has_active_file_transfer: false,
+    paths: [
+      { transport_kind: 'ipv6_direct', address: '[240e:390::42]:47890', verified: true, rtt_ms: 19, is_active: false },
+      { transport_kind: 'relay', address: 'relay', verified: true, rtt_ms: null, is_active: true },
+    ],
+  }];
+  await h.app.ready;
+  await flush();
+
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  assert.ok(h.root.querySelector('.chat-relay-banner'), 'relay session shows 200 MiB banner');
+
+  h.root.querySelector('button[data-action="toggle-transport-panel"]').dispatch('click');
+  await flush();
+  const stripHtml = h.root.querySelector('.page-strip').innerHTML;
+  assert.match(stripHtml, /IPv6 直连 · \[240e:390::42\]:47890/);
+  assert.match(stripHtml, /AWDL > 局域网 > IPv6 直连 > 设备中继 > 公网中继/);
+
+  h.root.querySelector('button[data-action="request-switch-transport"][data-id="ipv6_direct|[240e:390::42]:47890"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'switch_peer_transport' && c.args.transportKind === 'ipv6_direct' && c.args.ipPort === '[240e:390::42]:47890'));
+  assert.match(h.root.querySelector('.top-bar').innerHTML, /IPv6 直连 · \[240e:390::42\]:47890（手动）/);
+  assert.equal(h.root.querySelector('.chat-relay-banner'), null, 'ipv6_direct session hides relay 200 MiB banner');
+
+  h.win.triggerBeforeUnload();
+});

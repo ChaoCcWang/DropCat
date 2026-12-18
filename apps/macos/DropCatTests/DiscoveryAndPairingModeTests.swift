@@ -581,4 +581,37 @@ final class DiscoveryAndPairingModeTests: XCTestCase {
         XCTAssertEqual(controller.currentAdvertiseMode, .none)
         XCTAssertTrue(bridge.discoveredCandidates.isEmpty)
     }
+
+    func testIpv6DirectTransportKindFormattingAndNonRelaySemantics() {
+        XCTAssertEqual(TransportKindModel(rawValue: 5), .ipv6Direct)
+        XCTAssertFalse(TransportKindModel.ipv6Direct.isRelay)
+        XCTAssertEqual(TransportKindModel.ipv6Direct.displayLabel, "IPv6 直连")
+
+        let path = PeerTransportPath(
+            transportKind: .ipv6Direct,
+            address: "[240e:390::42]:47890",
+            verified: true,
+            rttMs: 18,
+            isActive: true
+        )
+        XCTAssertEqual(path.displayTitle, "IPv6 直连 · [240e:390::42]:47890")
+
+        let autoPeer = OnlinePeerInfo(
+            deviceId: "peer-v6",
+            displayName: "RemoteMac",
+            address: "[240e:390::42]:47890",
+            transportKind: .ipv6Direct,
+            manualOverride: false
+        )
+        XCTAssertEqual(autoPeer.transportBadgeLabel, "IPv6 直连 · [240e:390::42]:47890")
+
+        let manualPeer = OnlinePeerInfo(
+            deviceId: "peer-v6",
+            displayName: "RemoteMac",
+            address: "[240e:390::42]:47890",
+            transportKind: .ipv6Direct,
+            manualOverride: true
+        )
+        XCTAssertEqual(manualPeer.transportBadgeLabel, "IPv6 直连 · [240e:390::42]:47890（手动）")
+    }
 }

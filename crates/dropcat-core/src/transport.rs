@@ -10,7 +10,7 @@ pub const DEFAULT_REGISTRATION_TTL: Duration = Duration::from_secs(120);
 /// Relay 数据中继单文件硬上限（200 MiB = 209,715,200 字节；达到或超过即拒绝，严禁部分传输）。
 pub const MAX_RELAY_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
-/// 传输通道类型：AWDL > LAN > 设备中继 > 独立 Relay。
+/// 传输通道类型：AWDL > 局域网 > IPv6 直连 > 设备中继 > 独立 Relay。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TransportKind {
@@ -18,14 +18,16 @@ pub enum TransportKind {
     Lan = 2,
     Relay = 3,
     DeviceRelay = 4,
+    Ipv6Direct = 5,
 }
 
 impl TransportKind {
     /// 数值越大优先级越高。
     pub const fn priority(self) -> u8 {
         match self {
-            Self::Awdl => 4,
-            Self::Lan => 3,
+            Self::Awdl => 5,
+            Self::Lan => 4,
+            Self::Ipv6Direct => 3,
             Self::DeviceRelay => 2,
             Self::Relay => 1,
         }
@@ -33,6 +35,11 @@ impl TransportKind {
 
     pub const fn is_relay(self) -> bool {
         matches!(self, Self::Relay | Self::DeviceRelay)
+    }
+
+    /// 是否为基于对端真实 IP:Port 的直连通道（局域网或公网 IPv6 直连）。
+    pub const fn is_direct_ip(self) -> bool {
+        matches!(self, Self::Lan | Self::Ipv6Direct)
     }
 
     pub const fn is_higher_priority_than(self, other: Self) -> bool {
@@ -45,6 +52,7 @@ impl TransportKind {
             Self::Lan => "lan",
             Self::Relay => "relay",
             Self::DeviceRelay => "device_relay",
+            Self::Ipv6Direct => "ipv6_direct",
         }
     }
 
@@ -54,6 +62,7 @@ impl TransportKind {
             "lan" => Some(Self::Lan),
             "relay" => Some(Self::Relay),
             "device_relay" => Some(Self::DeviceRelay),
+            "ipv6_direct" | "ipv6" => Some(Self::Ipv6Direct),
             _ => None,
         }
     }
@@ -68,6 +77,7 @@ impl TransportKind {
             2 => Some(Self::Lan),
             3 => Some(Self::Relay),
             4 => Some(Self::DeviceRelay),
+            5 => Some(Self::Ipv6Direct),
             _ => None,
         }
     }
@@ -199,12 +209,16 @@ impl TransportRegistry {
 
     /// 根据连接对端地址判定真实链路类型：
     /// 若对端位于回环地址且其端口已登记，则返回登记的真实类型（如 AWDL / Relay）；
+    /// 若对端为公网单播 IPv6（2000::/3），则返回 `Ipv6Direct`；
     /// 否则视为常规局域网直连（LAN）。
     pub fn classify_peer_addr(&self, peer_addr: SocketAddr) -> TransportKind {
         if peer_addr.ip().is_loopback() {
             if let Some(kind) = self.lookup(peer_addr.port()) {
                 return kind;
             }
+        }
+        if crate::network_info::is_global_unicast_ipv6(peer_addr.ip()) {
+            return TransportKind::Ipv6Direct;
         }
         TransportKind::Lan
     }
@@ -413,16 +427,31 @@ mod tests {
     #[test]
     fn transport_priority_is_strictly_awdl_gt_lan_gt_relay() {
         assert!(TransportKind::Awdl.is_higher_priority_than(TransportKind::Lan));
+        assert!(TransportKind::Lan.is_higher_priority_than(TransportKind::Ipv6Direct));
+        assert!(TransportKind::Ipv6Direct.is_higher_priority_than(TransportKind::DeviceRelay));
+        assert!(TransportKind::DeviceRelay.is_higher_priority_than(TransportKind::Relay));
         assert!(TransportKind::Lan.is_higher_priority_than(TransportKind::Relay));
         assert!(TransportKind::Awdl.is_higher_priority_than(TransportKind::Relay));
         assert!(!TransportKind::Lan.is_higher_priority_than(TransportKind::Awdl));
+        assert!(!TransportKind::Ipv6Direct.is_higher_priority_than(TransportKind::Lan));
         assert!(!TransportKind::Relay.is_higher_priority_than(TransportKind::Lan));
         assert!(!TransportKind::Lan.is_higher_priority_than(TransportKind::Lan));
+        assert!(!TransportKind::Ipv6Direct.is_relay());
+        assert!(TransportKind::Ipv6Direct.is_direct_ip());
+        assert!(TransportKind::Lan.is_direct_ip());
+        assert!(!TransportKind::Relay.is_direct_ip());
 
-        for kind in [TransportKind::Awdl, TransportKind::Lan, TransportKind::Relay] {
+        for kind in [
+            TransportKind::Awdl,
+            TransportKind::Lan,
+            TransportKind::Ipv6Direct,
+            TransportKind::DeviceRelay,
+            TransportKind::Relay,
+        ] {
             assert_eq!(TransportKind::from_code(kind.to_code()), Some(kind));
             assert_eq!(TransportKind::from_str_name(kind.as_str()), Some(kind));
         }
+        assert_eq!(TransportKind::from_str_name("ipv6"), Some(TransportKind::Ipv6Direct));
         assert_eq!(TransportKind::from_code(0), None);
         assert_eq!(TransportKind::from_str_name("unknown"), None);
     }
@@ -466,6 +495,14 @@ mod tests {
         assert_eq!(
             registry.classify_peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 59999)),
             TransportKind::Lan
+        );
+        assert_eq!(
+            registry.classify_peer_addr("[fd00::1]:47890".parse().unwrap()),
+            TransportKind::Lan
+        );
+        assert_eq!(
+            registry.classify_peer_addr("[240e:390::42]:47890".parse().unwrap()),
+            TransportKind::Ipv6Direct
         );
 
         assert!(registry.unregister(55001));

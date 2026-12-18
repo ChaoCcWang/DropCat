@@ -196,6 +196,7 @@ enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
     case lan = 2
     case relay = 3
     case deviceRelay = 4
+    case ipv6Direct = 5
 
     var isRelay: Bool { self == .relay || self == .deviceRelay }
 
@@ -205,6 +206,8 @@ enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
             return "AWDL 点对点"
         case .lan:
             return "局域网"
+        case .ipv6Direct:
+            return "IPv6 直连"
         case .relay:
             return "公网中继（小文件）"
         case .deviceRelay:
@@ -218,6 +221,8 @@ enum TransportKindModel: UInt8, Equatable, Hashable, Sendable {
             return "dot.radiowaves.left.and.right"
         case .lan:
             return "wifi"
+        case .ipv6Direct:
+            return "globe"
         case .relay:
             return "cloud"
         case .deviceRelay:
@@ -240,6 +245,8 @@ struct PeerTransportPath: Equatable, Identifiable, Sendable {
             return "AWDL 点对点"
         case .lan:
             return "局域网 · \(address)"
+        case .ipv6Direct:
+            return "IPv6 直连 · \(address)"
         case .relay:
             return "公网中继（小文件）"
         case .deviceRelay:
@@ -290,6 +297,9 @@ struct OnlinePeerInfo: Equatable, Identifiable, Sendable {
             return manualOverride ? "AWDL 点对点（手动）" : "AWDL 点对点"
         case .lan:
             let base = address.isEmpty ? "局域网" : "局域网 · \(address)"
+            return manualOverride ? "\(base)（手动）" : base
+        case .ipv6Direct:
+            let base = address.isEmpty ? "IPv6 直连" : "IPv6 直连 · \(address)"
             return manualOverride ? "\(base)（手动）" : base
         case .relay:
             return manualOverride ? "公网中继（小文件·手动）" : "公网中继（小文件）"
@@ -2753,7 +2763,7 @@ final class CoreBridge: ObservableObject {
                 chatTransportNotice = ChatTransportNotice(isError: true, text: msg)
                 return false
             }
-        case .lan:
+        case .lan, .ipv6Direct:
             targetWireAddress = path.address
         case .relay:
             targetWireAddress = "relay"
@@ -2796,6 +2806,8 @@ final class CoreBridge: ObservableObject {
                     "中继通道建立失败或超时"
                 case .lan:
                     "目标网口不可达或连接超时"
+                case .ipv6Direct:
+                    "目标 IPv6 地址不可达或被防火墙拦截"
                 }
             }
             let msg = "切换至「\(path.displayTitle)」失败：\(reason)（已保持当前连接）"

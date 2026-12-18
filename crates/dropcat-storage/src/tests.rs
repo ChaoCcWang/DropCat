@@ -928,6 +928,99 @@ fn device_endpoints_crud_rejects_loopback_and_enforces_lru_cap() {
 }
 
 #[test]
+fn ipv6_direct_endpoint_migrates_from_v8_and_orders_between_lan_and_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history.sqlite");
+    let key = test_key();
+    let store = Storage::open(&history, &key).unwrap();
+    let dev = Device {
+        id: "ipv6-peer".into(),
+        ..device()
+    };
+    store.save_device(&dev).unwrap();
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Lan,
+            address: "192.168.1.20:47890".into(),
+            last_verified_ms: Some(100),
+            last_rtt_ms: Some(4),
+            updated_ms: 100,
+        })
+        .unwrap();
+
+    // Simulate a v8 devices.sqlite whose CHECK constraint only allows awdl/lan/relay.
+    store
+        .devices
+        .execute_batch(
+            "CREATE TABLE device_endpoints_v8 (
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                transport_kind TEXT NOT NULL CHECK(transport_kind IN ('awdl', 'lan', 'relay')),
+                address TEXT NOT NULL CHECK(length(address)>0),
+                last_verified_ms INTEGER,
+                last_rtt_ms INTEGER CHECK(last_rtt_ms IS NULL OR last_rtt_ms >= 0),
+                updated_ms INTEGER NOT NULL,
+                PRIMARY KEY(device_id, transport_kind, address)
+            );
+            INSERT INTO device_endpoints_v8 SELECT * FROM device_endpoints;
+            DROP TABLE device_endpoints;
+            ALTER TABLE device_endpoints_v8 RENAME TO device_endpoints;
+            PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    drop(store);
+
+    let store = Storage::open(&history, &key).unwrap();
+    assert_eq!(db_version(&store.devices), SCHEMA_VERSION);
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Relay,
+            address: "relay".into(),
+            last_verified_ms: Some(300),
+            last_rtt_ms: None,
+            updated_ms: 300,
+        })
+        .unwrap();
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Ipv6Direct,
+            address: "[240e:390::42]:47890".into(),
+            last_verified_ms: Some(250),
+            last_rtt_ms: Some(18),
+            updated_ms: 250,
+        })
+        .unwrap();
+    store
+        .upsert_device_endpoint(&DeviceEndpoint {
+            device_id: dev.id.clone(),
+            transport_kind: EndpointTransport::Awdl,
+            address: "awdl".into(),
+            last_verified_ms: Some(50),
+            last_rtt_ms: None,
+            updated_ms: 50,
+        })
+        .unwrap();
+
+    let kinds: Vec<EndpointTransport> = store
+        .list_device_endpoints(&dev.id)
+        .unwrap()
+        .into_iter()
+        .map(|ep| ep.transport_kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EndpointTransport::Awdl,
+            EndpointTransport::Lan,
+            EndpointTransport::Ipv6Direct,
+            EndpointTransport::Relay,
+        ]
+    );
+}
+
+#[test]
 fn v5_migration_adds_relay_settings_with_safe_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("v5.db");

@@ -236,12 +236,13 @@ int32_t dropcat_core_online_devices(
     void *context
 );
 
-// 传输通道类型码（严格优先级：AWDL > LAN > 设备中继 > Relay）。
+// 传输通道类型码（严格优先级：AWDL > 局域网 > IPv6 直连 > 设备中继 > 公网中继）。
 enum {
     DROPCAT_TRANSPORT_AWDL = 1,
     DROPCAT_TRANSPORT_LAN = 2,
     DROPCAT_TRANSPORT_RELAY = 3,
     DROPCAT_TRANSPORT_DEVICE_RELAY = 4,
+    DROPCAT_TRANSPORT_IPV6_DIRECT = 5,
 };
 
 // 设备中继会话的 address 字段为中继设备 ID，而非 IP 地址。

@@ -742,8 +742,30 @@ pub fn is_excluded_exchange_interface(name: &str) -> bool {
         || lower.contains("vethernet (default switch)")
 }
 
-/// 校验一个 IP 是否属于可安全交换/探活的本地私网地址（RFC 1918 IPv4、IPv4 链路本地或 IPv6 ULA）。
-/// 显式拒绝回环、未指定、多播、公网以及依赖远端 scope_id 的 IPv6 fe80:: 链路本地地址。
+/// 判断一个 IP 是否属于可跨网直连的公网单播 IPv6（GUA，2000::/3）。
+/// 显式排除回环、未指定、多播、链路本地、ULA、IPv4 映射地址与文档保留网段（2001:db8::/32、3fff::/20）。
+pub fn is_global_unicast_ipv6(ip: IpAddr) -> bool {
+    let IpAddr::V6(v6) = ip else {
+        return false;
+    };
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return false;
+    }
+    let seg = v6.segments();
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // RFC 3849 (2001:db8::/32) 与 RFC 9637 (3fff::/20) 文档保留网段
+    if (seg[0] == 0x2001 && seg[1] == 0x0db8) || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000)
+    {
+        return false;
+    }
+    true
+}
+
+/// 校验一个 IP 是否属于可安全交换/探活的直连地址：
+/// RFC 1918 IPv4、IPv4 链路本地、IPv6 ULA (fc00::/7) 或公网单播 IPv6 (2000::/3)。
+/// 显式拒绝回环、未指定、多播、公网 IPv4、文档保留网段以及依赖远端 scope_id 的 IPv6 fe80:: 链路本地地址。
 pub fn classify_exchangeable_ip(ip: IpAddr) -> Option<EndpointHint> {
     match ip {
         IpAddr::V4(v4) => {
@@ -767,8 +789,9 @@ pub fn classify_exchangeable_ip(ip: IpAddr) -> Option<EndpointHint> {
             if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return None;
             }
-            // 仅允许 IPv6 ULA (fc00::/7)，避免无跨机 scope_id 的 fe80:: 链路本地地址或公网 IPv6。
-            if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+            // 允许 IPv6 ULA (fc00::/7) 与公网单播 IPv6 (2000::/3)，拒绝 fe80:: 链路本地地址。
+            // 线上仍沿用 EndpointHint::Lan 以兼容旧版对端解码。
+            if (v6.segments()[0] & 0xfe00) == 0xfc00 || is_global_unicast_ipv6(ip) {
                 Some(EndpointHint::Lan)
             } else {
                 None
@@ -782,7 +805,7 @@ pub fn is_safe_probe_peer_ip(ip: IpAddr) -> bool {
     classify_exchangeable_ip(ip).is_some()
 }
 
-/// 从枚举的本机网口中筛选可交换给已配对设备的局域网端点，去重并限制最多 16 条。
+/// 从枚举的本机网口中筛选可交换给已配对设备的直连端点（局域网优先、IPv6 公网次之），去重并限制最多 16 条。
 pub fn filter_exchangeable_endpoints(interfaces: &[NetworkAddress]) -> Vec<EndpointAddr> {
     let mut seen = std::collections::HashSet::new();
     let mut result = Vec::new();
@@ -802,11 +825,12 @@ pub fn filter_exchangeable_endpoints(interfaces: &[NetworkAddress]) -> Vec<Endpo
     }
     result.sort_by(|a, b| {
         let rank = |entry: &EndpointAddr| -> u8 {
-            match (entry.ip.is_ipv4(), entry.hint) {
-                (true, EndpointHint::Lan) => 0,
-                (false, EndpointHint::Lan) => 1,
-                (true, EndpointHint::LinkLocal) => 2,
-                (false, EndpointHint::LinkLocal) => 3,
+            match (entry.ip.is_ipv4(), is_global_unicast_ipv6(entry.ip), entry.hint) {
+                (true, _, EndpointHint::Lan) => 0,
+                (false, false, EndpointHint::Lan) => 1,
+                (false, true, EndpointHint::Lan) => 2,
+                (true, _, EndpointHint::LinkLocal) => 3,
+                _ => 4,
             }
         };
         rank(a).cmp(&rank(b)).then_with(|| a.ip.cmp(&b.ip))
@@ -1067,7 +1091,8 @@ mod tests {
             make("en2", "169.254.12.34", false),
             make("en0", "fd12:3456:789a::5", false),
             make("en0", "fe80::1", false),
-            make("en0", "2001:4860:4860::8888", false),
+            make("en0", "2001:db8::1", false),
+            make("en0", "240e:390::42", false),
             make("awdl0", "192.168.99.2", false),
             make("llw0", "192.168.99.3", false),
             make("utun3", "10.8.0.2", false),
@@ -1092,6 +1117,10 @@ mod tests {
                     hint: EndpointHint::Lan,
                 },
                 EndpointAddr {
+                    ip: "240e:390::42".parse().unwrap(),
+                    hint: EndpointHint::Lan,
+                },
+                EndpointAddr {
                     ip: "169.254.12.34".parse().unwrap(),
                     hint: EndpointHint::LinkLocal,
                 },
@@ -1102,12 +1131,21 @@ mod tests {
         assert!(is_safe_probe_peer_ip("172.16.5.4".parse().unwrap()));
         assert!(is_safe_probe_peer_ip("169.254.1.2".parse().unwrap()));
         assert!(is_safe_probe_peer_ip("fd00::1".parse().unwrap()));
+        assert!(is_safe_probe_peer_ip("240e:390::42".parse().unwrap()));
+        assert!(is_safe_probe_peer_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("240e:390::42".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd00::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("2001:db8::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("3fff::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::ffff:192.168.1.1".parse().unwrap()));
         assert!(!is_safe_probe_peer_ip("127.0.0.1".parse().unwrap()));
         assert!(!is_safe_probe_peer_ip("::1".parse().unwrap()));
         assert!(!is_safe_probe_peer_ip("0.0.0.0".parse().unwrap()));
         assert!(!is_safe_probe_peer_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_safe_probe_peer_ip("fe80::1".parse().unwrap()));
-        assert!(!is_safe_probe_peer_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("2001:db8::1".parse().unwrap()));
+        assert!(!is_safe_probe_peer_ip("3fff::1".parse().unwrap()));
     }
 
     #[test]
