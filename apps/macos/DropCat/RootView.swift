@@ -1766,6 +1766,19 @@ private final class ChatInputTextView: NSTextView {
     }
 }
 
+func fittedStickerDisplaySize(width: CGFloat, height: CGFloat, maxEdge: CGFloat = 100, maxAspect: CGFloat = 2) -> CGSize {
+    guard width > 0, height > 0 else { return CGSize(width: 32, height: 32) }
+    var cropW = width
+    var cropH = height
+    if width > height * maxAspect {
+        cropW = height * maxAspect
+    } else if height > width * maxAspect {
+        cropH = width * maxAspect
+    }
+    let scale = min(1, maxEdge / max(cropW, cropH))
+    return CGSize(width: max(1, (cropW * scale).rounded()), height: max(1, (cropH * scale).rounded()))
+}
+
 struct ChatScrollMetrics: Equatable {
     let contentFrame: CGRect
     let viewportHeight: CGFloat
@@ -2042,6 +2055,23 @@ struct ChatView: View {
     }
 
     @ViewBuilder
+    private func messageHeader(id: String, createdAtMs: Int64, isOutgoing: Bool) -> some View {
+        HStack(spacing: 6) {
+            if !isOutgoing {
+                Text(deviceTitle)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Text(formatTimestamp(createdAtMs))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .opacity(hoveredTimelineId == id ? 1 : 0)
+        }
+    }
+
+    @ViewBuilder
     private func messageRow(_ msg: ChatMessage) -> some View {
         if msg.recalledAtMs != nil {
             HStack(spacing: 8) {
@@ -2069,9 +2099,7 @@ struct ChatView: View {
             let canPreview = msg.format == .markdown && msg.markdown?.isEmpty == false
             let displayMode: ChatMarkdownDisplayMode = markdownSourceIDs.contains(msg.id) ? .source : .preview
             VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
-                Text(formatTimestamp(msg.createdAtMs))
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+                messageHeader(id: msg.id, createdAtMs: msg.createdAtMs, isOutgoing: isOutgoing)
 
                 ChatTextBubbleLine(
                     text: msg.text, markdown: msg.markdown, isMarkdown: msg.format == .markdown,
@@ -2106,9 +2134,7 @@ struct ChatView: View {
         let sticker = msg.sticker
         let stickerSize: CGFloat = 32
         VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
-            Text(formatTimestamp(msg.createdAtMs))
-                .font(.caption2)
-                .foregroundColor(.secondary)
+            messageHeader(id: msg.id, createdAtMs: msg.createdAtMs, isOutgoing: isOutgoing)
             HStack(alignment: .bottom, spacing: 6) {
                 if isOutgoing {
                     if msg.status == .pending {
@@ -2121,20 +2147,31 @@ struct ChatView: View {
                     let displayPath = sticker.flatMap { $0.isAvailable ? ($0.originalPath ?? $0.thumbPath) : $0.thumbPath }
                     if let displayPath, FileManager.default.fileExists(atPath: displayPath),
                        let nsImage = NSImage(contentsOfFile: displayPath) {
+                        let isBuiltin = sticker?.isBuiltin == true
+                        let naturalSize = nsImage.size.width > 0 && nsImage.size.height > 0
+                            ? nsImage.size
+                            : CGSize(width: 100, height: 100)
+                        let targetSize = isBuiltin
+                            ? CGSize(width: naturalSize.width * min(1, stickerSize / max(1, naturalSize.height)),
+                                     height: min(stickerSize, naturalSize.height))
+                            : fittedStickerDisplaySize(width: naturalSize.width, height: naturalSize.height)
                         if sticker?.mime == "image/png" {
                             Image(nsImage: nsImage)
                                 .resizable()
                                 .interpolation(.high)
-                                .aspectRatio(contentMode: .fit)
-                                .frame(height: stickerSize)
+                                .aspectRatio(contentMode: isBuiltin ? .fit : .fill)
+                                .frame(width: targetSize.width, height: targetSize.height)
+                                .clipped()
                         } else {
                             StickerAssetView(
                                 path: displayPath,
                                 fallbackPath: sticker?.thumbPath,
                                 title: sticker?.title ?? "表情",
-                                size: stickerSize
+                                width: targetSize.width,
+                                height: targetSize.height
                             )
-                            .frame(height: stickerSize)
+                            .frame(width: targetSize.width, height: targetSize.height)
+                            .clipped()
                         }
                     } else {
                         HStack(spacing: 4) {
@@ -2158,6 +2195,13 @@ struct ChatView: View {
                     messageHoverMenu(msg, displayMode: .preview)
                 }
             }
+            .overlay(HoverTrackingView { hovering in
+                if hovering {
+                    hoveredTimelineId = msg.id
+                } else if hoveredTimelineId == msg.id {
+                    hoveredTimelineId = nil
+                }
+            })
             if isOutgoing {
                 outgoingStatusMeta(msg)
             }
@@ -2416,9 +2460,7 @@ struct ChatView: View {
                     Spacer(minLength: 48)
                 }
                 VStack(alignment: file.direction == .outgoing ? .trailing : .leading, spacing: 4) {
-                    Text(formatTimestamp(file.createdAtMs))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    messageHeader(id: file.id, createdAtMs: file.createdAtMs, isOutgoing: file.direction == .outgoing)
 
                     let rateText = fileTransferRates[file.id].map { "\(formatByteCount($0))/s" }
                     HStack(alignment: .bottom, spacing: 6) {
@@ -2481,6 +2523,9 @@ struct ChatView: View {
 
     @ViewBuilder
     private func fileMetaRow(_ file: FileTransferItem) -> some View {
+        if file.direction == .incoming && file.kind == .file {
+            EmptyView()
+        } else {
         HStack(spacing: 6) {
             if let rate = fileTransferRates[file.id], file.status == .accepted || file.status == .transferring,
                file.kind == .image, file.direction == .outgoing, file.localPath != nil {
@@ -2501,6 +2546,7 @@ struct ChatView: View {
             }
         }
         .padding(.top, 4)
+        }
     }
 
     private func fileMetaLabel(_ file: FileTransferItem) -> String {
@@ -3194,6 +3240,42 @@ private struct ImageMessageBubble: View {
     }
 }
 
+private struct FileDocIcon: View {
+    let label: String
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9)
+                .fill(Color(nsColor: .textBackgroundColor))
+                .frame(width: 46, height: 56)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 1)
+                )
+            VStack(alignment: .trailing, spacing: 4) {
+                ForEach(0..<3, id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Color(nsColor: .separatorColor).opacity(0.45))
+                        .frame(width: 13, height: 4)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.trailing, 8)
+            Text(label)
+                .font(.system(size: label.count > 3 ? 8 : 10, weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 4)
+                .frame(minWidth: 28, maxWidth: 38)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color(red: 0.56, green: 0.61, blue: 0.73)))
+                .offset(x: -5)
+        }
+        .frame(width: 46, height: 56)
+    }
+}
+
 private struct FileMessageBubble: View {
     let file: FileTransferItem
     let isOnline: Bool
@@ -3238,141 +3320,112 @@ private struct FileMessageBubble: View {
         }
     }
 
-    private var statusBadgeColor: Color {
-        switch file.status {
-        case .completed:
-            return .green
-        case .rejected, .waitingForResume:
-            return .orange
-        case .failed:
-            return .red
-        case .transferring, .accepted:
-            return Color(red: 0.25, green: 0.68, blue: 0.42)
-        case .pending:
-            return .secondary
+    private var extText: String {
+        let ext = FileNameDisplayFormatter.split(file.fileName).ext
+        if ext.isEmpty { return "FILE" }
+        return String(ext.dropFirst().uppercased().prefix(5))
+    }
+
+    private var metaText: String {
+        var parts = [sizeText]
+        let ext = FileNameDisplayFormatter.split(file.fileName).ext
+        if !ext.isEmpty {
+            parts.append(String(ext.dropFirst().uppercased()))
         }
+        if file.status != .completed {
+            parts.append(statusBadgeText)
+        }
+        if isTransferring, let rateText {
+            parts.append(rateText)
+        }
+        return parts.joined(separator: " · ")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: isOutgoing ? "arrow.up.doc.fill" : "arrow.down.doc.fill")
-                            .font(.system(size: 22))
-                            .foregroundColor(statusBadgeColor)
-                            .frame(width: 28, height: 28)
+        HStack(alignment: .center, spacing: 12) {
+            FileDocIcon(label: extText)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(file.fileName)
+                    .font(.system(size: 15))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(file.fileName)
 
-                        VStack(alignment: .leading, spacing: 3) {
-                            let nameParts = FileNameDisplayFormatter.split(file.fileName)
-                            Group {
-                                if nameParts.ext.isEmpty {
-                                    Text(nameParts.stem)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                } else {
-                                    HStack(spacing: 0) {
-                                        Text(nameParts.stem)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Text(nameParts.ext)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                            .layoutPriority(1)
-                                    }
-                                }
-                            }
-                            .font(.callout.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .help(file.fileName)
-
-                            HStack(spacing: 6) {
-                                Text(sizeText)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                if isTransferring, let rateText {
-                                    Text("· \(rateText)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                        .accessibilityLabel("传输速度 \(rateText)")
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Text(statusBadgeText)
-                            .font(.caption2.weight(.medium))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(2)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(statusBadgeColor.opacity(0.14))
-                            .foregroundColor(statusBadgeColor)
-                            .clipShape(Capsule())
-                    }
-
-                    if isTransferring || file.status == .waitingForResume {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.green.opacity(0.14))
-                                Capsule()
-                                    .fill(Color(red: 0.45, green: 0.86, blue: 0.58))
-                                    .frame(width: max(6, geo.size.width * progressFraction))
-                            }
-                        }
-                        .frame(height: 6)
-                    }
-
-                    if let err = file.error, !err.isEmpty {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundColor(file.status == .rejected ? .orange : .red)
-                    }
-
-                    HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(metaText)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 6) {
                         if let path = file.localPath, (file.status == .completed || isOutgoing) {
                             Button {
                                 onOpenFolder(path)
                             } label: {
-                                Label("打开目录", systemImage: "folder")
-                                    .labelStyle(.iconOnly)
-                                    .font(.caption)
+                                Image(systemName: "folder")
+                                    .font(.system(size: 15))
+                                    .frame(width: 24, height: 24)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.plain)
+                            .foregroundColor(.secondary)
                             .help("打开目录")
                             .accessibilityLabel("打开目录")
                         }
-
                         if isOnline && isOutgoing
                             && (file.status == .failed || file.status == .rejected),
                            let path = file.localPath {
                             Button {
                                 onResend(path)
                             } label: {
-                                Label("重新发送", systemImage: "arrow.clockwise")
-                                    .font(.caption)
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 15))
+                                    .frame(width: 24, height: 24)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.plain)
+                            .foregroundColor(.secondary)
+                            .help("重新发送")
+                            .accessibilityLabel("重新发送")
                         }
-
-                        Spacer(minLength: 0)
                     }
                 }
-                .padding(12)
-                .frame(minWidth: 230, maxWidth: 290, alignment: .leading)
-                .background(isOutgoing ? Color(nsColor: .textBackgroundColor) : Color(nsColor: .separatorColor).opacity(0.30))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(
-                            isOutgoing ? Color.accentColor.opacity(0.35) : Color(nsColor: .separatorColor),
-                            lineWidth: 1
-                        )
+
+                if let err = file.error, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundColor(file.status == .rejected ? .orange : .red)
+                }
+
+                if isTransferring || file.status == .waitingForResume {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.green.opacity(0.14))
+                            Capsule()
+                                .fill(Color(red: 0.45, green: 0.86, blue: 0.58))
+                                .frame(width: max(6, geo.size.width * progressFraction))
+                        }
+                    }
+                    .frame(height: 5)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(minWidth: 250, maxWidth: 330, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(isOutgoing ? Color(nsColor: .textBackgroundColor) : Color(nsColor: .separatorColor).opacity(0.30))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(
+                    isOutgoing ? Color.accentColor.opacity(0.35) : Color(nsColor: .separatorColor),
+                    lineWidth: 1
                 )
+        )
     }
 }
 
@@ -5166,22 +5219,25 @@ struct StickerAssetView: NSViewRepresentable {
     let path: String
     let fallbackPath: String?
     let title: String
-    let size: CGFloat
+    let width: CGFloat
+    let height: CGFloat
 
     func makeNSView(context: Context) -> StickerNSView {
-        let view = StickerNSView(size: size)
+        let view = StickerNSView(width: width, height: height)
         view.configure(path: path, fallbackPath: fallbackPath)
         return view
     }
 
     func updateNSView(_ nsView: StickerNSView, context: Context) {
+        nsView.updateSize(width: width, height: height)
         nsView.configure(path: path, fallbackPath: fallbackPath)
     }
 }
 
 final class StickerNSView: NSView {
     private let imageView = NSImageView()
-    private let fixedSize: CGFloat
+    private var fixedWidth: CGFloat
+    private var fixedHeight: CGFloat
     private var currentPath: String?
     private var fallbackPath: String?
     private var isPlaying = true
@@ -5192,13 +5248,16 @@ final class StickerNSView: NSView {
     private var frameTimer: Timer?
     private var usesFramePlayer = false
 
-    init(size: CGFloat) {
-        fixedSize = size
-        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+    init(width: CGFloat, height: CGFloat) {
+        fixedWidth = width
+        fixedHeight = height
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        wantsLayer = true
+        layer?.masksToBounds = true
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.animates = true
         imageView.frame = bounds
-        imageView.autoresizingMask = [.width, .height]
+        imageView.autoresizingMask = []
         addSubview(imageView)
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
@@ -5214,12 +5273,34 @@ final class StickerNSView: NSView {
     }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: fixedSize, height: fixedSize)
+        NSSize(width: fixedWidth, height: fixedHeight)
+    }
+
+    func updateSize(width: CGFloat, height: CGFloat) {
+        guard fixedWidth != width || fixedHeight != height else { return }
+        fixedWidth = width
+        fixedHeight = height
+        invalidateIntrinsicContentSize()
+        needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        imageView.frame = bounds
+        guard let imageSize = imageView.image?.size,
+              imageSize.width > 0, imageSize.height > 0,
+              bounds.width > 0, bounds.height > 0 else {
+            imageView.frame = bounds
+            return
+        }
+        // Aspect-fill (center crop) into the fixed display box.
+        let scale = max(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let size = NSSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        imageView.frame = NSRect(
+            x: bounds.midX - size.width / 2,
+            y: bounds.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
     }
 
     deinit {
@@ -5279,6 +5360,7 @@ final class StickerNSView: NSView {
                 usesFramePlayer = true
                 imageView.animates = false
                 imageView.image = frames[0]
+                needsLayout = true
                 applyPlaying(isPlaying)
                 return
             }
@@ -5291,6 +5373,7 @@ final class StickerNSView: NSView {
         }
         imageView.image = image
         imageView.animates = isPlaying
+        needsLayout = true
     }
 
     private func stopFramePlayer() {
@@ -5302,6 +5385,7 @@ final class StickerNSView: NSView {
         guard usesFramePlayer, frames.count > 1, frameTimer == nil else { return }
         frameIndex = 0
         imageView.image = frames[0]
+        needsLayout = true
         scheduleNextFrame()
     }
 
@@ -5312,6 +5396,7 @@ final class StickerNSView: NSView {
             guard let self, self.usesFramePlayer, self.isPlaying else { return }
             self.frameIndex = (self.frameIndex + 1) % self.frames.count
             self.imageView.image = self.frames[self.frameIndex]
+            self.needsLayout = true
             self.scheduleNextFrame()
         }
     }

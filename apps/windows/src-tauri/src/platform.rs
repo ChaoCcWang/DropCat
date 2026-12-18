@@ -778,11 +778,12 @@ pub fn sticker_preview_data_url(path: &Path) -> Result<String, String> {
                 .set_repeat(Repeat::Infinite)
                 .map_err(|e| format!("无法生成预览：{e}"))?;
             for frame in frames.into_iter().take(MAX_FRAMES) {
+                // numer_denom_ms already expresses the delay in milliseconds.
                 let (num, den) = frame.delay().numer_denom_ms();
                 let delay_ms = if den == 0 {
                     MIN_DELAY_MS
                 } else {
-                    ((u64::from(num) * 1000) / u64::from(den)).max(MIN_DELAY_MS)
+                    ((u64::from(num) + u64::from(den) - 1) / u64::from(den)).max(MIN_DELAY_MS)
                 };
                 let buffer = frame.into_buffer();
                 let resized = image::DynamicImage::ImageRgba8(buffer).thumbnail(MAX_DISPLAY_EDGE, MAX_DISPLAY_EDGE);
@@ -901,6 +902,34 @@ mod tests {
     fn chat_url_rejects_non_web_schemes_before_launch() {
         for url in ["file:///tmp/a", "mailto:a@example.org", "https:example.org", "//example.org"] {
             assert_eq!(open_chat_url(url).unwrap_err(), "仅支持打开有效的 HTTP(S) 聊天链接。");
+        }
+    }
+
+    #[test]
+    fn sticker_preview_keeps_gif_animation_frames() {
+        use base64::Engine as _;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/dropcat-core/tests/fixtures/animated.gif");
+        let data_url = sticker_preview_data_url(&fixture).expect("gif preview");
+        let encoded = data_url
+            .strip_prefix("data:image/gif;base64,")
+            .expect("gif data url");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+        let frames = image::AnimationDecoder::into_frames(decoder)
+            .collect_frames()
+            .expect("decode preview");
+        assert!(frames.len() >= 2, "expected animated gif, got {} frames", frames.len());
+        let first = frames[0].buffer().as_raw().to_vec();
+        let second = frames[1].buffer().as_raw().to_vec();
+        assert_ne!(first, second, "preview frames should differ");
+        for (idx, frame) in frames.iter().enumerate() {
+            let (num, den) = frame.delay().numer_denom_ms();
+            assert!(den > 0 && num > 0, "frame {idx} has no delay");
+            let delay_ms = u64::from(num).div_ceil(u64::from(den));
+            assert!((50..=5_000).contains(&delay_ms), "frame {idx} delay {delay_ms}ms out of range");
         }
     }
 

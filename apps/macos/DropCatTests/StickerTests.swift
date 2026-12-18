@@ -36,7 +36,7 @@ final class StickerModelTests: XCTestCase {
 
     @MainActor
     func testAnimatedStickerPausesWhenHidden() {
-        let view = StickerNSView(size: 32)
+        let view = StickerNSView(width: 32, height: 32)
         view.applyPlaying(true)
         XCTAssertTrue(view.isAnimatingForTesting)
         view.viewDidHide()
@@ -59,5 +59,13 @@ final class StickerModelTests: XCTestCase {
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(pngURL as CFURL, nil))
         XCTAssertEqual(CGImageSourceGetCount(source), 1)
         XCTAssertNotNil(NSImage(contentsOf: pngURL))
+    }
+
+    func testCustomStickerDisplaySizeFits100AndCenterCropsExtremeAspect() {
+        XCTAssertEqual(fittedStickerDisplaySize(width: 60, height: 60), CGSize(width: 60, height: 60))
+        XCTAssertEqual(fittedStickerDisplaySize(width: 200, height: 100), CGSize(width: 100, height: 50))
+        XCTAssertEqual(fittedStickerDisplaySize(width: 100, height: 200), CGSize(width: 50, height: 100))
+        XCTAssertEqual(fittedStickerDisplaySize(width: 1000, height: 200), CGSize(width: 100, height: 50))
+        XCTAssertEqual(fittedStickerDisplaySize(width: 200, height: 1000), CGSize(width: 50, height: 100))
     }
 }

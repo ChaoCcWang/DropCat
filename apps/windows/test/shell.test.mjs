@@ -19,6 +19,7 @@ import {
   parseReleaseAssetsHtml,
   parseSemver,
   renderFileBubble,
+  fitStickerDisplaySize,
   renderStickerBubble,
   renderStickerPanel,
   splitDisplayFileName,
@@ -625,7 +626,8 @@ test('renderFileBubble renders progress bar, statuses, actions, and escapes XSS'
     total_bytes: 1000, transferred_bytes: 1000, status: 'completed',
     local_path: 'C:\\Downloads\\ok.pdf', error: null, created_at_ms: 2000,
   }, false, false, 1_500_000);
-  assert.match(completedHtml, /完成/);
+  assert.match(completedHtml, /1 KB · PDF/);
+  assert.match(completedHtml, />PDF<\/span>/);
   assert.match(completedHtml, /data-action="open-file"[^>]*title="打开目录" aria-label="打开目录"><svg\b/);
   assert.doesNotMatch(completedHtml, />打开目录<\/button>|<progress|class="file-rate"/);
 
@@ -651,7 +653,7 @@ test('renderFileBubble renders progress bar, statuses, actions, and escapes XSS'
   assert.deepEqual(splitDisplayFileName('.config.json'), { stem: '.config', ext: '.json' });
   assert.deepEqual(splitDisplayFileName('README'), { stem: 'README', ext: '' });
   assert.deepEqual(splitDisplayFileName('v1.20260401_very_long_release_notes'), { stem: 'v1.20260401_very_long_release_notes', ext: '' });
-  assert.match(completedHtml, /<div class="file-name" title="ok\.pdf"><span class="file-name-stem">ok<\/span><span class="file-name-ext">\.pdf<\/span><\/div>/);
+  assert.match(completedHtml, /<div class="file-name" title="ok\.pdf">ok\.pdf<\/div>/);
 });
 
 test('navigation flow (devices -> discovery -> chat -> settings), unauthenticated guard, and XSS escaping', async () => {
@@ -2250,6 +2252,7 @@ test('sticker bubble renders thumbnail placeholder and add action', () => {
   const pending = renderStickerBubble(message, true, false);
   assert.match(pending, /data-sticker-path="\/tmp\/thumb.png"/);
   assert.match(pending, /正在接收原图/);
+  assert.doesNotMatch(pending, /title="测试包 · 开心"/);
   assert.doesNotMatch(pending, /data-action="add-sticker"/);
 
   const missing = renderStickerBubble({
@@ -2264,7 +2267,7 @@ test('sticker bubble renders thumbnail placeholder and add action', () => {
   }, true, false);
   assert.match(ready, /data-sticker-path="\/tmp\/orig.gif"/);
   assert.doesNotMatch(ready, /data-action="add-sticker"/);
-  assert.match(ready, /sticker-bubble"/);
+  assert.match(ready, /sticker-bubble custom"/);
 });
 
 test('sticker picker uses bottom tabs, thumbnails and folder import only', () => {
@@ -2303,4 +2306,13 @@ test('sticker picker uses bottom tabs, thumbnails and folder import only', () =>
     stickerPickerOpen: true, stickerActiveTab: 'favorites', busy: new Set(), stickerPacks: packs,
   });
   assert.match(favorites, /暂无收藏表情/);
+});
+
+test('custom sticker display size caps at 100px, preserves ratio and center-crops extreme aspect', () => {
+  assert.deepEqual(fitStickerDisplaySize(60, 60), { width: 60, height: 60 });
+  assert.deepEqual(fitStickerDisplaySize(200, 100), { width: 100, height: 50 });
+  assert.deepEqual(fitStickerDisplaySize(100, 200), { width: 50, height: 100 });
+  assert.deepEqual(fitStickerDisplaySize(1000, 200), { width: 100, height: 50 });
+  assert.deepEqual(fitStickerDisplaySize(200, 1000), { width: 50, height: 100 });
+  assert.deepEqual(fitStickerDisplaySize(0, 0), { width: 32, height: 32 });
 });

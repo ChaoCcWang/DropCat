@@ -1362,9 +1362,32 @@ progress.pairing-progress::-moz-progress-bar {
   cursor: pointer;
 }
 
+.timeline-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 15px;
+  font-size: 11px;
+  line-height: 15px;
+  color: #728296;
+}
+.timeline-sender {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: #728296;
+}
 .timeline-time {
   font-size: 11px;
   color: #728296;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.timeline-row:hover .timeline-head .timeline-time,
+.timeline-row:focus-within .timeline-head .timeline-time {
+  opacity: 1;
 }
 
 .timeline-meta {
@@ -2244,7 +2267,9 @@ progress.file-progress::-moz-progress-bar {
 .sticker-tab img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .sticker-tab-add { margin-left: auto; color: #7c8798; }
 .sticker-bubble { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; padding: 0; border-radius: 0; background: transparent; max-width: 168px; }
-.sticker-img { height: 32px; width: auto; max-width: 64px; object-fit: contain; image-rendering: auto; }
+.sticker-bubble.builtin .sticker-img { height: 32px; width: auto; max-width: 64px; object-fit: contain; image-rendering: auto; display: block; }
+.sticker-bubble.custom { position: relative; width: 32px; height: 32px; overflow: hidden; flex: none; }
+.sticker-bubble.custom .sticker-img { width: 100%; height: 100%; max-width: none; max-height: none; object-fit: cover; object-position: center; image-rendering: auto; display: block; }
 .sticker-placeholder { min-height: 32px; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted, #888); }
 .sticker-state { font-size: 11px; color: var(--muted, #888); }
 
@@ -2283,4 +2308,127 @@ progress.file-progress::-moz-progress-bar {
   height: 5px;
   border-radius: 50%;
   background: #b3bcc8;
+}
+
+/* File message bubble (reference card layout) */
+.file-bubble {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  width: min(336px, 100%);
+  padding: 12px 14px;
+  background: #ffffff;
+  border: 1px solid #e1e6ee;
+  border-radius: 14px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+.timeline-row.outgoing .file-bubble {
+  background: #ffffff;
+  border-color: #a9c5f4;
+}
+.timeline-row.incoming .file-bubble {
+  background: #eef1f5;
+  border-color: #d9e1ec;
+}
+.file-doc-icon {
+  position: relative;
+  flex: none;
+  width: 46px;
+  height: 56px;
+  display: inline-grid;
+  place-items: center;
+}
+.file-doc-svg {
+  width: 46px;
+  height: 56px;
+  display: block;
+}
+.file-doc-badge {
+  position: absolute;
+  left: 4px;
+  top: 17px;
+  min-width: 26px;
+  max-width: 38px;
+  padding: 3px 4px;
+  border-radius: 6px;
+  background: #8f9bbb;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.1px;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.file-name {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 400;
+  color: #182437;
+  line-height: 1.35;
+  user-select: text;
+}
+.file-subline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.file-size {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: #6b7b90;
+}
+.file-actions {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+}
+.file-action-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #3f4d63;
+  cursor: pointer;
+}
+.file-action-btn:hover {
+  background: #eef2f8;
+}
+.file-action-btn svg {
+  width: 16px;
+  height: 16px;
+}
+.file-bubble .file-error {
+  font-size: 11px;
+  color: #b91c1c;
+}
+.file-bubble .file-error.warning {
+  color: #b86211;
+}
+.file-bubble progress.file-progress {
+  width: 100%;
 }

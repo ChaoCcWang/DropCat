@@ -484,6 +484,12 @@ const bubbleLoadingSlot = '<span class="bubble-loading" role="status" aria-label
 const deliveredDotMarkup = '<span class="status-dot" role="img" aria-label="已送达" title="已送达"></span>';
 const readDotsMarkup = '<span class="status-dots" role="img" aria-label="已读" title="已读"><i></i><i></i></span>';
 
+function timelineHeader(createdAtMs, outgoing, peerName) {
+  const time = `<span class="timeline-time"><time>${e(formatMessageTime(createdAtMs))}</time></span>`;
+  if (outgoing) return `<div class="timeline-head outgoing-head">${time}</div>`;
+  return `<div class="timeline-head incoming-head"><span class="timeline-sender">${e(peerName || '对方')}</span>${time}</div>`;
+}
+
 function outgoingStatusMeta(msg, online, busy) {
   if (!isOutgoing(msg)) return '';
   if (msg.status === 'pending') return '';
@@ -536,7 +542,22 @@ function renderMarkdown(nodes) {
   try { return children(nodes); } catch { return ''; }
 }
 
-export function renderStickerBubble(msg, online, busy) {
+export function fitStickerDisplaySize(width, height, maxEdge = 100, maxAspect = 2) {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return { width: 32, height: 32 };
+  let cropW = w;
+  let cropH = h;
+  if (w > h * maxAspect) cropW = h * maxAspect;
+  else if (h > w * maxAspect) cropH = w * maxAspect;
+  const scale = Math.min(1, maxEdge / Math.max(cropW, cropH));
+  return {
+    width: Math.max(1, Math.round(cropW * scale)),
+    height: Math.max(1, Math.round(cropH * scale)),
+  };
+}
+
+export function renderStickerBubble(msg, online, busy, peerName = '') {
   const outgoing = isOutgoing(msg);
   const sticker = msg.sticker;
   if (!sticker) {
@@ -554,11 +575,16 @@ export function renderStickerBubble(msg, online, busy) {
   const menuSlot = outgoing
     ? (msg.status === 'pending' ? bubbleLoadingSlot : bubbleMenuButton(messageKey(msg), 'message'))
     : '';
+  const stickerKindClass = sticker.pack_kind === 'builtin' ? ' builtin' : ' custom';
+  const showTooltip = !(outgoing === false && sticker.pack_kind !== 'builtin');
+  const tooltip = showTooltip
+    ? ` title="${e(sticker.pack_name ? `${sticker.pack_name} · ${sticker.title}` : sticker.title)}"`
+    : '';
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
-    <div class="timeline-time"><time>${e(formatMessageTime(msg.created_at_ms))}</time></div>
+    ${timelineHeader(msg.created_at_ms, outgoing, peerName)}
     <div class="bubble-line sticker-bubble-line">
       ${menuSlot}
-      <div class="sticker-bubble" data-sticker-hash="${e(sticker.hash)}" title="${e(sticker.pack_name ? `${sticker.pack_name} · ${sticker.title}` : sticker.title)}">
+      <div class="sticker-bubble${stickerKindClass}" data-sticker-hash="${e(sticker.hash)}"${tooltip}>
         ${previewPath ? `<img class="sticker-img" data-sticker-path="${e(previewPath)}" data-sticker-thumb="${e(sticker.thumb_path || '')}" alt="${e(sticker.title || '表情')}">` : ''}
         ${placeholder}${pending}
       </div>
@@ -568,7 +594,7 @@ export function renderStickerBubble(msg, online, busy) {
   </article>`;
 }
 
-function renderTextBubble(msg, online, busy, sourceMessageKeys) {
+function renderTextBubble(msg, online, busy, sourceMessageKeys, peerName = '') {
   const outgoing = isOutgoing(msg);
   if (msg.recalled_at_ms) {
     return `<article class="timeline-row recalled">
@@ -583,7 +609,7 @@ function renderTextBubble(msg, online, busy, sourceMessageKeys) {
     ? (msg.status === 'pending' ? bubbleLoadingSlot : bubbleMenuButton(key, 'message'))
     : '';
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
-    <div class="timeline-time"><time>${e(formatMessageTime(msg.created_at_ms))}</time></div>
+    ${timelineHeader(msg.created_at_ms, outgoing, peerName)}
     <div class="bubble-line text-bubble-line">
       ${menuSlot}
       <div class="msg-bubble${rich ? ' markdown-bubble' : ''}" data-message-key="${e(key)}">${rich || e(msg.text)}</div>
@@ -619,7 +645,7 @@ export function splitDisplayFileName(fileName) {
   return { stem: name.slice(0, dotIndex), ext };
 }
 
-function renderImageBubble(file, busy, rateText) {
+function renderImageBubble(file, busy, rateText, peerName = '') {
   const outgoing = isOutgoing(file);
   const unfinished = file.status === 'pending' || file.status === 'accepted' || file.status === 'transferring';
   const read = outgoing && file.read_at_ms;
@@ -628,7 +654,7 @@ function renderImageBubble(file, busy, rateText) {
     ? (read ? readDotsMarkup : deliveredDotMarkup)
     : `<span class="${read ? 'meta-read' : ''}">${e(statusLabel)}</span>`;
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
-    <div class="timeline-time"><time>${e(formatMessageTime(file.created_at_ms))}</time></div>
+    ${timelineHeader(file.created_at_ms, outgoing, peerName)}
     <div class="bubble-line">
       ${outgoing ? bubbleMenuButton(file.file_id, 'file') : ''}
       <div class="chat-image-wrap">
@@ -644,7 +670,18 @@ function renderImageBubble(file, busy, rateText) {
   </article>`;
 }
 
-export function renderFileBubble(file, online, busy = false, bytesPerSecond = null) {
+function fileDocIcon(label) {
+  return `<span class="file-doc-icon" aria-hidden="true">
+    <svg class="file-doc-svg" viewBox="0 0 48 58">
+      <path d="M8 2h22l10 10v42a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z" fill="#f8fafc" stroke="#dfe5ee" stroke-width="1.5"/>
+      <path d="M30 2v10h10" fill="#eef2f8" stroke="#dfe5ee" stroke-width="1.5"/>
+      <path d="M13 30h10M13 36h10M13 42h10" stroke="#dfe5ee" stroke-width="2" stroke-linecap="round"/>
+    </svg>
+    <span class="file-doc-badge">${e(label)}</span>
+  </span>`;
+}
+
+export function renderFileBubble(file, online, busy = false, bytesPerSecond = null, peerName = '') {
   const outgoing = isOutgoing(file);
   const transferring = isFileTransferring(file);
   const rateText = transferring && Number.isFinite(bytesPerSecond) ? `${formatBytes(bytesPerSecond)}/s` : '';
@@ -655,40 +692,52 @@ export function renderFileBubble(file, online, busy = false, bytesPerSecond = nu
     </article>`;
   }
   if (file.kind === 'image' && file.local_path && file.status !== 'failed' && file.status !== 'rejected' && (outgoing || file.status === 'completed')) {
-    return renderImageBubble(file, busy, rateText);
+    return renderImageBubble(file, busy, rateText, peerName);
   }
   const ratio = Number(file.transferred_bytes) / Number(file.total_bytes);
   const percentage = file.total_bytes > 0 && Number.isFinite(ratio) ? Math.round(Math.max(0, Math.min(1, ratio)) * 100) : 0;
-  const [label, tone] = new Map([
-    ['pending', ['等待确认', 'neutral']], ['accepted', ['准备传输', 'transferring']],
-    ['transferring', [`传输中 ${percentage}%`, 'transferring']], ['completed', ['完成', 'success']],
-    ['failed', ['失败', 'danger']], ['rejected', ['拒绝', 'warning']],
-    ['waiting_for_resume', [`等待续传 ${percentage}%`, 'warning']],
-  ]).get(file.status) ?? ['状态未知', 'neutral'];
-  const actions = (canOpenFile(file) ? iconButton('打开目录', 'folder', 'open-file', { id: file.file_id, css: 'sm bordered', blocked: busy }) : '')
-    + (online && canResendFile(file) ? button('重新发送', 'resend-file', { id: file.file_id, css: small, glyph: 'refresh', blocked: busy }) : '');
-  const { stem, ext } = splitDisplayFileName(file.name);
-  const fileIcon = file.kind === 'image' ? 'incoming' : (outgoing ? 'outgoing' : 'incoming');
+  const statusText = ({
+    pending: '等待确认',
+    accepted: '准备传输',
+    transferring: `传输中 ${percentage}%`,
+    waiting_for_resume: `等待续传 ${percentage}%`,
+    failed: '失败',
+    rejected: '拒绝',
+  })[file.status] ?? (file.status === 'completed' ? '' : '状态未知');
+  const { ext } = splitDisplayFileName(file.name);
+  const extText = ext ? ext.replace(/^\./, '').toUpperCase() : '';
+  const badgeLabel = (extText || 'FILE').slice(0, 5);
+  const metaParts = [formatBytes(file.total_bytes)];
+  if (extText) metaParts.push(extText);
+  if (statusText) metaParts.push(statusText);
+  const openAction = canOpenFile(file)
+    ? `<button type="button" class="file-action-btn" data-action="open-file" data-id="${e(file.file_id)}" title="打开目录" aria-label="打开目录"${disabled(busy)}>${icon('folder')}</button>`
+    : '';
+  const resendAction = online && canResendFile(file)
+    ? `<button type="button" class="file-action-btn" data-action="resend-file" data-id="${e(file.file_id)}" title="重新发送" aria-label="重新发送"${disabled(busy)}>${icon('refresh')}</button>`
+    : '';
+  const actions = openAction + resendAction;
   return `<article class="timeline-row ${outgoing ? 'outgoing' : 'incoming'}">
-    <div class="timeline-time"><time>${e(formatMessageTime(file.created_at_ms))}</time></div>
+    ${timelineHeader(file.created_at_ms, outgoing, peerName)}
     <div class="bubble-line">
       ${outgoing ? bubbleMenuButton(file.file_id, 'file') : ''}
       <div class="file-bubble">
-        <div class="file-bubble-head">
-          <span class="file-icon tone-${e(tone)}">${icon(fileIcon)}</span>
-          <div class="file-info"><div class="file-name" title="${e(file.name)}"><span class="file-name-stem">${e(stem)}</span>${ext ? `<span class="file-name-ext">${e(ext)}</span>` : ''}</div>
-            <div class="file-size">${e(formatBytes(file.total_bytes))}${rateText ? ` · <span class="file-rate" aria-label="传输速度 ${e(rateText)}">${e(rateText)}</span>` : ''}</div>
-          </div>${pill(label, tone)}
+        ${fileDocIcon(badgeLabel)}
+        <div class="file-main">
+          <div class="file-name" title="${e(file.name)}">${e(file.name)}</div>
+          <div class="file-subline">
+            <span class="file-size">${e(metaParts.join(' · '))}${rateText ? ` · <span class="file-rate" aria-label="传输速度 ${e(rateText)}">${e(rateText)}</span>` : ''}</span>
+            ${actions ? `<span class="file-actions">${actions}</span>` : ''}
+          </div>
+          ${file.error ? `<div class="file-error${file.status === 'rejected' ? ' warning' : ''}">${e(file.error)}</div>` : ''}
+          ${transferring || file.status === 'waiting_for_resume' ? `<progress class="file-progress" max="100" value="${e(percentage)}" aria-label="文件传输进度"></progress>` : ''}
         </div>
-        ${file.error ? `<div class="file-error${file.status === 'rejected' ? ' warning' : ''}">${e(file.error)}</div>` : ''}
-        ${actions ? `<div class="file-actions">${actions}</div>` : ''}
-        ${transferring || file.status === 'waiting_for_resume' ? `<progress class="file-progress" max="100" value="${e(percentage)}" aria-label="文件传输进度"></progress>` : ''}
       </div>
       ${outgoing ? '' : bubbleMenuButton(file.file_id, 'file')}
     </div>
-    <div class="timeline-meta">${outgoing && file.status === 'completed'
+    ${outgoing ? `<div class="timeline-meta">${file.status === 'completed'
       ? (file.read_at_ms ? readDotsMarkup : deliveredDotMarkup)
-      : `<span class="${outgoing && file.read_at_ms ? 'meta-read' : ''}">${e(outgoing ? (file.read_at_ms ? '发出文件 · 已读' : '发出文件') : '收到文件')}</span>`}</div>
+      : `<span class="${file.read_at_ms ? 'meta-read' : ''}">${e(file.read_at_ms ? '发出文件 · 已读' : '发出文件')}</span>`}</div>` : ''}
   </article>`;
 }
 
@@ -1065,13 +1114,15 @@ function renderTransportStrip(state) {
 function renderChatTimeline(state) {
   const chat = state.chat;
   const online = Boolean(onlineInfo(state, chatDevice(state)));
+  const device = chatDevice(state);
+  const peerName = device ? formatDeviceTitle(device) : chat.title;
   const items = chat.timeline;
   const loadingOlder = chat.loadingOlder ? '<div class="chat-loading-older" role="status">正在加载更早消息…</div>' : '';
   const body = items.length ? items.map(({ type, data }) => type === 'file'
-    ? renderFileBubble(data, online, chat.busy, chat.fileTransferRates.get(data.file_id)?.bytesPerSecond)
+    ? renderFileBubble(data, online, chat.busy, chat.fileTransferRates.get(data.file_id)?.bytesPerSecond, peerName)
     : data.sticker
-      ? renderStickerBubble(data, online, chat.busy)
-      : renderTextBubble(data, online, chat.busy, chat.markdownSourceKeys)).join('')
+      ? renderStickerBubble(data, online, chat.busy, peerName)
+      : renderTextBubble(data, online, chat.busy, chat.markdownSourceKeys, peerName)).join('')
     : `<p class="chat-empty">${chat.loading ? '正在读取聊天和文件记录…' : `暂无消息或文件记录。${online ? '可将普通文件拖入窗口发送。' : ''}`}</p>`;
   const newMessages = chat.hasNewMessages ? '<button type="button" class="new-messages-pill" data-action="scroll-latest">有新消息</button>' : '';
   return `${loadingOlder}${body}${newMessages}`;
@@ -1393,6 +1444,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   const atChatBottom = () => body.scrollHeight - body.clientHeight - body.scrollTop < 36;
 
+  function keepChatAtBottom() {
+    const chat = state.chat;
+    if (closing || state.page !== 'chat' || !chat || !chat.stickToBottom) return;
+    body.scrollTop = body.scrollHeight;
+  }
+
   function render() {
     if (closing) return;
     // Read the old viewport before notices, banners or the composer change its height.
@@ -1443,7 +1500,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         body.scrollTop = body.scrollHeight;
         chat.scrollToLatest = false;
         chat.preserveScroll = null;
-      } else body.scrollTop = scrollTop;
+        chat.stickToBottom = true;
+      } else {
+        body.scrollTop = scrollTop;
+        if (!preserve) chat.stickToBottom = false;
+      }
     } else body.scrollTop = changed ? 0 : scrollTop;
     if (activeContextMenu) {
       const { isStillValid } = activeContextMenu;
@@ -1465,8 +1526,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       if (cached) {
         img.src = cached;
         img.dataset.loaded = '1';
+        keepChatAtBottom();
         return;
       }
+      img.onload = () => keepChatAtBottom();
       img.dataset.loaded = 'pending';
       void call('image_thumbnail', { path }).then((src) => {
         if (typeof src !== 'string' || !src) return;
@@ -1474,6 +1537,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         if (img.isConnected) {
           img.src = src;
           img.dataset.loaded = '1';
+          keepChatAtBottom();
         }
       }).catch(() => {
         img.dataset.loaded = 'error';
@@ -1518,12 +1582,22 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }).catch(() => {});
   }
 
+  function applyStickerBubbleSizing(img) {
+    const bubble = img?.closest?.('.sticker-bubble.custom');
+    if (!bubble) return;
+    const size = fitStickerDisplaySize(img.naturalWidth, img.naturalHeight);
+    bubble.style.width = `${size.width}px`;
+    bubble.style.height = `${size.height}px`;
+    keepChatAtBottom();
+  }
+
   function hydrateStickerImages() {
     if (closing) return;
     root.querySelectorAll('img[data-sticker-path]').forEach((img) => {
       const path = img.dataset.stickerPath;
       if (!path || img.dataset.stickerBound === path) return;
       img.dataset.stickerBound = path;
+      img.onload = () => applyStickerBubbleSizing(img);
       if (!stickerVisibilityObserver && typeof hostWindow.IntersectionObserver === 'function') {
         stickerVisibilityObserver = new hostWindow.IntersectionObserver((entries) => {
           for (const entry of entries) {
@@ -1542,9 +1616,18 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       }
       stickerVisibilityObserver?.observe(img);
       const cached = stickerPreviewCache.get(path);
-      if (cached) { img.src = cached; img.dataset.stickerPlaying = '1'; img.dataset.loaded = '1'; return; }
+      if (cached) {
+        img.src = cached;
+        img.dataset.stickerPlaying = '1';
+        img.dataset.loaded = '1';
+        if (img.complete) applyStickerBubbleSizing(img);
+        return;
+      }
       const thumbCached = imageThumbnailCache.get(img.dataset.stickerThumb || '');
-      if (thumbCached) { img.src = thumbCached; }
+      if (thumbCached) {
+        img.src = thumbCached;
+        if (img.complete) applyStickerBubbleSizing(img);
+      }
       img.dataset.loaded = 'pending';
       void call('sticker_preview', { path }).then((src) => {
         if (typeof src !== 'string' || !src) return;
@@ -1553,10 +1636,15 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
           img.src = src;
           img.dataset.stickerPlaying = '1';
           img.dataset.loaded = '1';
+          if (img.complete) applyStickerBubbleSizing(img);
         }
       }).catch(() => {
         void call('image_thumbnail', { path }).then((src) => {
-          if (typeof src === 'string' && src && img.isConnected) { img.src = src; img.dataset.loaded = '1'; }
+          if (typeof src === 'string' && src && img.isConnected) {
+            img.src = src;
+            img.dataset.loaded = '1';
+            if (img.complete) applyStickerBubbleSizing(img);
+          }
         }).catch(() => { img.dataset.loaded = 'error'; });
       });
     });
@@ -2093,6 +2181,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       loading: true,
       hasLoadedTimeline: false,
       needsReadReceipt: true,
+      stickToBottom: true,
     } : null;
     state.note = null;
     state.unpairId = null;
@@ -3280,9 +3369,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const chat = state.chat;
     if (state.page !== 'chat' || !chat) return;
     if (atChatBottom()) {
+      chat.stickToBottom = true;
       if (chat.hasNewMessages) render();
-    } else if (body.scrollTop <= 48) {
-      void loadOlderChat(chat);
+    } else {
+      chat.stickToBottom = false;
+      if (body.scrollTop <= 48) void loadOlderChat(chat);
     }
   }, { passive: true });
   root.ownerDocument.addEventListener('keydown', keydown);
