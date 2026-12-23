@@ -174,6 +174,10 @@ fn history_v8_migration_preserves_existing_messages_and_device_store() {
          ALTER TABLE messages DROP COLUMN sticker_pack_name;
          ALTER TABLE messages DROP COLUMN sticker_title;
          ALTER TABLE messages DROP COLUMN sticker_asset_state;
+         DROP TABLE group_subkey_certs;
+         DROP TABLE group_invites;
+         DROP TABLE group_read_proofs;
+         DROP TABLE group_message_reads;
          PRAGMA user_version=7;",
     )
         .unwrap();
@@ -227,6 +231,73 @@ fn device_relay_settings_migrate_and_survive_history_reset() {
     let store = Storage::open(&db, &key).unwrap();
     assert_eq!(store.device_relay_settings().unwrap(), seen);
     assert_eq!(store.devices().unwrap(), devices);
+}
+
+#[test]
+fn device_protocol_migration_keeps_pairing_and_cached_version_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let key = test_key();
+    let store = Storage::open(&db, &key).unwrap();
+    setup(&store);
+    store.update_pairing_state("peer", PairingState::PendingConfirmation).unwrap();
+    store.update_pairing_state("peer", PairingState::CommitUncertain).unwrap();
+    store.update_pairing_state("peer", PairingState::Available).unwrap();
+    store.set_device_pinned("peer", Some(123)).unwrap();
+    store.devices.execute_batch("ALTER TABLE devices DROP COLUMN last_protocol_minor; PRAGMA user_version = 10;").unwrap();
+    drop(store);
+
+    let store = Storage::open(&db, &key).unwrap();
+    let mut device = store.device("peer").unwrap().unwrap();
+    assert_eq!(device.pinned_at, Some(123));
+    assert_eq!(device.pairing_state, PairingState::Available);
+    assert_eq!(store.conversation_for_device("peer").unwrap(), Some(conversation()));
+    assert_eq!(store.device_protocol_minor("peer").unwrap(), None);
+    store.update_authenticated_device(&device, Some(0)).unwrap();
+    device.name = "Renamed".into();
+    store.update_authenticated_device(&device, None).unwrap();
+    drop(store);
+
+    let store = Storage::open(&db, &key).unwrap();
+    assert_eq!(store.devices_with_protocol_minor().unwrap(), vec![(device.clone(), Some(0))]);
+    store.update_authenticated_device(&device, Some(12)).unwrap();
+    assert_eq!(store.device_protocol_minor("peer").unwrap(), Some(12));
+    store.update_authenticated_device(&device, Some(10)).unwrap();
+    assert_eq!(store.device_protocol_minor("peer").unwrap(), Some(10));
+    store.unpair_device("peer").unwrap();
+    assert_eq!(store.device_protocol_minor("peer").unwrap(), None);
+    assert!(matches!(store.update_authenticated_device(&device, Some(12)), Err(Error::InvalidPairingTransition)));
+}
+
+#[test]
+fn device_avatar_migration_preserves_local_and_group_peer_after_history_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let key = test_key();
+    let store = Storage::open(&db, &key).unwrap();
+    setup(&store);
+    store.devices.execute_batch("DROP TABLE device_avatars; PRAGMA user_version=11;").unwrap();
+    drop(store);
+
+    let store = Storage::open(&db, &key).unwrap();
+    assert_eq!(db_version(&store.devices), SCHEMA_VERSION);
+    assert!(store.set_local_device_avatar(Some(b"local"), true, 50).unwrap());
+    assert!(!store.set_local_device_avatar(Some(b"local"), true, 51).unwrap());
+    assert!(store.set_peer_device_avatar("group-peer", Some(b"member"), 15).unwrap());
+    drop(store);
+    fs::remove_file(&db).unwrap();
+
+    let store = Storage::open(&db, &key).unwrap();
+    assert!(store.device("peer").unwrap().is_some());
+    assert!(store.device_avatars().unwrap().contains(&DeviceAvatar { device_id: None, data: b"local".to_vec(), custom: true }));
+    assert_eq!(store.local_device_avatar_after(0).unwrap(), Some((50, Some(b"local".to_vec()))));
+    assert_eq!(store.peer_avatar_version("group-peer").unwrap(), Some(15));
+    assert!(store.set_local_device_avatar(None, false, 40).unwrap());
+    assert_eq!(store.local_device_avatar_after(50).unwrap(), Some((51, None)));
+    assert_eq!(store.local_device_avatar_after(51).unwrap(), None);
+    assert!(store.set_peer_device_avatar("group-peer", None, 16).unwrap());
+    assert!(!store.set_peer_device_avatar("group-peer", Some(b"stale"), 15).unwrap());
+    assert!(store.device_avatars().unwrap().is_empty());
 }
 
 fn db_version(conn: &Connection) -> i64 {
@@ -1863,7 +1934,11 @@ fn history_v9_migration_adds_sticker_columns_and_preserves_v8_messages() {
          ALTER TABLE messages DROP COLUMN sticker_pack_name;
          ALTER TABLE messages DROP COLUMN sticker_title;
          ALTER TABLE messages DROP COLUMN sticker_asset_state;
-         PRAGMA user_version=8;",
+         DROP TABLE group_subkey_certs;
+         DROP TABLE group_invites;
+         DROP TABLE group_read_proofs;
+         DROP TABLE group_message_reads;
+         PRAGMA user_version=8;"
     )
     .unwrap();
     drop(conn);

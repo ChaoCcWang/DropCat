@@ -345,6 +345,14 @@ enum {
     DROPCAT_MSG_STATUS_RECEIVED = 4,
 };
 
+// JSON 请求与响应。回调同步调用；响应指针仅在回调期间有效。
+int32_t dropcat_core_group_request_json(
+    const DropCatCoreHandle *handle,
+    const char *request,
+    void (*callback)(void *, const char *),
+    void *context
+);
+
 // 向已认证在线设备发送经每连接 AEAD 二次加密的文字消息；离线设备拒绝发送并返回 -2。
 int32_t dropcat_core_send_message(
     const DropCatCoreHandle *handle,
@@ -634,6 +642,15 @@ int32_t dropcat_core_conversation_summaries(
     ),
     void *context
 );
+
+// 设备头像：回调的 device_id 为 NULL 表示本机，数据仅在同步回调中有效。
+uint64_t dropcat_core_device_avatar_revision(const DropCatCoreHandle *handle);
+int32_t dropcat_core_device_avatars(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *device_id, const uint8_t *data, size_t len, uint8_t custom),
+    void *context
+);
+int32_t dropcat_core_set_device_avatar(const DropCatCoreHandle *handle, const uint8_t *data, size_t len, uint8_t custom);
 
 // 读取与保存持久化应用设置。
 int32_t dropcat_core_settings(

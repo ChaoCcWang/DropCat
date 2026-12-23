@@ -213,6 +213,13 @@ pub struct RelayTestResultDto {
     pub message: String,
 }
 
+#[derive(Serialize)]
+pub(crate) struct DeviceAvatarsDto {
+    revision: String,
+    local: Option<String>,
+    peers: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AppSnapshotDto {
     pub protocol_major: u16,
@@ -593,6 +600,47 @@ impl AppState {
             .device_snapshot()
             .map(|s| s.sequence.0)
             .unwrap_or(0)
+    }
+
+    pub(crate) fn device_avatars(
+        &self,
+        known_revision: Option<&str>,
+    ) -> Result<Option<DeviceAvatarsDto>, String> {
+        // Read the revision first: a concurrent write can cause one extra reload,
+        // but cannot label stale data with a newer revision.
+        let revision = self.service.device_avatar_revision().to_string();
+        if known_revision == Some(revision.as_str()) {
+            return Ok(None);
+        }
+        let mut local = None;
+        let mut peers = Vec::new();
+        for avatar in self.service.device_avatars().map_err(|err| err.to_string())? {
+            let mime = if avatar.data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png"
+            } else if avatar.data.starts_with(b"GIF87a") || avatar.data.starts_with(b"GIF89a") {
+                "image/gif"
+            } else {
+                continue;
+            };
+            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, avatar.data);
+            let src = format!("data:{mime};base64,{encoded}");
+            match avatar.device_id {
+                Some(id) => peers.push((id, src)),
+                None => local = Some(src),
+            }
+        }
+        Ok(Some(DeviceAvatarsDto { revision, local, peers }))
+    }
+
+    pub(crate) fn set_device_avatar(&self, path: Option<&Path>) -> Result<(), String> {
+        let data = path.map(crate::platform::load_device_avatar).transpose()?;
+        self.service.set_local_avatar(data.as_deref(), data.is_some()).map_err(|error| {
+            if error == dropcat_core::CoreError::InvalidInput {
+                "头像无效。GIF 须为 512 × 512 像素以内且不超过 120 帧。".into()
+            } else {
+                format!("无法保存本机头像：{error}")
+            }
+        })
     }
 
     pub fn listen_port(&self) -> u16 {
@@ -1252,6 +1300,11 @@ impl AppState {
         Ok(true)
     }
 
+    pub fn group_request(&self, request: dropcat_core::service::GroupRequest) -> Result<serde_json::Value, String> {
+        let runtime = self.current_runtime();
+        self.service.group_request(runtime.as_deref(), request).map_err(|e| e.to_string())
+    }
+
     pub fn send_message(&self, peer_id: &str, text: &str, format: ChatFormat) -> Result<String, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1816,6 +1869,50 @@ mod tests {
     }
 
     #[test]
+    fn windows_device_avatar_import_survives_restart_and_reset() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let start = || AppState::initialize_with(
+            dir.path().to_path_buf(), Arc::new(HostDevProtectionBackend), 0, false,
+        ).unwrap();
+        let avatar = include_bytes!("../../../../crates/dropcat-core/tests/fixtures/sample.gif");
+        let gif = dir.path().join("avatar.gif");
+        fs::write(&gif, avatar).unwrap();
+        let jpeg = dir.path().join("avatar.jpg");
+        image::RgbImage::from_pixel(600, 400, image::Rgb([200, 100, 50])).save(&jpeg).unwrap();
+
+        let app = start();
+        assert!(app.device_avatars(None).unwrap().unwrap().local.is_none());
+        app.set_device_avatar(Some(&jpeg)).unwrap();
+        let png = app.device_avatars(None).unwrap().unwrap().local.unwrap();
+        let data = base64::engine::general_purpose::STANDARD.decode(png.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let decoded = image::load_from_memory(&data).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (256, 171));
+        app.set_device_avatar(Some(&gif)).unwrap();
+        let expected = format!("data:image/gif;base64,{}", base64::engine::general_purpose::STANDARD.encode(avatar));
+        let snapshot = app.device_avatars(None).unwrap().unwrap();
+        assert_eq!(snapshot.local.as_deref(), Some(expected.as_str()));
+
+        fs::write(&gif, b"GIF89a truncated").unwrap();
+        assert!(app.set_device_avatar(Some(&gif)).unwrap_err().contains("头像无效"));
+        fs::write(&gif, vec![0; dropcat_storage::MAX_DEVICE_AVATAR_BYTES + 1]).unwrap();
+        assert!(app.set_device_avatar(Some(&gif)).unwrap_err().contains("256 KiB"));
+        assert!(app.device_avatars(Some(&snapshot.revision)).unwrap().is_none());
+        app.shutdown();
+        drop(app);
+
+        let app = start();
+        assert_eq!(app.device_avatars(None).unwrap().unwrap().local.as_deref(), Some(expected.as_str()));
+        app.set_device_avatar(None).unwrap();
+        app.shutdown();
+        drop(app);
+        let reset = start();
+        assert!(reset.device_avatars(None).unwrap().unwrap().local.is_none());
+        reset.shutdown();
+    }
+
+    #[test]
     fn device_relay_intro_and_disable_are_persisted_independently_of_public_relay() {
         let dir = tempfile::tempdir().unwrap();
         let start = || {
@@ -1933,6 +2030,20 @@ mod tests {
         assert!(wait_until(Duration::from_secs(5), || {
             state_a.app_snapshot().online_devices.len() == 1
                 && state_b.app_snapshot().online_devices.len() == 1
+        }));
+
+        let avatar_path = dir_a.path().join("avatar.gif");
+        let gif = include_bytes!("../../../../crates/dropcat-core/tests/fixtures/sample.gif");
+        fs::write(&avatar_path, gif).unwrap();
+        state_a.set_device_avatar(Some(&avatar_path)).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            state_b.service.device_avatars().unwrap().iter().any(|a| {
+                a.device_id.as_deref() == Some(id_a.as_str()) && a.data == gif
+            })
+        }));
+        state_a.set_device_avatar(None).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            state_b.device_avatars(None).unwrap().unwrap().peers.is_empty()
         }));
 
         // 3. 加密消息收发与确认

@@ -349,14 +349,7 @@ private struct MainWindowHostView: View {
     @State private var relayIntroPresented = false
     @State private var relayIntroSaveFailed = false
     @State private var relayIntroDisableFailed = false
-    @AppStorage(AppLayoutMode.userDefaultsKey) private var storedLayoutModeRaw: String = AppLayoutMode.desktop.rawValue
-
-    private var layoutModeBinding: Binding<AppLayoutMode> {
-        Binding(
-            get: { AppLayoutMode(rawValue: storedLayoutModeRaw) ?? .desktop },
-            set: { storedLayoutModeRaw = $0.rawValue }
-        )
-    }
+    @Binding var layoutMode: AppLayoutMode
 
     private var windowActivityChanges: Publishers.MergeMany<NotificationCenter.Publisher> {
         Publishers.MergeMany([
@@ -451,7 +444,7 @@ private struct MainWindowHostView: View {
         RootView(
             core: core,
             updater: updater,
-            layoutMode: layoutModeBinding,
+            layoutMode: $layoutMode,
             openSystemPermissions: {
                 if !hasPriorityContent { permissions.openFromSettings() }
             }
@@ -491,7 +484,7 @@ private struct MainWindowHostView: View {
                 if priority { permissions.yieldToMainContent() }
             }
             .background(
-                WindowConfigurator(layoutMode: layoutModeBinding.wrappedValue) { window in
+                WindowConfigurator(layoutMode: layoutMode) { window in
                     appDelegate.registerMainWindow(window)
                 }
             )
@@ -567,7 +560,7 @@ struct StartupOnboardingPage<Content: View, Actions: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
             Divider()
-            ScrollView {
+            ThinScrollView {
                 content()
                     .frame(maxWidth: 480, alignment: .leading)
                     .padding(20)
@@ -745,6 +738,7 @@ struct DropCatApp: App {
     @StateObject private var core = CoreBridge()
     @StateObject private var updater = AppUpdater()
     @StateObject private var permissions = PermissionOnboarding()
+    @AppStorage(AppLayoutMode.userDefaultsKey) private var layoutMode = AppLayoutMode.desktop
 
     init() {
         Self.terminateIfDuplicateInstanceRunning()
@@ -768,9 +762,11 @@ struct DropCatApp: App {
     }
 
     var body: some Scene {
+        let initialSize = layoutMode.savedContentSize() ?? layoutMode.defaultContentSize
         Window("抛猫", id: MainWindowID.main) {
-            MainWindowHostView(core: core, updater: updater, permissions: permissions, appDelegate: appDelegate)
+            MainWindowHostView(core: core, updater: updater, permissions: permissions, appDelegate: appDelegate, layoutMode: $layoutMode)
         }
+        .defaultSize(width: initialSize.width, height: initialSize.height)
         .windowStyle(.titleBar)
         .commands {
             CommandGroup(replacing: .appInfo) {

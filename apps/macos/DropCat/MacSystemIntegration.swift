@@ -1,8 +1,160 @@
 import AppKit
 import Foundation
+import ImageIO
 import Network
+import OpenDirectory
 import ServiceManagement
+import UniformTypeIdentifiers
 import UserNotifications
+
+struct DeviceAvatarPayload: Equatable, Sendable {
+    let data: Data
+    let custom: Bool
+}
+
+enum DeviceAvatarError: Error, Equatable {
+    case unreadable
+    case tooLarge
+    case gifLimits
+    case storageUnavailable
+
+    var message: String {
+        switch self {
+        case .unreadable: return "无法读取该图片。请选择静态位图或 GIF。"
+        case .tooLarge: return "头像文件不能超过 256 KiB。"
+        case .gifLimits: return "GIF 的尺寸不能超过 512 × 512 像素，且最多 120 帧。"
+        case .storageUnavailable: return "无法保存设备头像，请稍后重试。"
+        }
+    }
+}
+
+final class DeviceAvatarImage: @unchecked Sendable {
+    let frames: [ImageViewerFrame]
+
+    init(frames: [ImageViewerFrame]) {
+        self.frames = frames
+    }
+}
+
+enum DeviceAvatarCodec {
+    private static let maxBytes = 256 * 1024
+    private static let maxEdge = 512
+    private static let maxFrames = 120
+    private static let maxAccountPhotoBytes = 16 * 1024 * 1024
+
+    static func importFile(_ url: URL) throws -> Data {
+        let data = try readFile(url, limit: maxBytes)
+        let source = try rasterSource(data)
+        if CGImageSourceGetType(source) as String? == UTType.gif.identifier {
+            let count = CGImageSourceGetCount(source)
+            // The logical screen can be larger than an individual GIF frame.
+            guard data.count >= 10 else { throw DeviceAvatarError.unreadable }
+            let fits = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                let width = Int(bytes[6]) | (Int(bytes[7]) << 8)
+                let height = Int(bytes[8]) | (Int(bytes[9]) << 8)
+                return (1...maxEdge).contains(width) && (1...maxEdge).contains(height)
+            }
+            guard fits, count <= maxFrames else { throw DeviceAvatarError.gifLimits }
+            guard CGImageSourceGetStatus(source) == .statusComplete,
+                  thumbnail(source, index: 0, edge: maxEdge) != nil else { throw DeviceAvatarError.unreadable }
+            return data
+        }
+        guard CGImageSourceGetCount(source) == 1 else { throw DeviceAvatarError.unreadable }
+        return try png(source)
+    }
+
+    static func accountPNG(_ data: Data) -> Data? {
+        guard data.count <= maxAccountPhotoBytes, let source = try? rasterSource(data) else { return nil }
+        return try? png(source)
+    }
+
+    static func accountPNG(at url: URL) -> Data? {
+        guard let data = try? readFile(url, limit: maxAccountPhotoBytes) else { return nil }
+        return accountPNG(data)
+    }
+
+    static func decode(_ data: Data) -> DeviceAvatarImage? {
+        guard data.count <= maxBytes, let source = try? rasterSource(data) else { return nil }
+        let animated = (CGImageSourceGetType(source) as String?) == UTType.gif.identifier
+        let count = animated ? CGImageSourceGetCount(source) : 1
+        guard count <= maxFrames else { return nil }
+        var frames: [ImageViewerFrame] = []
+        frames.reserveCapacity(count)
+        for index in 0..<count {
+            // The biggest avatar is 48 points; decode at Retina size and share the frames across rows.
+            guard let image = thumbnail(source, index: index, edge: 96) else { return nil }
+            let duration = count > 1 ? ImageViewerAssetLoader.gifFrameDelay(source: source, index: index) : 0
+            frames.append(ImageViewerFrame(image: image, duration: duration))
+        }
+        return DeviceAvatarImage(frames: frames)
+    }
+
+    private static func readFile(_ url: URL, limit: Int) throws -> Data {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize else { throw DeviceAvatarError.unreadable }
+        guard size <= limit else { throw DeviceAvatarError.tooLarge }
+        guard let file = try? FileHandle(forReadingFrom: url) else { throw DeviceAvatarError.unreadable }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: limit + 1), !data.isEmpty else { throw DeviceAvatarError.unreadable }
+        guard data.count <= limit else { throw DeviceAvatarError.tooLarge }
+        return data
+    }
+
+    private static func rasterSource(_ data: Data) throws -> CGImageSource {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let identifier = CGImageSourceGetType(source) as String?,
+              let type = UTType(identifier), type.conforms(to: .image), type != .svg, type != .pdf,
+              CGImageSourceGetCount(source) > 0 else { throw DeviceAvatarError.unreadable }
+        return source
+    }
+
+    private static func thumbnail(_ source: CGImageSource, index: Int, edge: Int) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: edge,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
+    }
+
+    private static func png(_ source: CGImageSource) throws -> Data {
+        for edge in [maxEdge, 384, 256, 128] {
+            guard let image = thumbnail(source, index: 0, edge: edge) else { throw DeviceAvatarError.unreadable }
+            guard let buffer = CFDataCreateMutable(nil, 0),
+                  let dest = CGImageDestinationCreateWithData(buffer, UTType.png.identifier as CFString, 1, nil) else {
+                throw DeviceAvatarError.unreadable
+            }
+            // Strip source metadata (including location data) from the shared avatar.
+            CGImageDestinationAddImage(dest, image, nil)
+            guard CGImageDestinationFinalize(dest) else { throw DeviceAvatarError.unreadable }
+            if CFDataGetLength(buffer) <= maxBytes { return buffer as Data }
+        }
+        throw DeviceAvatarError.tooLarge
+    }
+}
+
+enum MacAccountAvatar {
+    static func currentUserPNG() -> Data? {
+        // Look up the account running this GUI session, not the foreground user via /dev/console.
+        let attributes = [kODAttributeTypeJPEGPhoto, kODAttributeTypePicture]
+        guard let node = try? ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeAuthentication)),
+              let record = try? node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: attributes) else {
+            return nil
+        }
+        for attribute in attributes {
+            guard let values = try? record.values(forAttribute: attribute) else { continue }
+            for value in values {
+                if let data = value as? Data, let png = DeviceAvatarCodec.accountPNG(data) { return png }
+                if let path = value as? String, path.hasPrefix("/"),
+                   let png = DeviceAvatarCodec.accountPNG(at: URL(fileURLWithPath: path)) { return png }
+            }
+        }
+        return nil
+    }
+}
 
 enum SystemCapabilityStatus: Equatable {
     case enabled

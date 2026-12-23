@@ -119,12 +119,22 @@ class FakeNode {
     if (name === 'value') this.value = str;
     if (name === 'disabled') this.disabled = true;
     if (name === 'checked') this.checked = true;
+    if (name === 'hidden') this.hidden = true;
   }
 
   getAttribute(name) { return this.attrs.get(name) ?? null; }
   get childElementCount() { return this.children.filter((child) => child.tagName !== '#TEXT').length; }
 
   getBoundingClientRect() {
+    if (this.className === 'group-receipt-popup') {
+      const left = parseFloat(this.style.left) || 0;
+      const top = parseFloat(this.style.top) || 0;
+      const width = 280;
+      const height = Math.min(320, parseFloat(this.style.maxHeight || '320'));
+      return { left, top, width, height, right: left + width, bottom: top + height };
+    }
+    const bounds = this.ownerDocument?.getElementBounds?.(this);
+    if (bounds) return bounds;
     return this.className === 'context-menu'
       ? { width: 132, height: 10 + 29 * this.childElementCount }
       : { left: 50, right: 72, top: 60, bottom: 82 };
@@ -143,7 +153,16 @@ class FakeNode {
     return this.hidden || !this.parentNode ? [] : [this.getBoundingClientRect()];
   }
 
+  get childNodes() { return this.children; }
+
+  insertAdjacentHTML(position, markup) {
+    assert.equal(position, 'beforeend');
+    this._html = '';
+    this.children.push(...parseHtml(markup, this, this.ownerDocument));
+  }
+
   appendChild(child) {
+    child.remove();
     child.parentNode = this;
     this.children.push(child);
     return child;
@@ -298,6 +317,7 @@ function createHarness(overrides = {}) {
     activeElement: null,
     hidden: overrides.hidden ?? false,
     hasFocus: () => windowFocused,
+    getElementBounds: overrides.getElementBounds,
     createElement(tag) { return new FakeNode(tag, doc); },
   });
   doc.body = new FakeNode('body', doc);
@@ -316,6 +336,7 @@ function createHarness(overrides = {}) {
   const win = {
     innerWidth: 440,
     innerHeight: 680,
+    localStorage: overrides.localStorage,
     navigator: {
       clipboard: {
         writeText: async (text) => { clipboardWrites.push(text); },
@@ -484,6 +505,12 @@ function createHarness(overrides = {}) {
       case 'core_status': return structuredClone(state.core);
       case 'app_snapshot': return structuredClone(state.snapshot);
       case 'devices_snapshot': return structuredClone(state.devices);
+      case 'device_avatars': return null;
+      case 'group_request':
+        if (args.request.action === 'list') return { groups: [], candidates: state.devices.map(({ id, name, pairing_state }) => ({
+          id, name, unavailable_reason: pairing_state === 'available' ? null : '未配对',
+        })) };
+        throw new Error(`Unexpected group action: ${args.request.action}`);
       case 'discovery_scan_plan': return structuredClone(state.scanPlan);
       case 'discovered_candidates': return structuredClone(state.candidates);
       case 'messages_list': return structuredClone(state.messages[args.peerId] ?? []);
@@ -780,6 +807,727 @@ test('sending a message returns to the bottom from history without showing a new
   assert.match(body.innerHTML, /从历史记录发送/);
   assert.ok(body.scrollTop >= body.scrollHeight - body.clientHeight, 'sending should scroll to the bottom');
   assert.doesNotMatch(body.innerHTML, /有新消息/);
+});
+
+test('群聊与单聊共用会话列表，支持从全局或单聊创建并显示建群通知', async (t) => {
+  const candidates = [{ id: 'dev-online', name: 'MacBook', unavailable_reason: null }, { id: 'dev-offline', name: 'OfficePC' },
+    ...Array.from({ length: 10 }, (_, i) => ({ id: `extra-${i}`, name: `设备 ${i}` })),
+    { id: 'dev-unauth', name: '历史设备', unavailable_reason: '未配对' }];
+  const groups = [{ id: 'pinned', name: '置顶群', pinned_at_ms: 1 },
+    { id: 'recent', name: '最近群', latest_timestamp_ms: 3000, unread: 2, latest_preview: '群消息预览', latest_sender: '<群成员>' }];
+  const h = createHarness({ handlers: {
+    group_request: ({ request }) => {
+      if (request.action === 'list') return { groups: structuredClone(groups), candidates };
+      if (request.action === 'set_pinned') {
+        groups.find((group) => group.id === request.group_id).pinned_at_ms = request.pinned ? 10 : null;
+        return {};
+      }
+      if (request.action === 'create') {
+        groups.push({ id: 'created', name: request.name, latest_timestamp_ms: 5000 });
+        return { id: 'created' };
+      }
+      if (request.action === 'timeline' && request.group_id === 'created') return {
+        name: '项目讨论', status: 'active', owner_id: 'self', local_id: 'self', members: [], control_pending: true,
+        events: [{ id: 'event', sender_id: 'self', kind: 'group_created', payload: { text: '我邀请 OfficePC，MacBook 加入群聊' }, delivered: 0, recipients: 0 }],
+      };
+      throw new Error(`Unexpected group action: ${request.action}`);
+    },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  h.state.devices[0].latest_timestamp_ms = 4000;
+  await h.app.ready;
+  const click = (action, scope = h.root) => scope.querySelector(`button[data-action="${action}"]`).dispatch('click');
+  const page = h.root.querySelector('.page-scroll');
+  const member = (id) => page.querySelector(`input[data-group-member="${id}"]`);
+  const check = (node) => { node.checked = true; node.dispatch('change'); };
+  const rows = (scope) => scope.querySelector('.session-list').querySelectorAll('.device-card')
+    .map((row) => row.dataset.device ?? row.dataset.groupRow);
+  const sidebar = h.root.querySelector('.sidebar-pane');
+  assert.deepEqual(rows(sidebar).slice(0, 3), ['pinned', 'dev-online', 'recent']);
+  const direct = sidebar.querySelector('[data-device="dev-online"]');
+  const recent = sidebar.querySelector('[data-group-row="recent"]');
+  const firstElement = (row) => row.children.find((child) => child.tagName !== '#TEXT');
+  assert.equal(firstElement(direct).getAttribute('aria-label'), '单聊');
+  assert.equal(firstElement(recent).getAttribute('aria-label'), '群聊');
+  assert.match(direct.querySelector('.device-top-right').querySelector('.session-transport-badge').getAttribute('aria-label'), /联通方式/);
+  assert.doesNotMatch(recent.querySelector('.device-top-right').textContent, /群聊/);
+  assert.equal(recent.querySelector('.device-preview-sender').getAttribute('title'), '<群成员>');
+  assert.match(recent.innerHTML, /&lt;群成员&gt;/);
+  assert.match(recent.innerHTML, /群消息预览/);
+  assert.equal(sidebar.querySelector('[data-group-row="pinned"]').querySelector('.device-preview-sender'), null);
+  assert.equal(recent.querySelector('.unread-badge').textContent, '2');
+
+  click('group-new', h.root.querySelector('.window-topbar'));
+  await flush();
+  assert.equal(member('dev-offline').checked, false);
+  assert.equal(member('dev-unauth').disabled, true);
+  assert.match(member('dev-unauth').parentNode.textContent, /历史设备.*未配对/);
+  assert.equal(page.querySelector('button[type="submit"]').disabled, true);
+  for (const candidate of candidates.slice(0, 11)) check(member(candidate.id));
+  assert.equal(member(candidates[11].id).disabled, true);
+  const first = member('dev-online');
+  first.checked = false;
+  first.dispatch('change');
+  assert.equal(member(candidates[11].id).disabled, false);
+
+  click('devices');
+  click('layout-compact');
+  assert.deepEqual(rows(page).slice(0, 3), ['pinned', 'dev-online', 'recent']);
+  const groupPinMenu = () => {
+    page.querySelector('[data-group-row="recent"]').dispatch('contextmenu', { clientX: 60, clientY: 140 });
+    const items = h.doc.body.querySelectorAll('.context-menu-item');
+    assert.deepEqual(items.map((item) => item.dataset.menuAction), ['toggle-pin']);
+    return items[0];
+  };
+  assert.equal(groupPinMenu().textContent, '置顶会话');
+  h.doc.body.querySelector('.context-menu-item').dispatch('click');
+  await flush();
+  assert.deepEqual(rows(page).slice(0, 3), ['recent', 'pinned', 'dev-online']);
+  assert.ok(page.querySelector('[data-group-row="recent"]').querySelector('.pin-indicator'));
+  const unpin = groupPinMenu();
+  assert.equal(unpin.textContent, '取消置顶');
+  unpin.dispatch('click');
+  await flush();
+  assert.deepEqual(rows(page).slice(0, 3), ['pinned', 'dev-online', 'recent']);
+  assert.equal(page.querySelector('[data-group-row="recent"]').querySelector('.pin-indicator'), null);
+  page.querySelector('button[data-action="chat"][data-id="dev-offline"]').dispatch('click');
+  await flush();
+  click('group-new', h.root.querySelector('.top-bar'));
+  await flush();
+  assert.equal(member('dev-offline').checked, true);
+  assert.equal(member('dev-online').checked, false);
+  candidates[1].unavailable_reason = '当前连接不支持群聊';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(member('dev-offline').checked, false);
+  assert.equal(member('dev-offline').disabled, true);
+  click('devices');
+  page.querySelector('button[data-action="chat"][data-id="dev-offline"]').dispatch('click');
+  await flush();
+  click('group-new', h.root.querySelector('.top-bar'));
+  assert.equal(member('dev-offline').checked, false, 'unavailable device is not preselected');
+  candidates[1].unavailable_reason = null;
+  await flush();
+  check(member('dev-offline'));
+  check(member('dev-online'));
+  assert.equal(page.querySelector('input[data-group-hub]'), null);
+  const name = page.querySelector('#group-name');
+  name.value = '项目讨论';
+  name.dispatch('input');
+  page.querySelector('form[data-form="group-create"]').dispatch('submit');
+  await flush();
+  assert.deepEqual(h.calls.find((call) => call.args?.request?.action === 'create')?.args.request,
+    { action: 'create', name: '项目讨论', members: ['dev-offline', 'dev-online'] });
+  assert.match(page.innerHTML, /群聊变更已保存在本机/);
+  const system = page.querySelector('.group-system-event');
+  assert.equal(system.textContent, '我邀请 OfficePC，MacBook 加入群聊');
+  assert.equal(page.querySelector('.group-event'), null);
+  click('devices');
+  assert.deepEqual(rows(page).slice(0, 4), ['pinned', 'created', 'dev-online', 'recent']);
+  page.querySelector('button[data-action="group-open"][data-id="created"]').dispatch('click');
+  await flush();
+  assert.equal(page.querySelector('.group-system-event').textContent, system.textContent);
+});
+
+test('群聊气泡按本机设备 ID 区分方向，入群通知不作为气泡', async (t) => {
+  const readers = [{ id: 'owner', name: '办公室 <PC>', read: true }, { id: 'other', name: '笔记本', read: false }];
+  const historicalTimestamp = new Date(2020, 3, 2, 15, 16, 17).getTime();
+  const events = [
+    { id: 'notice', kind: 'group_members_added', sender_id: 'owner', payload: { text: '入群通知' } },
+    { id: 'own', kind: 'text', sender_id: 'self', payload: { text: '本机消息' }, read_members: readers, created_at: historicalTimestamp },
+    { id: 'legacy', kind: 'text', sender_id: 'self', payload: { text: '历史消息' }, recipients: 2, delivered: 2 },
+    { id: 'empty', kind: 'text', sender_id: 'self', payload: { text: '空回执' }, read_members: [] },
+    { id: 'peer', kind: 'markdown', sender_id: 'owner', payload: { text: '**群消息**' }, read_members: readers, created_at: historicalTimestamp + 1000 },
+    { id: 'asset', kind: 'image', sender_id: 'self', payload: { name: '照片.png', thumb_base64: 'AA==' }, asset: { id: 'asset', state: 'available', size: 1 } },
+  ];
+  let receiptBounds = { left: 358, right: 430, top: 60, bottom: 82 };
+  const h = createHarness({
+    getElementBounds: ({ dataset }) => dataset.action === 'group-toggle-receipt' && dataset.id === 'own' ? receiptBounds : null,
+    handlers: {
+      group_request: ({ request }) => request.action === 'list'
+        ? { groups: [{ id: 'group', name: '项目群' }], candidates: [] }
+        : { name: '项目群', status: 'active', local_id: 'self', owner_id: 'owner',
+            members: [{ id: 'self', name: '相同昵称' }, { id: 'owner', name: '相同昵称' }], events },
+    },
+  });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="group-open"]').dispatch('click');
+  await flush();
+  const own = h.root.querySelector('[data-group-event="own"].timeline-row.outgoing');
+  const asset = h.root.querySelector('[data-group-event="asset"].timeline-row.outgoing');
+  const peer = h.root.querySelector('[data-group-event="peer"].timeline-row.incoming');
+  assert.equal(own?.querySelector('.msg-bubble')?.textContent, '本机消息');
+  assert.equal(asset?.querySelector('.msg-bubble')?.querySelector('img')?.getAttribute('alt'), '消息缩略图');
+  assert.equal(peer?.querySelector('.msg-bubble')?.textContent, '**群消息**');
+  assert.equal(own.querySelector('.timeline-sender'), null);
+  assert.equal(asset.querySelector('.timeline-sender'), null);
+  assert.equal(peer.querySelector('.timeline-sender')?.textContent, '相同昵称');
+  assert.equal(own?.querySelector('time')?.textContent, '2020-04-02 15:16:17');
+  assert.equal(peer?.querySelector('time')?.textContent, '2020-04-02 15:16:18');
+  assert.equal(h.root.querySelector('[data-group-event="legacy"]').querySelector('time'), null);
+  const receipt = () => h.root.querySelector('button[data-action="group-toggle-receipt"][data-id="own"]');
+  const popup = () => h.root.querySelector('.group-receipt-popup');
+  assert.equal(receipt().textContent, '1人未读');
+  assert.equal(popup(), null);
+  for (const row of [peer, asset, h.root.querySelector('[data-group-event="legacy"]'), h.root.querySelector('[data-group-event="empty"]')]) {
+    assert.equal(row.querySelector('.group-receipt'), null);
+  }
+  assert.equal(h.root.querySelector('[data-group-event="notice"].group-system-event').textContent, '入群通知');
+  receipt().dispatch('click');
+  assert.equal(popup().style.left, '150px');
+  assert.equal(popup().style.top, '88px');
+  receiptBounds = { left: 265, right: 338, top: 350, bottom: 372 };
+  h.win.resize(340, 420);
+  assert.equal(popup().style.left, '52px');
+  assert.equal(popup().getBoundingClientRect().bottom, 344);
+  receiptBounds = { left: 260, right: 332, top: 190, bottom: 212 };
+  h.root.querySelector('.page-scroll').dispatch('scroll');
+  assert.equal(popup().getBoundingClientRect().top, 218);
+  assert.equal(popup().getBoundingClientRect().bottom, 412);
+  popup().dispatch('click', { clientX: 56, clientY: 222 });
+  assert.ok(popup(), 'clicking dialog padding is not an outside click');
+  popup().dispatch('click', { clientX: 20, clientY: 222 });
+  assert.equal(popup(), null);
+  assert.equal(h.root.ownerDocument.activeElement, receipt());
+  receipt().dispatch('click');
+  const tab = (read) => popup().querySelector(`[data-action="group-receipt-tab"][data-id="${read}"]`);
+  const roster = () => popup().querySelector('.group-receipt-roster');
+  const names = () => Array.from(roster().querySelectorAll('li'), (node) => node.textContent);
+  assert.equal(tab(false).textContent, '未读(1)');
+  assert.equal(tab(true).textContent, '已读(1)');
+  assert.equal(tab(false).getAttribute('aria-selected'), 'true');
+  assert.deepEqual(names(), ['笔记本']);
+  tab(true).dispatch('click');
+  assert.equal(tab(true).getAttribute('aria-selected'), 'true');
+  assert.deepEqual(names(), ['办公室 <PC>']);
+  readers[1].read = true;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(receipt().textContent, '全部已读');
+  assert.equal(receipt().disabled, true);
+  assert.equal(tab(true).textContent, '已读(2)');
+  assert.equal(tab(true).getAttribute('aria-selected'), 'true');
+  assert.deepEqual(names(), ['办公室 <PC>', '笔记本']);
+  tab(true).dispatch('keydown', { key: 'Home' });
+  assert.equal(tab(false).getAttribute('aria-selected'), 'true');
+  assert.equal(tab(false).textContent, '未读(0)');
+  assert.equal(roster().querySelector('p').textContent, '暂无成员');
+  popup().querySelector('[data-action="group-close-receipt"]').dispatch('click');
+  assert.equal(popup(), null);
+  assert.equal(h.root.ownerDocument.activeElement, h.root.querySelector('.page-scroll'));
+  receipt().dispatch('click');
+  assert.equal(popup(), null);
+});
+
+test('群聊只在前台确认已读，同一水位的新回执也会上报', async (t) => {
+  let pending = false;
+  const h = createHarness({ focused: false, handlers: {
+    group_request: ({ request }) => {
+      if (request.action === 'list') return { groups: [{ id: 'g', name: '项目群' }], candidates: [] };
+      if (request.action === 'timeline') return { name: '项目群', status: 'active', local_id: 'self', owner_id: 'owner',
+        members: [], events: [], latest: 4, read_pending: pending, read_pending_ids: pending ? ['owner:backfill'] : [] };
+      if (request.action === 'read') { pending = false; return {}; }
+      throw new Error(`Unexpected group action: ${request.action}`);
+    },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  const reads = () => h.calls.filter(({ args }) => args?.request?.action === 'read').map(({ args }) => args.request);
+  const expected = { action: 'read', group_id: 'g', through: 4, seen: [] };
+  await h.app.ready;
+  h.root.querySelector('[data-action="group-open"]').dispatch('click');
+  await flush();
+  assert.deepEqual(reads(), []);
+  h.win.setFocused(true);
+  await flush();
+  assert.deepEqual(reads(), [expected]);
+  h.win.setHidden(true);
+  pending = true;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.deepEqual(reads(), [expected]);
+  h.win.setHidden(false);
+  await flush();
+  assert.deepEqual(reads(), [expected, { ...expected, seen: ['owner:backfill'] }]);
+});
+
+test('Windows 本机头像设置支持取消、导入 GIF、校验失败后保留和恢复默认', async (t) => {
+  const gif = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  let revision = 0;
+  let local = null;
+  let selection = 'cancel';
+  const h = createHarness({ handlers: {
+    device_avatars: ({ knownRevision }) => knownRevision === String(revision) ? null : { revision: String(revision), local, peers: [] },
+    choose_device_avatar: () => {
+      if (selection === 'cancel') return false;
+      if (selection === 'invalid') throw new Error('头像文件不能超过 256 KiB。');
+      local = gif;
+      revision++;
+      return true;
+    },
+    reset_device_avatar: () => { local = null; revision++; },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const action = (name) => h.root.querySelector(`button[data-action="${name}"]`);
+  const preview = () => h.root.querySelector('.setting-avatar');
+  const image = () => preview().querySelector('.peer-avatar-image');
+  action('settings').dispatch('click');
+  await flush();
+  assert.match(preview().textContent, /默认头像/);
+  assert.match(preview().querySelector('.default-avatar').getAttribute('src'), /\/default-direct-avatar\.png$/);
+  assert.equal(action('reset-device-avatar'), null);
+  action('choose-device-avatar').dispatch('click');
+  await flush();
+  assert.equal(image(), null);
+  selection = 'gif';
+  action('choose-device-avatar').dispatch('click');
+  await flush();
+  assert.match(preview().textContent, /自定义头像/);
+  assert.equal(image().getAttribute('src'), gif);
+  selection = 'invalid';
+  action('choose-device-avatar').dispatch('click');
+  await flush();
+  assert.match(h.root.textContent, /头像文件不能超过 256 KiB/);
+  assert.equal(image().getAttribute('src'), gif);
+  action('reset-device-avatar').dispatch('click');
+  await flush();
+  assert.match(preview().textContent, /默认头像/);
+  assert.equal(image(), null);
+});
+
+test('接收的头像覆盖会话、群成员和阅读详情的占位图，刷新不重建图片', async (t) => {
+  const gif = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  let revision = '0';
+  const peer = { id: 'dev-online', name: 'MacBook', state: 'active', joined: true, paired: true, online: true, read: false };
+  const other = { id: 'dev-offline', name: 'OfficePC', state: 'active', joined: true, read: false };
+  const local = { id: 'local', name: '本机', state: 'active', joined: true };
+  const h = createHarness({ handlers: {
+    device_avatars: ({ knownRevision }) => knownRevision === revision ? null : {
+      revision, peers: revision === '1' ? [[peer.id, gif]] : [],
+    },
+    group_request: ({ request }) => request.action === 'list'
+      ? { groups: [{ id: 'g', name: '项目群' }], candidates: [] }
+      : { id: 'g', name: '项目群', status: 'active', local_id: local.id, owner_id: local.id,
+          members: [local, peer, other], events: [{ id: 'm', kind: 'text', sender_id: local.id, payload: { text: '群消息' }, read_members: [peer, other] }] },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const session = (id) => h.root.querySelector(`[data-device="${id}"]`).querySelector('.session-type-icon');
+  const image = (slot) => slot.querySelector('.peer-avatar-image');
+  const fallback = (slot) => slot.querySelector('.default-avatar').getAttribute('src');
+  assert.match(fallback(session(peer.id)), /\/default-direct-avatar\.png$/);
+  revision = '1';
+  h.emit('dropcat-state-changed');
+  await flush();
+  const playing = image(session(peer.id));
+  assert.equal(playing.getAttribute('src'), gif);
+  assert.equal(playing.getAttribute('alt'), '');
+  assert.equal(session(peer.id).getAttribute('aria-label'), '单聊');
+  assert.equal(image(session(other.id)), null);
+  assert.match(fallback(session(other.id)), /\/default-direct-avatar\.png$/);
+  const groupArt = fallback(h.root.querySelector('.group-card'));
+  assert.match(groupArt, /\/default-group-avatar\.png$/);
+  h.state.devices.find((device) => device.id === peer.id).note = '修改备注';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.match(h.root.querySelector(`[data-device="${peer.id}"]`).textContent, /修改备注/);
+  assert.equal(image(session(peer.id)), playing);
+
+  const click = (action) => h.root.querySelector(`button[data-action="${action}"]`).dispatch('click');
+  click('group-open');
+  await flush();
+  click('group-open-info');
+  assert.equal(fallback(h.root.querySelector('.group-info-name')), groupArt);
+  const slot = (region, id) => h.root.querySelector(region).querySelector(`[data-avatar-device="${id}"]`);
+  assert.equal(image(slot('#group-info', peer.id)).getAttribute('src'), gif);
+  assert.equal(slot('#group-info', peer.id).querySelector('.group-paired-badge').getAttribute('aria-label'), '已配对');
+  assert.equal(image(slot('#group-info', other.id)), null);
+  click('group-toggle-receipt');
+  assert.equal(image(slot('.group-receipt-popup', peer.id)).getAttribute('src'), gif);
+  assert.match(fallback(slot('.group-receipt-popup', other.id)), /\/default-direct-avatar\.png$/);
+  revision = '2';
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(image(session(peer.id)), null);
+  assert.equal(image(slot('.group-receipt-popup', peer.id)), null);
+  assert.match(fallback(slot('.group-receipt-popup', peer.id)), /\/default-direct-avatar\.png$/);
+});
+
+test('群主退出必须确认，只有已入群成员可以继任', async (t) => {
+  let online = true;
+  const h = createHarness({ handlers: {
+    group_request: ({ request }) => {
+      if (request.action === 'list') return { groups: [{ id: 'g', name: '项目群' }], candidates: [] };
+      if (request.action === 'timeline') return { id: 'g', name: '项目群', status: 'active', local_id: 'owner', owner_id: 'owner',
+        members: [{ id: 'owner', name: '负责人', state: 'active', joined: true },
+          { id: 'ready', name: '已入群', state: 'active', joined: true, paired: true, online },
+          { id: 'invited', name: '未接受', state: 'active', joined: false },
+          { id: 'former', name: '旧成员', state: 'removed', joined: true, online: true }], events: [] };
+      return {};
+    },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const click = (action) => h.root.querySelector(`button[data-action="${action}"]`).dispatch('click');
+  click('group-open');
+  await flush();
+  const drawer = () => h.root.querySelector('#group-info');
+  assert.equal(drawer(), null);
+  assert.equal(h.root.querySelector('[data-action="group-confirm-exit"]'), null);
+  assert.ok(h.root.querySelector('.top-bar').querySelector('[data-action="group-open-info"]'));
+  const draft = h.root.querySelector('#chat-text');
+  draft.value = '保留草稿';
+  draft.dispatch('input');
+  click('group-open-info');
+  const roster = () => drawer().querySelector('.group-members').querySelectorAll('.group-roster-row');
+  const [owner, paired, invited, former] = roster();
+  assert.equal(owner.querySelector('.group-owner-badge').textContent, '群主');
+  assert.equal(owner.querySelector('.group-member-presence').textContent, '在线');
+  assert.equal(paired.querySelector('.group-owner-badge'), null);
+  assert.equal(paired.querySelector('.group-member-presence').textContent, '在线');
+  assert.equal(paired.querySelector('.group-paired-badge').getAttribute('aria-label'), '已配对');
+  assert.equal(paired.getAttribute('title'), '设备号：ready');
+  assert.match(paired.textContent, /已入群/);
+  assert.doesNotMatch(paired.textContent, /ready|已配对/);
+  assert.ok(roster().every((row) => row.querySelector('.group-roster-avatar').querySelector('.default-avatar')));
+  assert.equal(invited.querySelector('.group-paired-badge'), null);
+  assert.equal(invited.querySelector('.group-member-presence').textContent, '离线');
+  assert.equal(former.querySelector('.group-member-presence').textContent, '已离开');
+  online = false;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(roster()[1].querySelector('.group-member-presence').textContent, '离线');
+  assert.ok(drawer().querySelector('footer').querySelector('[data-action="group-confirm-exit"]'));
+  assert.equal(h.root.querySelector('.page-scroll').querySelector('[data-action="group-confirm-exit"]'), null);
+  click('group-close-info');
+  assert.equal(drawer(), null);
+  assert.equal(h.root.querySelector('#chat-text').value, '保留草稿');
+  click('group-open-info');
+  click('group-confirm-exit');
+  const dialog = drawer().querySelector('.group-exit');
+  assert.match(dialog.innerHTML, /解散群聊/);
+  assert.match(dialog.innerHTML, /value="ready"/);
+  assert.doesNotMatch(dialog.innerHTML, /value="(?:invited|former)"/);
+  click('group-cancel-exit');
+  assert.equal(h.root.querySelector('.group-exit'), null);
+  assert.equal(h.calls.some((c) => ['transfer', 'dissolve'].includes(c.args?.request?.action)), false);
+  click('group-confirm-exit');
+  const successor = h.root.querySelector('#group-successor');
+  successor.value = 'ready';
+  successor.dispatch('change');
+  click('group-transfer');
+  await flush();
+  assert.deepEqual(h.calls.find((c) => c.args?.request?.action === 'transfer')?.args.request,
+    { action: 'transfer', group_id: 'g', successor_id: 'ready' });
+});
+
+test('普通成员从群聊信息退出，Esc 只取消确认且不会退出', async (t) => {
+  let left = false;
+  const h = createHarness({ handlers: {
+    group_request: ({ request }) => {
+      if (request.action === 'list') return { groups: [{ id: 'g', name: '项目群' }], candidates: [] };
+      if (request.action === 'timeline') return { name: '项目群', status: left ? 'left' : 'active', local_id: 'member',
+        owner_id: 'owner', members: [], events: [] };
+      if (request.action === 'leave') { left = true; return {}; }
+      throw new Error(`Unexpected group action: ${request.action}`);
+    },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  const action = (name) => h.root.querySelector(`[data-action="${name}"]`);
+  await h.app.ready;
+  action('group-open').dispatch('click');
+  await flush();
+  action('group-open-info').dispatch('click');
+  action('group-confirm-exit').dispatch('click');
+  assert.equal(action('group-dissolve'), null);
+  action('group-leave').dispatch('keydown', { key: 'Escape' });
+  assert.equal(left, false);
+  assert.ok(h.root.querySelector('#group-info'));
+  assert.equal(action('group-leave'), null);
+  action('group-confirm-exit').dispatch('click');
+  action('group-leave').dispatch('click');
+  await flush();
+  assert.equal(left, true);
+  assert.equal(action('group-confirm-exit'), null);
+  assert.equal(h.root.querySelector('#chat-text'), null);
+});
+
+test('群聊解散后移除会话；本机不等待刷新，远端接受仅含状态的时间线', async (t) => {
+  for (const local of [true, false]) {
+    await t.test(local ? '本机群主' : '远端群主', async (t) => {
+      let dissolved = false;
+      let finishList;
+      const h = createHarness({ handlers: {
+        group_request: ({ request }) => {
+          if (request.action === 'list') {
+            if (local && dissolved) return new Promise((resolve) => { finishList = resolve; });
+            return { groups: dissolved ? [] : [{ id: 'g', name: '项目群' }], candidates: [] };
+          }
+          if (request.action === 'timeline') return dissolved ? { status: 'dissolved' } : {
+            name: '项目群', status: 'active', local_id: local ? 'owner' : 'member', owner_id: 'owner', members: [], events: [],
+          };
+          if (request.action === 'dissolve') { dissolved = true; return { id: null }; }
+          throw new Error(`Unexpected group action: ${request.action}`);
+        },
+      } });
+      t.after(() => h.win.triggerBeforeUnload());
+      await h.app.ready;
+      const click = (action) => h.root.querySelector(`button[data-action="${action}"]`).dispatch('click');
+      if (!local) click('layout-compact');
+      click('group-open');
+      await flush();
+      assert.ok(h.root.querySelector('#chat-text'));
+      const callsBefore = h.calls.length;
+      if (local) {
+        click('group-open-info');
+        click('group-confirm-exit');
+        click('group-dissolve');
+      } else {
+        dissolved = true;
+        h.emit('dropcat-state-changed');
+      }
+      await flush();
+      assert.equal(h.root.querySelector('.page-host').dataset.page, 'devices');
+      assert.equal(h.root.querySelector('[data-group-row="g"]'), null);
+      assert.equal(h.root.querySelector('#chat-text'), null);
+      assert.equal(h.calls.slice(callsBefore).some(({ args }) => args?.request?.action === 'read'), false);
+      if (local) {
+        assert.equal(typeof finishList, 'function');
+        finishList({ groups: [], candidates: [] });
+        await flush();
+      }
+    });
+  }
+});
+
+test('群名称从群信息编辑，成员不可编辑，失败后可重试', async (t) => {
+  let owner = false;
+  let name = '原群名';
+  let reject = true;
+  const h = createHarness({ handlers: {
+    group_request: ({ request }) => {
+      if (request.action === 'list') return { groups: [{ id: 'g', name }], candidates: [] };
+      if (request.action === 'timeline') return { name, status: 'active', local_id: owner ? 'owner' : 'member', owner_id: 'owner', members: [], events: [] };
+      if (request.action === 'rename') {
+        if (reject) throw new Error('暂时无法保存');
+        name = request.name;
+        return { id: null };
+      }
+      throw new Error(`Unexpected group action: ${request.action}`);
+    },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const action = (value) => h.root.querySelector(`button[data-action="${value}"]`);
+  const form = () => h.root.querySelector('form[data-form="group-rename"]');
+  const input = () => form().querySelector('#group-rename-name');
+  const changeName = (value) => { input().value = value; input().dispatch('input'); };
+  const renames = () => h.calls.filter(({ args }) => args?.request?.action === 'rename').map(({ args }) => args.request);
+  action('group-open').dispatch('click');
+  await flush();
+  action('group-open-info').dispatch('click');
+  assert.equal(action('group-open-rename'), null);
+  owner = true;
+  h.emit('dropcat-state-changed');
+  await flush();
+  action('group-open-rename').dispatch('click');
+  assert.equal(input().value, '原群名');
+  for (const invalid of ['  ', '群'.repeat(43)]) {
+    changeName(invalid);
+    assert.equal(form().querySelector('button[type="submit"]').disabled, true);
+    form().dispatch('submit');
+    assert.deepEqual(renames(), []);
+  }
+  changeName('  新群名  ');
+  form().dispatch('submit');
+  await flush();
+  assert.match(form().textContent, /暂时无法保存/);
+  assert.equal(input().value.trim(), '新群名');
+  assert.equal(h.root.querySelector('.top-bar').querySelector('h1').textContent, '原群名');
+  reject = false;
+  form().dispatch('submit');
+  await flush();
+  assert.equal(form(), null);
+  assert.equal(h.root.querySelector('.top-bar').querySelector('h1').textContent, '新群名');
+  assert.equal(h.root.querySelector('[data-group-row="g"]').querySelector('.device-title').textContent, '新群名');
+  assert.deepEqual(renames(), Array(2).fill({ action: 'rename', group_id: 'g', name: '新群名' }));
+});
+
+test('仅群主可添加成员，遵守名额和历史成员限制并显示入群通知', async (t) => {
+  let isOwner = false;
+  let slots = 1;
+  let added = false;
+  const h = createHarness({ handlers: {
+    group_request: ({ request }) => {
+      if (request.action === 'list') return { groups: [{ id: 'g', name: '项目群' }], candidates: [
+        { id: 'member', name: '现有成员' }, { id: 'former', name: '已退出' },
+        { id: 'old-app', name: '旧客户端', add_unavailable_reason: '对方需升级后才能加入已有群聊' },
+        { id: 'old-offline', name: '旧版离线设备', unavailable_reason: '对方版本不支持群聊，请升级' },
+        { id: 'unknown', name: '未验证的设备', unavailable_reason: '协议版本未知，请让对方上线验证' },
+        { id: 'unpaired', name: '未配对的设备', unavailable_reason: '未配对' },
+        { id: 'offline', name: '离线设备', unavailable_reason: null }, { id: 'new', name: '其他设备' },
+      ] };
+      if (request.action === 'timeline') return {
+        name: '项目群', status: 'active', local_id: isOwner ? 'owner' : 'member', owner_id: 'owner',
+        member_slots_available: isOwner ? slots : undefined, members: [
+          { id: 'member', name: '现有成员', state: 'active' }, { id: 'former', name: '已退出', state: 'left' },
+          ...(added ? [{ id: 'offline', name: '离线设备', state: 'active' }] : []),
+        ], events: added ? [{ id: 'added', kind: 'group_members_added', payload: { text: '群主添加了离线设备' } }] : [],
+      };
+      if (request.action === 'add_members') { added = true; slots = 0; return { id: null }; }
+      throw new Error(`Unexpected group action: ${request.action}`);
+    },
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const action = (name) => h.root.querySelector(`button[data-action="${name}"]`);
+  const form = () => h.root.querySelector('form[data-form="group-add"]');
+  const member = (id) => form().querySelector(`input[data-group-member="${id}"]`);
+  action('group-open').dispatch('click');
+  await flush();
+  action('layout-compact').dispatch('click');
+  action('group-open-info').dispatch('click');
+  assert.equal(action('group-open-add'), null);
+  isOwner = true;
+  h.emit('dropcat-state-changed');
+  await flush();
+  assert.equal(h.root.querySelector('.page-scroll').querySelector('[data-action="group-open-add"]'), null);
+  action('group-open-add').dispatch('click');
+  assert.equal(form(), h.root.querySelector('#group-info').querySelector('form[data-form="group-add"]'));
+  member('offline').checked = true;
+  member('offline').dispatch('change');
+  action('group-close-info').dispatch('click');
+  assert.equal(form(), null);
+  assert.equal(h.calls.some(({ args }) => args?.request?.action === 'add_members'), false);
+  action('group-open-info').dispatch('click');
+  action('group-open-add').dispatch('click');
+  assert.equal(member('offline').checked, false);
+  assert.equal(member('member'), null);
+  assert.equal(member('former'), null);
+  assert.equal(member('old-app').disabled, true);
+  assert.match(member('old-app').parentNode.textContent, /需升级后才能加入已有群聊/);
+  assert.equal(member('old-offline').disabled, true);
+  assert.match(member('old-offline').parentNode.textContent, /版本不支持群聊/);
+  assert.equal(member('unknown').disabled, true);
+  assert.match(member('unknown').parentNode.textContent, /上线验证/);
+  assert.equal(member('unpaired').disabled, true);
+  assert.match(member('unpaired').parentNode.textContent, /未配对/);
+  assert.equal(member('offline').disabled, false);
+  member('offline').checked = true;
+  member('offline').dispatch('change');
+  assert.equal(member('new').disabled, true);
+  form().dispatch('submit');
+  await flush();
+  assert.deepEqual(h.calls.find(({ args }) => args?.request?.action === 'add_members')?.args.request,
+    { action: 'add_members', group_id: 'g', members: ['offline'] });
+  assert.equal(form(), null);
+  assert.match(h.root.querySelector('.group-members').textContent, /离线设备/);
+  assert.equal(h.root.querySelector('.group-system-event').textContent, '群主添加了离线设备');
+  action('group-open-add').dispatch('click');
+  assert.match(form().textContent, /剩余 0 个名额/);
+  assert.equal(member('offline'), null);
+  assert.equal(member('new').disabled, true);
+  assert.equal(form().querySelector('button[type="submit"]').disabled, true);
+});
+
+test('群聊输入区沿用单聊键盘、粘贴、文件与表情交互，但只调用群聊发送', async (t) => {
+  let clipboardPaths = [];
+  let nativeImage = null;
+  let picked = [];
+  let resolveSend;
+  const h = createHarness({ handlers: {
+    group_request: ({ request }) => {
+      if (request.action === 'list') return { groups: [{ id: 'g', name: '项目群' }], candidates: [] };
+      if (request.action === 'timeline') return { name: '项目群', status: 'active', local_id: 'member', owner_id: 'owner', members: [], events: [] };
+      if (request.action === 'send') return new Promise((resolve) => { resolveSend = resolve; });
+      if (request.action === 'share' || request.action === 'sticker') return { id: 'sent' };
+      throw new Error(`Unexpected group action: ${request.action}`);
+    },
+    clipboard_file_paths: () => clipboardPaths,
+    clipboard_image_path: () => nativeImage,
+    save_pasted_image: () => 'C:\\temp\\paste.png',
+    pick_files: () => picked,
+    sticker_packs: () => [{ builtin: true, name: '默认表情', entries: [{ hash: 'face', title: '笑脸' }] }],
+    sticker_thumb: () => 'data:image/png;base64,AA==',
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const action = (name) => h.root.querySelector(`button[data-action="${name}"]`);
+  const textarea = () => h.root.querySelector('#chat-text');
+  const sent = (action) => h.calls.flatMap(({ args }) => args?.request?.action === action ? [args.request] : []);
+  action('group-open').dispatch('click');
+  await flush();
+  assert.ok(h.root.querySelector('.page-footer').contains(textarea()));
+  action('toggle-markdown').dispatch('click');
+  textarea().dispatch('paste', { clipboardData: { getData: () => '\n**群消息**  \n' } });
+  await flush();
+  assert.equal(textarea().value, '\n**群消息**  \n');
+  assert.equal(textarea().dispatch('keydown', { key: 'Enter', shiftKey: true }).defaultPrevented, false);
+  assert.equal(textarea().dispatch('keydown', { key: 'Enter', isComposing: true }).defaultPrevented, false);
+  assert.equal(sent('send').length, 0);
+  textarea().dispatch('keydown', { key: 'Enter' });
+  assert.deepEqual(sent('send'), [{ action: 'send', group_id: 'g', text: '\n**群消息**  \n', markdown: true }]);
+  textarea().value = '正在输入的新内容';
+  textarea().dispatch('input');
+  resolveSend({ id: 'sent' });
+  await flush();
+  assert.equal(textarea().value, '正在输入的新内容');
+  assert.equal(action('toggle-markdown').getAttribute('aria-pressed'), 'true');
+
+  picked = ['C:\\picked\\a.txt', 'C:\\picked\\b.txt'];
+  action('pick-composer-files').dispatch('click');
+  await flush();
+  picked = ['C:\\picked\\c.png'];
+  action('pick-composer-images').dispatch('click');
+  await flush();
+  h.emit('dropcat-file-drop', { paths: ['C:\\dropped\\d.txt'] });
+  await flush();
+  clipboardPaths = ['C:\\clipboard\\e.txt'];
+  textarea().dispatch('paste', { clipboardData: { getData: () => '' } });
+  await flush();
+  clipboardPaths = [];
+  const image = { type: 'image/png', arrayBuffer: async () => new Uint8Array([1, 2]).buffer };
+  textarea().dispatch('paste', { clipboardData: { files: [image], getData: () => '' } });
+  await flush();
+  assert.deepEqual(h.calls.find(({ cmd }) => cmd === 'save_pasted_image')?.args, { data: [1, 2], extension: 'png' });
+  nativeImage = 'C:\\temp\\native.png';
+  textarea().dispatch('paste', { clipboardData: { getData: () => '' } });
+  await flush();
+  assert.deepEqual(sent('share').map(({ group_id, path, image }) => [group_id, path, image]), [
+    ['g', 'C:\\picked\\a.txt', false], ['g', 'C:\\picked\\b.txt', false], ['g', 'C:\\picked\\c.png', true],
+    ['g', 'C:\\dropped\\d.txt', false], ['g', 'C:\\clipboard\\e.txt', false], ['g', 'C:\\temp\\paste.png', true],
+    ['g', 'C:\\temp\\native.png', true],
+  ]);
+  action('toggle-sticker-picker').dispatch('click');
+  await flush();
+  const sticker = action('send-sticker');
+  assert.equal(sticker.getAttribute('aria-label'), '笑脸');
+  sticker.dispatch('click');
+  await flush();
+  assert.deepEqual(sent('sticker'), [{ action: 'sticker', group_id: 'g', hash: 'face' }]);
+  assert.equal(h.calls.some(({ cmd }) => ['send_message', 'send_files', 'send_images', 'send_sticker'].includes(cmd)), false);
+});
+
+test('异步剪贴板内容不会误发到切换后的会话', async (t) => {
+  let resolveClipboard;
+  const h = createHarness({ handlers: {
+    group_request: ({ request }) => request.action === 'list'
+      ? { groups: [{ id: 'g', name: '项目群' }], candidates: [] }
+      : { name: '项目群', status: 'active', local_id: 'member', owner_id: 'owner', members: [], events: [] },
+    clipboard_file_paths: () => new Promise((resolve) => { resolveClipboard = resolve; }),
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="group-open"]').dispatch('click');
+  await flush();
+  h.root.querySelector('#chat-text').dispatch('paste', { clipboardData: { getData: () => '' } });
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('.page-host').dataset.page, 'chat');
+  resolveClipboard(['C:\\temp\\group-only.txt']);
+  await flush();
+  assert.equal(h.calls.some(({ cmd, args }) => cmd === 'send_files' || args?.request?.action === 'share'), false);
 });
 
 test('Markdown draft sends raw text and resets only after an unchanged successful send', async (t) => {
@@ -2186,7 +2934,9 @@ test('composer uses one input box, keeps send at bottom-right, and pastes files 
   await flush();
 
   assert.ok(h.root.querySelector('.chat-composer-box'));
-  assert.equal(h.root.querySelector('button[data-action="pick-files"]'), null);
+  h.root.querySelector('button[data-action="pick-composer-files"]').dispatch('click');
+  await flush();
+  assert.ok(h.calls.some(({ cmd, args }) => cmd === 'send_files' && args.peerId === 'dev-online' && args.paths[0] === 'C:\\temp\\hello.txt'));
   const send = h.root.querySelector('#send-message-button');
   assert.equal(send.disabled, true);
   assert.equal(h.root.querySelector('.chat-format-btn').disabled, false);
@@ -2260,6 +3010,112 @@ test('unpaired device session can be cleared via context menu and removed from t
   await flush();
   assert.ok(h.calls.some((c) => c.cmd === 'clear_session' && c.args.peerId === 'dev-offline'));
   h.win.triggerBeforeUnload();
+});
+
+test('desktop conversation divider clamps dragging and keyboard resize to half the window', async (t) => {
+  let width = 960;
+  let requested = 272;
+  const h = createHarness({ getElementBounds: (node) => {
+    if (node.className === 'workspace') return { width };
+    if (node.className === 'sidebar-pane') return { width: Math.min(requested, width / 2) };
+  } });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  const workspace = h.root.querySelector('.workspace');
+  const divider = h.root.querySelector('.conversation-divider');
+  workspace.style.setProperty = (name, value) => {
+    assert.equal(name, '--conversation-width');
+    requested = parseFloat(value);
+  };
+  let captured;
+  divider.setPointerCapture = (id) => { captured = id; };
+  divider.hasPointerCapture = (id) => captured === id;
+  divider.releasePointerCapture = () => { captured = undefined; };
+  const pointer = (type, x, id = 1) => divider.dispatch(type, { button: 0, pointerId: id, clientX: x });
+  const actual = () => Number(divider.getAttribute('aria-valuenow'));
+  assert.equal(actual(), 272);
+  pointer('pointerdown', 275);
+  assert.equal(captured, 1);
+  pointer('pointermove', 410, 2);
+  assert.equal(actual(), 272);
+  pointer('pointermove', 410);
+  assert.equal(actual(), 407);
+  pointer('pointermove', 800);
+  assert.equal(actual(), 480);
+  pointer('pointercancel', 800);
+  assert.equal(captured, undefined);
+  pointer('pointermove', 250);
+  assert.equal(actual(), 480);
+
+  width = 761;
+  h.win.resize(width, 680);
+  assert.equal(actual(), 380);
+  divider.dispatch('keydown', { key: 'Home' });
+  assert.equal(actual(), 200);
+  divider.dispatch('keydown', { key: 'ArrowRight' });
+  assert.equal(actual(), 216);
+  pointer('pointerdown', 219);
+  h.root.querySelector('[data-action="layout-compact"]').dispatch('click');
+  assert.equal(divider.hidden, true);
+  assert.equal(captured, undefined);
+  divider.dispatch('keydown', { key: 'End' });
+  h.root.querySelector('[data-action="layout-desktop"]').dispatch('click');
+  assert.equal(divider.hidden, false);
+  assert.equal(actual(), 216);
+});
+
+test('startup restores the saved mode and size, and each mode keeps its own dimensions', async (t) => {
+  const storage = new Map([
+    ['dropcat.ui.layoutMode', 'compact'],
+    ['dropcat.ui.windowSize.compact', JSON.stringify({ width: 512, height: 600 })],
+    ['dropcat.ui.windowSize.desktop', JSON.stringify({ width: 1180, height: 760 })],
+  ]);
+  const localStorage = { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+  const h = createHarness({ localStorage });
+  t.after(() => h.win.triggerBeforeUnload());
+  assert.equal(h.root.querySelector('.shell').dataset.layout, 'compact');
+  await h.app.ready;
+  const layoutCalls = () => h.calls.filter(({ cmd }) => cmd === 'set_window_layout_mode').map(({ args }) => args);
+  assert.deepEqual(layoutCalls(), [{ mode: 'compact', width: 512, height: 600, initialize: true }]);
+  h.win.resize(560, 620);
+  await flush();
+  h.root.querySelector('[data-action="layout-desktop"]').dispatch('click');
+  await flush();
+  assert.deepEqual(layoutCalls()[1], { mode: 'desktop', width: 1180, height: 760, initialize: false });
+  h.win.resize(1200, 780);
+  await flush();
+  h.win.triggerBeforeUnload();
+  assert.equal(storage.get('dropcat.ui.layoutMode'), 'desktop');
+  const reopened = createHarness({ localStorage });
+  t.after(() => reopened.win.triggerBeforeUnload());
+  await reopened.app.ready;
+  assert.equal(reopened.root.querySelector('.shell').dataset.layout, 'desktop');
+  assert.deepEqual(reopened.calls.find(({ cmd }) => cmd === 'set_window_layout_mode')?.args,
+    { mode: 'desktop', width: 1200, height: 780, initialize: true });
+  reopened.root.querySelector('[data-action="layout-compact"]').dispatch('click');
+  await flush();
+  assert.deepEqual(reopened.calls.filter(({ cmd }) => cmd === 'set_window_layout_mode').at(-1)?.args,
+    { mode: 'compact', width: 560, height: 620, initialize: false });
+});
+
+test('clear chat history uses an accessible icon and still needs confirmation', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('[data-device="dev-online"]').dispatch('click');
+  await flush();
+  const click = (action) => h.root.querySelector(`[data-action="${action}"]`).dispatch('click');
+  const clear = h.root.querySelector('[data-action="ask-clear"]');
+  assert.equal(clear.getAttribute('aria-label'), '清空记录');
+  assert.ok(clear.querySelector('svg'));
+  click('ask-clear');
+  assert.equal(h.calls.some(({ cmd }) => cmd === 'clear_history'), false);
+  click('cancel-clear');
+  assert.equal(h.root.querySelector('[data-action="clear-history"]'), null);
+  click('ask-clear');
+  click('clear-history');
+  await flush();
+  assert.deepEqual(h.calls.filter(({ cmd }) => cmd === 'clear_history').map(({ args }) => args), [{ peerId: 'dev-online' }]);
 });
 
 test('desktop and compact layout modes switch from top bar, persist, and toggle sidebar/back button', async () => {

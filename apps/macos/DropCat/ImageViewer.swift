@@ -282,17 +282,26 @@ enum ImageViewerAssetLoader {
         guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
             return 0.1
         }
-        let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any]
         let png = props[kCGImagePropertyPNGDictionary] as? [CFString: Any]
         let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any]
-        let raw = (gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
-            ?? (gif?[kCGImagePropertyGIFDelayTime] as? Double)
+        let raw = gifDelay(properties: props)
             ?? (png?[kCGImagePropertyAPNGUnclampedDelayTime] as? Double)
             ?? (png?[kCGImagePropertyAPNGDelayTime] as? Double)
             ?? (webp?[kCGImagePropertyWebPUnclampedDelayTime] as? Double)
             ?? (webp?[kCGImagePropertyWebPDelayTime] as? Double)
             ?? 0.1
         return max(0.02, raw)
+    }
+
+    static func gifFrameDelay(source: CGImageSource, index: Int) -> TimeInterval {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+        return max(0.02, gifDelay(properties: properties) ?? 0.1)
+    }
+
+    private static func gifDelay(properties: [CFString: Any]?) -> TimeInterval? {
+        let gif = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        return (gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+            ?? (gif?[kCGImagePropertyGIFDelayTime] as? Double)
     }
 }
 

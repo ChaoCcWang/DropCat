@@ -43,6 +43,22 @@ use crate::{CoreError, DeviceId, EventSequence};
 
 const EVENT_BUFFER_LIMIT: usize = 64;
 
+pub(crate) fn group_candidate_unavailable_reason(
+    pairing_state: PairingState,
+    protocol_minor: Option<u16>,
+    required_minor: u16,
+) -> Option<&'static str> {
+    if pairing_state != PairingState::Available {
+        return Some("尚未配对");
+    }
+    match protocol_minor {
+        None => Some("协议版本未知，请让对方上线验证"),
+        Some(minor) if minor < crate::wire::GROUP_CHAT_MINOR => Some("对方版本不支持群聊，请升级"),
+        Some(minor) if minor < required_minor => Some("对方需升级后才能加入已有群聊"),
+        Some(_) => None,
+    }
+}
+
 /// 跨 FFI 传递的配对持久化状态码；不代表当前连接已通过身份认证。
 pub const PAIRING_STATE_NONE: u8 = 0;
 pub const PAIRING_STATE_PENDING_CONFIRMATION: u8 = 1;
@@ -252,6 +268,7 @@ pub struct StoredDeviceSnapshot {
 struct ServiceState {
     storage: Storage,
     device_relay_can_forward: bool,
+    device_avatar_revision: u64,
     pairing_window: u64,
     sequence: u64,
     event_sequences: VecDeque<u64>,
@@ -282,6 +299,25 @@ impl ServiceState {
             _ => PollResult::ResyncRequired { current },
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum GroupRequest {
+    List,
+    Timeline { group_id: String, limit: Option<usize> },
+    Create { name: String, members: Vec<String> },
+    AddMembers { group_id: String, members: Vec<String> },
+    Rename { group_id: String, name: String },
+    SetPinned { group_id: String, pinned: bool },
+    Send { group_id: String, text: String, markdown: bool },
+    Share { group_id: String, path: PathBuf, image: bool },
+    Sticker { group_id: String, hash: String },
+    Download { group_id: String, file_id: String, destination: PathBuf },
+    Read { group_id: String, through: i64, #[serde(default)] seen: Vec<String> },
+    Leave { group_id: String },
+    Transfer { group_id: String, successor_id: String },
+    Dissolve { group_id: String },
 }
 
 /// 应用级核心服务：串行管理唯一的 SQLite 存储连接并维护单调事件序号。
@@ -365,6 +401,7 @@ impl CoreService {
             state: Mutex::new(ServiceState {
                 storage,
                 device_relay_can_forward,
+                device_avatar_revision: 0,
                 pairing_window: 0,
                 sequence: 0,
                 event_sequences: VecDeque::with_capacity(EVENT_BUFFER_LIMIT),
@@ -608,6 +645,263 @@ impl CoreService {
         })
     }
 
+    pub(crate) fn is_group_peer_spki(&self, spki: &[u8]) -> bool {
+        let Ok(id) = crate::tls_identity::device_id_from_p256_spki(spki) else { return false };
+        self.with_group_storage(|s| {
+            let peer = s.has_group_transport_peer(&id.to_string(), spki).map_err(|_| CoreError::Unavailable)?;
+            Ok((peer, false))
+        }).unwrap_or(false)
+    }
+
+    pub(crate) fn with_group_storage<T>(
+        &self,
+        f: impl FnOnce(&mut Storage) -> Result<(T, bool), CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let (result, changed) = f(&mut guard.storage)?;
+        if changed {
+            guard.record_change();
+        }
+        Ok(result)
+    }
+
+    fn group_membership_notice(record: &dropcat_storage::groups::StoredGroupManifest) -> Result<Option<serde_json::Value>, StorageError> {
+        let manifest: crate::group_crypto::GroupManifest = serde_json::from_str(&record.manifest_json)
+            .map_err(|_| StorageError::MessageConflict)?;
+        let owner = manifest.member_by_id(&record.signer_device_id).ok_or(StorageError::NotFound)?;
+        let added = manifest.members.iter().filter(|m| m.device_id != owner.device_id && m.joined_epoch == record.epoch)
+            .map(|m| m.display_name.as_str()).collect::<Vec<_>>();
+        let (kind, text) = match (record.epoch, added.is_empty()) {
+            (1, true) => ("group_created", format!("{}创建了群聊", owner.display_name)),
+            (_, false) => (if record.epoch == 1 { "group_created" } else { "group_members_added" },
+                format!("{}邀请{}加入群聊", owner.display_name, added.join("，"))),
+            _ => return Ok(None),
+        };
+        let id = if record.epoch == 1 { format!("{}:created", record.group_id) }
+            else { format!("{}:added:{}", record.group_id, record.epoch) };
+        Ok(Some(serde_json::json!({"id": id, "sender_id": "", "kind": kind, "payload": {"text": text},
+            "created_at": record.created_at})))
+    }
+
+    pub fn group_request(
+        &self,
+        runtime: Option<&LanRuntime>,
+        request: GroupRequest,
+    ) -> Result<serde_json::Value, CoreError> {
+        use dropcat_storage::groups::{GroupEventKind, GroupStatus};
+        use serde_json::json;
+        let read = |error: StorageError| {
+            if matches!(error, StorageError::NotFound) { CoreError::InvalidInput } else { CoreError::Unavailable }
+        };
+        match request {
+            GroupRequest::List => {
+                let local = runtime.map(|r| r.local_device_id().to_string());
+                let online = runtime.map(LanRuntime::online_group_protocol_minors).transpose()?.unwrap_or_default();
+                self.with_storage(|s| {
+                    let groups = s.list_groups()?.into_iter().filter(|g| g.status != GroupStatus::Dissolved).map(|g| {
+                        let unread = local.as_deref().map_or(Ok(0), |id| {
+                            s.group_unread_and_backfill_counts(&g.id, id).map(|(unread, _)| unread)
+                        })?;
+                        let message = s.latest_group_message(&g.id)?;
+                        let mut notice = None;
+                        if message.as_ref().is_none_or(|m| g.updated_at > m.timestamp_ms) {
+                            for record in s.list_group_manifests_from(&g.id, 1)?.iter().rev() {
+                                if message.as_ref().is_some_and(|m| record.created_at <= m.timestamp_ms) { break; }
+                                if let Some(event) = Self::group_membership_notice(record)? {
+                                    notice = Some((record.created_at, event));
+                                    break;
+                                }
+                            }
+                        }
+                        let (latest_timestamp_ms, latest_preview, latest_sender) = match (notice, message) {
+                            (Some((ts, event)), _) => (ts, format_preview_text(event["payload"]["text"].as_str().unwrap_or_default()), None),
+                            (None, Some(m)) => {
+                                let text = m.text.as_deref().unwrap_or_default();
+                                let preview = match m.kind {
+                                    GroupEventKind::Image => format_preview_text(&format!("[图片] {text}")),
+                                    GroupEventKind::File => format_preview_text(&format!("[文件] {text}")),
+                                    GroupEventKind::Sticker => format_preview_text(&format!("[贴纸] {text}")),
+                                    _ => format_preview_text(m.text.as_deref().unwrap_or("等待同步消息密钥")),
+                                };
+                                let sender = if local.as_deref() == Some(m.sender_id.as_str()) {
+                                    "我".to_owned()
+                                } else {
+                                    let name = m.sender_name.as_deref().map(format_preview_text).unwrap_or_default();
+                                    if name.is_empty() { m.sender_id.chars().take(12).collect() } else { name }
+                                };
+                                (m.timestamp_ms, preview, Some(sender))
+                            }
+                            (None, None) => (g.created_at, String::new(), None),
+                        };
+                        Ok(json!({"id": g.id, "name": g.name, "owner_id": g.owner_device_id,
+                            "status": g.status.as_str(), "unread": unread, "latest_timestamp_ms": latest_timestamp_ms,
+                            "latest_preview": latest_preview, "latest_sender": latest_sender, "pinned_at_ms": g.pinned_at}))
+                    }).collect::<Result<Vec<_>, StorageError>>()?;
+                    let candidates = s.devices_with_protocol_minor()?.into_iter().map(|(d, last_minor)| {
+                        let minor = online.get(&d.id).copied().or(last_minor);
+                        let unavailable = group_candidate_unavailable_reason(d.pairing_state, minor, crate::wire::GROUP_CHAT_MINOR);
+                        let add_unavailable = if unavailable.is_none() {
+                            group_candidate_unavailable_reason(d.pairing_state, minor, crate::wire::GROUP_MEMBER_ADD_MINOR)
+                        } else { None };
+                        let name = d.note.as_deref().filter(|note| !note.trim().is_empty())
+                            .map_or_else(|| d.name.clone(), |note| format!("{} ({})", note.trim(), d.name));
+                        json!({"id": d.id, "name": name, "unavailable_reason": unavailable,
+                            "add_unavailable_reason": add_unavailable})
+                    }).collect::<Vec<_>>();
+                    Ok(json!({"local_id": local, "groups": groups, "candidates": candidates}))
+                }, false).map(|(v, _)| v).map_err(read)
+            }
+            GroupRequest::Timeline { group_id, limit } => {
+                let local = runtime.map(|r| r.local_device_id().to_string());
+                let online = runtime.map(|r| r.group_online_ids(&group_id)).transpose()?.unwrap_or_default();
+                self.with_storage(|s| {
+                    let g = s.get_group(&group_id)?.ok_or(StorageError::NotFound)?;
+                    let roster = s.list_group_members(&group_id)?;
+                    let mut members = Vec::with_capacity(roster.len());
+                    for m in &roster {
+                        members.push(json!({"id": m.device_id, "name": m.display_name, "state": m.state.as_str(),
+                            "online": online.contains(&m.device_id),
+                            "joined": local.as_deref() == Some(m.device_id.as_str())
+                                || s.has_group_subkey_cert(&group_id, &m.device_id)?,
+                            "paired": s.device(&m.device_id)?.is_some_and(|d| d.pairing_state == PairingState::Available)}));
+                    }
+                    let events = s.list_group_timeline(&group_id, limit.unwrap_or(100).clamp(1, 500))?;
+                    let backfilled = local.as_deref().map_or(Ok(0), |id| s.group_unread_and_backfill_counts(&group_id, id).map(|(_, count)| count))?;
+                    let read_state = s.get_group_read_state(&group_id)?;
+                    let local_slot = g.local_slot.filter(|_| g.status == GroupStatus::Active && local.is_some());
+                    let mut read_pending_ids = Vec::new();
+                    let mut backfill_target = None;
+                    let manifests = s.list_group_manifests_from(&group_id, 1)?;
+                    let mut notices = Vec::new();
+                    for record in &manifests {
+                        if let Some(notice) = Self::group_membership_notice(record)? {
+                            notices.push((record.created_at, notice));
+                        }
+                    }
+                    notices.sort_by_key(|(at, _)| *at);
+                    let latest = events.last().map(|e| e.hlc_ms).max(notices.last().map(|(at, _)| *at));
+                    let mut visible = Vec::with_capacity(events.len() + notices.len());
+                    let mut notices = notices.into_iter().peekable();
+                    for e in events {
+                        while notices.peek().is_some_and(|(at, _)| *at <= e.hlc_ms) {
+                            visible.push(notices.next().unwrap().1);
+                        }
+                        let payload = e.plaintext_json.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                        let asset = match payload.as_ref().and_then(|p| p["file_id"].as_str()) {
+                            Some(file) => s.get_group_asset(&group_id, file)?.filter(|a| a.owner_device_id == e.sender_id)
+                                .map(|a| json!({"id": a.file_id, "size": a.size, "sha256": a.sha256, "mime": a.mime,
+                                    "state": if a.state == dropcat_storage::groups::GroupAssetState::Available
+                                        && !a.local_path.as_deref().is_some_and(|p| Path::new(p).is_file()) { "file_missing" } else { a.state.as_str() }})),
+                            None => None,
+                        };
+                        let markdown = if e.event_kind == GroupEventKind::Markdown {
+                            payload.as_ref().and_then(|p| p["text"].as_str()).and_then(crate::markdown::parse)
+                        } else { None };
+                        let id = format!("{}:{}", e.sender_id, e.msg_id);
+                        let own = local.as_deref() == Some(e.sender_id.as_str());
+                        let mut read_members = None;
+                        if e.event_kind.is_message() {
+                            if own {
+                                let mask = s.group_message_read_mask(&e)?;
+                                read_members = Some(roster.iter().filter(|m| m.member_slot != e.sender_slot
+                                    && m.joined_epoch <= e.epoch && m.removed_at_epoch.is_none_or(|removed| e.epoch < removed))
+                                    .map(|m| json!({"id": m.device_id, "name": m.display_name, "read": mask & (1u64 << m.member_slot) != 0}))
+                                    .collect::<Vec<_>>());
+                            } else {
+                                if payload.is_some() {
+                                    if let Some(slot) = local_slot {
+                                        if s.group_message_read_mask(&e)? & (1u64 << slot) == 0 {
+                                            read_pending_ids.push(id.clone());
+                                        }
+                                    }
+                                }
+                                if backfilled > 0 && backfill_target.is_none()
+                                    && read_state.is_some_and(|state| e.received_at > state.last_read_received_at && e.hlc_ms <= state.last_read_hlc_ms)
+                                {
+                                    backfill_target = Some(id.clone());
+                                }
+                            }
+                        }
+                        visible.push(json!({"id": id, "sender_id": e.sender_id,
+                            "kind": e.event_kind.as_str(), "payload": payload, "asset": asset, "markdown": markdown,
+                            "created_at": e.hlc_ms, "read_members": read_members}));
+                    }
+                    visible.extend(notices.map(|(_, notice)| notice));
+                    let active_members = roster.iter().filter(|m| m.removed_at_epoch.is_none()).count();
+                    let member_slots_available = (g.status == GroupStatus::Active && local.as_deref() == Some(g.owner_device_id.as_str()))
+                        .then(|| crate::group_crypto::MAX_ACTIVE_GROUP_MEMBERS.saturating_sub(active_members)
+                            .min(crate::group_crypto::MAX_GROUP_MEMBERS.saturating_sub(members.len())));
+                    Ok(json!({"id": g.id, "name": g.name, "owner_id": g.owner_device_id, "status": g.status.as_str(),
+                        "member_slots_available": member_slots_available,
+                        "local_id": local, "members": members, "events": visible, "latest": latest,
+                        "read_pending": !read_pending_ids.is_empty(), "read_pending_ids": read_pending_ids,
+                        "backfilled": backfilled, "backfill_target": backfill_target, "control_pending": g.pending_control_epoch.is_some()}))
+                }, false).map(|(v, _)| v).map_err(read)
+            }
+            GroupRequest::SetPinned { group_id, pinned } => {
+                self.set_group_pinned(&group_id, pinned)?;
+                Ok(json!({}))
+            }
+            GroupRequest::Read { group_id, through, seen } => {
+                if !seen.is_empty() {
+                    runtime.ok_or(CoreError::Unavailable)?.record_group_reads(&group_id, through, &seen)?;
+                }
+                self.mark_group_read(&group_id, through)?;
+                Ok(json!({}))
+            }
+            action => {
+                let rt = runtime.ok_or(CoreError::Unavailable)?;
+                let id = match action {
+                    GroupRequest::Create { name, members } => Some(rt.create_group(&name, &members)?),
+                    GroupRequest::AddMembers { group_id, members } => { rt.add_group_members(&group_id, &members)?; None }
+                    GroupRequest::Rename { group_id, name } => { rt.rename_group(&group_id, &name)?; None }
+                    GroupRequest::Send { group_id, text, markdown } => Some(rt.send_group_text(&group_id, &text, markdown)?),
+                    GroupRequest::Share { group_id, path, image } => Some(rt.send_group_attachment(&group_id, &path, image)?),
+                    GroupRequest::Sticker { group_id, hash } => Some(rt.send_group_sticker(&group_id, &hash)?),
+                    GroupRequest::Download { group_id, file_id, destination } => {
+                        rt.fetch_group_attachment(&group_id, &file_id, &destination)?;
+                        None
+                    }
+                    GroupRequest::Leave { group_id } => { rt.leave_group(&group_id)?; None }
+                    GroupRequest::Transfer { group_id, successor_id } => { rt.transfer_group_and_leave(&group_id, &successor_id)?; None }
+                    GroupRequest::Dissolve { group_id } => { rt.dissolve_group(&group_id)?; None }
+                    GroupRequest::List | GroupRequest::Timeline { .. } | GroupRequest::Read { .. }
+                    | GroupRequest::SetPinned { .. } => unreachable!(),
+                };
+                Ok(json!({"id": id}))
+            }
+        }
+    }
+
+    pub fn set_group_pinned(&self, group_id: &str, pinned: bool) -> Result<EventSequence, CoreError> {
+        if group_id.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        let pinned_at = pinned.then(crate::lan_runtime::current_unix_millis);
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        if !guard.storage.set_group_pinned(group_id, pinned_at).map_err(|_| CoreError::Unavailable)? {
+            return Err(CoreError::InvalidInput);
+        }
+        Ok(guard.record_change())
+    }
+
+    pub fn mark_group_read(
+        &self,
+        group_id: &str,
+        last_read_hlc_ms: i64,
+    ) -> Result<EventSequence, CoreError> {
+        if group_id.is_empty() {
+            return Err(CoreError::InvalidInput);
+        }
+        let now = crate::lan_runtime::current_unix_millis();
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        guard
+            .storage
+            .mark_group_read(group_id, last_read_hlc_ms.max(0), now)
+            .map_err(|_| CoreError::Unavailable)?;
+        Ok(guard.record_change())
+    }
+
     /// 判断该公钥是否为本机曾经配对、随后被主动解除的设备（用于只在握手内送达“已解除配对”通知）。
     pub fn is_revoked_peer_spki(&self, spki: &[u8]) -> bool {
         let Ok(guard) = self.state.lock() else {
@@ -643,12 +937,13 @@ impl CoreService {
         Ok(guard.record_change())
     }
 
-    /// 在对端已通过双向 TLS 认证后更新其展示名与最后已知地址（不改变配对信任状态）。
-    pub fn update_authenticated_peer_endpoint(
+    /// 在双向 TLS 认证后更新展示名、地址和握手协议次版本（不改变配对信任状态）。
+    pub(crate) fn update_authenticated_peer_endpoint(
         &self,
         device_id: &str,
         display_name: &str,
         address: Option<String>,
+        protocol_minor: Option<u16>,
     ) -> Result<EventSequence, CoreError> {
         let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
         let Some(mut device) = guard
@@ -682,7 +977,7 @@ impl CoreService {
         }
         guard
             .storage
-            .save_device(&device)
+            .update_authenticated_device(&device, protocol_minor)
             .map_err(|_| CoreError::Unavailable)?;
         Ok(guard.record_change())
     }
@@ -1708,6 +2003,63 @@ impl CoreService {
         Ok(summaries)
     }
 
+    pub fn device_avatar_revision(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.device_avatar_revision)
+    }
+
+    pub fn device_avatars(&self) -> Result<Vec<dropcat_storage::DeviceAvatar>, StorageError> {
+        self.state.lock().expect("CoreService mutex should not be poisoned").storage.device_avatars()
+    }
+
+    pub(crate) fn local_avatar_after(&self, version: i64) -> Result<Option<(i64, Option<Vec<u8>>)>, StorageError> {
+        self.state.lock().expect("CoreService mutex should not be poisoned")
+            .storage.local_device_avatar_after(version)
+    }
+
+    /// Update the local device avatar. `None` restores the default icon.
+    pub fn set_local_avatar(&self, data: Option<&[u8]>, custom: bool) -> Result<(), CoreError> {
+        if (custom && data.is_none()) || data.is_some_and(|bytes| !valid_device_avatar(bytes)) {
+            return Err(CoreError::InvalidInput);
+        }
+        let mut state = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        if state.storage.set_local_device_avatar(data, custom, crate::lan_runtime::current_unix_millis().max(1))
+            .map_err(|_| CoreError::Unavailable)?
+        {
+            state.device_avatar_revision += 1;
+            state.record_change();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn receive_device_avatar(&self, peer: &str, scope: Option<(&str, &str)>, version: i64, data: &[u8]) {
+        use dropcat_storage::groups::{GroupMemberState, GroupStatus};
+        let authorized = |s: &Storage| -> Result<bool, StorageError> {
+            if let Some((group, local)) = scope {
+                Ok(s.get_group(group)?.is_some_and(|g| g.status == GroupStatus::Active)
+                    && s.get_group_member(group, local)?.is_some_and(|m| m.state == GroupMemberState::Active)
+                    && s.get_group_member(group, peer)?.is_some_and(|m| m.state == GroupMemberState::Active))
+            } else {
+                Ok(s.device(peer)?.is_some_and(|d| d.pairing_state == PairingState::Available))
+            }
+        };
+        let should_validate = self.state.lock().is_ok_and(|state| {
+            authorized(&state.storage).unwrap_or(false) && state.storage.peer_avatar_version(peer)
+                .is_ok_and(|previous| previous.is_none_or(|previous| version > previous))
+        });
+        if !should_validate || (!data.is_empty() && !valid_device_avatar(data)) {
+            return;
+        }
+        // Decoding runs off the storage lock. Recheck trust and revision before persisting.
+        if let Ok(mut state) = self.state.lock() {
+            if authorized(&state.storage).unwrap_or(false) && state.storage
+                .set_peer_device_avatar(peer, (!data.is_empty()).then_some(data), version).unwrap_or(false)
+            {
+                state.device_avatar_revision += 1;
+                state.record_change();
+            }
+        }
+    }
+
     /// Authorization to forward for other devices, not authorization to use a relay.
     pub fn can_forward_device_relay(&self) -> bool {
         self.state.lock().is_ok_and(|state| state.device_relay_can_forward)
@@ -1757,6 +2109,37 @@ impl CoreService {
             EventSequence(guard.sequence)
         };
         Ok((value, seq))
+    }
+}
+
+fn valid_device_avatar(bytes: &[u8]) -> bool {
+    use image::{AnimationDecoder, ImageDecoder, ImageFormat};
+    use std::io::Cursor;
+
+    if bytes.len() > dropcat_storage::MAX_DEVICE_AVATAR_BYTES {
+        return false;
+    }
+    let Ok(info) = inspect_sticker_bytes(bytes) else { return false };
+    if info.width > 512 || info.height > 512 || info.frames > 120 {
+        return false;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(8 * 1024 * 1024);
+    match info.mime {
+        StickerMime::Png => {
+            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+            reader.limits(limits);
+            reader.decode().is_ok()
+        }
+        StickerMime::Gif => {
+            let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) else { return false };
+            decoder.set_limits(limits).is_ok() && decoder.into_frames().try_fold(0, |count, frame| {
+                frame.map(|_| count + 1)
+            }).is_ok_and(|count| count == info.frames)
+        }
+        _ => false,
     }
 }
 
@@ -3830,6 +4213,53 @@ pub unsafe extern "C" fn dropcat_core_conversation_summaries(
     0
 }
 
+/// # Safety
+/// `handle` must be valid, or null to query an unavailable handle.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_device_avatar_revision(handle: *const DropCatCoreHandle) -> u64 {
+    handle.as_ref().map_or(0, |handle| handle.service.device_avatar_revision())
+}
+
+/// # Safety
+/// `handle` and `callback` must be valid. Avatar bytes and IDs are borrowed only during the callback.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_device_avatars(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char, *const u8, usize, u8)>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(handle), Some(callback)) = (handle.as_ref(), callback) else { return -1 };
+    let Ok(avatars) = handle.service.device_avatars() else { return -2 };
+    for avatar in avatars {
+        let id = match avatar.device_id.map(CString::new).transpose() {
+            Ok(id) => id,
+            Err(_) => return -2,
+        };
+        callback(context, id.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+            avatar.data.as_ptr(), avatar.data.len(), u8::from(avatar.custom));
+    }
+    0
+}
+
+/// # Safety
+/// `handle` must be valid. Non-null `data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_set_device_avatar(
+    handle: *const DropCatCoreHandle, data: *const u8, len: usize, custom: u8,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else { return -1 };
+    let bytes = match (data.is_null(), len, custom) {
+        (true, 0, 0) => None,
+        (false, 1..=dropcat_storage::MAX_DEVICE_AVATAR_BYTES, 0..=1) => Some(std::slice::from_raw_parts(data, len)),
+        _ => return -1,
+    };
+    match handle.service.set_local_avatar(bytes, custom != 0) {
+        Ok(()) => 0,
+        Err(CoreError::InvalidInput) => -1,
+        Err(_) => -2,
+    }
+}
+
 /// 读取当前持久化的应用设置（默认保存目录、通知开关、开机启动、关闭窗口后台驻留）。
 ///
 /// # Safety
@@ -5380,6 +5810,33 @@ pub unsafe extern "C" fn dropcat_core_send_sticker(
     }
 }
 
+/// Executes a group request and returns JSON through a synchronous callback.
+///
+/// # Safety
+/// The handle, NUL-terminated request, and callback must remain valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_group_request_json(
+    handle: *const DropCatCoreHandle,
+    request: *const c_char,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(handle), Some(callback)) = (handle.as_ref(), callback) else { return -1 };
+    if request.is_null() { return -1; }
+    let Ok(request) = serde_json::from_slice(CStr::from_ptr(request).to_bytes()) else { return -1 };
+    let runtime = current_runtime(handle);
+    match handle.service.group_request(runtime.as_deref(), request) {
+        Ok(result) => {
+            let Ok(response) = CString::new(result.to_string()) else { return -2 };
+            callback(context, response.as_ptr());
+            0
+        }
+        Err(CoreError::InvalidInput) => -1,
+        Err(CoreError::IdentityVerificationFailed) => -3,
+        Err(_) => -2,
+    }
+}
+
 /// Lists sticker packs (built-in first, then custom packs) as a JSON array.
 /// `callback` is invoked synchronously once with the JSON string valid only
 /// for the duration of the call.
@@ -5615,6 +6072,37 @@ mod tests {
     fn create_handle(path: *const c_char) -> *mut DropCatCoreHandle {
         let key = crate::test_database_key();
         unsafe { dropcat_core_create(path, key.as_bytes().as_ptr(), key.as_bytes().len()) }
+    }
+
+    #[test]
+    fn group_pin_request_persists_across_reopen_without_network() {
+        use dropcat_storage::groups::{GroupStatus, StoredGroup};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let key = crate::test_database_key();
+        let open = || CoreService::open(&path, &key).unwrap();
+        let service = open();
+        service.with_storage(|storage| storage.upsert_group(&StoredGroup {
+            id: "group".into(), name: "Project".into(), owner_device_id: "owner".into(),
+            epoch: 1, status: GroupStatus::Active, hub_ids_json: "[]".into(), local_slot: Some(0),
+            pinned_at: None, pending_control_epoch: None, created_at: 1, updated_at: 1,
+        }), false).unwrap();
+        let pin = |service: &CoreService, group_id: &str, pinned: bool| service.group_request(None,
+            serde_json::from_value(json!({"action":"set_pinned", "group_id":group_id, "pinned":pinned})).unwrap());
+        let listed = |service: &CoreService| service.group_request(None, GroupRequest::List).unwrap()["groups"][0]["pinned_at_ms"].clone();
+        assert_eq!(listed(&service), json!(null));
+        assert_eq!(pin(&service, "missing", true), Err(CoreError::InvalidInput));
+        pin(&service, "group", true).unwrap();
+        let time = listed(&service).as_i64().unwrap();
+        assert!(time > 0);
+        drop(service);
+        let service = open();
+        assert_eq!(listed(&service), json!(time));
+        pin(&service, "group", false).unwrap();
+        drop(service);
+        assert_eq!(listed(&open()), json!(null));
     }
 
     #[test]

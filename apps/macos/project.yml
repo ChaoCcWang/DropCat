@@ -16,6 +16,10 @@ targets:
       - path: DropCat
         excludes:
           - Assets.xcassets
+      - path: ../../assets/default-direct-avatar.png
+        buildPhase: resources
+      - path: ../../assets/default-group-avatar.png
+        buildPhase: resources
     info:
       path: DropCat/Info.plist
       properties:
@@ -26,11 +30,11 @@ targets:
         CFBundleDisplayName: DropCat
         CFBundleName: DropCat
         CFBundleIconFile: AppIcon.icns
-        CFBundleShortVersionString: "0.1.19"
+        CFBundleShortVersionString: "0.1.20"
         CFBundleSignature: "????"
         CFBundleSupportedPlatforms:
           - MacOSX
-        CFBundleVersion: "19"
+        CFBundleVersion: "20"
         LSApplicationCategoryType: public.app-category.productivity
         LSHasLocalizedDisplayName: true
         LSMinimumSystemVersion: "13.0"

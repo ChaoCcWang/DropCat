@@ -55,6 +55,13 @@ enum AppLayoutMode: String, CaseIterable, Equatable {
     var savedSizeDefaultsKey: String {
         "dropcat.ui.windowSize.\(rawValue)"
     }
+
+    func savedContentSize(in defaults: UserDefaults = .standard) -> NSSize? {
+        guard let size = defaults.dictionary(forKey: savedSizeDefaultsKey),
+              let width = size["width"] as? Double, let height = size["height"] as? Double,
+              width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+        return NSSize(width: width, height: height)
+    }
 }
 
 enum WindowLayout {
@@ -184,17 +191,6 @@ final class WindowConfigurationView: NSView {
         configure(window)
     }
 
-    private func savedContentSize(for mode: AppLayoutMode) -> NSSize? {
-        let defaults = UserDefaults.standard
-        guard let dict = defaults.dictionary(forKey: mode.savedSizeDefaultsKey),
-              let w = dict["width"] as? Double,
-              let h = dict["height"] as? Double,
-              w > 0, h > 0 else {
-            return nil
-        }
-        return NSSize(width: w, height: h)
-    }
-
     private func saveCurrentContentSize(of window: NSWindow, for mode: AppLayoutMode) {
         guard !window.styleMask.contains(.fullScreen) else { return }
         let content = window.contentRect(forFrameRect: window.frame).size
@@ -256,10 +252,10 @@ final class WindowConfigurationView: NSView {
                 for: layoutMode,
                 in: screen.visibleFrame,
                 frameInsets: insets,
-                savedContentSize: savedContentSize(for: layoutMode)
+                savedContentSize: layoutMode.savedContentSize()
             )
             isTransitioningMode = true
-            window.setFrame(target, display: true)
+            window.setFrame(target, display: window.isVisible)
             isTransitioningMode = false
         }
     }
@@ -278,7 +274,7 @@ final class WindowConfigurationView: NSView {
                 to: mode,
                 in: screen.visibleFrame,
                 frameInsets: insets,
-                savedContentSize: savedContentSize(for: mode)
+                savedContentSize: mode.savedContentSize()
             )
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.25

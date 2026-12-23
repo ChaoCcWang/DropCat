@@ -4,6 +4,28 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import DropCat
 
+@MainActor
+func deviceTestBitmap(width: Int, height: Int, color: NSColor, format: NSBitmapImageRep.FileType = .png) throws -> Data {
+    let rep = try XCTUnwrap(NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: width,
+        pixelsHigh: height,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ))
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    color.setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    return try XCTUnwrap(rep.representation(using: format, properties: [:]))
+}
+
 final class ImageViewerTests: XCTestCase {
     private func makeFile(
         id: String,
@@ -32,28 +54,11 @@ final class ImageViewerTests: XCTestCase {
         )
     }
 
+    @MainActor
     private func writeTestPNG(width: Int, height: Int) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("dropcat-viewer-test-\(UUID().uuidString).png")
-        let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: width,
-            pixelsHigh: height,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        )!
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        NSColor.systemBlue.setFill()
-        NSRect(x: 0, y: 0, width: width, height: height).fill()
-        NSGraphicsContext.restoreGraphicsState()
-        let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-        try data.write(to: url)
+        try deviceTestBitmap(width: width, height: height, color: .systemBlue).write(to: url)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
     }
@@ -90,6 +95,102 @@ final class ImageViewerTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
+    }
+
+    @MainActor
+    func testDeviceAvatarGIFImportPreservesFramesAndPlaybackTiming() throws {
+        let url = try writeTestAnimatedGIF(width: 40, height: 30)
+        let imported = try DeviceAvatarCodec.importFile(url)
+        XCTAssertEqual(imported, try Data(contentsOf: url))
+        let image = try XCTUnwrap(DeviceAvatarCodec.decode(imported))
+        XCTAssertEqual(image.frames.count, 2)
+        let first = try XCTUnwrap(image.frames[0].image.dataProvider?.data) as Data
+        let second = try XCTUnwrap(image.frames[1].image.dataProvider?.data) as Data
+        XCTAssertNotEqual(first, second)
+
+        let view = AnimatedDeviceAvatarView(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+        view.configure(image)
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView?.addSubview(view)
+        let animation = try XCTUnwrap(view.frameAnimation)
+        XCTAssertEqual(animation.values?.count, 2)
+        XCTAssertEqual(animation.keyTimes?.map(\.doubleValue), [0, 0.5, 1])
+        XCTAssertEqual(animation.duration, 0.16, accuracy: 0.01)
+        XCTAssertEqual(animation.calculationMode.rawValue, "discrete")
+        view.removeFromSuperview()
+        XCTAssertNil(view.frameAnimation)
+    }
+
+    @MainActor
+    func testDeviceAvatarPersistsCustomOverridesAndRestoresSystemAvatar() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dropcat-avatar-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = directory.appendingPathComponent("history.sqlite")
+        let oversized = directory.appendingPathComponent("oversized.png")
+        try Data(repeating: 0, count: 256 * 1024 + 1).write(to: oversized)
+        let wideGIF = try writeTestAnimatedGIF(width: 513, height: 20)
+        let gif = try writeTestAnimatedGIF(width: 40, height: 30)
+        let jpeg = try deviceTestBitmap(width: 30, height: 40, color: .systemBlue, format: .jpeg)
+        let systemPNG = try XCTUnwrap(DeviceAvatarCodec.accountPNG(jpeg))
+        let pngSource = try XCTUnwrap(CGImageSourceCreateWithData(systemPNG as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetType(pngSource) as String?, UTType.png.identifier)
+
+        let keyStore = InMemoryDatabaseKeyStore(initialKey: Data(repeating: 0x11, count: DatabaseKeyMaterial.length))
+        let bridge = CoreBridge(databaseKeyStore: keyStore)
+        await bridge.refreshSettings(databaseURL: database)
+        await bridge.refreshSystemDeviceAvatar { systemPNG }
+        XCTAssertEqual(bridge.localDeviceAvatar?.frames.first?.image.height, 40)
+        XCTAssertFalse(bridge.hasCustomDeviceAvatar)
+        let imported = await bridge.importDeviceAvatar(from: gif)
+        XCTAssertNil(imported)
+        XCTAssertTrue(bridge.hasCustomDeviceAvatar)
+        XCTAssertEqual(bridge.localDeviceAvatar?.frames.count, 2)
+        bridge.stop()
+
+        let reopened = CoreBridge(databaseKeyStore: keyStore)
+        defer { reopened.stop() }
+        await reopened.refreshSettings(databaseURL: database)
+        await reopened.refreshSystemDeviceAvatar { systemPNG }
+        await reopened.refreshSystemDeviceAvatar { nil }
+        XCTAssertTrue(reopened.hasCustomDeviceAvatar)
+        XCTAssertEqual(reopened.localDeviceAvatar?.frames.first?.image.width, 40)
+        XCTAssertEqual(reopened.localDeviceAvatar?.frames.count, 2)
+        let wrongDimensions = await reopened.importDeviceAvatar(from: wideGIF)
+        XCTAssertEqual(wrongDimensions, .gifLimits)
+        let wrongSize = await reopened.importDeviceAvatar(from: oversized)
+        XCTAssertEqual(wrongSize, .tooLarge)
+        let corrupt = directory.appendingPathComponent("corrupt.png")
+        try Data([0, 1, 2]).write(to: corrupt)
+        let unreadable = await reopened.importDeviceAvatar(from: corrupt)
+        XCTAssertEqual(unreadable, .unreadable)
+        XCTAssertTrue(reopened.hasCustomDeviceAvatar)
+        XCTAssertEqual(reopened.localDeviceAvatar?.frames.count, 2)
+
+        let reset = await reopened.resetDeviceAvatar { systemPNG }
+        XCTAssertNil(reset)
+        await reopened.refreshSystemDeviceAvatar { nil }
+        XCTAssertFalse(reopened.hasCustomDeviceAvatar)
+        XCTAssertEqual(reopened.localDeviceAvatar?.frames.count, 1)
+        XCTAssertEqual(reopened.localDeviceAvatar?.frames.first?.image.height, 40)
+        reopened.stop()
+
+        let restored = CoreBridge(databaseKeyStore: keyStore)
+        defer { restored.stop() }
+        await restored.refreshSettings(databaseURL: database)
+        await restored.refreshSystemDeviceAvatar { nil }
+        XCTAssertEqual(restored.localDeviceAvatar?.frames.first?.image.height, 40)
+        let reimported = await restored.importDeviceAvatar(from: gif)
+        XCTAssertNil(reimported)
+        let clear = await restored.resetDeviceAvatar { nil }
+        XCTAssertNil(clear)
+        XCTAssertNil(restored.localDeviceAvatar)
+        XCTAssertFalse(restored.hasCustomDeviceAvatar)
+        restored.stop()
+        await restored.refreshSettings(databaseURL: database)
+        XCTAssertNil(restored.localDeviceAvatar)
+        XCTAssertFalse(restored.hasCustomDeviceAvatar)
     }
 
     func testGalleryFiltersAndSortsViewableImages() {
@@ -189,6 +290,7 @@ final class ImageViewerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(frame.height, ImageViewerGeometry.minimumWindowSize.height)
     }
 
+    @MainActor
     func testAssetLoaderDecodesStaticPNGAnimatedGIFAndHandlesErrors() throws {
         let pngURL = try writeTestPNG(width: 320, height: 180)
         let pngResult = ImageViewerAssetLoader.load(path: pngURL.path)

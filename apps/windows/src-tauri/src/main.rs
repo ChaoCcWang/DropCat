@@ -132,6 +132,43 @@ async fn devices_snapshot(state: State<'_, Arc<AppState>>) -> Result<Vec<DeviceD
 }
 
 #[tauri::command]
+async fn device_avatars(
+    state: State<'_, Arc<AppState>>,
+    known_revision: Option<String>,
+) -> Result<Option<state::DeviceAvatarsDto>, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.device_avatars(known_revision.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn choose_device_avatar(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("选择本机头像")
+            .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"])
+            .pick_file()
+        else {
+            return Ok(false);
+        };
+        st.set_device_avatar(Some(&path))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_device_avatar(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.set_device_avatar(None))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn set_device_pinned(
     state: State<'_, Arc<AppState>>,
     device_id: String,
@@ -146,9 +183,11 @@ async fn set_device_pinned(
 #[tauri::command]
 async fn set_window_layout_mode(
     window: tauri::WebviewWindow,
+    startup: State<'_, MainWindowStartup>,
     mode: String,
     width: Option<f64>,
     height: Option<f64>,
+    initialize: bool,
 ) -> Result<bool, String> {
     let compact = mode == "compact";
     let (min_w, min_h, max_w, default_w, default_h) = if compact {
@@ -188,7 +227,13 @@ async fn set_window_layout_mode(
         target_h = target_h.min(max_work_h);
         if !window.is_maximized().unwrap_or(false) {
             let _ = window.set_size(LogicalSize::new(target_w, target_h));
-            if let Ok(pos) = window.outer_position() {
+            if initialize && !window.is_visible().unwrap_or(false) {
+                let x = work_area.position.x
+                    + ((work_area.size.width as f64 - target_w * scale) / 2.0).max(0.0) as i32;
+                let y = work_area.position.y
+                    + ((work_area.size.height as f64 - (target_h + 64.0) * scale) / 2.0).max(0.0) as i32;
+                let _ = window.set_position(PhysicalPosition::new(x, y));
+            } else if let Ok(pos) = window.outer_position() {
                 let win_w_px = (target_w * scale) as i32;
                 let win_h_px = (target_h * scale) as i32;
                 let min_x = work_area.position.x;
@@ -204,6 +249,12 @@ async fn set_window_layout_mode(
         }
     } else if !window.is_maximized().unwrap_or(false) {
         let _ = window.set_size(LogicalSize::new(target_w, target_h));
+        if initialize && !window.is_visible().unwrap_or(false) {
+            let _ = window.center();
+        }
+    }
+    if initialize && window.label() == "main" {
+        startup.reveal_once(&window)?;
     }
     Ok(true)
 }
@@ -437,6 +488,17 @@ async fn send_message(
 ) -> Result<String, String> {
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.send_message(&peer_id, &text, format.unwrap_or_default()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn group_request(
+    state: State<'_, Arc<AppState>>,
+    request: dropcat_core::service::GroupRequest,
+) -> Result<serde_json::Value, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.group_request(request))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1091,8 +1153,26 @@ const DESKTOP_DEFAULT_HEIGHT: f64 = 680.0;
 const COMPACT_DEFAULT_WIDTH: f64 = 440.0;
 const COMPACT_DEFAULT_HEIGHT: f64 = 680.0;
 
+struct MainWindowStartup {
+    background: bool,
+    revealed: AtomicBool,
+}
+
+impl MainWindowStartup {
+    fn reveal_once(&self, window: &tauri::WebviewWindow) -> Result<(), String> {
+        if !self.background && !self.revealed.swap(true, Ordering::AcqRel) {
+            if let Err(error) = window.show() {
+                self.revealed.store(false, Ordering::Release);
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        app.state::<MainWindowStartup>().revealed.store(true, Ordering::Release);
         let _ = window.unminimize();
         let _ = window.show();
         // Windows 后台/托盘窗口从通知或托盘点击唤起时，短暂置顶可稳定切到前景。
@@ -1206,10 +1286,14 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(app_state)
         .manage(viewer_state)
+        .manage(MainWindowStartup { background, revealed: AtomicBool::new(false) })
         .invoke_handler(tauri::generate_handler![
             core_status,
             app_snapshot,
             devices_snapshot,
+            device_avatars,
+            choose_device_avatar,
+            reset_device_avatar,
             set_device_pinned,
             set_window_layout_mode,
             update_device_note,
@@ -1233,6 +1317,7 @@ fn main() {
             timeline_page,
             mark_conversation_read,
             send_message,
+            group_request,
             retry_message,
             recall_message,
             recall_file,
@@ -1280,37 +1365,22 @@ fn main() {
             system_hostname
         ])
         .setup(move |app| {
-            // 1. 默认以桌面模式（960×680 左右分栏）启动并适配桌面可用工作区
+            // Keep the main window hidden until the frontend applies its saved mode and size.
             if let Some(window) = app.get_webview_window("main") {
-                let _ =
-                    window.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(760.0, 480.0))));
-                let _ = window.set_max_size(None::<tauri::Size>);
-                let _ = window.set_maximizable(true);
-                let monitor = match window.current_monitor()? {
-                    Some(monitor) => Some(monitor),
-                    None => window.primary_monitor()?,
-                };
-                if let Some(monitor) = monitor {
-                    let work_area = monitor.work_area();
-                    let scale = monitor.scale_factor();
-                    let width = DESKTOP_DEFAULT_WIDTH
-                        .min((work_area.size.width as f64 / scale - 32.0).max(1.0));
-                    let height = DESKTOP_DEFAULT_HEIGHT
-                        .min((work_area.size.height as f64 / scale - 64.0).max(1.0));
-                    window.set_size(LogicalSize::new(width, height))?;
-                    let x = work_area.position.x
-                        + ((work_area.size.width as f64 - width * scale) / 2.0).max(0.0) as i32;
-                    let y = work_area.position.y
-                        + ((work_area.size.height as f64 - (height + 64.0) * scale) / 2.0).max(0.0)
-                            as i32;
-                    window.set_position(PhysicalPosition::new(x, y))?;
-                } else {
-                    window.center()?;
-                }
                 #[cfg(windows)]
                 configure_windows_webview(&window);
                 if !background {
-                    window.show()?;
+                    // The boot error screen must remain accessible if the frontend never mounts.
+                    let handle = app.handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(9));
+                        let show = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            if let Some(window) = show.get_webview_window("main") {
+                                let _ = show.state::<MainWindowStartup>().reveal_once(&window);
+                            }
+                        });
+                    });
                 }
             }
 

@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import Security
@@ -67,16 +68,16 @@ final class CorePairingIntegrationTests: XCTestCase {
     private func waitUntil(
         timeout: TimeInterval = 10.0,
         pollNanoseconds: UInt64 = 50_000_000,
-        condition: () -> Bool
+        condition: () async -> Bool
     ) async throws -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if condition() {
+            if await condition() {
                 return true
             }
             try await Task.sleep(nanoseconds: pollNanoseconds)
         }
-        return condition()
+        return await condition()
     }
 
     @MainActor
@@ -129,6 +130,10 @@ final class CorePairingIntegrationTests: XCTestCase {
         XCTAssertEqual(idB.count, 64)
         XCTAssertNotEqual(idA, idB)
 
+        // Set the system avatar before the peer connects; the first trusted session should receive it.
+        let systemAvatar = try deviceTestBitmap(width: 40, height: 30, color: .systemBlue)
+        await bridgeA.refreshSystemDeviceAvatar { systemAvatar }
+
         // 2. 双端显式开启配对模式（关闭 Bonjour 避免测试依赖外部 mDNS）
         let modeA = await bridgeA.enterPairingMode(durationSeconds: 120, databaseURL: dbA, enableBonjour: false)
         let modeB = await bridgeB.enterPairingMode(durationSeconds: 120, databaseURL: dbB, enableBonjour: false)
@@ -180,6 +185,51 @@ final class CorePairingIntegrationTests: XCTestCase {
             "双方应完成配对并互相认证在线；A.phase=\(bridgeA.activePairing.phase), B.phase=\(bridgeB.activePairing.phase), A.online=\(bridgeA.onlineDevices), B.online=\(bridgeB.onlineDevices)"
         )
 
+        let receivedAvatar = try await waitUntil {
+            bridgeB.peerDeviceAvatars[idA]?.frames.first?.image.width == 40
+        }
+        XCTAssertTrue(receivedAvatar)
+        let removedAvatar = await bridgeA.resetDeviceAvatar { nil }
+        XCTAssertNil(removedAvatar)
+        let clearedPeerAvatar = try await waitUntil { bridgeB.peerDeviceAvatars[idA] == nil }
+        XCTAssertTrue(clearedPeerAvatar)
+
+        let created = await bridgeA.groupRequest(.init(action: "create", name: "跨桥群聊", members: [idB]))
+        let groupId = try XCTUnwrap(created?.id)
+        let initialList = await bridgeA.groupRequest(.init(action: "list"))
+        XCTAssertNil(try XCTUnwrap(initialList?.groups?.first { $0.id == groupId }).latestSender)
+        let sent = await bridgeA.groupRequest(.init(action: "send", groupId: groupId, text: "群消息", markdown: false))
+        XCTAssertNotNil(sent?.id)
+        let activeGroup = await bridgeA.groupRequest(.init(action: "timeline", groupId: groupId))
+        XCTAssertEqual(activeGroup?.ownerId, idA)
+        let notice = try XCTUnwrap(activeGroup?.events?.first)
+        XCTAssertEqual(notice.kind, "group_created")
+        XCTAssertNotNil(notice.payload?.text)
+        XCTAssertEqual(activeGroup?.events?.last?.payload?.text, "群消息")
+        let sentAt = try XCTUnwrap(activeGroup?.events?.last?.createdAt)
+        XCTAssertGreaterThan(sentAt, 0)
+        let joinedWithoutConfirmation = try await waitUntil {
+            let remote = await bridgeB.groupRequest(.init(action: "timeline", groupId: groupId))
+            return remote?.status == "active" && remote?.events?.first?.id == notice.id
+                && remote?.events?.first?.payload?.text == notice.payload?.text
+                && remote?.events?.last?.payload?.text == "群消息"
+                && remote?.events?.last?.createdAt == sentAt
+        }
+        XCTAssertTrue(joinedWithoutConfirmation)
+        let sentList = await bridgeA.groupRequest(.init(action: "list"))
+        XCTAssertEqual(sentList?.groups?.first { $0.id == groupId }?.latestSender, "我")
+        let receivedList = await bridgeB.groupRequest(.init(action: "list"))
+        let remoteGroup = try XCTUnwrap(receivedList?.groups?.first { $0.id == groupId })
+        XCTAssertEqual(remoteGroup.latestPreview, "群消息")
+        XCTAssertNotNil(remoteGroup.latestSender)
+        XCTAssertNotEqual(remoteGroup.latestSender, "我")
+        let renamed = await bridgeA.groupRequest(.init(action: "rename", groupId: groupId, name: "跨桥新名称"))
+        XCTAssertNotNil(renamed)
+        let receivedRename = try await waitUntil {
+            let remote = await bridgeB.groupRequest(.init(action: "timeline", groupId: groupId))
+            return remote?.name == "跨桥新名称"
+        }
+        XCTAssertTrue(receivedRename)
         // 6. 退出配对模式并停止 B；重启新实例 bridgeB2（不开启配对模式），验证已配对固定 SPKI 重连
         await bridgeA.clearActivePairing()
         await bridgeB.clearActivePairing()
@@ -190,6 +240,15 @@ final class CorePairingIntegrationTests: XCTestCase {
             !bridgeA.onlineDeviceIDs.contains(idB)
         }
         XCTAssertTrue(observedDisconnect, "设备 B 停止后设备 A 应感知离线")
+        let dissolved = await bridgeA.groupRequest(.init(action: "dissolve", groupId: groupId))
+        XCTAssertNotNil(dissolved)
+        let ownerList = await bridgeA.groupRequest(.init(action: "list"))
+        XCTAssertEqual(ownerList?.groups?.map(\.id), [])
+        let archived = await bridgeA.groupRequest(.init(action: "timeline", groupId: groupId))
+        XCTAssertEqual(archived?.status, "dissolved")
+        XCTAssertEqual(archived?.controlPending, true)
+        XCTAssertEqual(archived?.events?.last?.payload?.text, "群消息")
+
 
         let restartedB = CoreBridge()
         bridgeB2 = restartedB
@@ -213,6 +272,13 @@ final class CorePairingIntegrationTests: XCTestCase {
             bothOnlineAfterReconnect,
             "已配对设备无需配对模式即可重连在线；A.online=\(bridgeA.onlineDevices), B2.online=\(restartedB.onlineDevices)"
         )
+
+        let receivedDissolution = try await waitUntil {
+            let timeline = await restartedB.groupRequest(.init(action: "timeline", groupId: groupId))
+            let list = await restartedB.groupRequest(.init(action: "list"))
+            return timeline?.status == "dissolved" && list?.groups?.isEmpty == true
+        }
+        XCTAssertTrue(receivedDissolution)
 
         // 7. 在 bridgeB2 上解除配对，验证立即断开在线状态且持久化回退为 .none
         let unpaired = await restartedB.unpairDevice(deviceId: idA, databaseURL: dbB)

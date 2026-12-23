@@ -100,7 +100,12 @@ final class CoreBridgeTests: XCTestCase {
         }
         bridge.start()
         await fulfillment(of: [delivered], timeout: 5)
-        XCTAssertEqual(bridge.status, CoreStatus(protocolMajor: 2, protocolMinor: 10, available: false))
+        let coreStatus = dropcat_core_status()
+        XCTAssertEqual(bridge.status, CoreStatus(
+            protocolMajor: coreStatus.protocol_major,
+            protocolMinor: coreStatus.protocol_minor,
+            available: false
+        ))
         bridge.stop()
         XCTAssertNil(bridge.status)
         subscription.cancel()
@@ -331,6 +336,61 @@ final class CoreBridgeTests: XCTestCase {
 
 final class WindowLayoutTests: XCTestCase {
     @MainActor
+    func testScrollbarDrawsThreePointThumbInBothNativeStyles() async throws {
+        let size = CGSize(width: 280, height: 190)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: StartupOnboardingPage(title: "设置") {
+            Text("滚动内容").frame(height: 700)
+        } actions: {
+            Button("返回") {}
+        })
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        func firstScrollView(_ view: NSView) -> NSScrollView? {
+            (view as? NSScrollView) ?? view.subviews.lazy.compactMap(firstScrollView).first
+        }
+        let scroll = try XCTUnwrap(firstScrollView(host))
+        for style in [NSScroller.Style.legacy, .overlay] {
+            scroll.scrollerStyle = style
+            scroll.tile()
+            scroll.layoutSubtreeIfNeeded()
+            let scroller = try XCTUnwrap(scroll.verticalScroller)
+            XCTAssertEqual(scroll.scrollerStyle, style)
+            XCTAssertGreaterThan(scroller.bounds.width, 3, "保留原生拖动命中区域")
+            let origin = scroll.contentView.bounds.origin
+            scroll.contentView.scroll(to: CGPoint(x: origin.x, y: 150))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            XCTAssertEqual(scroll.contentView.bounds.origin.y, 150, accuracy: 1)
+            XCTAssertGreaterThan(scroller.doubleValue, 0)
+            XCTAssertLessThan(scroller.doubleValue, 1)
+
+            // Render the actual installed knob to a 1× bitmap and measure its painted width.
+            let knob = scroller.rect(for: .knob)
+            XCTAssertFalse(knob.isEmpty)
+            let width = Int(scroller.bounds.width.rounded(.up))
+            let height = Int(scroller.bounds.height.rounded(.up))
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            context.cgContext.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            scroller.drawKnob()
+            NSGraphicsContext.restoreGraphicsState()
+            let paintedWidths = (0..<height).map { y in
+                (0..<width).count { x in (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0 }
+            }
+            XCTAssertEqual(paintedWidths.max(), 3, "\(style) 的可见滚动条应当只有 3 pt 宽")
+        }
+    }
+
+    @MainActor
     func testStartupPagesKeepSameHeaderAndActionsOutsideScrollingBody() throws {
         let permissions = PermissionOnboarding()
         for size in [WindowLayout.compactMinimumContentSize, WindowLayout.compactDefaultContentSize, WindowLayout.desktopDefaultContentSize] {
@@ -518,6 +578,133 @@ final class WindowLayoutTests: XCTestCase {
         XCTAssertEqual(mode, .preview)
         host.rootView = makeRow(mode, toggle)
         XCTAssertEqual(try layoutView().string, "加粗")
+    }
+
+    @MainActor
+    func testGroupBubbleUsesLocalDeviceIdentityForAlignment() throws {
+        let rowWidth: CGFloat = 420
+        for kind in ["text", "markdown", "file", "image", "sticker"] {
+            let event = GroupChatResponse.Event(id: "event", senderId: "sender", kind: kind,
+                payload: .init(text: "群消息", name: nil, title: nil, thumbBase64: nil),
+                asset: nil, markdown: nil, readMembers: [.init(id: "recipient", name: "群成员", read: false)],
+                createdAt: 1_700_000_000_000)
+            for localId in ["sender", "recipient", nil] {
+                let row = GroupMessageRow(event: event, localId: localId, senderName: "相同昵称",
+                                          canDownload: false, downloadDisabled: false, onDownload: { _ in })
+                let host = NSHostingView(rootView: row.frame(width: rowWidth))
+                host.frame.size = host.fittingSize
+                host.layoutSubtreeIfNeeded()
+                let text = try XCTUnwrap(findMessageTextView(in: host))
+                let position = host.convert(text.bounds, from: text)
+                if localId == "sender" {
+                    XCTAssertGreaterThan(position.minX, rowWidth / 2, kind)
+                } else {
+                    XCTAssertLessThan(position.maxX, rowWidth / 2, kind)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testDefaultConversationAvatarsRenderDistinctBundledArtworkAtListSize() throws {
+        for isGroup in [false, true] {
+            let renderer = ImageRenderer(content: DefaultConversationAvatar(isGroup: isGroup, size: 30))
+            let image = try XCTUnwrap(renderer.cgImage)
+            XCTAssertEqual(image.width, 30)
+            XCTAssertEqual(image.height, 30)
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            let top = try XCTUnwrap(bitmap.colorAt(x: 15, y: 2)?.usingColorSpace(.sRGB))
+            // AppKit color management can shift channel values, but the two palettes remain distinct.
+            XCTAssertGreaterThan(min(top.greenComponent, top.blueComponent) - top.redComponent, 0.15)
+            if isGroup {
+                XCTAssertGreaterThan(top.greenComponent, top.blueComponent)
+            } else {
+                XCTAssertGreaterThan(top.blueComponent, top.greenComponent)
+            }
+            XCTAssertEqual(top.alphaComponent, 1)
+            XCTAssertEqual(bitmap.colorAt(x: 0, y: 0)?.alphaComponent, 0)
+        }
+    }
+
+    @MainActor
+    func testGroupTimestampVisibilityDoesNotChangeHeaderSize() throws {
+        func render(_ timestamp: Int64?, visible: Bool, sender: String? = "群成员") throws -> CGImage {
+            let header = GroupMessageHeader(sender: sender, timestamp: timestamp, showsTimestamp: visible)
+            return try XCTUnwrap(ImageRenderer(content: header).cgImage)
+        }
+        func raster(_ image: CGImage) throws -> Data {
+            try XCTUnwrap(image.dataProvider?.data) as Data
+        }
+
+        let timestamp: Int64 = 1_700_000_000_000
+        for sender in [nil, "群成员"] {
+            let hidden = try render(timestamp, visible: false, sender: sender)
+            let visible = try render(timestamp, visible: true, sender: sender)
+            XCTAssertEqual(hidden.width, visible.width)
+            XCTAssertEqual(hidden.height, visible.height)
+            XCTAssertNotEqual(try raster(hidden), try raster(visible))
+        }
+        XCTAssertLessThan(try render(timestamp, visible: true, sender: nil).width,
+                          try render(timestamp, visible: true).width)
+        XCTAssertEqual(try raster(render(nil, visible: false)), try raster(render(nil, visible: true)))
+    }
+
+    @MainActor
+    func testGroupInfoMemberRowOmitsDeviceIdAndRendersMemberBadges() throws {
+        func raster(id: String = "device-a", paired: Bool = false, online: Bool = false,
+                    isLocal: Bool = false, isOwner: Bool = false, state: String = "active") throws -> Data {
+            let member = GroupChatResponse.Member(id: id, name: "群成员", state: state,
+                                                 paired: paired, online: online, joined: true)
+            let row = GroupInfoMemberRow(member: member, isLocal: isLocal, isOwner: isOwner)
+            let renderer = ImageRenderer(content: row.frame(width: 260))
+            let image = try XCTUnwrap(renderer.cgImage)
+            return try XCTUnwrap(image.dataProvider?.data) as Data
+        }
+
+        let offline = try raster()
+        let online = try raster(online: true)
+        XCTAssertEqual(offline, try raster(id: "device-with-a-different-id"))
+        XCTAssertNotEqual(offline, try raster(paired: true))
+        XCTAssertNotEqual(offline, online)
+        XCTAssertNotEqual(online, try raster(online: true, isOwner: true))
+        let left = try raster(state: "removed")
+        XCTAssertNotEqual(offline, left)
+        XCTAssertEqual(left, try raster(online: true, state: "removed"))
+        XCTAssertEqual(try raster(isLocal: true), try raster(online: true, isLocal: true))
+    }
+
+    @MainActor
+    func testGroupReadReceiptAddsOnlyAnOutgoingFooterWithoutMovingTheBubble() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        func measure(_ receipt: String, localId: String) throws -> (rowHeight: CGFloat, bubble: CGRect) {
+            let json = """
+                {"id":"event","sender_id":"sender","kind":"text","payload":{"text":"群消息"},
+                 "delivered":2,"recipients":2\(receipt)}
+                """
+            let event = try decoder.decode(GroupChatResponse.Event.self, from: Data(json.utf8))
+            let row = GroupMessageRow(event: event, localId: localId, senderName: "发送者",
+                                      canDownload: false, downloadDisabled: false, onDownload: { _ in })
+            let host = NSHostingView(rootView: row.frame(width: 420))
+            host.frame.size = host.fittingSize
+            host.layoutSubtreeIfNeeded()
+            let text = try XCTUnwrap(findMessageTextView(in: host))
+            return (host.bounds.height, host.convert(text.bounds, from: text))
+        }
+
+        let legacy = try measure("", localId: "sender")
+        let empty = try measure(",\"read_members\":[]", localId: "sender")
+        let mixed = #", "read_members":[{"id":"r1","name":"已读成员","read":true},{"id":"r2","name":"未读成员","read":false}]"#
+        let allRead = #", "read_members":[{"id":"r1","name":"已读成员","read":true}]"#
+        XCTAssertEqual(legacy.rowHeight, empty.rowHeight, accuracy: 1)
+        for receipts in [mixed, allRead] {
+            let outgoing = try measure(receipts, localId: "sender")
+            XCTAssertGreaterThan(outgoing.rowHeight, legacy.rowHeight)
+            XCTAssertEqual(outgoing.bubble.minX, legacy.bubble.minX, accuracy: 1)
+            XCTAssertEqual(outgoing.bubble.width, legacy.bubble.width, accuracy: 1)
+        }
+        let incoming = try measure(mixed, localId: "r1")
+        XCTAssertEqual(incoming.rowHeight, try measure("", localId: "r1").rowHeight, accuracy: 1)
     }
 
     @MainActor
@@ -714,6 +901,125 @@ final class WindowLayoutTests: XCTestCase {
         XCTAssertEqual(compactFrame.midY, screen.midY)
     }
 
+    func testSavedContentSizesRemainSeparateAndFitCurrentWorkArea() throws {
+        let suite = "dropcat.window-layout.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["width": 520.0, "height": 620.0], forKey: "dropcat.ui.windowSize.compact")
+        defaults.set(["width": 1180.0, "height": 760.0], forKey: "dropcat.ui.windowSize.desktop")
+        let screen = CGRect(x: 100, y: 60, width: 1400, height: 1000)
+        let insets = CGSize(width: 0, height: 28)
+        let compact = WindowLayout.initialFrame(for: .compact, in: screen, frameInsets: insets,
+                                                savedContentSize: AppLayoutMode.compact.savedContentSize(in: defaults))
+        let desktop = WindowLayout.initialFrame(for: .desktop, in: screen, frameInsets: insets,
+                                                savedContentSize: AppLayoutMode.desktop.savedContentSize(in: defaults))
+        XCTAssertEqual(compact.size, CGSize(width: 520, height: 648))
+        XCTAssertEqual(desktop.size, CGSize(width: 1180, height: 788))
+        XCTAssertTrue(screen.contains(compact))
+        XCTAssertTrue(screen.contains(desktop))
+        defaults.set(["width": -1, "height": 500], forKey: "dropcat.ui.windowSize.compact")
+        XCTAssertNil(AppLayoutMode.compact.savedContentSize(in: defaults))
+    }
+
+    @MainActor
+    func testConversationDividerDragsToHalfWidthAndHidesInCompactLayout() async throws {
+        func workspace(showsSidebar: Bool) -> some View {
+            ConversationWorkspace(showsSidebar: showsSidebar) { Color.clear } detail: { Color.clear }
+        }
+        func findHandle(in view: NSView) -> ConversationDivider.Handle? {
+            if let handle = view as? ConversationDivider.Handle { return handle }
+            return view.subviews.lazy.compactMap { findHandle(in: $0) }.first
+        }
+        func updateLayout(_ host: NSView) async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            host.layoutSubtreeIfNeeded()
+        }
+        let size = CGSize(width: 960, height: 500)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: workspace(showsSidebar: true))
+        window.contentView = host
+        window.setContentSize(size)
+        await updateLayout(host)
+        let handle = try XCTUnwrap(findHandle(in: host))
+        func leftEdge() -> CGFloat { host.convert(handle.bounds, from: handle).minX }
+        func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: 30), modifierFlags: [],
+                                           timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                           eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        func crossing(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.enterExitEvent(with: type, location: CGPoint(x: x, y: 30), modifierFlags: [],
+                                                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                eventNumber: 0, trackingNumber: 0, userData: nil))
+        }
+        func dividerColor() throws -> NSColor {
+            let width = Int(handle.bounds.width * 2)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 2,
+                                                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = context
+            context.cgContext.scaleBy(x: 2, y: 2)
+            handle.draw(handle.bounds)
+            return try XCTUnwrap(bitmap.colorAt(x: width / 2, y: 0)?.usingColorSpace(.sRGB))
+        }
+        XCTAssertEqual(leftEdge(), 276, accuracy: 1)
+        let previousCursor = NSCursor.current
+        defer { previousCursor.set() }
+        let resizeCursor: NSCursor
+        if #available(macOS 15, *) { resizeCursor = .columnResize } else { resizeCursor = .resizeLeftRight }
+        NSCursor.arrow.set()
+        let idle = try dividerColor()
+        handle.mouseEntered(with: try crossing(.mouseEntered, x: 279))
+        XCTAssertEqual(NSCursor.current, resizeCursor)
+        let hovered = try dividerColor()
+        XCTAssertNotEqual(hovered, idle)
+        NSCursor.arrow.set()
+        handle.mouseMoved(with: try event(.mouseMoved, x: 280))
+        XCTAssertEqual(NSCursor.current, resizeCursor)
+        handle.mouseExited(with: try crossing(.mouseExited, x: 286))
+        XCTAssertEqual(NSCursor.current, .arrow)
+        XCTAssertEqual(try dividerColor(), idle)
+        handle.mouseEntered(with: try crossing(.mouseEntered, x: 279))
+        handle.mouseDown(with: try event(.leftMouseDown, x: 279))
+        handle.mouseExited(with: try crossing(.mouseExited, x: 286))
+        XCTAssertEqual(NSCursor.current, resizeCursor)
+        XCTAssertEqual(try dividerColor(), hovered)
+        handle.mouseDragged(with: try event(.leftMouseDragged, x: 403))
+        await updateLayout(host)
+        XCTAssertEqual(leftEdge(), 400, accuracy: 1)
+        handle.mouseDragged(with: try event(.leftMouseDragged, x: 800))
+        await updateLayout(host)
+        XCTAssertEqual(leftEdge(), 480, accuracy: 1)
+        handle.mouseUp(with: try event(.leftMouseUp, x: 800))
+        XCTAssertEqual(NSCursor.current, .arrow)
+        XCTAssertEqual(try dividerColor(), idle)
+        handle.mouseEntered(with: try crossing(.mouseEntered, x: 483))
+        handle.mouseDown(with: try event(.leftMouseDown, x: 483))
+        handle.mouseUp(with: try event(.leftMouseUp, x: 483))
+        XCTAssertEqual(try dividerColor(), hovered)
+        handle.mouseExited(with: try crossing(.mouseExited, x: 490))
+        XCTAssertEqual(try dividerColor(), idle)
+
+        window.setContentSize(CGSize(width: 760, height: 500))
+        await updateLayout(host)
+        XCTAssertEqual(leftEdge(), 380, accuracy: 1)
+        handle.mouseEntered(with: try crossing(.mouseEntered, x: 383))
+        XCTAssertEqual(NSCursor.current, resizeCursor)
+        host.rootView = workspace(showsSidebar: false)
+        await updateLayout(host)
+        XCTAssertNil(findHandle(in: host))
+        XCTAssertEqual(NSCursor.current, .arrow)
+        host.rootView = workspace(showsSidebar: true)
+        await updateLayout(host)
+        let restored = try XCTUnwrap(findHandle(in: host))
+        XCTAssertEqual(host.convert(restored.bounds, from: restored).minX, 380, accuracy: 1)
+    }
+
     func testSmallScreenConstrainsWindowToVisibleArea() {
         let screen = NSRect(x: -800, y: 50, width: 400, height: 600)
         let frame = WindowLayout.initialFrame(for: .compact, in: screen, frameInsets: NSSize(width: 0, height: 28))
@@ -746,7 +1052,7 @@ final class WindowLayoutTests: XCTestCase {
         XCTAssertTrue(screen.contains(backToDesktop))
     }
 
-    func testSessionListSorterOrdersPinnedByLatestMessageThenPinnedTime() {
+    func testSessionListSorterInterleavesDirectAndGroupSessions() {
         let pOldMsg = HistoricalDevice(id: "p1", name: "Alpha", note: nil, address: nil, pairingState: .available, pinnedAtMs: 500)
         let pNewMsg = HistoricalDevice(id: "p2", name: "Beta", note: nil, address: nil, pairingState: .available, pinnedAtMs: 100)
         let pNoMsgNewPin = HistoricalDevice(id: "p3", name: "Gamma", note: nil, address: nil, pairingState: .available, pinnedAtMs: 900)
@@ -760,8 +1066,16 @@ final class WindowLayoutTests: XCTestCase {
             "n1": DeviceConversationSummary(deviceId: "n1", latestPreview: "hot", latestTimestampMs: 9999, latestIsIncoming: true, incomingCount: 1),
         ]
 
-        let sorted = SessionListSorter.sort([normalCold, pNoMsgOldPin, normalHot, pOldMsg, pNoMsgNewPin, pNewMsg], summaries: summaries)
-        XCTAssertEqual(sorted.map(\.id), ["p2", "p1", "p3", "p4", "n1", "n2"])
+        let pinnedGroup = GroupChatResponse.Group(id: "p2", name: "Pinned group", ownerId: "owner", status: "active",
+                                                   unread: 0, latestTimestampMs: 1500, pinnedAtMs: 50, latestPreview: "", latestSender: nil)
+        let normalGroup = GroupChatResponse.Group(id: "g2", name: "Normal group", ownerId: "owner", status: "active",
+                                                   unread: 3, latestTimestampMs: 1100, pinnedAtMs: nil, latestPreview: "latest", latestSender: "Alpha")
+        let sorted = SessionListSorter.sort(
+            devices: [normalCold, pNoMsgOldPin, normalHot, pOldMsg, pNoMsgNewPin, pNewMsg],
+            groups: [normalGroup, pinnedGroup], summaries: summaries
+        )
+        XCTAssertEqual(sorted.map(\.id), [.direct("p2"), .group("p2"), .direct("p1"), .direct("p3"),
+                                           .direct("p4"), .direct("n1"), .group("g2"), .direct("n2")])
     }
 
     @MainActor

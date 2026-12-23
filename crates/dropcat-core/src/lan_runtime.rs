@@ -56,7 +56,7 @@ use crate::wire::{
     normalize_markdown_source, DeviceRelayControl, DeviceRelayPurpose, DEVICE_RELAY_MINOR,
     FORMATTED_MESSAGE_MINOR, MAX_FILE_CHUNK_BYTES, MAX_MESSAGE_TEXT_BYTES, PathSwitchStep,
     PATH_SWITCH_MINOR, MAX_STICKER_CHUNK_BYTES, STICKER_MINOR, StickerAckState,
-    StickerBlobStatus,
+    StickerBlobStatus, DEVICE_AVATAR_MINOR,
 };
 use crate::{CoreError, DeviceId, MessageId, CRYPTO_PROTOCOL_VERSION};
 
@@ -258,8 +258,12 @@ struct FileChunkBudgetState {
 
 impl FileChunkBudget {
     fn acquire(self: &Arc<Self>, item: &OutgoingFileItem) -> Option<FileChunkPermit> {
+        self.acquire_while(|| !item.is_cancelled())
+    }
+
+    fn acquire_while(self: &Arc<Self>, live: impl Fn() -> bool) -> Option<FileChunkPermit> {
         let mut state = self.state.lock().ok()?;
-        while !state.closed && !item.is_cancelled() {
+        while !state.closed && live() {
             if state.used < MAX_QUEUED_FILE_CHUNKS {
                 state.used += 1;
                 return Some(FileChunkPermit(Arc::clone(self)));
@@ -1020,6 +1024,10 @@ struct OnlinePeerEntry {
 
 #[path = "device_relay.rs"]
 mod device_relay;
+#[path = "group_runtime.rs"]
+mod group_runtime;
+#[path = "group_assets.rs"]
+mod group_assets;
 pub use device_relay::DeviceRelayPairingCandidate;
 
 impl OnlinePeerEntry {
@@ -1046,6 +1054,9 @@ pub struct LanRuntime {
     online_peers: Arc<Mutex<HashMap<String, OnlinePeerEntry>>>,
     file_transfers: Arc<Mutex<FileTransferStore>>,
     sticker_runtime: Mutex<StickerRuntimeState>,
+    group_acks: Mutex<group_runtime::PendingGroupAcks>,
+    group_assets: Mutex<group_assets::GroupTransfers>,
+    group_links: Mutex<group_runtime::GroupLinks>,
     file_admission_changed: Condvar,
     transport_registry: TransportRegistry,
     peer_paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
@@ -1201,6 +1212,9 @@ impl LanRuntime {
             online_peers: Arc::new(Mutex::new(HashMap::new())),
             file_transfers: Arc::new(Mutex::new(FileTransferStore::default())),
             sticker_runtime: Mutex::default(),
+            group_acks: Mutex::default(),
+            group_assets: Mutex::default(),
+            group_links: Mutex::default(),
             file_admission_changed: Condvar::new(),
             transport_registry: TransportRegistry::new(),
             peer_paths: Arc::new(Mutex::new(HashMap::new())),
@@ -3221,11 +3235,13 @@ fn auto_reconnect_loop(rt: &Arc<LanRuntime>) {
 
         let now = Instant::now();
         expire_paused_file_transfers(rt, now, None);
+        rt.expire_paused_group_assets(now);
         #[cfg(test)]
         if rt.auto_reconnect_paused_for_test.load(Ordering::Acquire) { continue; }
         if let Ok(mut relay) = rt.device_relay.lock() {
             relay.maintain(rt, now);
         }
+        rt.reconnect_group_links(now);
         let Ok(snapshot) = rt.service.device_snapshot() else {
             continue;
         };
@@ -4587,6 +4603,7 @@ fn run_inbound_connection(
             };
         }
         service_for_verifier.is_available_peer_spki(spki)
+                || service_for_verifier.is_group_peer_spki(spki)
                 || service_for_verifier.is_pairing_mode_active_now()
                 // 曾经配对后被本机主动解除的设备：允许完成握手，仅用于送达“已解除配对”通知。
                 || service_for_verifier.is_revoked_peer_spki(spki)
@@ -4636,6 +4653,9 @@ fn run_inbound_connection(
         }
     }
     match first_frame {
+        WireFrame::GroupHello { group_id } if relay.is_none() => {
+            rt.accept_group_link(conn_id, peer_id, &peer_spki, group_id, transport);
+        }
         WireFrame::PairingHello {
             display_name,
             listen_port,
@@ -5327,7 +5347,7 @@ fn run_outbound_paired_via(
     );
 }
 
-fn persist_session_endpoint(rt: &LanRuntime, peer_key: &str, peer_name: &str, session_addr: SocketAddr, transport_kind: TransportKind) {
+fn persist_session_endpoint(rt: &LanRuntime, peer_key: &str, peer_name: &str, session_addr: SocketAddr, transport_kind: TransportKind, peer_minor: u16) {
     let session_addr_str = session_addr.to_string();
     let now_ms = current_unix_millis();
     // Relay 会话没有可直连地址（其地址是临时回环桥接端口），不得写入最后已知地址。
@@ -5335,9 +5355,9 @@ fn persist_session_endpoint(rt: &LanRuntime, peer_key: &str, peer_name: &str, se
         TransportKind::Relay | TransportKind::DeviceRelay => None,
         _ => Some(session_addr_str.clone()),
     };
-    let _ =
-        rt.service
-            .update_authenticated_peer_endpoint(&peer_key, &peer_name, last_known_address);
+    if let Err(error) = rt.service.update_authenticated_peer_endpoint(peer_key, peer_name, last_known_address, Some(peer_minor)) {
+        log_warn("lan", format!("保存已认证设备信息失败：peer={}, protocol_minor={peer_minor}, error={error}", short_id(peer_key)));
+    }
     // 按真实链路类型持久化端点缓存，严禁将本地回环桥接端口写入 device_endpoints。
     match transport_kind {
         TransportKind::Awdl => {
@@ -5390,6 +5410,15 @@ fn persist_session_endpoint(rt: &LanRuntime, peer_key: &str, peer_name: &str, se
     }
 }
 
+/// Only transmit the local device's avatar; the receiver binds it to the TLS identity.
+fn sync_device_avatar(service: &CoreService, tx: &SessionSender, sent_version: &mut i64) {
+    if let Ok(Some((version, data))) = service.local_avatar_after(*sent_version) {
+        if tx.send(WireFrame::DeviceAvatar { version, data: data.unwrap_or_default() }).is_ok() {
+            *sent_version = version;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_authenticated_session_loop(
     rt: &Arc<LanRuntime>,
@@ -5411,7 +5440,8 @@ fn run_authenticated_session_loop(
     let peer_key = peer_id.to_string();
     let local_key = rt.local_id.to_string();
     let session_addr_str = relay_via.map(|via| via.to_string()).unwrap_or_else(|| session_addr.to_string());
-    let chunk_limit = session_file_chunk_limit(transport_kind, transport.peer_minor());
+    let peer_minor = transport.peer_minor();
+    let chunk_limit = session_file_chunk_limit(transport_kind, peer_minor);
     // All authenticated transports must keep reading while writes are backpressured.
     let (mut session_io, wake) = match SessionIo::new(&transport.stream) {
         Ok(io) => io,
@@ -5434,7 +5464,7 @@ fn run_authenticated_session_loop(
         remote_addr: session_addr_str.clone(),
         transport_kind,
         manual_override: connect_intent == ConnectIntent::ManualSwitch,
-        peer_minor: transport.peer_minor(),
+        peer_minor,
         switch_binding: transport.conn.export_keying_material(
             [0; 32], b"dropcat path switch binding v1", None,
         ).ok(),
@@ -5602,7 +5632,7 @@ fn run_authenticated_session_loop(
     } else if let Some(flag) = race_won.as_ref() {
         flag.store(true, Ordering::SeqCst);
     }
-    persist_session_endpoint(rt, &peer_key, &peer_name, session_addr, transport_kind);
+    persist_session_endpoint(rt, &peer_key, &peer_name, session_addr, transport_kind, peer_minor);
     // Release the race only after publishing the winner. Releasing at Hello
     // would start fallback attempts while the successful path is still staging.
     if let Some(guard) = inflight_guard.as_mut() {
@@ -5612,7 +5642,7 @@ fn run_authenticated_session_loop(
     log_info(
         "lan",
         format!(
-            "已认证设备上线：peer={}, name={}, addr={}, transport={:?}, outbound={is_outbound}",
+            "已认证设备上线：peer={}, name={}, addr={}, transport={:?}, outbound={is_outbound}, protocol_minor={peer_minor}",
             short_id(&peer_key),
             peer_name,
             session_addr_str,
@@ -5641,6 +5671,10 @@ fn run_authenticated_session_loop(
     let mut last_ping = Instant::now();
     let supports_resume = transport.peer_minor() >= FILE_RESUME_MINOR;
     let mut next_resume_scan = Instant::now();
+    let supports_groups = transport.peer_minor() >= crate::wire::GROUP_CHAT_MINOR;
+    let mut next_group_sync = Instant::now();
+    let mut group_sync = group_runtime::GroupSessionSync::default();
+    let mut sent_avatar_version = 0;
     let mut last_sent_endpoints = local_endpoints;
     let mut last_endpoint_refresh = Instant::now();
     let mut ping_seq = 1u64;
@@ -5744,6 +5778,18 @@ fn run_authenticated_session_loop(
             maybe_execute_pending_upgrade(rt, peer_id, &peer_key);
         }
         expire_stale_file_offers(rt, &peer_key, conn_id, &tx);
+        if supports_groups && session_state == Some(Some(true)) && !switch_pending {
+            let now = Instant::now();
+            if now >= next_group_sync {
+                if peer_minor >= DEVICE_AVATAR_MINOR {
+                    sync_device_avatar(&rt.service, &tx, &mut sent_avatar_version);
+                }
+                rt.sync_groups_on_session(&peer_key, &tx, &mut group_sync, None, peer_minor);
+                next_group_sync = now + group_runtime::SYNC_INTERVAL;
+            }
+            rt.flush_group_acks(now);
+            rt.expire_group_asset_transfers(conn_id, now);
+        }
         if supports_resume && session_state == Some(Some(true)) && !switch_pending
             && Instant::now() >= next_resume_scan
         {
@@ -5818,6 +5864,29 @@ fn run_authenticated_session_loop(
             }
             let formatted = matches!(&frame, WireFrame::FormattedMessageEncrypted { .. });
             match frame {
+                WireFrame::DeviceAvatar { version, data } if peer_minor >= DEVICE_AVATAR_MINOR
+                    && session_state == Some(Some(true)) && !switch_pending => {
+                    rt.service.receive_device_avatar(&peer_key, None, version, &data);
+                }
+                WireFrame::GroupControl(message) if supports_groups
+                    && session_state == Some(Some(true)) && !switch_pending => {
+                    match *message {
+                        m @ (crate::wire::GroupWireMessage::AssetAnnounce { .. }
+                            | crate::wire::GroupWireMessage::AssetPullRequest { .. }
+                            | crate::wire::GroupWireMessage::AssetPullResponse { .. }) =>
+                            rt.handle_group_asset_control(&peer_key, conn_id, transport_kind, &tx, &chunk_budget, m),
+                        m => rt.handle_group_message(&peer_key, &tx, m, &mut group_sync, peer_minor),
+                    }
+                }
+                WireFrame::GroupAssetChunk { group_id, file_id, offset, eof, data } if supports_groups
+                    && session_state == Some(Some(true)) && !switch_pending => {
+                    rt.accept_group_asset_chunk(&peer_key, conn_id, group_id, file_id, offset, eof, &data);
+                    #[cfg(test)]
+                    if !eof && rt.interrupt_after_file_chunk_for_test.swap(false, Ordering::AcqRel) {
+                        let _ = transport.stream.shutdown(std::net::Shutdown::Both);
+                        break 'session;
+                    }
+                }
                 frame if frame.is_device_relay() => {
                     if !relay_supported {
                         protocol_error = true;
@@ -5874,7 +5943,7 @@ fn run_authenticated_session_loop(
                         }
                         let _ = rt
                             .service
-                            .update_authenticated_peer_endpoint(&peer_key, &updated, None);
+                            .update_authenticated_peer_endpoint(&peer_key, &updated, None, None);
                         log_info(
                             "lan",
                             format!(
@@ -6298,6 +6367,7 @@ fn run_authenticated_session_loop(
         let _ = tick_path_switch(rt, &peer_key, conn_id, &tx);
     }
     chunk_budget.close();
+    rt.cleanup_group_asset_session(conn_id);
     drop(session_io);
     drop(rx);
     let end_reason = if peer_revoked {
@@ -9392,6 +9462,7 @@ mod tests {
                 &id_b_str,
                 "Mac B",
                 Some("192.168.1.55:47890".into()),
+                None,
             )
             .unwrap();
 
@@ -11158,6 +11229,7 @@ mod tests {
     fn device_relay_legacy_peer_exchanges_messages_without_relay_frames() {
         let service = Arc::new(CoreService::open_in_memory(&crate::test_database_key()).unwrap());
         service.update_device_relay_settings(None, true).unwrap();
+        service.set_local_avatar(Some(SAMPLE_GIF), true).unwrap();
         let signer = TestExternalP256Signer::generate();
         let legacy = TestExternalP256Signer::generate();
         let legacy_spki = legacy.spki_der().to_vec();
@@ -11172,6 +11244,7 @@ mod tests {
             store.update_pairing_state(&legacy_key, PairingState::Available)
         }, true).unwrap();
         let rt = LanRuntime::start(service.clone(), signer.clone(), "Modern".into(), 0).unwrap();
+        rt.auto_reconnect_paused_for_test.store(true, Ordering::Release);
         let mut stream = TcpStream::connect(("127.0.0.1", rt.listen_port())).unwrap();
         configure_stream(&stream).unwrap();
         let cfg = build_client_config(legacy, PeerCertPolicy::ExactSpki(signer.spki_der().to_vec())).unwrap();
@@ -11196,7 +11269,7 @@ mod tests {
         let msg_id = rt.send_text_message(&legacy_key, "modern message").unwrap();
         loop {
             let frame = transport.recv_until(Duration::from_secs(4), &rt.shutdown).unwrap();
-            assert!(!frame.is_device_relay() && !matches!(frame, WireFrame::PathSwitch { .. }),
+            assert!(!frame.is_device_relay() && !matches!(frame, WireFrame::PathSwitch { .. } | WireFrame::DeviceAvatar { .. }),
                 "legacy session received a new control frame");
             if let WireFrame::MessageEncrypted { seq, message_id, ciphertext } = frame {
                 assert_eq!(hex_encode_16(&message_id), msg_id);
@@ -11208,6 +11281,13 @@ mod tests {
             }
         }
         drop(transport);
+        assert!(wait_until(Duration::from_secs(4), || rt.online_peers().is_empty()));
+        let minor = service.with_storage(|s| s.device_protocol_minor(&legacy_key), false).unwrap().0;
+        assert_eq!(minor, Some(DEVICE_RELAY_MINOR - 1));
+        let catalog = service.group_request(Some(&rt), crate::service::GroupRequest::List).unwrap();
+        assert_eq!(catalog["candidates"][0]["id"], legacy_key);
+        assert_eq!(catalog["candidates"][0]["unavailable_reason"], "对方版本不支持群聊，请升级");
+        assert_eq!(rt.create_group("Unsupported", std::slice::from_ref(&legacy_key)), Err(CoreError::InvalidInput));
         rt.stop();
     }
 

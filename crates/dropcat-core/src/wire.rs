@@ -14,6 +14,154 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 32 * 1024;
 pub const FORMATTED_MESSAGE_MINOR: u16 = 3;
 pub const STICKER_MINOR: u16 = 10;
+pub const GROUP_CHAT_MINOR: u16 = 11;
+pub(crate) const GROUP_MEMBER_ADD_MINOR: u16 = 12;
+pub(crate) const GROUP_READ_RECEIPT_MINOR: u16 = 13;
+pub(crate) const DEVICE_AVATAR_MINOR: u16 = 14;
+const DEVICE_AVATAR_HEADER: usize = 8;
+pub const MAX_GROUP_ASSET_CHUNK_BYTES: usize = 48 * 1024;
+const GROUP_ASSET_CHUNK_HEADER: usize = 16 + 16 + 8 + 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WireSyncVectorEntry {
+    pub sender_slot: u16,
+    pub sender_gen: u64,
+    pub contiguous_seq: u64,
+    pub ahead_mask: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WireTruncatedRange {
+    pub sender_slot: u16,
+    pub sender_gen: u64,
+    pub up_to_seq: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WireAckEntry {
+    pub sender_slot: u16,
+    pub sender_gen: u64,
+    pub upto_seq: u64,
+    pub watermark: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WireAckSummaryEntry {
+    pub sender_slot: u16,
+    pub sender_gen: u64,
+    pub sender_seq: u64,
+    pub acked_mask: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WireGroupReadProof {
+    pub epoch: u32,
+    pub reader_id: String,
+    /// Exact (sender device ID, message ID) pairs; timestamps are not receipt watermarks.
+    pub messages: Vec<(String, String)>,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireAssetPullStatus {
+    Ok,
+    FileMissing,
+    FileModified,
+    Unavailable,
+    Forbidden,
+    BlockedByRelayLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GroupWireMessage {
+    ManifestSync {
+        group_id: String,
+        manifests: Vec<crate::group_crypto::SignedGroupManifest>,
+        subkeys: Vec<crate::group_crypto::GroupSubkeyCert>,
+        key_wraps: Vec<crate::group_crypto::SenderKeyWrap>,
+    },
+    /// Real-time group event. `hop == 0` is Leaf->Hub/origin; `hop == 1` is Hub->Hub
+    /// (enforcing strict 1-hop Split Horizon).
+    Event {
+        group_id: String,
+        hop: u8,
+        envelope: crate::group_crypto::SignedGroupEnvelope,
+    },
+    SyncHello {
+        group_id: String,
+        local_epoch: u32,
+        sync_vector: Vec<WireSyncVectorEntry>,
+        held_sha256s: Vec<String>,
+    },
+    SyncBatch {
+        group_id: String,
+        events: Vec<crate::group_crypto::SignedGroupEnvelope>,
+        has_more: bool,
+        truncated_ranges: Vec<WireTruncatedRange>,
+    },
+    SyncRequest {
+        group_id: String,
+        sync_vector: Vec<WireSyncVectorEntry>,
+    },
+    SeqConflict {
+        group_id: String,
+        sender_gen: u64,
+        conflict_seq: u64,
+        min_next_seq: u64,
+    },
+    Ack {
+        group_id: String,
+        entries: Vec<WireAckEntry>,
+    },
+    AckSummary {
+        group_id: String,
+        entries: Vec<WireAckSummaryEntry>,
+    },
+    ReadProofs {
+        group_id: String,
+        proofs: Vec<WireGroupReadProof>,
+    },
+    AssetAnnounce {
+        group_id: String,
+        file_id: String,
+        sha256: String,
+    },
+    AssetPullRequest {
+        group_id: String,
+        file_id: String,
+        sha256: String,
+        offset: u64,
+        prefix_sha256_hex: Option<String>,
+    },
+    AssetPullResponse {
+        group_id: String,
+        file_id: String,
+        status: WireAssetPullStatus,
+        total_size: u64,
+        resume_offset: u64,
+    },
+}
+
+impl GroupWireMessage {
+    pub fn group_id(&self) -> &str {
+        match self {
+            Self::ManifestSync { group_id, .. }
+            | Self::Event { group_id, .. }
+            | Self::SyncHello { group_id, .. }
+            | Self::SyncBatch { group_id, .. }
+            | Self::SyncRequest { group_id, .. }
+            | Self::SeqConflict { group_id, .. }
+            | Self::Ack { group_id, .. }
+            | Self::AckSummary { group_id, .. }
+            | Self::ReadProofs { group_id, .. }
+            | Self::AssetAnnounce { group_id, .. }
+            | Self::AssetPullRequest { group_id, .. }
+            | Self::AssetPullResponse { group_id, .. } => group_id,
+        }
+    }
+}
 /// Sticker original file chunk plaintext upper bound (48 KiB).
 pub const MAX_STICKER_CHUNK_BYTES: usize = 48 * 1024;
 const STICKER_MESSAGE_MIN_PAYLOAD: usize = 24 + 16 + 16;
@@ -356,6 +504,7 @@ enum FrameTag {
     /// ProbeOnly 连接的探针响应。
     PathProbeAck = 0x15,
     LanLinkMedium = 0x16,
+    DeviceAvatar = 0x17,
     MessageEncrypted = 0x20,
     MessageAck = 0x21,
     ReadReceipt = 0x22,
@@ -383,6 +532,9 @@ enum FrameTag {
     DeviceRelayControl = 0x40,
     DeviceRelayData = 0x41,
     PathSwitch = 0x42,
+    GroupControl = 0x50,
+    GroupAssetChunk = 0x51,
+    GroupHello = 0x52,
 }
 
 impl TryFrom<u8> for FrameTag {
@@ -405,6 +557,7 @@ impl TryFrom<u8> for FrameTag {
             0x14 => Ok(Self::PathProbe),
             0x15 => Ok(Self::PathProbeAck),
             0x16 => Ok(Self::LanLinkMedium),
+            0x17 => Ok(Self::DeviceAvatar),
             0x20 => Ok(Self::MessageEncrypted),
             0x21 => Ok(Self::MessageAck),
             0x22 => Ok(Self::ReadReceipt),
@@ -430,6 +583,9 @@ impl TryFrom<u8> for FrameTag {
             0x40 => Ok(Self::DeviceRelayControl),
             0x41 => Ok(Self::DeviceRelayData),
             0x42 => Ok(Self::PathSwitch),
+            0x50 => Ok(Self::GroupControl),
+            0x51 => Ok(Self::GroupAssetChunk),
+            0x52 => Ok(Self::GroupHello),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "未知的控制协议帧类型",
@@ -610,9 +766,20 @@ pub enum WireFrame {
         request_id: [u8; 16],
         reason: String,
     },
+    /// The sender identity is the authenticated TLS peer; empty data clears the avatar.
+    DeviceAvatar { version: i64, data: Vec<u8> },
     DeviceRelayControl(DeviceRelayControl),
     DeviceRelayData { id: DeviceRelayId, bytes: Vec<u8> },
     PathSwitch { step: PathSwitchStep, previous: [u8; 32], candidate: [u8; 32] },
+    GroupControl(Box<GroupWireMessage>),
+    GroupHello { group_id: [u8; 16] },
+    GroupAssetChunk {
+        group_id: [u8; 16],
+        file_id: [u8; 16],
+        offset: u64,
+        eof: bool,
+        data: Vec<u8>,
+    },
 }
 
 impl WireFrame {
@@ -637,6 +804,7 @@ impl WireFrame {
             Self::PathProbe { .. } => FrameTag::PathProbe,
             Self::PathProbeAck { .. } => FrameTag::PathProbeAck,
             Self::LanLinkMedium { .. } => FrameTag::LanLinkMedium,
+            Self::DeviceAvatar { .. } => FrameTag::DeviceAvatar,
             Self::MessageEncrypted { .. } => FrameTag::MessageEncrypted,
             Self::FormattedMessageEncrypted { .. } => FrameTag::FormattedMessageEncrypted,
             Self::StickerMessageEncrypted { .. } => FrameTag::StickerMessageEncrypted,
@@ -662,6 +830,9 @@ impl WireFrame {
             Self::DeviceRelayControl(_) => FrameTag::DeviceRelayControl,
             Self::PathSwitch { .. } => FrameTag::PathSwitch,
             Self::DeviceRelayData { .. } => FrameTag::DeviceRelayData,
+            Self::GroupControl(_) => FrameTag::GroupControl,
+            Self::GroupHello { .. } => FrameTag::GroupHello,
+            Self::GroupAssetChunk { .. } => FrameTag::GroupAssetChunk,
         }
     }
 
@@ -992,6 +1163,42 @@ impl WireFrame {
                 buf.extend_from_slice(request_id);
                 buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
                 buf.extend_from_slice(bytes);
+                Ok(buf)
+            }
+            Self::DeviceAvatar { version, data } => {
+                if *version <= 0 || data.len() > dropcat_storage::MAX_DEVICE_AVATAR_BYTES {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "设备头像帧无效"));
+                }
+                let mut buf = Vec::with_capacity(DEVICE_AVATAR_HEADER + data.len());
+                buf.extend_from_slice(&version.to_be_bytes());
+                buf.extend_from_slice(data);
+                Ok(buf)
+            }
+            Self::GroupHello { group_id } => Ok(group_id.to_vec()),
+            Self::GroupControl(msg) => {
+                let buf = serde_json::to_vec(msg)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "群控制帧编码失败"))?;
+                if buf.is_empty() || buf.len() > MAX_CONTROL_FRAME_BYTES {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "群控制帧超过 64 KiB 上限"));
+                }
+                Ok(buf)
+            }
+            Self::GroupAssetChunk {
+                group_id,
+                file_id,
+                offset,
+                eof,
+                data,
+            } => {
+                if data.len() > MAX_GROUP_ASSET_CHUNK_BYTES || (!eof && data.is_empty()) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "群资产分片超限"));
+                }
+                let mut buf = Vec::with_capacity(GROUP_ASSET_CHUNK_HEADER + data.len());
+                buf.extend_from_slice(group_id);
+                buf.extend_from_slice(file_id);
+                buf.extend_from_slice(&offset.to_be_bytes());
+                buf.push(u8::from(*eof));
+                buf.extend_from_slice(data);
                 Ok(buf)
             }
         }
@@ -1520,6 +1727,52 @@ impl WireFrame {
                     .to_owned();
                 Ok(Self::FileCancel { request_id, reason })
             }
+            FrameTag::DeviceAvatar => {
+                let (header, data) = payload.split_at(DEVICE_AVATAR_HEADER);
+                let version = i64::from_be_bytes(header.try_into().map_err(|_| invalid("设备头像版本缺失"))?);
+                if version <= 0 {
+                    return Err(invalid("设备头像版本无效"));
+                }
+                Ok(Self::DeviceAvatar { version, data: data.to_vec() })
+            }
+            FrameTag::GroupHello => Ok(Self::GroupHello {
+                group_id: payload.try_into().map_err(|_| invalid("群握手 ID 无效"))?,
+            }),
+            FrameTag::GroupControl => {
+                let msg: GroupWireMessage = serde_json::from_slice(payload)
+                    .map_err(|_| invalid("群控制帧 JSON 无效"))?;
+                Ok(Self::GroupControl(Box::new(msg)))
+            }
+            FrameTag::GroupAssetChunk => {
+                if payload.len() < GROUP_ASSET_CHUNK_HEADER
+                    || payload.len() > GROUP_ASSET_CHUNK_HEADER + MAX_GROUP_ASSET_CHUNK_BYTES
+                {
+                    return Err(invalid("群资产分片长度无效"));
+                }
+                let group_id: [u8; 16] = payload[0..16]
+                    .try_into()
+                    .map_err(|_| invalid("群 ID 无效"))?;
+                let file_id: [u8; 16] = payload[16..32]
+                    .try_into()
+                    .map_err(|_| invalid("文件 ID 无效"))?;
+                let offset = u64::from_be_bytes(
+                    payload[32..40]
+                        .try_into()
+                        .map_err(|_| invalid("分片偏移无效"))?,
+                );
+                let eof = match payload[40] {
+                    0 if payload.len() > GROUP_ASSET_CHUNK_HEADER => false,
+                    1 => true,
+                    _ => return Err(invalid("群资产结束标记无效")),
+                };
+                Ok(Self::GroupAssetChunk {
+                    group_id,
+                    file_id,
+                    offset,
+                    eof,
+                    data: payload[GROUP_ASSET_CHUNK_HEADER..].to_vec(),
+                })
+            }
         }
     }
 }
@@ -1667,6 +1920,10 @@ fn validate_payload_len(
         {
             return Err(io::Error::new(error_kind, "贴纸分片帧长度无效"));
         }
+    } else if tag == FrameTag::DeviceAvatar {
+        if !(DEVICE_AVATAR_HEADER..=DEVICE_AVATAR_HEADER + dropcat_storage::MAX_DEVICE_AVATAR_BYTES).contains(&payload_len) {
+            return Err(io::Error::new(error_kind, "设备头像帧长度无效"));
+        }
     } else if payload_len > MAX_CONTROL_FRAME_BYTES {
         return Err(io::Error::new(error_kind, "控制帧长度超过安全上限"));
     }
@@ -1701,6 +1958,13 @@ fn parse_header(
         ));
     }
     let tag = FrameTag::try_from(header[6])?;
+    if matches!(tag, FrameTag::GroupControl | FrameTag::GroupAssetChunk | FrameTag::GroupHello)
+        && version.minor < GROUP_CHAT_MINOR {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "群聊帧版本无效"));
+    }
+    if tag == FrameTag::DeviceAvatar && version.minor < DEVICE_AVATAR_MINOR {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "设备头像帧版本无效"));
+    }
     if tag == FrameTag::LanLinkMedium && version.minor < LAN_LINK_MEDIUM_MINOR {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "局域网连接介质帧版本无效"));
     }
@@ -1881,6 +2145,8 @@ mod tests {
             WireFrame::PathProbeAck { nonce: 0x01020304 },
             WireFrame::LanLinkMedium { wired: false },
             WireFrame::LanLinkMedium { wired: true },
+            WireFrame::DeviceAvatar { version: 1, data: vec![0x2a; dropcat_storage::MAX_DEVICE_AVATAR_BYTES] },
+            WireFrame::DeviceAvatar { version: 2, data: vec![] },
             WireFrame::MessageEncrypted {
                 seq: 7,
                 message_id: [0x66; 16],
@@ -2349,6 +2615,27 @@ mod tests {
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(WireFrame::decode_payload(FrameTag::ImageOffer, &trailing).is_err());
+    }
+
+    #[test]
+    fn group_frames_require_minor_eleven_and_valid_chunk_flags() {
+        let control = WireFrame::GroupControl(Box::new(GroupWireMessage::SyncHello {
+            group_id: "00".repeat(16), local_epoch: 1, sync_vector: vec![], held_sha256s: vec![],
+        }));
+        let chunk = WireFrame::GroupAssetChunk {
+            group_id: [0; 16], file_id: [1; 16], offset: 0, eof: true, data: vec![],
+        };
+        for frame in [control, chunk.clone()] {
+            let mut encoded = encode_frame(&frame).unwrap();
+            assert_eq!(read_frame(&mut encoded.as_slice()).unwrap().1, frame);
+            encoded[4..6].copy_from_slice(&(GROUP_CHAT_MINOR - 1).to_be_bytes());
+            assert!(read_frame(&mut encoded.as_slice()).is_err());
+        }
+        for flag in [0, 2] {
+            let mut encoded = encode_frame(&chunk).unwrap();
+            encoded[HEADER_LEN + 40] = flag;
+            assert!(try_decode_buffered(&mut encoded).is_err());
+        }
     }
 
     #[test]

@@ -910,6 +910,65 @@ pub fn save_image_as(source: &Path, suggested_name: Option<&str>) -> Result<bool
     Ok(true)
 }
 
+/// Normalizes static images for sharing, but preserves GIF frames and timing.
+pub(crate) fn load_device_avatar(path: &Path) -> Result<Vec<u8>, String> {
+    use dropcat_storage::MAX_DEVICE_AVATAR_BYTES;
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+    use std::io::{Cursor, Read};
+
+    let file = std::fs::File::open(path).map_err(|e| format!("无法读取头像图片：{e}"))?;
+    let metadata = file.metadata().map_err(|e| format!("无法读取头像图片：{e}"))?;
+    if !metadata.is_file() {
+        return Err("请选择普通图片文件。".into());
+    }
+    let max_bytes = MAX_DEVICE_AVATAR_BYTES as u64;
+    if metadata.len() > max_bytes {
+        return Err("头像文件不能超过 256 KiB。".into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取头像图片：{e}"))?;
+    if bytes.len() > MAX_DEVICE_AVATAR_BYTES {
+        return Err("头像文件不能超过 256 KiB。".into());
+    }
+    let unreadable = || "无法读取头像图片，请选择有效的 PNG、JPEG、GIF、WebP、BMP 或 TIFF。".to_owned();
+    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|_| unreadable())?;
+    match reader.format() {
+        Some(ImageFormat::Gif) => return Ok(bytes), // The shared core validates all GIF frames before storing.
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Tiff) => {}
+        _ => return Err(unreadable()),
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|_| unreadable())?;
+    let (width, height) = decoder.dimensions();
+    if width > 8192 || height > 8192 || u64::from(width) * u64::from(height) > 16_000_000 {
+        return Err("头像图片尺寸过大。".into());
+    }
+    let orientation = decoder.orientation().map_err(|_| unreadable())?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
+    image.apply_orientation(orientation);
+    if image.width().max(image.height()) > 256 {
+        image = image.thumbnail(256, 256);
+    }
+    // A fresh PNG strips source metadata. A 128px RGBA8 fallback fits the wire limit.
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image.to_rgba8())
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(|_| unreadable())?;
+    if png.get_ref().len() > MAX_DEVICE_AVATAR_BYTES {
+        png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image.thumbnail(128, 128).into_rgba8())
+            .write_to(&mut png, ImageFormat::Png)
+            .map_err(|_| unreadable())?;
+    }
+    Ok(png.into_inner())
+}
+
 /// Renders a small PNG thumbnail as a data URL for the chat timeline.
 pub fn image_thumbnail_data_url(path: &Path) -> Result<String, String> {
     use base64::Engine as _;

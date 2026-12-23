@@ -55,6 +55,36 @@ pub fn validate_p256_spki(spki: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Verifies an ASN.1 DER ECDSA-P256-SHA256 signature against a canonical 91-byte P-256 SPKI.
+pub fn verify_p256_sha256_der(
+    spki: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), CoreError> {
+    validate_p256_spki(spki)?;
+    if signature.is_empty() || signature.len() > 128 {
+        return Err(CoreError::IdentityVerificationFailed);
+    }
+    let uncompressed_point = &spki[P256_SPKI_HEADER.len()..];
+    let provider = default_provider();
+    let algs = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
+        .map(|(_, algs)| *algs)
+        .ok_or(CoreError::Unavailable)?;
+    for alg in algs {
+        if alg
+            .verify_signature(uncompressed_point, message, signature)
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err(CoreError::IdentityVerificationFailed)
+}
+
 /// 外部 P-256 长期私钥签名边界（对应 macOS Keychain / Windows CNG）。
 /// 私钥不导出到 Rust；每次签名只传入未哈希原始消息并返回 ASN.1 DER 编码的 ECDSA-SHA256 签名。
 pub trait ExternalP256Signer: Send + Sync {

@@ -784,6 +784,51 @@ private let receiveActivePairing: @convention(c) (
     )
 }
 
+private struct DeviceAvatarSnapshot: Sendable {
+    struct Entry: Sendable {
+        let payload: DeviceAvatarPayload
+        let image: DeviceAvatarImage?
+    }
+
+    let version: UInt64
+    let entries: [String?: Entry]
+    let peerImages: [String: DeviceAvatarImage]
+
+    var local: Entry? { entries[nil] }
+
+    init(version: UInt64, rows: [String?: DeviceAvatarPayload], previous: Self?) {
+        var entries: [String?: Entry] = [:]
+        var peerImages: [String: DeviceAvatarImage] = [:]
+        for (id, payload) in rows {
+            let image: DeviceAvatarImage?
+            if let old = previous?.entries[id], old.payload.data == payload.data {
+                image = old.image
+            } else {
+                image = DeviceAvatarCodec.decode(payload.data)
+            }
+            entries[id] = Entry(payload: payload, image: image)
+            if let id, let image { peerImages[id] = image }
+        }
+        self.version = version
+        self.entries = entries
+        self.peerImages = peerImages
+    }
+}
+
+private final class DeviceAvatarReceiver {
+    var rows: [String?: DeviceAvatarPayload] = [:]
+}
+
+private let receiveDeviceAvatar: @convention(c) (
+    UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<UInt8>?, Int, UInt8
+) -> Void = { context, deviceId, bytes, count, custom in
+    guard let context, let bytes, count > 0 else { return }
+    let receiver = Unmanaged<DeviceAvatarReceiver>.fromOpaque(context).takeUnretainedValue()
+    receiver.rows[deviceId.map { String(cString: $0) }] = DeviceAvatarPayload(
+        data: Data(bytes: bytes, count: count), custom: custom != 0
+    )
+}
+
 private final class OnlinePeersReceiver {
     var peers: [OnlinePeerInfo] = []
 }
@@ -866,6 +911,113 @@ private let receiveStickerInfo: @convention(c) (
         thumbPath: thumb?.isEmpty == false ? thumb : nil,
         originalPath: original?.isEmpty == false ? original : nil
     )
+}
+
+struct GroupChatResponse: Decodable, Sendable {
+    struct Member: Decodable, Identifiable, Sendable {
+        let id: String
+        let name: String
+        let state: String?
+        let paired: Bool?
+        let online: Bool?
+        let joined: Bool?
+    }
+
+    struct Group: Decodable, Equatable, Identifiable, Sendable {
+        let id: String
+        let name: String
+        let ownerId: String
+        let status: String
+        let unread: Int
+        let latestTimestampMs: Int64
+        let pinnedAtMs: Int64?
+        let latestPreview: String
+        let latestSender: String?
+    }
+
+    struct Candidate: Decodable, Identifiable, Sendable {
+        let id: String
+        let name: String
+        let unavailableReason: String?
+        let addUnavailableReason: String?
+    }
+
+    struct Event: Decodable, Identifiable, Sendable {
+        struct Payload: Decodable, Sendable {
+            let text: String?
+            let name: String?
+            let title: String?
+            let thumbBase64: String?
+        }
+
+        let id: String
+        let senderId: String
+        let kind: String
+        struct Asset: Decodable, Sendable {
+            let id: String
+            let size: Int64
+            let state: String
+        }
+
+        struct ReadMember: Decodable, Identifiable, Sendable {
+            let id: String
+            let name: String
+            let read: Bool
+        }
+
+        let payload: Payload?
+        let asset: Asset?
+        let markdown: [ChatMarkdownNode]?
+        let readMembers: [ReadMember]?
+        let createdAt: Int64?
+    }
+
+    let id: String?
+    let name: String?
+    let localId: String?
+    let groups: [Group]?
+    let candidates: [Candidate]?
+    let members: [Member]?
+    let events: [Event]?
+    let status: String?
+    let ownerId: String?
+    let latest: Int64?
+    let readPending: Bool?
+    let readPendingIds: [String]?
+    let backfilled: Int?
+    let backfillTarget: String?
+    let controlPending: Bool?
+    let memberSlotsAvailable: Int?
+}
+
+struct GroupChatRequest: Encodable, Sendable {
+    let action: String
+    var groupId: String? = nil
+    var name: String? = nil
+    var members: [String]? = nil
+    var successorId: String? = nil
+    var text: String? = nil
+    var markdown: Bool? = nil
+    var path: String? = nil
+    var image: Bool? = nil
+    var hash: String? = nil
+    var fileId: String? = nil
+    var destination: String? = nil
+    var through: Int64? = nil
+    var seen: [String]? = nil
+    var pinned: Bool? = nil
+}
+
+private final class GroupChatReceiver {
+    var result: GroupChatResponse?
+}
+
+private let receiveGroupChatJSON: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void = { context, response in
+    guard let context, let response else { return }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    Unmanaged<GroupChatReceiver>.fromOpaque(context).takeUnretainedValue().result =
+        try? decoder.decode(GroupChatResponse.self, from: Data(String(cString: response).utf8))
 }
 
 private final class StickerPacksReceiver {
@@ -1350,6 +1502,10 @@ private final class SerialCoreHandle: @unchecked Sendable {
     private var openedPath: String?
     private var databaseIssue: DatabaseAccessIssue?
     private var runtimeEpoch: UInt64 = 0
+    private var handleEpoch: UInt64 = 0
+    private var avatarVersion: UInt64 = 0
+    private var avatarRevision: UInt64?
+    private var avatarRows: [String?: DeviceAvatarPayload] = [:]
     /// 在 Rust 局域网运行时存活期间强引用外部签名器宿主，仅在 stop_network / destroy 同步 join 后释放。
     private var retainedSignerOwner: AnyObject?
 
@@ -1432,6 +1588,8 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
         handle = created
         openedPath = path
+        avatarRevision = nil
+        avatarRows = [:]
         return created
     }
 
@@ -1457,6 +1615,7 @@ private final class SerialCoreHandle: @unchecked Sendable {
     /// 用户显式重置本地历史后，丢弃当前句柄并在下次访问时重新建库。
     func resetDatabase() {
         queue.sync {
+            handleEpoch &+= 1
             if let existing = handle {
                 dropcat_core_destroy(existing)
             }
@@ -1532,6 +1691,53 @@ private final class SerialCoreHandle: @unchecked Sendable {
                 _ = dropcat_core_stop_network(existing)
             }
             retainedSignerOwner = nil
+        }
+    }
+
+    func avatarAccessEpoch() -> UInt64 {
+        queue.sync { handleEpoch }
+    }
+
+    // Read revision before the data: a remote update racing the read is picked up on the next tick.
+    private func refreshAvatarRowsLocked(_ active: OpaquePointer) -> Bool {
+        let revision = dropcat_core_device_avatar_revision(active)
+        guard revision != avatarRevision else { return true }
+        let receiver = DeviceAvatarReceiver()
+        let context = Unmanaged.passUnretained(receiver).toOpaque()
+        let status = withExtendedLifetime(receiver) {
+            dropcat_core_device_avatars(active, receiveDeviceAvatar, context)
+        }
+        guard status == 0 else { return false }
+        avatarRevision = revision
+        avatarVersion &+= 1
+        avatarRows = receiver.rows
+        return true
+    }
+
+    func deviceAvatars(after version: UInt64?) -> (UInt64, [String?: DeviceAvatarPayload])? {
+        queue.sync {
+            guard let active = handle, refreshAvatarRowsLocked(active), avatarVersion != version else { return nil }
+            return (avatarVersion, avatarRows)
+        }
+    }
+
+    func setDeviceAvatar(path: String, epoch: UInt64, payload: DeviceAvatarPayload?, onlyIfNotCustom: Bool) -> DeviceAvatarError? {
+        queue.sync {
+            guard handleEpoch == epoch, let active = ensureOpenLocked(path: path), refreshAvatarRowsLocked(active) else {
+                return .storageUnavailable
+            }
+            let current = avatarRows[nil]
+            if (onlyIfNotCustom && current?.custom == true) || current == payload { return nil }
+            let status: Int32
+            if let payload {
+                status = payload.data.withUnsafeBytes { bytes in
+                    dropcat_core_set_device_avatar(active, bytes.bindMemory(to: UInt8.self).baseAddress,
+                                                   bytes.count, payload.custom ? 1 : 0)
+                }
+            } else {
+                status = dropcat_core_set_device_avatar(active, nil, 0, 0)
+            }
+            return status == 0 ? nil : (status == -1 ? .unreadable : .storageUnavailable)
         }
     }
 
@@ -1752,6 +1958,23 @@ private final class SerialCoreHandle: @unchecked Sendable {
             }
         }
         return code == 0 ? receiver.info : nil
+    }
+
+    func groupRequest(path: String, request: GroupChatRequest) -> GroupChatResponse? {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return nil }
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            guard let data = try? encoder.encode(request) else { return nil }
+            let receiver = GroupChatReceiver()
+            let context = Unmanaged.passUnretained(receiver).toOpaque()
+            let status = withExtendedLifetime(receiver) {
+                String(decoding: data, as: UTF8.self).withCString {
+                    dropcat_core_group_request_json(active, $0, receiveGroupChatJSON, context)
+                }
+            }
+            return status == 0 ? receiver.result : nil
+        }
     }
 
     func stickerPacks(path: String) -> [StickerPackInfo] {
@@ -2412,6 +2635,7 @@ private final class SerialCoreHandle: @unchecked Sendable {
     func close() {
         queue.sync {
             runtimeEpoch &+= 1
+            handleEpoch &+= 1
             if let existing = handle {
                 dropcat_core_destroy(existing)
                 handle = nil
@@ -2471,6 +2695,12 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var chatTransportNotice: ChatTransportNotice?
     private var lastOnlineTransportKinds: [String: TransportKindModel] = [:]
     @Published private(set) var appSettings: AppSettingsModel = .defaults
+    @Published private var avatarSnapshot: DeviceAvatarSnapshot?
+    @Published private(set) var isUpdatingDeviceAvatar = false
+
+    var localDeviceAvatar: DeviceAvatarImage? { avatarSnapshot?.local?.image }
+    var hasCustomDeviceAvatar: Bool { avatarSnapshot?.local?.payload.custom == true }
+    var peerDeviceAvatars: [String: DeviceAvatarImage] { avatarSnapshot?.peerImages ?? [:] }
     @Published private(set) var relayStatus: RelayStatusModel = .disabled
     @Published private(set) var relayCandidates: [RelayCandidateInfo] = []
     @Published private(set) var relayPairingPeers: [RelayPairingPeerInfo] = []
@@ -2538,7 +2768,7 @@ final class CoreBridge: ObservableObject {
     private var historyWorker: Task<Void, Never>?
     private var chatGeneration: UInt64 = 0
     private var lastChatSequence: UInt64 = 0
-    private var isChatWindowActive = false
+    private(set) var isChatWindowActive = false
     private var chatHasLoadedTimeline = false
     private var chatNeedsReadReceipt = false
     private var lastReadIncomingCounts: [String: UInt64] = [:]
@@ -2555,6 +2785,8 @@ final class CoreBridge: ObservableObject {
     private var runtimeGeneration: UInt64 = 0
     private var runtimePollTask: Task<Void, Never>?
     private var startupSettingsTask: Task<Void, Never>?
+    private var systemAvatarTask: Task<Void, Never>?
+    private var systemAvatarResetRevision: UInt64 = 0
     private var autoStartTask: Task<Void, Never>?
     private var hasScheduledNetworkStartup = false
     private let automaticNetworkStartOverride: (() async -> Void)?
@@ -2956,6 +3188,9 @@ final class CoreBridge: ObservableObject {
                 guard let self, self.generation == currentGeneration, !Task.isCancelled else { return }
                 await self.refreshSettings()
             }
+            systemAvatarTask = Task { [weak self] in
+                await self?.refreshSystemDeviceAvatar()
+            }
         }
         if !deferNetworkStartup {
             resumeAutomaticNetworkStartup()
@@ -3115,8 +3350,9 @@ final class CoreBridge: ObservableObject {
         let handle = coreHandle
         let requestedSummarySequence = lastEventSequence
         let shouldRefreshSummaries = conversationSummariesSequence != requestedSummarySequence
-        let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates, currentRelayPairingPeers, currentRelayPairingAvailable, currentDeviceRelayPairingCandidates) = await Task.detached(priority: .userInitiated) {
-            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [RelayPairingPeerInfo], Bool, [DeviceRelayPairingPeer]) in
+        let previousAvatars = avatarSnapshot
+        let (pairing, peers, offers, summaries, pathsMap, currentRelayStatus, currentRelayCandidates, currentRelayPairingPeers, currentRelayPairingAvailable, currentDeviceRelayPairingCandidates, avatars) = await Task.detached(priority: .userInitiated) {
+            () -> (ActivePairingState, [OnlinePeerInfo], [PendingFileOffer], [DeviceConversationSummary]?, [String: [PeerTransportPath]], RelayStatusModel, [RelayCandidateInfo], [RelayPairingPeerInfo], Bool, [DeviceRelayPairingPeer], DeviceAvatarSnapshot?) in
             let summaryList: [DeviceConversationSummary]?
             if shouldRefreshSummaries, let path = try? Self.resolveDatabaseURL(databaseURL) {
                 summaryList = handle.conversationSummaries(path: path.path)
@@ -3138,10 +3374,12 @@ final class CoreBridge: ObservableObject {
                 handle.relayCandidates(),
                 handle.relayPairingPeers(),
                 handle.relayPairingSupport(),
-                handle.deviceRelayPairingCandidates()
+                handle.deviceRelayPairingCandidates(),
+                Self.readDeviceAvatars(handle: handle, previous: previousAvatars)
             )
         }.value
         guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return }
+        applyDeviceAvatars(avatars)
         if relayStatus != currentRelayStatus {
             relayStatus = currentRelayStatus
         }
@@ -4604,6 +4842,15 @@ final class CoreBridge: ObservableObject {
         }
     }
 
+    func groupRequest(_ request: GroupChatRequest) async -> GroupChatResponse? {
+        let targetURL = activeDatabaseURL
+        let handle = coreHandle
+        return await Task.detached(priority: .userInitiated) {
+            guard let path = try? Self.resolveDatabaseURL(targetURL) else { return nil as GroupChatResponse? }
+            return handle.groupRequest(path: path.path, request: request)
+        }.value
+    }
+
     @discardableResult
     func sendMessage(to peerId: String, text: String, format: ChatMessageFormat = .plain, databaseURL: URL? = nil) async -> String? {
         guard let body = format.outgoingBody(text) else { return nil }
@@ -5004,6 +5251,72 @@ final class CoreBridge: ObservableObject {
         return ok
     }
 
+    private nonisolated static func readDeviceAvatars(handle: SerialCoreHandle, previous: DeviceAvatarSnapshot?) -> DeviceAvatarSnapshot? {
+        guard let (version, rows) = handle.deviceAvatars(after: previous?.version) else { return nil }
+        return DeviceAvatarSnapshot(version: version, rows: rows, previous: previous)
+    }
+
+    private func applyDeviceAvatars(_ snapshot: DeviceAvatarSnapshot?) {
+        guard let snapshot, avatarSnapshot.map({ snapshot.version > $0.version }) ?? true else { return }
+        avatarSnapshot = snapshot
+    }
+
+    func refreshSystemDeviceAvatar(lookup: @escaping @Sendable () -> Data? = { MacAccountAvatar.currentUserPNG() }) async {
+        let currentGeneration = generation
+        let revision = systemAvatarResetRevision
+        let data = await Task.detached(priority: .utility) { lookup() }.value
+        guard let data, generation == currentGeneration, systemAvatarResetRevision == revision, !Task.isCancelled else { return }
+        _ = await persistDeviceAvatar(DeviceAvatarPayload(data: data, custom: false), onlyIfNotCustom: true)
+    }
+
+    func importDeviceAvatar(from url: URL) async -> DeviceAvatarError? {
+        await editDeviceAvatar {
+            DeviceAvatarPayload(data: try DeviceAvatarCodec.importFile(url), custom: true)
+        }
+    }
+
+    func resetDeviceAvatar(lookup: @escaping @Sendable () -> Data? = { MacAccountAvatar.currentUserPNG() }) async -> DeviceAvatarError? {
+        guard !isUpdatingDeviceAvatar else { return .storageUnavailable }
+        systemAvatarResetRevision &+= 1
+        return await editDeviceAvatar {
+            lookup().map { DeviceAvatarPayload(data: $0, custom: false) }
+        }
+    }
+
+    private func editDeviceAvatar(load: @escaping @Sendable () throws -> DeviceAvatarPayload?) async -> DeviceAvatarError? {
+        guard !isUpdatingDeviceAvatar else { return .storageUnavailable }
+        let currentGeneration = generation
+        isUpdatingDeviceAvatar = true
+        defer { if generation == currentGeneration { isUpdatingDeviceAvatar = false } }
+        do {
+            let payload = try await Task.detached(priority: .userInitiated) { try load() }.value
+            guard generation == currentGeneration, !Task.isCancelled else { return .storageUnavailable }
+            return await persistDeviceAvatar(payload)
+        } catch let error as DeviceAvatarError {
+            return error
+        } catch {
+            return .unreadable
+        }
+    }
+
+    private func persistDeviceAvatar(_ payload: DeviceAvatarPayload?, onlyIfNotCustom: Bool = false) async -> DeviceAvatarError? {
+        let currentGeneration = generation
+        let targetURL = activeDatabaseURL
+        let handle = coreHandle
+        let epoch = handle.avatarAccessEpoch()
+        let previous = avatarSnapshot
+        let (error, avatars) = await Task.detached(priority: .userInitiated) { () -> (DeviceAvatarError?, DeviceAvatarSnapshot?) in
+            guard let path = try? Self.resolveDatabaseURL(targetURL) else { return (.storageUnavailable, nil) }
+            if let error = handle.setDeviceAvatar(path: path.path, epoch: epoch, payload: payload, onlyIfNotCustom: onlyIfNotCustom) {
+                return (error, nil)
+            }
+            return (nil, Self.readDeviceAvatars(handle: handle, previous: previous))
+        }.value
+        guard generation == currentGeneration else { return .storageUnavailable }
+        applyDeviceAvatars(avatars)
+        return error
+    }
+
     func refreshSettings(databaseURL: URL? = nil) async {
         if let databaseURL {
             activeDatabaseURL = databaseURL
@@ -5012,16 +5325,15 @@ final class CoreBridge: ObservableObject {
         let handle = coreHandle
         let relayRevision = deviceRelaySettingsRevision
         let currentGeneration = generation
-        let loaded = await Task.detached(priority: .userInitiated) { () -> AppSettingsModel? in
-            do {
-                let path = try Self.resolveDatabaseURL(targetURL)
-                return handle.settings(path: path.path)
-            } catch {
-                return nil
-            }
+        let previousAvatars = avatarSnapshot
+        let (settings, avatars) = await Task.detached(priority: .userInitiated) { () -> (AppSettingsModel?, DeviceAvatarSnapshot?) in
+            guard let path = try? Self.resolveDatabaseURL(targetURL) else { return (nil, nil) }
+            let settings = handle.settings(path: path.path)
+            return (settings, Self.readDeviceAvatars(handle: handle, previous: previousAvatars))
         }.value
         guard generation == currentGeneration, !Task.isCancelled else { return }
-        if var loaded {
+        applyDeviceAvatars(avatars)
+        if var loaded = settings {
             if relayRevision != deviceRelaySettingsRevision {
                 loaded.copyDeviceRelaySettings(from: appSettings)
             }
@@ -5214,6 +5526,10 @@ final class CoreBridge: ObservableObject {
         connectWatchdogTask = nil
         startupSettingsTask?.cancel()
         startupSettingsTask = nil
+        systemAvatarTask?.cancel()
+        systemAvatarTask = nil
+        avatarSnapshot = nil
+        isUpdatingDeviceAvatar = false
         autoStartTask?.cancel()
         autoStartTask = nil
         hasScheduledNetworkStartup = false

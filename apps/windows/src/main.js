@@ -424,6 +424,7 @@ const iconPaths = {
   outgoing: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h7m-8 8v-6m-3 3 3-3 3 3"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   clip: '<path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8m-5 9 6-6"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
   radio: '<circle cx="12" cy="12" r="2"/><path d="M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/>',
   trash: '<path d="M4 7h16M10 7V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2M6 7l1 13h10l1-13M10 11v5m4-5v5"/>',
   markdown: '<path d="M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm8 0v6h6M8 18v-7l4 4 4-4v7"/>',
@@ -431,6 +432,7 @@ const iconPaths = {
   sticker: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c.9 1.2 2.1 1.8 3.5 1.8s2.6-.6 3.5-1.8M9 9.5h.01M15 9.5h.01"/>',
   heart: '<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10Z"/>',
   plus: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8m-4-4h8"/>',
+  link: '<path d="M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2m2 6a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2"/>',
   layoutDesktop: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9.5 4v16"/>',
   layoutCompact: '<rect x="5" y="4" width="14" height="16" rx="2"/>',
   pin: '<path d="M14.5 4.5 19.5 9.5l-2 2-1.5-.5L12.5 14.5l.5 2-1.5 1.5L8 14.5 4.5 18l3.5-3.5L4.5 11 6 9.5l2 .5L11.5 6.5 11 5l2-2Z"/>',
@@ -441,6 +443,7 @@ const iconPaths = {
   deviceRelay: '<circle cx="5.5" cy="18" r="2.2"/><circle cx="18.5" cy="18" r="2.2"/><circle cx="12" cy="5.5" r="2.2"/><path d="M7 16 10.6 7.6M17 16 13.4 7.6M7.7 18h8.6"/>',
   alert: '<path d="M12 3.5 2.5 19.5h19L12 3.5Zm0 6v4.5m0 3.2h.01"/>',
   chatEmpty: '<path d="M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-4 3v-3H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"/>',
+  crown: '<path d="M3 6l4.5 4L12 4l4.5 6L21 6l-2.5 11h-13ZM6 21h12"/>',
 };
 
 const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
@@ -922,6 +925,21 @@ function transportBadgeSpec(state, device, online, relayCands) {
   };
 }
 
+function avatarSlot(id) {
+  return `data-avatar-device="${e(id)}"`;
+}
+
+const defaultDirectAvatar = new URL('../../../assets/default-direct-avatar.png', import.meta.url).href;
+const defaultGroupAvatar = new URL('../../../assets/default-group-avatar.png', import.meta.url).href;
+
+function defaultAvatar(group = false) {
+  return `<img class="default-avatar" src="${e(group ? defaultGroupAvatar : defaultDirectAvatar)}" alt="">`;
+}
+
+function sessionTypeIcon(group, id) {
+  return `<span class="session-type-icon" role="img" aria-label="${group ? '群聊' : '单聊'}"${group ? '' : ` ${avatarSlot(id)}`}>${defaultAvatar(group)}</span>`;
+}
+
 function renderDevice(device, state, { activeId = null } = {}) {
   const { id, pairing_state: pairingState } = device;
   const online = onlineInfo(state, device);
@@ -950,6 +968,7 @@ function renderDevice(device, state, { activeId = null } = {}) {
       ? `<span class="device-preview warning">${e(pairingLabels.get(pairingState) ?? '未建立信任')}</span>`
       : '<span class="device-preview muted">暂无消息</span>';
   return `<article class="${classes}" data-device="${e(id)}">
+    ${sessionTypeIcon(false, id)}<div class="session-card-content">
     <div class="device-card-top">
       <div class="device-title-wrap">
         <span class="status-dot ${online ? 'online' : 'offline'}" role="img" aria-label="${online ? '在线' : '离线'}"></span>
@@ -972,7 +991,7 @@ function renderDevice(device, state, { activeId = null } = {}) {
     </form>` : `<div class="device-preview-row">
       <div class="device-preview-main">${previewLine}</div>
       ${unread > 0 ? `<span class="unread-badge" aria-label="未读消息 ${unread} 条">${unread > 99 ? '99+' : unread}</span>` : ''}
-    </div>`}
+    </div>`}</div>
     ${removing ? `<div class="inline-confirm" role="group" aria-label="确认解除配对"><p>解除与“${e(label)}”的配对授权后将立即断开连接，但会保留本地历史消息与已接收文件。</p><div class="inline-confirm-actions">
       ${cancellation('cancel-unpair')}${button('确认解除', 'unpair', { id, css: danger, blocked: state.busy.has('unpair') })}
     </div></div>` : ''}
@@ -996,7 +1015,8 @@ function renderWindowTopBar(state, seconds) {
     ${state.pairingActive ? `<span class="window-pairing-pill">${icon('radio')}<span>配对中 <span data-countdown>${e(timerText(seconds))}</span></span></span>` : ''}
   </div>
   <div class="window-topbar-actions">
-    ${iconButton('发现并配对新设备', 'plus', 'discovery', { css: `sm${discoveryActive ? ' active' : ''}` })}
+    ${button('新建群聊', 'group-new', { css: small, blocked: state.busy.has('group-action') })}
+    ${iconButton('发现并配对新设备', 'link', 'discovery', { css: `sm${discoveryActive ? ' active' : ''}` })}
     <div class="layout-mode-switch" role="group" aria-label="界面模式切换">
       <button type="button" class="layout-mode-btn${desktop ? ' active' : ''}" ${dataAction('layout-desktop')} aria-pressed="${desktop ? 'true' : 'false'}" title="桌面模式（左右分栏）" aria-label="桌面模式（左右分栏）">${icon('layoutDesktop')}</button>
       <button type="button" class="layout-mode-btn${!desktop ? ' active' : ''}" ${dataAction('layout-compact')} aria-pressed="${!desktop ? 'true' : 'false'}" title="精简模式（单栏）" aria-label="精简模式（单栏）">${icon('layoutCompact')}</button>
@@ -1009,14 +1029,34 @@ function renderDesktopEmpty() {
   return `<div class="desktop-empty-state">
     <div class="desktop-empty-icon">${icon('chatEmpty')}</div>
     <h2>选择一个会话开始聊天</h2>
-    <p>在左侧列表中点击已配对设备，或配对新设备建立安全连接。</p>
-    ${button('配对新设备', 'discovery', { css: 'btn-primary', glyph: 'plus' })}
+    <p>在左侧选择单聊或群聊，或配对新设备建立安全连接。</p>
+    ${button('配对新设备', 'discovery', { css: 'btn-primary', glyph: 'link' })}
   </div>`;
 }
 
+function renderGroupRow(group, state) {
+  const { id, name, unread, latest_sender: sender, latest_preview: preview, latest_timestamp_ms: timestamp } = group;
+  const selected = state.page === 'groups' && state.groups.selected === id;
+  const pinned = isDevicePinned(group);
+  return `<article class="device-card group-card${selected ? ' selected' : ''}${pinned ? ' pinned' : ''}" data-group-row="${e(id)}">
+    ${sessionTypeIcon(true)}<div class="session-card-content">
+    <div class="device-card-top"><div class="device-title-wrap">
+      ${pinned ? `<span class="pin-indicator" aria-label="已置顶" title="已置顶">${icon('pin')}</span>` : ''}
+      <button class="device-title" type="button" ${dataAction('group-open', id)} title="${e(name)}"${selected ? ' aria-current="true"' : ''}>${e(name)}</button>
+    </div><div class="device-top-right">${timestamp > 0 ? `<span class="device-preview-time">${e(formatSessionShortTime(timestamp))}</span>` : ''}</div></div>
+    <div class="device-preview-row"><div class="device-preview-main">
+      ${sender && preview ? `<span class="device-preview-sender" title="${e(sender)}">${e(sender)}：</span>` : ''}
+      <span class="device-preview ${unread > 0 ? 'unread' : 'muted'}" title="${e(preview || '')}">${e(preview || '暂无消息')}</span>
+    </div>${unread > 0 ? `<span class="unread-badge" aria-label="未读消息 ${e(unread)} 条">${unread > 99 ? '99+' : e(unread)}</span>` : ''}</div>
+    </div>
+  </article>`;
+}
+
 function renderDevices(state, { isSidebar = false } = {}) {
-  const { core, snapshot } = state;
-  const devices = state.devices ? sortDevices(state.devices) : null;
+  const { core, snapshot, devices } = state;
+  const groups = state.groups.catalog?.groups ?? [];
+  const groupRows = new Set(groups);
+  const sessions = sortDevices(groups.length ? [...(devices ?? []), ...groups] : devices);
   const port = snapshot?.listen_port;
   const status = core ?? snapshot;
   const statusText = status ? `协议 ${status.protocol_major}.${status.protocol_minor} · ${port > 0 ? 'TLS 1.3 就绪' : status.available === false ? '安全运行时不可用' : '准备安全运行时'}`
@@ -1033,16 +1073,10 @@ function renderDevices(state, { isSidebar = false } = {}) {
     </div>
   </div>` : '';
   const activeId = isSidebar && state.page === 'chat' ? state.chat?.peerId ?? null : null;
-  const pinnedDevices = devices ? devices.filter(isDevicePinned) : [];
-  const normalDevices = devices ? devices.filter((item) => !isDevicePinned(item)) : [];
-  const listMarkup = devices?.length
-    ? `<div class="session-list">
-        ${pinnedDevices.map((item) => renderDevice(item, state, { activeId })).join('')}
-        ${pinnedDevices.length && normalDevices.length ? '<div class="session-group-divider" role="separator"></div>' : ''}
-        ${normalDevices.map((item) => renderDevice(item, state, { activeId })).join('')}
-      </div>`
-    : `<div class="empty-card"><strong>${e(unavailable)}</strong>${devices ? '<p>点击顶部“+”按钮可发现并配对新设备。</p>' : ''}</div>`;
-  const countBadge = devices?.length ? `<span class="session-count">${devices.length}</span>` : '';
+  const listMarkup = sessions.length
+    ? `<div class="session-list">${sessions.map((item, index) => `${index > 0 && isDevicePinned(sessions[index - 1]) && !isDevicePinned(item) ? '<div class="session-group-divider" role="separator"></div>' : ''}${groupRows.has(item) ? renderGroupRow(item, state) : renderDevice(item, state, { activeId })}`).join('')}</div>`
+    : `<div class="empty-card"><strong>${e(unavailable)}</strong>${devices ? '<p>点击顶部配对按钮可发现并配对新设备。</p>' : ''}</div>`;
+  const countBadge = sessions.length ? `<span class="session-count">${sessions.length}</span>` : '';
   const pairingBanner = state.pairingActive ? `<div class="pairing-strip compact"><div class="pairing-strip-info"><strong>配对模式已开启</strong>
     <span>剩余 <span data-countdown>${e(timerText(remainingSecondsPlaceholder(state)))}</span></span></div>
     ${button('退出', 'exit-mode', { css: small, blocked: state.busy.has('pairing-mode') })}</div>` : '';
@@ -1055,10 +1089,167 @@ function renderDevices(state, { isSidebar = false } = {}) {
     <div class="session-pane-scroll">
       ${updateBanner}
       ${listMarkup}
-      ${state.deviceError && devices?.length ? notice({ text: unavailable, error: true }) : ''}
+      ${state.deviceError && sessions.length ? notice({ text: unavailable, error: true }) : ''}
     </div>
     <p class="core-footer" role="status">${e(statusText)}</p>
   </div>`;
+}
+
+function groupCanSend(details) {
+  return details?.status === 'active' && Boolean(details.local_id);
+}
+
+function groupCanAdd(details) {
+  return groupCanSend(details) && details.local_id === details.owner_id;
+}
+
+function validGroupName(name) {
+  const trimmed = name.trim();
+  return trimmed.length > 0 && new TextEncoder().encode(trimmed).length <= 128;
+}
+
+function groupMemberLimit(g) {
+  return g.selected ? (groupCanAdd(g.details) ? g.details.member_slots_available ?? 0 : 0) : 11;
+}
+
+function groupCandidates(g) {
+  const candidates = g.catalog?.candidates ?? [];
+  if (!g.selected) return candidates;
+  const roster = new Set(g.details.members.map(({ id }) => id));
+  return candidates.filter(({ id }) => !roster.has(id));
+}
+
+function groupUnavailableReason(candidate, adding) {
+  return candidate.unavailable_reason ?? (adding ? candidate.add_unavailable_reason : null);
+}
+
+function renderGroupPicker(g, busy) {
+  const limit = groupMemberLimit(g);
+  const legend = g.selected ? `选择要添加的设备（剩余 ${limit} 个名额）` : '选择设备（1–11 台）';
+  return `<fieldset${disabled(busy)}><legend>${e(legend)}</legend>${groupCandidates(g).map((item) => {
+    const reason = groupUnavailableReason(item, g.selected);
+    const checked = g.members.has(item.id);
+    return `<label><input type="checkbox" id="group-member-${e(item.id)}" data-group-member="${e(item.id)}"${checked ? ' checked' : ''}${disabled(reason != null || (!checked && g.members.size >= limit))}> ${e(item.name)}${reason != null ? ` <small class="group-candidate-reason">· ${e(reason)}</small>` : ''}</label>`;
+  }).join('') || '<p>暂无候选设备。</p>'}</fieldset>`;
+}
+
+function renderGroupReceipt(event, open) {
+  if (!event.read_members?.length) return '';
+  const unread = event.read_members.reduce((count, member) => count + !member.read, 0);
+  return `<div class="timeline-meta group-receipt"><button type="button" ${dataAction('group-toggle-receipt', event.id)} aria-haspopup="dialog" aria-expanded="${open}"${disabled(unread === 0)}>${unread ? `${unread}人未读` : '全部已读'}</button></div>`;
+}
+
+function renderGroupRosterAvatar(id, paired = false) {
+  return `<span class="group-roster-avatar" ${avatarSlot(id)}>${defaultAvatar()}${paired ? `<span class="group-paired-badge" role="img" aria-label="已配对" title="已配对">${icon('link')}</span>` : ''}</span>`;
+}
+
+function renderGroupReceiptPopup(members, read) {
+  const unread = members.reduce((count, member) => count + !member.read, 0);
+  const tab = (label, value, count) => `<button type="button" role="tab" id="group-receipt-${value}" ${dataAction('group-receipt-tab', value)} aria-selected="${read === value}" aria-controls="group-receipt-roster" tabindex="${read === value ? 0 : -1}">${label}(${count})</button>`;
+  const roster = members.filter((member) => Boolean(member.read) === read);
+  return `<dialog class="group-receipt-popup" aria-label="群消息阅读详情">
+    <header><div class="group-receipt-tabs" role="tablist" aria-label="阅读状态">${tab('未读', false, unread)}${tab('已读', true, members.length - unread)}</div>
+      ${iconButton('关闭阅读详情', 'close', 'group-close-receipt', { css: 'sm' })}</header>
+    <div id="group-receipt-roster" class="group-receipt-roster" role="tabpanel" aria-labelledby="group-receipt-${read}" tabindex="0">
+      ${roster.length ? `<ul>${roster.map((member) => `<li class="group-roster-row" title="设备号：${e(member.id)}">${renderGroupRosterAvatar(member.id)}<span class="group-roster-name">${e(member.name)}</span></li>`).join('')}</ul>` : '<p>暂无成员</p>'}
+    </div>
+  </dialog>`;
+}
+
+function renderGroups(state) {
+  const g = state.groups;
+  if (!g.catalog && !g.selected) return '<p role="status">正在读取会话设备…</p>';
+  const details = g.details;
+  const local = details?.local_id;
+  const busy = state.busy.has('group-action');
+  const disabledAction = disabled(busy);
+  let content;
+  if (g.selected && !details) {
+    content = '<p role="status">正在读取群消息…</p>';
+  } else if (!details) {
+    content = `<form data-form="group-create" class="group-form">
+      <label for="group-name">群名称</label><input id="group-name" value="${e(g.name)}" maxlength="128" required${disabledAction}>
+      ${renderGroupPicker(g, busy)}
+      <button type="submit" class="btn btn-primary btn-sm"${disabled(busy || !g.members.size)}>创建</button></form>`;
+  } else {
+    const members = new Map(details.members.map((m) => [m.id, m]));
+    const canSend = groupCanSend(details);
+    const events = details.events.map((event) => {
+      const payload = event.payload;
+      if (event.kind === 'group_created' || event.kind === 'group_members_added') {
+        return `<p class="group-system-event" data-group-event="${e(event.id)}">${e(payload?.text ?? (event.kind === 'group_created' ? '群聊已创建' : '已添加群成员'))}</p>`;
+      }
+      const thumb = payload?.thumb_base64;
+      const text = event.kind === 'member_leave' ? '已退出群聊' : payload ? payload.text ?? payload.name ?? payload.title ?? '群消息' : '等待同步消息密钥';
+      const asset = event.asset;
+      const status = asset ? ({ available: '本机可用', fetching: '正在下载', source_offline: '来源离线或尚未尝试下载', file_missing: '原件已被移走或删除', file_modified: '原件已修改，无法下载', blocked_by_relay_limit: '超过中继上限，请在局域网下载', lost: '原件已失效' }[asset.state] ?? '原件不可用或已停止共享') : '';
+      const outgoing = local != null && event.sender_id === local;
+      const sender = outgoing ? '' : `<span class="timeline-sender">${e(members.get(event.sender_id)?.name ?? event.sender_id.slice(0, 12))}</span>`;
+      return `<article class="group-event timeline-row ${outgoing ? 'outgoing' : 'incoming'}" data-group-event="${e(event.id)}">
+        <div class="timeline-head">${sender}${Number.isFinite(event.created_at) ? `<time class="timeline-time">${e(formatMessageTime(event.created_at))}</time>` : ''}</div>
+        <div class="msg-bubble${event.markdown ? ' markdown-bubble' : ''}">${typeof thumb === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(thumb) ? `<img src="data:image/png;base64,${e(thumb)}" alt="消息缩略图">` : ''}${event.markdown ? renderMarkdown(event.markdown) : e(text)}</div>
+        ${asset ? `<div class="timeline-meta">${formatBytes(asset.size)} · ${e(status)}${canSend && !['available', 'fetching'].includes(asset.state)
+          ? button('下载', 'group-download', { id: asset.id, css: small, blocked: busy }) : ''}</div>` : ''}
+        ${outgoing ? renderGroupReceipt(event, g.receipt?.id === event.id) : ''}</article>`;
+    }).join('');
+    content = `<section class="group-conversation">
+      ${details.control_pending ? '<p role="status">群聊变更已保存在本机，等待送达。</p>' : ''}
+      ${g.backfilled > 0 ? button(`补收了 ${g.backfilled} 条分区消息 · 查看历史`, 'group-backfill', { css: small }) : ''}
+      <div class="group-timeline" aria-label="群消息">${events || '<p>暂无消息</p>'}</div>
+      ${canSend ? '' : `<p>${details.status === 'active' ? '安全运行时未启动。' : '已离开群聊，历史记录只读。'}</p>`}</section>`;
+  }
+  return content;
+}
+
+function renderGroupInfo(state) {
+  const g = state.groups;
+  const details = g.details;
+  if (!g.infoOpen || !details) return '';
+  const local = details.local_id;
+  const busy = state.busy.has('group-action');
+  const canSend = groupCanSend(details);
+  const canAdd = groupCanAdd(details);
+    const addForm = canAdd && g.adding ? `<form data-form="group-add" class="group-form">
+      ${renderGroupPicker(g, busy)}
+      <div class="section-actions">${button('取消', 'group-cancel-add', { css: small, blocked: busy })}<button type="submit" class="btn btn-primary btn-sm"${disabled(busy || !g.members.size || g.members.size > groupMemberLimit(g))}>添加</button></div>
+    </form>` : '';
+    const successors = details.members.filter((item) => item.state === 'active' && item.joined && item.id !== local)
+      .sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)) || Number(Boolean(b.paired)) - Number(Boolean(a.paired)));
+    const confirmation = g.exit && canSend ? `<dialog class="group-exit" aria-label="确认退出群聊">
+      ${local === details.owner_id ? `<p>群聊只能有一位群主。退出前请选择转移或解散。若对方离线，变更会留在本机，重连后再送达。</p>
+        ${successors.length ? `<label for="group-successor">继任群主</label><select id="group-successor"><option value="">请选择成员</option>${successors.map((item) => `<option value="${e(item.id)}"${item.id === g.successor ? ' selected' : ''}>${e(item.name)} · ${e(item.id.slice(0, 12))}</option>`).join('')}</select>
+        ${button('转移群主并退出', 'group-transfer', { css: 'btn-primary btn-sm', blocked: busy || !g.successor })}` : ''}
+        <p>解散后无法恢复，群聊将从所有成员的会话列表移除，本地历史不会删除。</p>${button('解散群聊', 'group-dissolve', { css: 'btn-danger btn-sm', blocked: busy })}`
+      : `<p>退出后将停止发送和接收消息。历史记录仍可查看。</p>${button('确认退出', 'group-leave', { css: 'btn-danger btn-sm', blocked: busy })}`}
+      ${button('取消', 'group-cancel-exit', { css: small, blocked: busy })}</dialog>` : '';
+    const memberList = details.members.map((member) => {
+      const isLocal = member.id === local;
+      const left = member.state !== 'active';
+      const online = !left && (isLocal || member.online === true);
+      const presence = left ? '已离开' : online ? '在线' : '离线';
+      return `<li class="group-roster-row" title="设备号：${e(member.id)}">
+        ${renderGroupRosterAvatar(isLocal ? '' : member.id, !isLocal && member.paired === true)}
+        <span class="group-roster-name">${e(member.name)}${isLocal ? ' <small>（本机）</small>' : ''}</span>
+        ${member.id === details.owner_id ? `<span class="group-owner-badge">${icon('crown')}群主</span>` : ''}
+        <span class="group-member-presence${online ? ' online' : ''}">${presence}</span>
+      </li>`;
+    }).join('');
+    return `<aside id="group-info" class="group-info-panel" aria-label="群聊信息">
+      <header><h2>群信息</h2>${iconButton('关闭群信息', 'close', 'group-close-info', { css: 'sm' })}</header>
+      <div class="group-info-content"><div class="group-info-name">${defaultAvatar(true)}<h3>${e(details.name)}</h3>${canAdd && g.renameDraft == null ? iconButton('编辑群名称', 'pencil', 'group-open-rename', { css: 'sm', blocked: busy }) : ''}</div>
+        ${canAdd && g.renameDraft != null ? `<form data-form="group-rename" class="group-form">
+          <label for="group-rename-name">群名称</label><input id="group-rename-name" value="${e(g.renameDraft)}" maxlength="128" required aria-describedby="group-rename-hint"${disabled(busy)}>
+          <small id="group-rename-hint">群名称最多 128 字节。</small>
+          ${state.view.notice?.error ? notice(state.view.notice) : ''}
+          <div class="section-actions">${button('取消', 'group-cancel-rename', { css: small, blocked: busy })}<button type="submit" class="btn btn-primary btn-sm"${disabled(busy || !validGroupName(g.renameDraft))}>保存</button></div>
+        </form>` : ''}
+        <section class="group-members" aria-label="群成员"><div class="group-members-heading"><h4>群成员 <small>${details.members.length}</small></h4>
+        ${canAdd ? iconButton('添加成员', 'plus', 'group-open-add', { css: 'sm', blocked: busy || g.adding }) : ''}</div>
+        <ul>${memberList}</ul></section>
+        ${addForm}
+      </div>
+      ${canSend ? `<footer>${button('退出群聊', 'group-confirm-exit', { css: 'btn-danger btn-sm', blocked: busy })}</footer>` : ''}
+      ${confirmation}</aside>`;
 }
 
 function remainingSecondsPlaceholder(state) {
@@ -1216,10 +1407,10 @@ function renderChatHeader(state, { showBack = true } = {}) {
     <div class="page-title-sub">${online
       ? `<button class="transport-badge-btn" type="button" ${dataAction('toggle-transport-panel')} title="查看或切换联通方式（仅本次会话生效）">${pill(formatTransportBadge(state, online), 'success')} <span aria-hidden="true">▾</span></button>`
       : pill('离线 · 只读', 'neutral')}</div>
-  </div></div><div class="top-bar-actions">${reconnectButton(device, Boolean(online), state.busy.has('reconnect'))}
+  </div></div><div class="top-bar-actions">${device?.pairing_state === 'available' ? iconButton('新建群聊', 'plus', 'group-new', { id: device.id, css: 'sm', blocked: state.busy.has('group-action') }) : ''}${reconnectButton(device, Boolean(online), state.busy.has('reconnect'))}
     ${device && device.pairing_state !== 'available'
       ? button('清理会话', 'ask-clear-session', { id: device.id, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })
-      : button('清空记录', 'ask-clear', { css: 'btn-sm btn-danger', blocked: state.chat.busy })}
+      : iconButton('清空记录', 'trash', 'ask-clear', { css: 'sm danger', blocked: state.chat.busy })}
   </div>`;
 }
 
@@ -1340,27 +1531,40 @@ export function renderStickerPanel(state) {
   </div>`;
 }
 
-function renderChatComposer(state) {
-  const chat = state.chat;
-  const online = onlineInfo(state, chatDevice(state));
+function activeComposer(state) {
+  if (state.snapshot?.history_error) return null;
+  if (state.page === 'groups' && groupCanSend(state.groups.details)) return state.groups;
+  return state.chat;
+}
+
+function composerBusy(state, composer) {
+  return composer === state.groups ? state.busy.has('group-action') : composer.busy;
+}
+
+function renderChatComposer(state, composer) {
+  const group = composer === state.groups;
+  const online = group ? null : onlineInfo(state, chatDevice(state));
   const relayRoute = online?.transport_kind === 'relay' ? '通过公网中继'
     : online?.transport_kind === 'device_relay' ? deviceRelayLabel(state, online.address) : '';
   const relayBanner = relayRoute
     ? `<div class="chat-relay-banner" role="status">当前${e(relayRoute)}（仅支持单文件小于 200 MiB；大文件请改用直连或有线）</div>`
     : '';
-  const blocked = chat.busy || !chat.draft.trim();
-  const markdownFallback = chat.draftFormat === 'markdown' && online?.markdown_supported !== true
+  const busy = composerBusy(state, composer);
+  const blocked = busy || !composer.draft.trim();
+  const markdownFallback = !group && composer.draftFormat === 'markdown' && online?.markdown_supported !== true
     ? '<span class="chat-composer-hint" role="status">当前连接不支持 Markdown，对方将看到源文。</span>'
     : '';
-  const replacement = chat.reedit ? `<div class="chat-clear-bar" role="status"><span>撤回消息与当前草稿格式不同。替换会丢弃当前草稿。</span><div class="section-actions">${cancellation('cancel-reedit')}${button('替换草稿', 'confirm-reedit', { css: 'btn-sm btn-danger' })}</div></div>` : '';
-  return online ? `${relayBanner}${replacement}<div class="chat-composer-anchor">${renderStickerPanel(state)}<form class="chat-composer" data-form="message">
+  const replacement = composer.reedit ? `<div class="chat-clear-bar" role="status"><span>撤回消息与当前草稿格式不同。替换会丢弃当前草稿。</span><div class="section-actions">${cancellation('cancel-reedit')}${button('替换草稿', 'confirm-reedit', { css: 'btn-sm btn-danger' })}</div></div>` : '';
+  return (group || online) ? `${relayBanner}${replacement}<div class="chat-composer-anchor">${renderStickerPanel(state)}<form class="chat-composer" data-form="message">
     <div class="chat-composer-box">
-      <textarea id="chat-text" rows="2" aria-label="消息" placeholder="输入要加密发送的消息…" autocomplete="off">${e(chat.draft)}</textarea>
+      <textarea id="chat-text" rows="2" aria-label="消息" placeholder="输入要加密发送的消息…" autocomplete="off">${e(composer.draft)}</textarea>
       <div class="chat-composer-actions">
         <span class="chat-composer-hint">Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件</span>
         <div class="chat-composer-buttons">
+          <button type="button" class="chat-format-btn" data-action="pick-composer-files" aria-label="选择文件" title="选择文件"${disabled(busy)}>${icon('clip')}</button>
+          <button type="button" class="chat-format-btn" data-action="pick-composer-images" aria-label="选择图片" title="选择图片"${disabled(busy)}>${icon('image')}</button>
           <button type="button" class="chat-format-btn" data-action="toggle-sticker-picker" aria-pressed="${state.stickerPickerOpen}" aria-label="表情" title="选择表情">${icon('sticker')}</button>
-          <button type="button" class="chat-format-btn" data-action="toggle-markdown" aria-pressed="${chat.draftFormat === 'markdown'}" aria-label="Markdown" title="仅将当前消息以 Markdown 发送">${icon('markdown')}</button>
+          <button type="button" class="chat-format-btn" data-action="toggle-markdown" aria-pressed="${composer.draftFormat === 'markdown'}" aria-label="Markdown" title="仅将当前消息以 Markdown 发送">${icon('markdown')}</button>
           <button type="submit" class="chat-send-btn" id="send-message-button" aria-label="发送" title="发送"${disabled(blocked)}>${icon('sendUp')}</button>
         </div>
       </div>
@@ -1421,7 +1625,15 @@ function renderSettings(state) {
     : `<div class="setting-readonly"><span>${e(settings?.device_name || '使用系统名')}</span>${iconButton('编辑', 'pencil', 'edit-name', { css: 'sm', blocked: !settings || settingsBusy })}</div>`;
   const networkControls = button('刷新', 'refresh-network', { css: small, blocked: state.networkLoading });
   const listenPort = snapshot?.listen_port;
-  const deviceGroup = settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
+  const avatarBusy = state.busy.has('device-avatar');
+  const avatarGroup = `<div class="setting-avatar">${renderGroupRosterAvatar('')}
+    <div>${settingText(state.hasLocalAvatar ? '自定义头像' : '默认头像')}
+      <div class="setting-avatar-actions">${button('选择图片…', 'choose-device-avatar', { css: small, blocked: avatarBusy })}
+        ${state.hasLocalAvatar ? button('恢复默认头像', 'reset-device-avatar', { css: small, blocked: avatarBusy }) : ''}
+      </div>
+    </div></div>`;
+  const deviceGroup = settingRow('本机头像', avatarGroup + settingText('头像会同步给支持此功能的设备。支持静态图片和动态 GIF，文件最大 256 KiB；GIF 最大 512 × 512 像素、120 帧。'))
+    + settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
     + settingRow('本机监听端口', settingText(listenPort > 0 ? String(listenPort) : '未启动', listenPort > 0 ? 'mono' : ''))
     + settingRow('广播展示名称（留空使用系统名）', nameControl)
     + settingRow('系统主机名', settingText(network.hostname || (state.networkLoading ? '正在读取…' : '不可用')))
@@ -1464,7 +1676,7 @@ function renderSettings(state) {
       button('重试读取', 'refresh-device-relay', { css: small, blocked: deviceRelay.loading })) : '');
   const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
     + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.19';
+  const appVersion = state.core?.app_version || '0.1.20';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -1528,9 +1740,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       const raw = hostWindow?.localStorage?.getItem(`dropcat.ui.windowSize.${mode}`);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      if (Number(parsed?.width) > 0 && Number(parsed?.height) > 0) {
-        return { width: Number(parsed.width), height: Number(parsed.height) };
-      }
+      const width = Number(parsed?.width);
+      const height = Number(parsed?.height);
+      if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) return { width, height };
     } catch {}
     return null;
   }
@@ -1548,18 +1760,19 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     page: 'devices', view: {}, core: null, snapshot: null, devices: null, candidates: [], scan: null, chat: null,
     pairingActive: false, deadline: 0, _remainingSeconds: 0, manual: { open: false, host: '', port: '47890' },
     clearSessionId: null,
-    settings: null, deviceRelay: {}, network: {}, offerChoice: null, busy: new Set(),
+    settings: null, hasLocalAvatar: false, deviceRelay: {}, network: {}, offerChoice: null, busy: new Set(),
     unreadCounts: new Map(),
     nameEditing: false, relayEditing: false, toast: null,
     update: { status: 'idle' },
     dismissedUpdateVersion: dismissedStored,
     stickerPacks: null, stickerPickerOpen: false, stickerActiveTab: 'default', stickerRecent: [],
+    groups: { catalog: null, selected: null, details: null },
   };
 
   if (root.className === 'boot-screen') root.className = '';
-  root.innerHTML = `<main class="shell" id="main-content" data-layout="${e(initialLayoutMode)}"><div class="inline-panel-host"></div><header class="window-topbar"></header><div class="device-relay-intro-host"></div><div class="workspace"><aside class="sidebar-pane" aria-label="会话列表"></aside><div class="page-host">
+  root.innerHTML = `<main class="shell" id="main-content" data-layout="${e(initialLayoutMode)}"><div class="inline-panel-host"></div><header class="window-topbar"></header><div class="device-relay-intro-host"></div><div class="workspace"><aside id="conversation-sidebar" class="sidebar-pane" aria-label="会话列表"></aside><div class="conversation-divider" role="separator" aria-label="调整会话列表宽度" aria-orientation="vertical" aria-controls="conversation-sidebar" tabindex="0" hidden></div><div class="page-host">
     <header class="top-bar"></header><div class="page-strip"></div><div class="page-notice"></div>
-    <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div>
+    <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div><div class="group-info-host"></div><div class="group-receipt-host"></div>
   </div></div></main><div class="toast-host" role="status" aria-live="polite"></div>`;
   const regions = Object.fromEntries(['shell', 'inline-panel-host', 'window-topbar', 'sidebar-pane', 'page-host', 'top-bar', 'device-relay-intro-host', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'toast-host']
     .map((key) => [key, root.querySelector(`.${key}`)]));
@@ -1567,16 +1780,107 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const panel = regions['inline-panel-host'];
   const windowTopBar = regions['window-topbar'];
   const sidebarPane = regions['sidebar-pane'];
+  const workspace = root.querySelector('.workspace');
+  const conversationDivider = root.querySelector('.conversation-divider');
   const header = regions['top-bar'];
   const introHost = regions['device-relay-intro-host'];
   const strip = regions['page-strip'];
   const feedback = regions['page-notice'];
   const body = regions['page-scroll'];
   const footer = regions['page-footer'];
+  const groupInfo = root.querySelector('.group-info-host');
+  const groupReceipt = root.querySelector('.group-receipt-host');
   const toastHost = regions['toast-host'];
-  if (initialLayoutMode === 'compact') {
-    const saved = loadSavedWindowSize('compact');
-    void call('set_window_layout_mode', { mode: 'compact', width: saved?.width ?? null, height: saved?.height ?? null }).catch(() => {});
+  let windowLayoutApplied = false;
+  let windowLayoutRevision = 0;
+  let windowLayoutTask = Promise.resolve();
+  let saveWindowSizeTimer;
+  let sidebarWidth = 272;
+  let sidebarDrag;
+
+  function sidebarBounds() {
+    const max = Math.floor(workspace.getBoundingClientRect().width / 2);
+    return { min: Math.min(200, max), max };
+  }
+
+  function clampSidebarWidth(value, { min, max }) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function updateConversationDivider(bounds = sidebarBounds()) {
+    conversationDivider.setAttribute('aria-valuemin', bounds.min);
+    conversationDivider.setAttribute('aria-valuemax', bounds.max);
+    conversationDivider.setAttribute('aria-valuenow', Math.round(clampSidebarWidth(sidebarWidth, bounds)));
+  }
+
+  function resizeConversationSidebar(value, bounds = sidebarBounds()) {
+    sidebarWidth = clampSidebarWidth(value, bounds);
+    workspace.style.setProperty('--conversation-width', `${sidebarWidth}px`);
+    updateConversationDivider(bounds);
+    positionGroupReceipt();
+  }
+
+  function finishSidebarDrag() {
+    if (!sidebarDrag) return;
+    const { id } = sidebarDrag;
+    sidebarDrag = undefined;
+    delete workspace.dataset.resizing;
+    if (conversationDivider.hasPointerCapture(id)) conversationDivider.releasePointerCapture(id);
+  }
+
+  function endSidebarPointer(event) {
+    if (sidebarDrag?.id === event.pointerId) finishSidebarDrag();
+  }
+
+  const sidebarListeners = {
+    pointerdown(event) {
+      if (conversationDivider.hidden || sidebarDrag || event.button !== 0) return;
+      const width = sidebarPane.getBoundingClientRect().width;
+      sidebarDrag = { id: event.pointerId, offset: event.clientX - width };
+      conversationDivider.setPointerCapture(event.pointerId);
+      workspace.dataset.resizing = '1';
+      event.preventDefault();
+    },
+    pointermove(event) {
+      if (sidebarDrag && sidebarDrag.id === event.pointerId) {
+        resizeConversationSidebar(event.clientX - sidebarDrag.offset);
+      }
+    },
+    pointerup: endSidebarPointer,
+    pointercancel: endSidebarPointer,
+    lostpointercapture: endSidebarPointer,
+    keydown(event) {
+      if (conversationDivider.hidden || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const bounds = sidebarBounds();
+      const width = clampSidebarWidth(sidebarWidth, bounds);
+      resizeConversationSidebar(event.key === 'Home' ? bounds.min : event.key === 'End' ? bounds.max
+        : width + (event.key === 'ArrowRight' ? 16 : -16), bounds);
+    },
+  };
+
+  function windowResized() {
+    if (!conversationDivider.hidden) updateConversationDivider();
+    positionContextMenu();
+    positionGroupReceipt();
+    if (!windowLayoutApplied) return;
+    hostWindow.clearTimeout(saveWindowSizeTimer);
+    saveWindowSizeTimer = hostWindow.setTimeout(() => {
+      if (!closing && windowLayoutApplied) saveCurrentWindowSize(state.layoutMode);
+    }, 200);
+  }
+  function applyWindowLayout(mode, initialize = false) {
+    const saved = loadSavedWindowSize(mode);
+    const revision = ++windowLayoutRevision;
+    windowLayoutApplied = false;
+    hostWindow.clearTimeout(saveWindowSizeTimer);
+    windowLayoutTask = windowLayoutTask.then(async () => {
+      if (closing || (!initialize && revision !== windowLayoutRevision)) return;
+      const applied = await call('set_window_layout_mode', {
+        mode, width: saved?.width ?? null, height: saved?.height ?? null, initialize,
+      });
+      if (applied === true && revision === windowLayoutRevision) windowLayoutApplied = true;
+    }).catch(() => {});
   }
   const rendered = new Map();
   let displayedView;
@@ -1584,6 +1888,62 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   let layoutAnimTimer;
   let activeContextMenu = null;
   let bubbleMenuPress = null;
+
+  let avatarRevision = null;
+  let avatarsByDevice = new Map();
+  const avatarRegions = new Set([sidebarPane, body, groupInfo, groupReceipt]);
+
+  function syncAvatars(region, previous, oldSlots) {
+    for (const slot of region.querySelectorAll('[data-avatar-device]')) {
+      if (oldSlots?.has(slot)) continue;
+      const id = slot.dataset.avatarDevice;
+      const src = avatarsByDevice.get(id);
+      const current = slot.querySelector('.peer-avatar-image');
+      if (current && src && current.getAttribute('src') === src) continue;
+      current?.remove();
+      if (!src) continue;
+      const retained = previous?.get(id);
+      if (retained?.getAttribute('src') === src) {
+        previous.delete(id);
+        if (slot.moveBefore) slot.moveBefore(retained, null);
+        else slot.appendChild(retained);
+      } else {
+        const img = root.ownerDocument.createElement('img');
+        img.className = 'peer-avatar-image';
+        img.setAttribute('alt', '');
+        img.setAttribute('src', src);
+        img.addEventListener('error', () => img.remove());
+        slot.appendChild(img);
+      }
+    }
+  }
+
+  function replaceMarkup(region, markup) {
+    if (!avatarRegions.has(region)) {
+      region.innerHTML = markup;
+      return;
+    }
+    if (!avatarsByDevice.size || !markup.includes('data-avatar-device=')) {
+      region.innerHTML = markup;
+      return;
+    }
+    const oldSlots = new Set(region.querySelectorAll('[data-avatar-device]'));
+    const previous = new Map();
+    for (const slot of oldSlots) {
+      const img = slot.querySelector('.peer-avatar-image');
+      if (img) previous.set(slot.dataset.avatarDevice, img);
+    }
+    if (previous.size) {
+      // Keep unchanged images connected while replacing their surrounding rows.
+      const oldNodes = Array.from(region.childNodes);
+      region.insertAdjacentHTML('beforeend', markup);
+      syncAvatars(region, previous, oldSlots);
+      oldNodes.forEach((node) => node.remove());
+    } else {
+      region.innerHTML = markup;
+      syncAvatars(region);
+    }
+  }
 
   function patch(region, markup, preserveFocus = true) {
     if (rendered.get(region) === markup) return;
@@ -1594,15 +1954,15 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const actionId = focused ? active.dataset?.id : undefined;
     const setting = focused ? active.dataset?.setting : undefined;
     const selection = focused && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
-    region.innerHTML = markup;
+    replaceMarkup(region, markup);
     rendered.set(region, markup);
-    if (region === footer && state.chat) {
+    if (region === footer) {
       // Parsing textarea markup can strip the first newline and normalize line endings.
-      const composer = region.querySelector('#chat-text');
-      if (composer) composer.value = state.chat.draft;
+      const textarea = region.querySelector('#chat-text');
+      if (textarea) textarea.value = activeComposer(state).draft;
     }
     if (!focused) return;
-    const replacement = Array.from(region.querySelectorAll('input, textarea, button')).find((node) => id ? node.id === id
+    const replacement = Array.from(region.querySelectorAll('input, textarea, button, select')).find((node) => id ? node.id === id
       : action ? node.dataset.action === action && node.dataset.id === actionId : setting && node.dataset.setting === setting);
     if (replacement && !replacement.disabled) {
       replacement.focus({ preventScroll: true });
@@ -1661,6 +2021,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const showSidebar = !historyError && desktop && state.page !== 'settings' && state.page !== 'discovery';
     sidebarPane.dataset.collapsed = showSidebar ? '0' : '1';
     patch(sidebarPane, showSidebar ? renderDevices(state, { isSidebar: true }) : '', !changed);
+    if (conversationDivider.hidden === showSidebar) {
+      conversationDivider.hidden = !showSidebar;
+      if (showSidebar) updateConversationDivider();
+      else finishSidebarDrag();
+    }
     const chat = state.chat;
     const chatPage = state.page === 'chat';
     const devicesPage = state.page === 'devices';
@@ -1670,14 +2035,16 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const showPageHeader = !historyError && !devicesPage;
     header.hidden = !showPageHeader;
     patch(header, !showPageHeader ? '' : chatPage ? renderChatHeader(state, { showBack: !desktop })
-      : subpageHeader(state.page === 'settings' ? '设置' : '发现并配对设备'), !changed);
+      : state.page === 'groups' && state.groups.details
+        ? `${subpageHeader(state.groups.details.name)}<div class="top-bar-actions"><button type="button" class="btn btn-sm" ${dataAction('group-open-info')} aria-label="群聊信息" aria-controls="group-info" aria-expanded="${Boolean(state.groups.infoOpen)}">⋯</button></div>`
+        : subpageHeader(state.page === 'settings' ? '设置' : state.page === 'groups' ? (state.groups.selected ? '群聊' : '新建群聊') : '发现并配对设备'), !changed);
     patch(strip, historyError ? '' : chatPage && chat && state.clearSessionId === chat.peerId
       ? `<div class="chat-clear-bar"><span>将删除该设备的全部聊天与文件记录，并从设备列表移除（不会删除磁盘文件）。</span><div class="section-actions">
         ${cancellation('cancel-clear-session')}${button('确认清理', 'confirm-clear-session', { id: chat.peerId, css: 'btn-sm btn-danger', blocked: state.busy.has('clear-session') })}</div></div>`
       : chatPage && chat.confirmClear ? `<div class="chat-clear-bar"><span>仅清除本机聊天与文件记录，不会删除已接收的磁盘文件。</span><div class="section-actions">
       ${cancellation('cancel-clear')}${button('确认清空', 'clear-history', { css: 'btn-sm btn-danger', blocked: chat.busy })}</div></div>`
       : chatPage && chat.showTransportPanel ? renderTransportStrip(state) : '', !changed);
-    patch(feedback, notice(state.view.notice), !changed);
+    patch(feedback, state.page === 'groups' && state.groups.infoOpen && state.groups.renameDraft != null ? '' : notice(state.view.notice), !changed);
     patch(toastHost, renderToast(), !changed);
     const jumpToLatest = changed || chat?.scrollToLatest;
     const preserve = jumpToLatest ? null : chat?.preserveScroll;
@@ -1685,9 +2052,57 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (chatPage && chat && followLatest) chat.hasNewMessages = false;
     patch(body, historyError ? renderHistoryRecovery(state) : chatPage ? renderChatTimeline(state)
       : devicesPage ? (desktop ? renderDesktopEmpty() : renderDevices(state, { isSidebar: false }))
-        : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
+        : state.page === 'groups' ? renderGroups(state) : state.page === 'discovery' ? renderDiscovery(state, seconds) : renderSettings(state), !changed);
+    const receipt = state.groups.receipt;
+    const receiptMembers = !historyError && state.page === 'groups' && receipt
+      ? state.groups.details?.events.find((event) => event.id === receipt.id)?.read_members : null;
+    const receiptMarkup = receiptMembers?.length ? renderGroupReceiptPopup(receiptMembers, receipt.read) : '';
+    if (rendered.get(groupReceipt) !== receiptMarkup) {
+      const previousFocus = root.ownerDocument.activeElement;
+      const keepCloseFocus = groupReceipt.contains(previousFocus) && previousFocus.dataset?.action === 'group-close-receipt';
+      const previousPanel = groupReceipt.querySelector('.group-receipt-roster');
+      const keepScroll = previousPanel?.getAttribute('aria-labelledby') === `group-receipt-${receipt?.read}`;
+      const keepRosterFocus = keepScroll && previousFocus === previousPanel;
+      const scrollTop = keepScroll ? previousPanel.scrollTop : 0;
+      patch(groupReceipt, receiptMarkup, false);
+      const dialog = groupReceipt.querySelector('.group-receipt-popup');
+      if (dialog) {
+        dialog.addEventListener('cancel', (event) => {
+          event.preventDefault();
+          closeGroupReceipt();
+        });
+        dialog.addEventListener('click', (event) => {
+          if (event.target !== dialog) return;
+          // Native dialogs retarget backdrop clicks to the dialog itself, as they do clicks on its padding.
+          const { left, right, top, bottom } = dialog.getBoundingClientRect();
+          if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) {
+            closeGroupReceipt();
+          }
+        });
+        dialog.showModal?.();
+        dialog.querySelector(keepCloseFocus ? '[data-action="group-close-receipt"]'
+          : keepRosterFocus ? '.group-receipt-roster' : '[aria-selected="true"]')?.focus({ preventScroll: true });
+        if (scrollTop) dialog.querySelector('.group-receipt-roster').scrollTop = scrollTop;
+      }
+    }
     syncDeviceRelayIntro();
-    patch(footer, historyError ? '' : chatPage ? renderChatComposer(state) : '', !changed);
+    const infoMarkup = !historyError && state.page === 'groups' ? renderGroupInfo(state) : '';
+    if (rendered.get(groupInfo) !== infoMarkup) {
+      const infoScroll = !changed && groupInfo.querySelector('.group-info-content')?.scrollTop;
+      patch(groupInfo, infoMarkup, !changed);
+      const infoContent = groupInfo.querySelector('.group-info-content');
+      if (infoScroll && infoContent) infoContent.scrollTop = infoScroll;
+    }
+    const exitDialog = groupInfo.querySelector('.group-exit');
+    if (exitDialog && !exitDialog.open && typeof exitDialog.showModal === 'function') {
+      exitDialog.addEventListener('cancel', (event) => {
+        event.preventDefault();
+        if (!state.busy.has('group-action')) cancelGroupExit();
+      });
+      exitDialog.showModal();
+    }
+    const composer = activeComposer(state);
+    patch(footer, composer ? renderChatComposer(state, composer) : '', !changed);
     if (chatPage && chat) {
       if (preserve) {
         body.scrollTop = preserve.top + (body.scrollHeight - preserve.height);
@@ -1701,14 +2116,19 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         body.scrollTop = scrollTop;
         if (!preserve) chat.stickToBottom = false;
       }
+    } else if (composer === state.groups && composer.scrollToLatest) {
+      body.scrollTop = body.scrollHeight;
+      composer.scrollToLatest = false;
     } else body.scrollTop = changed ? 0 : scrollTop;
+    positionGroupReceipt();
     if (activeContextMenu) {
       const { isStillValid } = activeContextMenu;
       if (changed || historyError || !isStillValid()) closeContextMenu();
       else positionContextMenu();
     }
     if (provideFocus) header.querySelector('h1')?.focus({ preventScroll: true });
-    if (chatPage) { hydrateChatImages(); hydrateStickerImages(); hydrateStickerThumbs(); }
+    if (chatPage) { hydrateChatImages(); hydrateStickerImages(); }
+    if (state.stickerPickerOpen) hydrateStickerThumbs();
   }
 
   const imageThumbnailCache = new Map();
@@ -1970,6 +2390,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function mainWindowActivityChanged() {
     markActiveChatRead();
+    if (!closing && state.page === 'groups' && state.groups.selected && isMainWindowActive()) void refreshGroups();
     render();
   }
 
@@ -2197,8 +2618,17 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         refreshRequested = false;
         const revision = modeRevision;
         const previousOnline = Array.isArray(state.snapshot?.online_devices) ? state.snapshot.online_devices : null;
-        const [snapshot, devices] = await Promise.allSettled([call('app_snapshot'), call('devices_snapshot')]);
+        const [snapshot, devices, avatars] = await Promise.allSettled([
+          call('app_snapshot'), call('devices_snapshot'), call('device_avatars', { knownRevision: avatarRevision }),
+        ]);
         if (closing) return;
+        if (avatars.status === 'fulfilled' && avatars.value) {
+          avatarRevision = avatars.value.revision;
+          avatarsByDevice = new Map(avatars.value.peers);
+          state.hasLocalAvatar = Boolean(avatars.value.local);
+          if (state.hasLocalAvatar) avatarsByDevice.set('', avatars.value.local);
+          for (const region of avatarRegions) syncAvatars(region);
+        }
         const previousPanel = panelKey();
         if (snapshot.status === 'fulfilled') {
           state.snapshot = snapshot.value;
@@ -2250,7 +2680,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
             if (!closing && mode === modeRevision) state.candidateError = true;
           }
         }
-        if (!closing) await refreshChat();
+        if (!closing) {
+          await Promise.all([refreshGroups(), refreshChat()]);
+        }
       }
     })();
     try {
@@ -2262,6 +2694,121 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         render();
       }
     }
+  }
+
+  let groupRefreshRevision = 0;
+
+  function hideDissolvedGroup(id) {
+    const g = state.groups;
+    if (g.catalog?.groups.some((group) => group.id === id)) {
+      g.catalog = { ...g.catalog, groups: g.catalog.groups.filter((group) => group.id !== id) };
+    }
+    if (g.selected === id) {
+      g.selected = null;
+      g.details = null;
+      if (state.page === 'groups') { navigate('devices'); return; }
+    }
+    render();
+  }
+
+  function updateGroupSelection(g) {
+    const eligible = new Set(groupCandidates(g).filter((item) => groupUnavailableReason(item, g.selected) == null)
+      .map(({ id }) => id));
+    for (const member of g.members) if (!eligible.has(member)) g.members.delete(member);
+    if (g.preselect && eligible.has(g.preselect)) g.members.add(g.preselect);
+    g.preselect = undefined;
+  }
+
+  async function refreshGroups() {
+    const revision = ++groupRefreshRevision;
+    const view = state.view;
+    const g = state.groups;
+    const id = state.page === 'groups' ? g.selected : null;
+    try {
+      const [listed, timeline] = await Promise.allSettled([
+        requestGroup({ action: 'list' }),
+        id ? requestGroup({ action: 'timeline', group_id: id }) : null,
+      ]);
+      if (closing || revision !== groupRefreshRevision) return;
+      if (listed.status === 'fulfilled') g.catalog = listed.value;
+      const details = timeline.value;
+      if (details?.status === 'dissolved') { hideDissolvedGroup(id); return; }
+      if (state.view !== view) { render(); return; }
+      if (timeline.status === 'rejected') { render(); throw timeline.reason; }
+      if (!id && listed.status === 'rejected') throw listed.reason;
+      const catalog = g.catalog;
+      g.details = details;
+      if (state.page === 'groups') {
+        if (g.exit && !groupCanSend(details)) {
+          g.exit = false;
+          g.successor = '';
+        }
+        if (g.receipt && !details?.events.some((event) => event.id === g.receipt.id && event.sender_id === details.local_id && event.read_members?.length)) g.receipt = null;
+        if (g.adding && !groupCanAdd(details)) {
+          g.adding = false;
+          g.members.clear();
+        }
+        if (!groupCanAdd(details)) g.renameDraft = null;
+        if (!id || g.adding) updateGroupSelection(g);
+      }
+      if (details?.backfilled > 0) {
+        g.backfilled = details.backfilled;
+        g.backfillTarget = details.backfill_target;
+      }
+      render();
+      if (id && details?.latest != null && !g.infoOpen && isMainWindowActive() && (g.readThrough !== details.latest
+        || details.read_pending || details.backfilled > 0 || catalog?.groups.some((item) => item.id === id && item.unread > 0))) {
+        await requestGroup({ action: 'read', group_id: id, through: details.latest, seen: details.read_pending_ids ?? [] });
+        if (!closing && revision === groupRefreshRevision && state.view === view) {
+          g.readThrough = details.latest;
+          const group = catalog?.groups.find((item) => item.id === id);
+          if (group?.unread > 0) {
+            g.catalog = { ...catalog, groups: catalog.groups.map((item) => item === group ? { ...item, unread: 0 } : item) };
+            render();
+          }
+        }
+      }
+    } catch (error) {
+      if (!closing && revision === groupRefreshRevision && state.view === view && state.page === 'groups' && (id ? !g.details : !g.catalog)) {
+        displayError(errorText(error, '无法读取群聊。'), true, 'page');
+        render();
+      }
+    }
+  }
+
+  function selectGroup(id, peerId) {
+    if (id && state.page === 'groups' && state.groups.selected === id && state.groups.details) return;
+    const g = state.groups;
+    Object.assign(g, { selected: id, details: null, name: '', members: new Set(), preselect: peerId,
+      draft: '', draftFormat: 'plain', draftRevision: 0, adding: false, exit: false, successor: '', infoOpen: false, receipt: null, readThrough: null,
+      backfilled: 0, scrollToLatest: false, renameDraft: null });
+    if (!id && g.catalog) updateGroupSelection(g);
+    navigate('groups', undefined, true);
+  }
+
+  const requestGroup = (request) => call('group_request', { request });
+
+  function groupAction(request) {
+    void perform('group-action', '群聊操作失败。', async (stillHere) => {
+      const result = await requestGroup(request);
+      if (closing) return;
+      if (request.action === 'dissolve') {
+        hideDissolvedGroup(request.group_id);
+        void refreshGroups();
+        return;
+      }
+      if (!stillHere()) return;
+      const g = state.groups;
+      if (request.action === 'create') { selectGroup(result.id); return; }
+      if (request.action === 'add_members') {
+        g.adding = false;
+        g.members.clear();
+      }
+      if (request.action === 'rename') g.renameDraft = null;
+      g.exit = false;
+      g.successor = '';
+      await refreshGroups();
+    });
   }
 
   async function refreshScan() {
@@ -2355,11 +2902,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  function navigate(page, device) {
-    if (closing || (page === state.page && (!device || state.chat?.peerId === device.id))) return;
+  function navigate(page, device, force = false) {
+    if (closing || (!force && page === state.page && (!device || state.chat?.peerId === device.id))) return;
     clearFileRateTimer();
     state.page = page;
     state.view = {};
+    state.stickerPickerOpen = false;
     state.chat = device ? {
       peerId: device.id,
       title: formatDeviceTitle(device),
@@ -2390,6 +2938,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     state.nameDraft = null;
     render();
     if (page === 'chat') void refreshChat();
+    if (page === 'groups') void refreshGroups();
     if (page === 'discovery') void refreshScan();
     if (page === 'settings') {
       void refreshSettings();
@@ -2502,14 +3051,55 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     chat.scrollToLatest = true;
   }
 
-  async function sendPaths(chat, paths) {
-    const valid = Array.isArray(paths) ? paths.filter((path) => typeof path === 'string' && path.length > 0) : [];
-    if (valid.length && chatAvailable(chat)) await sendToChat(chat, 'send_files', { paths: valid }, '无法发送文件，请检查设备连接与文件路径。');
+  function sendPaths(chat, paths) {
+    return sendToChat(chat, 'send_files', { paths }, '无法发送文件，请检查设备连接与文件路径。');
   }
 
-  async function sendImagePaths(chat, paths) {
-    const valid = Array.isArray(paths) ? paths.filter((path) => typeof path === 'string' && path.length > 0) : [];
-    if (valid.length && chatAvailable(chat)) await sendToChat(chat, 'send_images', { paths: valid }, '无法发送图片，请检查格式与设备连接。');
+  function runComposer(failure, work) {
+    const composer = activeComposer(state);
+    if (!composer) return;
+    const view = state.view;
+    const stillHere = () => !closing && state.view === view;
+    if (composer !== state.groups) return runChat(failure, (chat) => work(chat, null, stillHere));
+    const groupId = composer.selected;
+    return perform('group-action', failure, async () => {
+      try {
+        await work(composer, groupId, stillHere);
+        if (stillHere()) composer.scrollToLatest = true;
+      } finally {
+        if (stillHere()) await refreshGroups();
+      }
+    });
+  }
+
+  function sendComposerPaths(paths, failure, image = false) {
+    if (!Array.isArray(paths)) return;
+    const valid = paths.filter((path) => typeof path === 'string' && path.length > 0);
+    if (!valid.length) return;
+    return runComposer(failure, async (composer, groupId, stillHere) => {
+      if (groupId) {
+        for (const path of valid) {
+          if (!stillHere() || !groupCanSend(composer.details)) break;
+          await requestGroup({ action: 'share', group_id: groupId, path, image });
+        }
+      } else if (image) {
+        await sendToChat(composer, 'send_images', { paths: valid }, failure);
+      } else {
+        await sendPaths(composer, valid);
+      }
+    });
+  }
+
+  async function pickComposerPaths(image) {
+    const view = state.view;
+    try {
+      const paths = await call('pick_files');
+      if (closing || state.view !== view) return;
+      const failure = image ? '无法发送图片。' : '无法发送文件。';
+      await sendComposerPaths(paths, failure, image);
+    } catch (error) {
+      if (!closing && state.view === view) { displayError(errorText(error, '无法选择文件。'), true, 'page'); render(); }
+    }
   }
 
   const imageExtensions = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'heic', 'heif', 'avif']);
@@ -2652,7 +3242,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.19';
+    const currentVersion = state.core?.app_version || '0.1.20';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -2697,6 +3287,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (control?.disabled) return;
     if (!action) {
       if (event.target.closest('button, form, .inline-confirm')) return;
+      const group = event.target.closest('[data-group-row]');
+      if (group) { selectGroup(group.dataset.groupRow); return; }
       const card = event.target.closest('[data-device]');
       const device = state.devices?.find((item) => item.id === card?.dataset.device);
       if (device && state.note?.id !== device.id && state.unpairId !== device.id && state.clearSessionId !== device.id) navigate('chat', device);
@@ -2709,7 +3301,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'layout-compact': {
         const nextMode = action === 'layout-desktop' ? 'desktop' : 'compact';
         if (state.layoutMode !== nextMode) {
-          saveCurrentWindowSize(state.layoutMode);
+          if (windowLayoutApplied) saveCurrentWindowSize(state.layoutMode);
           state.layoutMode = nextMode;
           shellEl.dataset.switching = '1';
           if (layoutAnimTimer !== undefined) hostWindow.clearTimeout?.(layoutAnimTimer);
@@ -2718,16 +3310,80 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
             if (!closing) shellEl.dataset.switching = '0';
           }, 260);
           try { hostWindow?.localStorage?.setItem('dropcat.ui.layoutMode', nextMode); } catch {}
-          const saved = loadSavedWindowSize(nextMode);
-          void call('set_window_layout_mode', {
-            mode: nextMode,
-            width: saved?.width ?? null,
-            height: saved?.height ?? null,
-          }).catch(() => {});
+          applyWindowLayout(nextMode);
           render();
         }
         break;
       }
+      case 'group-new': selectGroup(null, id); break;
+      case 'group-open': selectGroup(id); break;
+      case 'group-backfill': {
+        state.groups.backfilled = 0;
+        render();
+        const target = Array.from(body.querySelectorAll('[data-group-event]'))
+          .find((node) => node.dataset.groupEvent === state.groups.backfillTarget);
+        (target ?? body.querySelector('.group-timeline'))?.scrollIntoView?.({ block: 'start' });
+        break;
+      }
+      case 'group-download':
+        groupAction({ action: 'download', group_id: state.groups.selected, file_id: id, destination: downloadDir(state.snapshot) });
+        break;
+      case 'group-open-info':
+        if (state.groups.infoOpen) closeGroupInfo();
+        else if (state.groups.details) {
+          state.groups.infoOpen = true;
+          state.groups.receipt = null;
+          render();
+          groupInfo.querySelector('[data-action="group-close-info"]')?.focus();
+        }
+        break;
+      case 'group-close-info': closeGroupInfo(); break;
+      case 'group-open-rename':
+        if (state.groups.infoOpen && groupCanAdd(state.groups.details)) {
+          state.view.notice = null;
+          state.groups.renameDraft = state.groups.details.name;
+          render();
+          groupInfo.querySelector('#group-rename-name')?.focus();
+        }
+        break;
+      case 'group-cancel-rename': cancelGroupRename(); break;
+      case 'group-toggle-receipt': {
+        const g = state.groups;
+        if (g.receipt?.id === id) closeGroupReceipt();
+        else {
+          const members = g.details?.events.find((event) => event.id === id)?.read_members;
+          if (members?.some((member) => !member.read)) { g.receipt = { id, read: false }; render(); }
+        }
+        break;
+      }
+      case 'group-receipt-tab': selectGroupReceiptTab(id === 'true'); break;
+      case 'group-close-receipt': closeGroupReceipt(); break;
+      case 'group-open-add':
+        if (state.groups.infoOpen && groupCanAdd(state.groups.details)) {
+          state.groups.adding = true;
+          render();
+          const first = Array.from(groupInfo.querySelectorAll('input[data-group-member]')).find((input) => !input.disabled);
+          (first ?? groupInfo.querySelector('button[data-action="group-cancel-add"]'))?.focus();
+        }
+        break;
+      case 'group-cancel-add':
+        state.groups.adding = false;
+        state.groups.members.clear();
+        render();
+        groupInfo.querySelector('button[data-action="group-open-add"]')?.focus();
+        break;
+      case 'group-confirm-exit':
+        if (!state.groups.infoOpen || !groupCanSend(state.groups.details)) break;
+        state.groups.exit = true;
+        state.groups.successor = '';
+        render();
+        break;
+      case 'group-cancel-exit': cancelGroupExit(); break;
+      case 'group-transfer': case 'group-dissolve': case 'group-leave':
+        if (state.groups.exit && state.groups.selected) {
+          groupAction({ action: action.slice(6), group_id: state.groups.selected, successor_id: state.groups.successor });
+        }
+        break;
       case 'devices': case 'discovery': case 'settings':
         if (state.layoutMode === 'desktop' && action === state.page && (action === 'discovery' || action === 'settings')) {
           navigate('devices');
@@ -2846,6 +3502,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       }
       case 'confirm-pairing': case 'reject-pairing': case 'clear-pairing': pairingAction(action, id); break;
       case 'pick-offer-dir': case 'accept-offer': case 'reject-offer': offerAction(action, id); break;
+      case 'pick-composer-files': case 'pick-composer-images':
+        void pickComposerPaths(action === 'pick-composer-images');
+        break;
       case 'toggle-sticker-picker': {
         const opening = !state.stickerPickerOpen;
         state.stickerPickerOpen = opening;
@@ -2869,7 +3528,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         state.stickerPickerOpen = false;
         state.stickerRecent = [id, ...(state.stickerRecent || []).filter((item) => item !== id)].slice(0, 24);
         render();
-        void runChat('表情发送失败，请重试。', (chat) => requireSuccess('send_sticker', { peerId: chat.peerId, hashHex: id }, '表情发送失败，请重试。'));
+        const failure = '表情发送失败，请重试。';
+        void runComposer(failure, (composer, groupId) => groupId
+          ? requestGroup({ action: 'sticker', group_id: groupId, hash: id })
+          : requireSuccess('send_sticker', { peerId: composer.peerId, hashHex: id }, failure));
         break;
       }
       case 'import-sticker-folder': {
@@ -2943,9 +3605,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         break;
       }
       case 'toggle-markdown': {
-        const chat = state.chat;
-        if (chat) {
-          updateChatDraft(chat, chat.draft, chat.draftFormat === 'markdown' ? 'plain' : 'markdown');
+        const composer = activeComposer(state);
+        if (composer) {
+          updateChatDraft(composer, composer.draft, composer.draftFormat === 'markdown' ? 'plain' : 'markdown');
           render();
         }
         break;
@@ -3039,6 +3701,16 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
           await requireSuccess('clear_history', { peerId: chat.peerId }, '无法清空聊天记录。');
           if (!closing && state.chat === chat) chat.confirmClear = false;
         }, false);
+        break;
+      case 'choose-device-avatar': case 'reset-device-avatar':
+        void perform('device-avatar', '无法更新本机头像。', async () => {
+          if (action === 'choose-device-avatar') {
+            if (!await call('choose_device_avatar')) return;
+          } else {
+            await call('reset_device_avatar');
+          }
+          await refreshState();
+        });
         break;
       case 'pick-download-dir': case 'reset-download-dir':
         if (state.settings && !state.settingsLoading) void perform('settings', '无法更改默认保存位置。', async (stillHere) => {
@@ -3138,15 +3810,37 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (id === 'relay-url') state.relayUrlDraft = value;
     if (id === 'manual-host') state.manual.host = value;
     if (id === 'manual-port') state.manual.port = value;
-    if (id === 'chat-text' && state.chat) {
-      updateChatDraft(state.chat, value);
-      const send = root.querySelector('#send-message-button');
-      if (send) send.disabled = state.chat.busy || !value.trim();
+    if (id === 'group-name') state.groups.name = value;
+    if (id === 'group-rename-name' && state.groups.renameDraft != null) {
+      state.groups.renameDraft = value;
+      const save = event.target.closest('form').querySelector('button[type="submit"]');
+      save.disabled = state.busy.has('group-action') || !validGroupName(value);
     }
+    if (id === 'chat-text') updateComposerInput(value);
+  }
+
+  function updateComposerInput(value) {
+    const composer = activeComposer(state);
+    if (!composer) return;
+    updateChatDraft(composer, value);
+    const send = footer.querySelector('#send-message-button');
+    if (send) send.disabled = composerBusy(state, composer) || !value.trim();
   }
 
   function change(event) {
-    if (!closing && event.target.dataset.setting) changeSetting(event.target.dataset.setting, event.target.checked);
+    if (closing) return;
+    const { id, dataset, value, checked } = event.target;
+    if (dataset.setting) changeSetting(dataset.setting, checked);
+    if (dataset.groupMember && !event.target.disabled && !state.busy.has('group-action')) {
+      const g = state.groups;
+      if (checked) {
+        if (g.members.size < groupMemberLimit(g)) g.members.add(dataset.groupMember);
+      } else {
+        g.members.delete(dataset.groupMember);
+      }
+      render();
+    }
+    if (id === 'group-successor') { state.groups.successor = value; render(); }
   }
 
   function submitForm(event) {
@@ -3154,7 +3848,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (!form) return;
     event.preventDefault();
     if (closing) return;
-    if (form === 'note') {
+    if (form === 'group-create') {
+      const g = state.groups;
+      if (g.name.trim() && g.members.size >= 1 && g.members.size <= 11) groupAction({ action: 'create', name: g.name.trim(), members: [...g.members] });
+      else { displayError('请输入群名称，并选择 1–11 台可用设备。', true, 'page'); render(); }
+    } else if (form === 'group-rename') {
+      const g = state.groups;
+      if (g.infoOpen && groupCanAdd(g.details) && g.renameDraft != null && validGroupName(g.renameDraft)) {
+        groupAction({ action: 'rename', group_id: g.selected, name: g.renameDraft.trim() });
+      }
+    } else if (form === 'group-add') {
+      const g = state.groups;
+      if (g.infoOpen && g.adding && groupCanAdd(g.details) && g.members.size && g.members.size <= groupMemberLimit(g)) {
+        groupAction({ action: 'add_members', group_id: g.selected, members: [...g.members] });
+      }
+    } else if (form === 'note') {
       const draft = state.note;
       if (!draft || draft.id !== event.target.dataset.id) return;
       const failure = '无法保存备注，请重试。';
@@ -3180,13 +3888,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         state.stickerPickerOpen = false;
         render();
       }
-      if (state.chat?.draft.trim()) void runChat('消息发送失败，请重试。', async (chat) => {
-        const { draft, draftFormat: format, draftRevision } = chat;
+      const failure = '消息发送失败，请重试。';
+      if (activeComposer(state)?.draft.trim()) void runComposer(failure, async (composer, groupId, stillHere) => {
+        const { draft, draftFormat: format, draftRevision } = composer;
         const text = format === 'markdown' ? draft : draft.trim();
-        await sendToChat(chat, 'send_message', { text, format }, '消息发送失败，请重试。');
-        if (!closing && state.chat === chat && chat.draftRevision === draftRevision) {
-          updateChatDraft(chat, '', 'plain');
-        }
+        if (groupId) await requestGroup({ action: 'send', group_id: groupId, text, markdown: format === 'markdown' });
+        else await sendToChat(composer, 'send_message', { text, format }, failure);
+        if (stillHere() && composer.draftRevision === draftRevision) updateChatDraft(composer, '', 'plain');
       });
     } else if (form === 'name' && state.settings && !state.settingsLoading) {
       const draft = state.nameDraft ?? state.settings.device_name ?? '';
@@ -3227,7 +3935,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function close() {
     if (closing) return;
+    if (windowLayoutApplied) saveCurrentWindowSize(state.layoutMode);
+    hostWindow.clearTimeout(saveWindowSizeTimer);
     closing = true;
+    finishSidebarDrag();
+    for (const [type, handler] of Object.entries(sidebarListeners)) conversationDivider.removeEventListener(type, handler);
     closeContextMenu();
     clearCountdown();
     clearFileRateTimer();
@@ -3256,7 +3968,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     root.ownerDocument.removeEventListener('pointerdown', beginBubbleMenuPress);
     root.ownerDocument.removeEventListener('pointerup', finishBubbleMenuPress);
     root.ownerDocument.removeEventListener('pointercancel', finishBubbleMenuPress);
-    hostWindow.removeEventListener('resize', positionContextMenu);
+    hostWindow.removeEventListener('resize', windowResized);
     hostWindow.removeEventListener('beforeunload', close);
     cancelIntroPaintCheck();
     hostWindow.removeEventListener('focus', mainWindowActivityChanged);
@@ -3525,18 +4237,15 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     });
   }
 
-  function openDeviceContextMenu(event, card) {
+  function openSessionContextMenu(event, card) {
     closeContextMenu();
-    const id = card?.dataset?.device;
-    const device = id && state.devices?.find((item) => item.id === id);
-    if (!device) return;
+    const group = card.dataset.groupRow !== undefined;
+    const id = group ? card.dataset.groupRow : card.dataset.device;
+    const findSession = () => (group ? state.groups.catalog?.groups : state.devices)?.find((item) => item.id === id);
+    const session = findSession();
+    if (!session) return;
     const doc = root.ownerDocument;
-    const online = onlineInfo(state, device);
-    const relayCands = relayCandidatesForDevice(state, id);
-    const pinned = isDevicePinned(device);
-    const canReconnect = device.pairing_state === 'available'
-      && !online
-      && Boolean(device.last_known_address || relayCands.length > 0);
+    const pinned = isDevicePinned(session);
     const menu = doc.createElement('div');
     menu.className = 'context-menu';
     menu.setAttribute('role', 'menu');
@@ -3561,11 +4270,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       menu.appendChild(divider);
     };
     addItem(pinned ? '取消置顶' : '置顶会话', 'toggle-pin', () => {
-      void perform('pin', '无法更新置顶状态，请重试。', async () => {
-        await requireSuccess('set_device_pinned', { deviceId: id, pinned: !pinned }, '无法更新置顶状态，请重试。');
-        await refreshState();
+      const failure = '无法更新置顶状态，请重试。';
+      void perform('pin', failure, async () => {
+        if (group) {
+          await requestGroup({ action: 'set_pinned', group_id: id, pinned: !pinned });
+          await refreshGroups();
+        } else {
+          await requireSuccess('set_device_pinned', { deviceId: id, pinned: !pinned }, failure);
+          await refreshState();
+        }
       });
     });
+    const x = Number(event.clientX) || 0;
+    const y = Number(event.clientY) || 0;
+    if (group) { showContextMenu(menu, { left: x, right: x, top: y }, findSession); return; }
+    const device = session;
     addItem('修改备注', 'edit-note', () => {
       const current = state.devices?.find((item) => item.id === id);
       if (!current) return;
@@ -3575,7 +4294,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     });
     addDivider();
     if (device.pairing_state === 'available') {
-      if (canReconnect) {
+      if (!onlineInfo(state, device) && (device.last_known_address || relayCandidatesForDevice(state, id).length > 0)) {
         addItem('重新连接', 'reconnect', () => {
           const failure = '重新连接失败，请确认对端在线且地址可达。';
           void perform('reconnect', failure, async () => {
@@ -3596,10 +4315,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         render();
       }, true);
     }
-    const x = Number(event.clientX) || 0;
-    const y = Number(event.clientY) || 0;
-    showContextMenu(menu, { left: x, right: x, top: y },
-      () => Boolean(state.devices?.some((item) => item.id === id)));
+    showContextMenu(menu, { left: x, right: x, top: y }, findSession);
   }
 
   function contextMenu(event) {
@@ -3610,10 +4326,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       openContextMenu(event, bubble);
       return;
     }
-    const deviceCard = event.target?.closest?.('[data-device]');
-    if (deviceCard) {
+    const sessionCard = event.target?.closest?.('[data-group-row]') ?? event.target?.closest?.('[data-device]');
+    if (sessionCard) {
       event.preventDefault?.();
-      openDeviceContextMenu(event, deviceCard);
+      openSessionContextMenu(event, sessionCard);
       return;
     }
     closeContextMenu();
@@ -3635,21 +4351,23 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     void runChat('无法打开图片浏览器。', () => requireSuccess('open_image_viewer', { items, initialFileId: fileId }, '无法打开图片浏览器。'), false);
   }
 
-  function insertChatText(target, text) {
-    if (closing || !state.chat || !text) return;
+  function insertChatText(text) {
+    if (!text) return;
+    const target = footer.querySelector('#chat-text');
+    if (!target) return;
     const value = target.value ?? '';
     const start = typeof target.selectionStart === 'number' ? target.selectionStart : value.length;
     const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
     const next = `${value.slice(0, start)}${text}${value.slice(end)}`;
     target.value = next;
-    updateChatDraft(state.chat, next);
+    updateComposerInput(next);
     try { target.setSelectionRange?.(start + text.length, start + text.length); } catch { /* ignore */ }
-    const send = root.querySelector('#send-message-button');
-    if (send) send.disabled = state.chat.busy || !next.trim();
   }
 
   function paste(event) {
-    if (closing || event.target?.id !== 'chat-text' || !state.chat) return;
+    if (closing || event.target?.id !== 'chat-text' || !activeComposer(state)) return;
+    const view = state.view;
+    const stillHere = () => !closing && state.view === view && activeComposer(state);
     // 顺序：资源管理器复制的文件 -> 浏览器/WebView 剪贴板图片 -> Win32 原生剪贴板图片 -> 普通文本。
     event.preventDefault?.();
     const text = event.clipboardData?.getData?.('text') ?? '';
@@ -3663,10 +4381,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     void (async () => {
       let paths = [];
       try { paths = await call('clipboard_file_paths'); } catch { paths = []; }
-      if (closing) return;
-      if (Array.isArray(paths) && paths.length && state.chat) {
-        const send = paths.every(isImagePath) ? sendImagePaths : sendPaths;
-        void runChat('无法发送粘贴的文件。', (chat) => send(chat, paths));
+      if (!stillHere()) return;
+      if (Array.isArray(paths) && paths.length) {
+        void sendComposerPaths(paths, '无法发送粘贴的文件。', paths.every(isImagePath));
         return;
       }
       if (fileImages.length) {
@@ -3674,37 +4391,133 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         for (const file of fileImages) {
           try {
             const bytes = new Uint8Array(await file.arrayBuffer());
+            if (!stillHere()) return;
             const ext = (String(file.type || '').split('/')[1] || 'png').replace('jpeg', 'jpg');
             const path = await call('save_pasted_image', { data: Array.from(bytes), extension: ext });
             if (typeof path === 'string' && path) staged.push(path);
           } catch { /* ignore this image and continue */ }
         }
-        if (closing) return;
-        if (staged.length && state.chat) {
-          void runChat('无法发送粘贴的图片。', (chat) => sendImagePaths(chat, staged));
+        if (!stillHere()) return;
+        if (staged.length) {
+          void sendComposerPaths(staged, '无法发送粘贴的图片。', true);
           return;
         }
       }
       let nativeImage = null;
       try { nativeImage = await call('clipboard_image_path'); } catch { nativeImage = null; }
-      if (closing) return;
-      if (typeof nativeImage === 'string' && nativeImage && state.chat) {
-        void runChat('无法发送粘贴的图片。', (chat) => sendImagePaths(chat, [nativeImage]));
+      if (!stillHere()) return;
+      if (typeof nativeImage === 'string' && nativeImage) {
+        void sendComposerPaths([nativeImage], '无法发送粘贴的图片。', true);
         return;
       }
-      insertChatText(event.target, text);
+      insertChatText(text);
     })();
+  }
+
+  function cancelGroupExit() {
+    state.groups.exit = false;
+    state.groups.successor = '';
+    render();
+    groupInfo.querySelector('[data-action="group-confirm-exit"]')?.focus();
+  }
+
+  function cancelGroupRename() {
+    state.groups.renameDraft = null;
+    state.view.notice = null;
+    render();
+    groupInfo.querySelector('[data-action="group-open-rename"]')?.focus();
+  }
+
+  function closeGroupInfo() {
+    const g = state.groups;
+    g.infoOpen = false;
+    if (g.renameDraft != null) state.view.notice = null;
+    g.renameDraft = null;
+    g.exit = false;
+    g.successor = '';
+    g.adding = false;
+    g.members.clear();
+    render();
+    header.querySelector('[data-action="group-open-info"]')?.focus();
+    if (isMainWindowActive()) void refreshGroups();
+  }
+
+  function selectGroupReceiptTab(read) {
+    const receipt = state.groups.receipt;
+    if (!receipt || receipt.read === read) return;
+    receipt.read = read;
+    render();
+  }
+
+  function groupReceiptTrigger(id) {
+    return Array.from(body.querySelectorAll('[data-action="group-toggle-receipt"]'))
+      .find((button) => button.dataset.id === id);
+  }
+
+  function positionGroupReceipt() {
+    const receipt = state.groups.receipt;
+    if (!receipt) return;
+    const dialog = groupReceipt.querySelector('.group-receipt-popup');
+    const trigger = groupReceiptTrigger(receipt.id);
+    if (!dialog || !trigger) return;
+    const anchor = trigger.getBoundingClientRect();
+    const inset = 8;
+    const gap = 6;
+    const edge = hostWindow.innerHeight - inset;
+    const inViewport = (y) => Math.max(inset, Math.min(y, edge));
+    const below = inViewport(anchor.bottom + gap);
+    const above = inViewport(anchor.top - gap);
+    const roomBelow = hostWindow.innerHeight - inset - below;
+    const roomAbove = above - inset;
+    dialog.style.maxHeight = '';
+    const { width, height } = dialog.getBoundingClientRect();
+    const opensAbove = height > roomBelow && roomAbove > roomBelow;
+    const availableHeight = opensAbove ? roomAbove : roomBelow;
+    dialog.style.maxHeight = `${availableHeight}px`;
+    dialog.style.left = `${Math.max(inset, Math.min(anchor.right - width, hostWindow.innerWidth - width - inset))}px`;
+    dialog.style.top = `${opensAbove ? above - Math.min(height, availableHeight) : below}px`;
+  }
+
+  function closeGroupReceipt() {
+    const id = state.groups.receipt?.id;
+    state.groups.receipt = null;
+    render();
+    const trigger = groupReceiptTrigger(id);
+    (trigger && !trigger.disabled ? trigger : body).focus({ preventScroll: true });
   }
 
   function keydown(event) {
     if (closing) return;
     if (event.key === 'Escape') {
       closeContextMenu();
+      if (state.page === 'groups') {
+        const g = state.groups;
+        if (g.exit) {
+          event.preventDefault();
+          if (!state.busy.has('group-action')) cancelGroupExit();
+          return;
+        }
+        if (g.receipt != null) { event.preventDefault(); closeGroupReceipt(); return; }
+        if (g.infoOpen) {
+          if (g.renameDraft != null) {
+            event.preventDefault();
+            if (!state.busy.has('group-action')) cancelGroupRename();
+          } else closeGroupInfo();
+          return;
+        }
+      }
       if (state.stickerPickerOpen) {
         state.stickerPickerOpen = false;
         render();
       }
       return;
+    }
+    if (event.target?.dataset?.action === 'group-receipt-tab') {
+      if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault();
+        selectGroupReceiptTab(event.key === 'End' || (event.key !== 'Home' && event.target.dataset.id === 'false'));
+        return;
+      }
     }
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
     if (event.target?.id !== 'chat-text') return;
@@ -3716,7 +4529,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   root.addEventListener('click', click);
   root.ownerDocument.addEventListener('click', (event) => {
-    if (closing || !state.stickerPickerOpen) return;
+    if (closing) return;
+    if (!state.stickerPickerOpen) return;
     if (event.target.closest?.('.sticker-picker') || event.target.closest?.('button[data-action="toggle-sticker-picker"]')) return;
     state.stickerPickerOpen = false;
     render();
@@ -3726,6 +4540,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   root.addEventListener('submit', submitForm);
   root.addEventListener('paste', paste);
   body.addEventListener('scroll', () => {
+    positionGroupReceipt();
     const chat = state.chat;
     if (state.page !== 'chat' || !chat) return;
     if (atChatBottom()) {
@@ -3736,11 +4551,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       if (body.scrollTop <= 48) void loadOlderChat(chat);
     }
   }, { passive: true });
+  for (const [type, handler] of Object.entries(sidebarListeners)) conversationDivider.addEventListener(type, handler);
   root.ownerDocument.addEventListener('keydown', keydown);
   root.ownerDocument.addEventListener('pointerdown', beginBubbleMenuPress);
   root.ownerDocument.addEventListener('pointerup', finishBubbleMenuPress);
   root.ownerDocument.addEventListener('pointercancel', finishBubbleMenuPress);
-  hostWindow.addEventListener('resize', positionContextMenu);
+  hostWindow.addEventListener('resize', windowResized);
   // 默认右键菜单已移除；文本消息气泡使用自定义菜单。
   root.addEventListener('contextmenu', contextMenu);
   hostWindow.addEventListener('beforeunload', close, { once: true });
@@ -3748,6 +4564,8 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   hostWindow.addEventListener('blur', mainWindowActivityChanged);
   root.ownerDocument.addEventListener('visibilitychange', mainWindowActivityChanged);
   render();
+
+  applyWindowLayout(initialLayoutMode, true);
 
   async function checkCore() {
     const revision = coreRevision;
@@ -3762,7 +4580,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const ready = Promise.all([
     register('core-status', (status) => { coreRevision += 1; state.core = status; render(); }),
     register('dropcat-state-changed', () => { scheduleStateRefresh(); }),
-    register('dropcat-file-drop', (payload) => { void runChat('无法发送拖入的文件。', (chat) => sendPaths(chat, payload?.paths)); }),
+    register('dropcat-file-drop', (payload) => { void sendComposerPaths(payload?.paths, '无法发送拖入的文件。'); }),
     register('dropcat-open-chat', (payload) => {
       const peerId = payload?.peer_id;
       if (!peerId) return;
@@ -3770,7 +4588,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       if (dev) navigate('chat', dev);
     }),
   ]).then(async () => {
-    if (!closing) await Promise.all([checkCore(), refreshState(), refreshSettings(), readDeviceRelaySettings()]);
+    if (!closing) await Promise.all([windowLayoutTask, checkCore(), refreshState(), refreshSettings(), readDeviceRelaySettings()]);
     if (!closing) scheduleAutoUpdateCheck();
   });
   return { ready, close };

@@ -1,3 +1,4 @@
+pub mod groups;
 pub mod stickers;
 
 // SQLite stores application history, not private identity keys or session keys.
@@ -18,9 +19,10 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Schema version of the device store.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 12;
+pub const MAX_DEVICE_AVATAR_BYTES: usize = 256 * 1024;
 const LEGACY_SCHEMA_VERSION: i64 = 7;
-pub const HISTORY_SCHEMA_VERSION: i64 = 9;
+pub const HISTORY_SCHEMA_VERSION: i64 = 12;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 /// SQLCipher raw-key length. Keys are stored as `PRAGMA key = "x'<hex>'"`.
 pub const DATABASE_KEY_LEN: usize = 32;
@@ -408,6 +410,14 @@ pub struct Storage {
     history_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct DeviceAvatar {
+    /// `None` identifies this installation; other IDs are authenticated peers.
+    pub device_id: Option<String>,
+    pub data: Vec<u8>,
+    pub custom: bool,
+}
+
 impl Storage {
     /// Opens both stores. A plaintext legacy single database at `path` is split
     /// into `devices.sqlite` and an encrypted `history.sqlite` before opening.
@@ -488,6 +498,47 @@ impl Storage {
         Ok(())
     }
 
+    pub fn local_device_avatar_after(&self, version: i64) -> Result<Option<(i64, Option<Vec<u8>>)>> {
+        Ok(self.devices.prepare_cached("SELECT version, data FROM device_avatars WHERE device_id='' AND version>?1")?
+            .query_row([version], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+    }
+
+    pub fn peer_avatar_version(&self, device_id: &str) -> Result<Option<i64>> {
+        Ok(self.devices.prepare_cached("SELECT version FROM device_avatars WHERE device_id=?1")?
+            .query_row([device_id], |row| row.get(0)).optional()?)
+    }
+
+    pub fn device_avatars(&self) -> Result<Vec<DeviceAvatar>> {
+        let mut stmt = self.devices.prepare_cached("SELECT device_id, data, custom FROM device_avatars WHERE data IS NOT NULL")?;
+        let avatars = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            Ok(DeviceAvatar { device_id: (!id.is_empty()).then_some(id), data: row.get(1)?, custom: row.get(2)? })
+        })?.collect::<rusqlite::Result<_>>()?;
+        Ok(avatars)
+    }
+
+    pub fn set_local_device_avatar(&self, data: Option<&[u8]>, custom: bool, now_ms: i64) -> Result<bool> {
+        Ok(self.devices.execute(
+            "INSERT INTO device_avatars (device_id, data, custom, version) VALUES ('', ?1, ?2, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET data=excluded.data, custom=excluded.custom,
+                 version=max(device_avatars.version + 1, excluded.version)
+             WHERE device_avatars.data IS NOT excluded.data OR device_avatars.custom != excluded.custom",
+            params![data, custom, now_ms],
+        )? != 0)
+    }
+
+    pub fn set_peer_device_avatar(&self, device_id: &str, data: Option<&[u8]>, version: i64) -> Result<bool> {
+        if device_id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        Ok(self.devices.execute(
+            "INSERT INTO device_avatars (device_id, data, custom, version) VALUES (?1, ?2, 0, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET data=excluded.data, version=excluded.version
+             WHERE device_avatars.version < excluded.version",
+            params![device_id, data, version],
+        )? != 0)
+    }
+
     pub fn device(&self, id: &str) -> Result<Option<Device>> {
         Ok(self.devices.query_row("SELECT id, public_key, name, note, last_known_address, pairing_state, pinned_at FROM devices WHERE id=?1", [id], device_row).optional()?)
     }
@@ -497,6 +548,35 @@ impl Storage {
             .query_map([], device_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(devices)
+    }
+
+    pub fn devices_with_protocol_minor(&self) -> Result<Vec<(Device, Option<u16>)>> {
+        let mut stmt = self.devices.prepare_cached(
+            "SELECT id, public_key, name, note, last_known_address, pairing_state, pinned_at, last_protocol_minor
+             FROM devices ORDER BY name, id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((device_row(row)?, row.get(7)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Last protocol minor from an authenticated session. The wire parser admits only the current major.
+    pub fn device_protocol_minor(&self, id: &str) -> Result<Option<u16>> {
+        Ok(self.devices.prepare_cached("SELECT last_protocol_minor FROM devices WHERE id=?1")?
+            .query_row([id], |row| row.get(0)).optional()?.flatten())
+    }
+
+    pub fn update_authenticated_device(&self, device: &Device, protocol_minor: Option<u16>) -> Result<()> {
+        let changed = self.devices.execute(
+            "UPDATE devices SET name=?2, last_known_address=?3,
+             last_protocol_minor=COALESCE(?4, last_protocol_minor)
+             WHERE id=?1 AND pairing_state='available'",
+            params![device.id, device.name, device.last_known_address, protocol_minor],
+        )?;
+        if changed == 0 {
+            return Err(Error::InvalidPairingTransition);
+        }
+        Ok(())
     }
 
     pub fn set_device_pinned(&self, id: &str, pinned_at: Option<i64>) -> Result<()> {
@@ -562,7 +642,7 @@ impl Storage {
     // Unpairing also clears any pinned flag so revoked devices do not stay pinned at the top.
     pub fn unpair_device(&self, id: &str) -> Result<()> {
         let changed = self.devices.execute(
-            "UPDATE devices SET pairing_state='none', paired=0, pinned_at=NULL WHERE id=?1",
+            "UPDATE devices SET pairing_state='none', paired=0, pinned_at=NULL, last_protocol_minor=NULL WHERE id=?1",
             [id],
         )?;
         if changed == 0 {
@@ -596,7 +676,9 @@ impl Storage {
             allowed.push(allowed[0]);
         }
         let changed = self.devices.execute(
-            "UPDATE devices SET pairing_state=?2, paired=(?2='available') WHERE id=?1 AND pairing_state IN (?3, ?4, ?5, ?6)",
+            "UPDATE devices SET pairing_state=?2, paired=(?2='available'),
+             last_protocol_minor=CASE WHEN ?2='none' THEN NULL ELSE last_protocol_minor END
+             WHERE id=?1 AND pairing_state IN (?3, ?4, ?5, ?6)",
             params![
                 id,
                 state.as_str(),
@@ -1416,6 +1498,12 @@ fn initialize_devices(conn: &mut Connection) -> Result<()> {
     if version > 0 && version < 10 && !table_has_column(&tx, "devices", "pinned_at")? {
         tx.execute_batch(MIGRATION_DEVICES_V10)?;
     }
+    if version > 0 && version < 11 && !table_has_column(&tx, "devices", "last_protocol_minor")? {
+        tx.execute_batch(MIGRATION_DEVICES_V11)?;
+    }
+    if version < 12 {
+        tx.execute_batch(MIGRATION_DEVICES_V12)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -1461,6 +1549,7 @@ fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
     }
     if version == 0 {
         tx.execute_batch(HISTORY_SCHEMA)?;
+        tx.execute_batch(groups::MIGRATION_HISTORY_V10)?;
     } else {
         if version < 7 {
             tx.execute_batch(MIGRATION_V7)?;
@@ -1471,6 +1560,15 @@ fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
         if version < 9 {
             tx.execute_batch(MIGRATION_HISTORY_V9)?;
         }
+        if version < 10 {
+            tx.execute_batch(groups::MIGRATION_HISTORY_V10)?;
+        }
+    }
+    if version < 11 {
+        tx.execute_batch(groups::MIGRATION_HISTORY_V11)?;
+    }
+    if version < 12 {
+        tx.execute_batch(groups::MIGRATION_HISTORY_V12)?;
     }
     if version < HISTORY_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", HISTORY_SCHEMA_VERSION)?;
@@ -1669,6 +1767,9 @@ fn create_history_from_legacy(
     let conn = open_encrypted_connection(history_temp, key)?;
     conn.pragma_update(None, "foreign_keys", false)?;
     conn.execute_batch(HISTORY_SCHEMA)?;
+    conn.execute_batch(groups::MIGRATION_HISTORY_V10)?;
+    conn.execute_batch(groups::MIGRATION_HISTORY_V11)?;
+    conn.execute_batch(groups::MIGRATION_HISTORY_V12)?;
     conn.pragma_update(None, "user_version", HISTORY_SCHEMA_VERSION)?;
     // `KEY ''` tells SQLCipher the attached legacy database is plaintext.
     conn.execute_batch(&format!(
@@ -2069,7 +2170,8 @@ CREATE TABLE devices (
     last_known_address TEXT,
     paired INTEGER NOT NULL CHECK(paired IN (0, 1)),
     pairing_state TEXT NOT NULL DEFAULT 'none' CHECK(pairing_state IN ('none', 'pending_confirmation', 'commit_uncertain', 'available')),
-    pinned_at INTEGER
+    pinned_at INTEGER,
+    last_protocol_minor INTEGER CHECK(last_protocol_minor BETWEEN 0 AND 65535)
 );
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
@@ -2115,6 +2217,15 @@ CREATE INDEX device_endpoints_device_order ON device_endpoints(device_id, last_v
 "#;
 
 const MIGRATION_DEVICES_V10: &str = "ALTER TABLE devices ADD COLUMN pinned_at INTEGER;";
+const MIGRATION_DEVICES_V11: &str = "ALTER TABLE devices ADD COLUMN last_protocol_minor INTEGER CHECK(last_protocol_minor BETWEEN 0 AND 65535);";
+const MIGRATION_DEVICES_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS device_avatars (
+    device_id TEXT PRIMARY KEY NOT NULL,
+    data BLOB CHECK(length(data) BETWEEN 1 AND 262144),
+    custom INTEGER NOT NULL CHECK(custom = 0 OR (custom = 1 AND device_id = '' AND data IS NOT NULL)),
+    version INTEGER NOT NULL CHECK(version > 0)
+);
+"#;
 
 const MIGRATION_HISTORY_V8: &str = "ALTER TABLE messages ADD COLUMN format TEXT NOT NULL DEFAULT 'plain' CHECK(format IN ('plain', 'markdown'));";
 

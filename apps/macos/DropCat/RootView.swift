@@ -1,7 +1,54 @@
 import AppKit
 import ImageIO
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// Keeps SwiftUI scrolling (including ScrollViewReader) and changes only the AppKit indicator.
+struct ThinScrollView<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView {
+            content().background(ScrollIndicatorInstaller().allowsHitTesting(false).accessibilityHidden(true))
+        }
+    }
+}
+
+private struct ScrollIndicatorInstaller: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { InstallerView() }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    private final class InstallerView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil, let scrollView = self.enclosingScrollView,
+                      scrollView.hasVerticalScroller, let original = scrollView.verticalScroller,
+                      !(original is ThinScrollIndicator) else { return }
+                let indicator = ThinScrollIndicator(frame: original.frame)
+                indicator.controlSize = original.controlSize
+                scrollView.verticalScroller = indicator
+            }
+        }
+    }
+}
+
+private final class ThinScrollIndicator: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func drawKnob() {
+        let knob = rect(for: .knob)
+        guard !knob.isEmpty else { return }
+        // Keep the native hit area and drag behavior; only the visible thumb is three points wide.
+        let thumb = NSRect(x: (knob.midX - 1.5).rounded(), y: knob.minY, width: 3, height: knob.height)
+        NSColor.secondaryLabelColor.setFill()
+        thumb.fill()
+    }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+}
 
 private enum CompactPage: Equatable {
     case devices
@@ -21,10 +68,31 @@ private enum DesktopDetail: Equatable {
 private enum ActiveDetailPane {
     case devices
     case chat(HistoricalDevice)
+    case groupChat(String)
     case emptyChat
     case discovery
     case manualConnect
     case settings
+}
+
+enum SessionID: Hashable {
+    case direct(String)
+    case group(String)
+}
+
+struct SessionListItem: Identifiable {
+    enum Conversation {
+        case direct(HistoricalDevice)
+        case group(GroupChatResponse.Group)
+    }
+
+    let id: SessionID
+    let conversation: Conversation
+    let title: String
+    let latestTimestampMs: Int64
+    let pinnedAtMs: Int64
+
+    var isPinned: Bool { pinnedAtMs > 0 }
 }
 
 enum SessionListSorter {
@@ -38,148 +106,37 @@ enum SessionListSorter {
     /// 置顶会话排在普通会话上方；置顶区内按最新消息时间倒序浮起，无消息或时间相同时按置顶时间倒序，
     /// 其次按展示标题字典序；普通区按最新消息时间倒序 → 展示标题字典序。
     static func sort(
-        _ devices: [HistoricalDevice],
+        devices: [HistoricalDevice],
+        groups: [GroupChatResponse.Group],
         summaries: [String: DeviceConversationSummary]
-    ) -> [HistoricalDevice] {
-        devices.sorted { lhs, rhs in
-            if lhs.isPinned != rhs.isPinned {
-                return lhs.isPinned
-            }
-            let leftTs = summaries[lhs.id]?.latestTimestampMs ?? 0
-            let rightTs = summaries[rhs.id]?.latestTimestampMs ?? 0
-            if leftTs != rightTs {
-                return leftTs > rightTs
-            }
-            if lhs.isPinned && rhs.isPinned {
-                let leftPin = lhs.pinnedAtMs ?? 0
-                let rightPin = rhs.pinnedAtMs ?? 0
-                if leftPin != rightPin {
-                    return leftPin > rightPin
-                }
-            }
-            let leftTitle = formattedTitle(lhs)
-            let rightTitle = formattedTitle(rhs)
-            if leftTitle != rightTitle {
-                return leftTitle < rightTitle
-            }
-            return lhs.id < rhs.id
+    ) -> [SessionListItem] {
+        var sessions: [SessionListItem] = []
+        sessions.reserveCapacity(devices.count + groups.count)
+        for device in devices {
+            sessions.append(SessionListItem(id: .direct(device.id), conversation: .direct(device),
+                                            title: formattedTitle(device), latestTimestampMs: summaries[device.id]?.latestTimestampMs ?? 0,
+                                            pinnedAtMs: device.pinnedAtMs ?? 0))
         }
-    }
-}
-
-/// 悬停在会话项右上角联通图标上时弹出不抢焦点的悬浮卡片，展示完整联通方式。
-private struct TransportBadgeHoverPopover: NSViewRepresentable {
-    let title: String
-    let subtitle: String?
-
-    func makeNSView(context: Context) -> TransportHoverNSView {
-        let view = TransportHoverNSView()
-        view.updateContent(title: title, subtitle: subtitle)
-        return view
-    }
-
-    func updateNSView(_ view: TransportHoverNSView, context: Context) {
-        view.updateContent(title: title, subtitle: subtitle)
-    }
-}
-
-private final class TransportHoverNSView: NSView {
-    private var trackingAreaRef: NSTrackingArea?
-    private var popover: NSPopover?
-    private var titleText: String = ""
-    private var subtitleText: String?
-    private var isHovered = false
-
-    func updateContent(title: String, subtitle: String?) {
-        let changed = title != titleText || subtitle != subtitleText
-        titleText = title
-        subtitleText = subtitle
-        if let subtitle, !subtitle.isEmpty {
-            toolTip = "\(title)\n\(subtitle)"
-        } else {
-            toolTip = title
+        for group in groups {
+            sessions.append(SessionListItem(id: .group(group.id), conversation: .group(group),
+                                            title: group.name, latestTimestampMs: group.latestTimestampMs,
+                                            pinnedAtMs: group.pinnedAtMs ?? 0))
         }
-        if changed, isHovered, let popover, popover.isShown {
-            popover.contentViewController = makeHostingController()
-        }
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingAreaRef {
-            removeTrackingArea(trackingAreaRef)
-        }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        if newWindow == nil {
-            closePopover()
-        }
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        showPopover()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        closePopover()
-    }
-
-    private func makeHostingController() -> NSHostingController<AnyView> {
-        let title = titleText
-        let subtitle = subtitleText
-        let content = AnyView(
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .fixedSize(horizontal: true, vertical: true)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: true, vertical: true)
-                }
+        sessions.sort { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            if lhs.latestTimestampMs != rhs.latestTimestampMs { return lhs.latestTimestampMs > rhs.latestTimestampMs }
+            if lhs.isPinned && lhs.pinnedAtMs != rhs.pinnedAtMs { return lhs.pinnedAtMs > rhs.pinnedAtMs }
+            if lhs.title != rhs.title { return lhs.title < rhs.title }
+            switch (lhs.id, rhs.id) {
+            case (.direct(let left), .direct(let right)), (.group(let left), .group(let right)):
+                return left < right
+            case (.direct, .group):
+                return true
+            case (.group, .direct):
+                return false
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-        )
-        return NSHostingController(rootView: content)
-    }
-
-    private func showPopover() {
-        guard window != nil, !bounds.isEmpty else { return }
-        closePopover()
-        let pop = NSPopover()
-        pop.behavior = .applicationDefined
-        pop.animates = false
-        pop.contentViewController = makeHostingController()
-        pop.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
-        popover = pop
-    }
-
-    private func closePopover() {
-        popover?.close()
-        popover = nil
-    }
-
-    deinit {
-        popover?.close()
+        }
+        return sessions
     }
 }
 
@@ -287,16 +244,193 @@ private final class HoverTrackingNSView: NSView {
     }
 }
 
+struct ConversationWorkspace<Sidebar: View, Detail: View>: View {
+    let showsSidebar: Bool
+    @ViewBuilder let sidebar: () -> Sidebar
+    @ViewBuilder let detail: () -> Detail
+    @State private var preferredWidth: CGFloat = 276
+
+    var body: some View {
+        GeometryReader { geometry in
+            let maximum = geometry.size.width / 2
+            let minimum = min(200, maximum)
+            let width = min(maximum, max(minimum, preferredWidth))
+            let resize: (CGFloat) -> Void = { proposed in
+                preferredWidth = min(maximum, max(minimum, proposed))
+            }
+            HStack(spacing: 0) {
+                if showsSidebar {
+                    sidebar()
+                        .frame(width: width)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    ConversationDivider(width: width, resize: resize)
+                        .frame(width: 6)
+                        .accessibilityLabel("调整会话列表宽度")
+                        .accessibilityValue("\(Int(width.rounded())) 点")
+                        .accessibilityAdjustableAction { direction in
+                            switch direction {
+                            case .increment: resize(width + 16)
+                            case .decrement: resize(width - 16)
+                            @unknown default: break
+                            }
+                        }
+                        .transition(.opacity)
+                }
+                detail().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+        }
+    }
+}
+
+struct ConversationDivider: NSViewRepresentable {
+    let width: CGFloat
+    let resize: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+
+    func updateNSView(_ view: Handle, context: Context) {
+        view.sidebarWidth = width
+        view.resize = resize
+    }
+
+    final class Handle: NSView {
+        var sidebarWidth: CGFloat = 0
+        var resize: ((CGFloat) -> Void)?
+        private var start: (x: CGFloat, width: CGFloat)?
+        private var hasHoverTracking = false
+        private var previousCursor: NSCursor?
+        private static var resizeCursor: NSCursor {
+            if #available(macOS 15, *) { return .columnResize }
+            return .resizeLeftRight
+        }
+        private var isHovered = false {
+            didSet { if oldValue != isHovered { needsDisplay = true } }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            guard !hasHoverTracking else { return }
+            let options: NSTrackingArea.Options = [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate,
+                                                   .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag]
+            addTrackingArea(NSTrackingArea(rect: .zero, options: options, owner: self, userInfo: nil))
+            hasHoverTracking = true
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if let window {
+                NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+            }
+            endInteraction()
+            super.viewWillMove(toWindow: newWindow)
+            if let newWindow {
+                NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey(_:)),
+                                                       name: NSWindow.didResignKeyNotification, object: newWindow)
+            }
+        }
+
+        @objc private func windowResignedKey(_ notification: Notification) {
+            endInteraction()
+        }
+
+        private func endInteraction() {
+            if start != nil { needsDisplay = true }
+            start = nil
+            isHovered = false
+            restoreCursor()
+        }
+
+        private func applyResizeCursor() {
+            let current = NSCursor.current
+            let resize = Self.resizeCursor
+            guard current != resize else { return }
+            if previousCursor == nil { previousCursor = current }
+            resize.set()
+        }
+
+        private func restoreCursor() {
+            guard let previousCursor else { return }
+            self.previousCursor = nil
+            // AppKit may already have selected the cursor for the neighboring view.
+            if NSCursor.current == Self.resizeCursor { previousCursor.set() }
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            let highlighted = isHovered || start != nil
+            let lineWidth: CGFloat = highlighted ? 2 : 1
+            let color: NSColor = highlighted ? .controlAccentColor : .separatorColor
+            color.setFill()
+            NSRect(x: bounds.midX - lineWidth / 2, y: bounds.minY, width: lineWidth, height: bounds.height).fill()
+        }
+
+        override func cursorUpdate(with event: NSEvent) { applyResizeCursor() }
+
+        override func mouseEntered(with event: NSEvent) {
+            isHovered = true
+            applyResizeCursor()
+            // The SwiftUI host can resolve its own cursor later in the same event.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isHovered, window?.isKeyWindow == true else { return }
+                applyResizeCursor()
+            }
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            if isHovered { applyResizeCursor() }
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHovered = false
+            if start == nil { restoreCursor() }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            start = (event.locationInWindow.x, sidebarWidth)
+            applyResizeCursor()
+            needsDisplay = true
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let start else { return }
+            applyResizeCursor()
+            resize?(start.width + event.locationInWindow.x - start.x)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            start = nil
+            if !isHovered { restoreCursor() }
+            needsDisplay = true
+        }
+    }
+}
+
 struct RootView: View {
     @ObservedObject var core: CoreBridge
     @ObservedObject var updater: AppUpdater
     @Binding var layoutMode: AppLayoutMode
     let openSystemPermissions: () -> Void
-    @State private var selectedDeviceId: String?
+    @State private var selectedSession: SessionID?
     @State private var compactPage: CompactPage = .devices
     @State private var desktopDetail: DesktopDetail = .chat
     @State private var toast: ChatToast?
     @State private var toastGeneration = 0
+    @State private var groupCreation: GroupCreationEntry?
+    @State private var groupSessions: [GroupChatResponse.Group] = []
+    @State private var groupCatalogRevision = 0
+
+    private struct GroupCreationEntry: Identifiable {
+        let id = UUID()
+        let preselectedPeer: String?
+    }
+
+    private struct GroupCatalogKey: Equatable {
+        let sequence: UInt64
+        let revision: Int
+        let available: Bool
+        let runtimeReady: Bool
+    }
 
     init(
         core: CoreBridge,
@@ -321,12 +455,23 @@ struct RootView: View {
         }
     }
 
-    private var selectedDevice: HistoricalDevice? {
-        guard let selectedDeviceId,
-              case .loaded(let devices) = core.deviceHistory else {
+    private var groupCatalogKey: GroupCatalogKey {
+        let historyLoaded: Bool = if case .loaded = core.deviceHistory { true } else { false }
+        return GroupCatalogKey(sequence: core.lastEventSequence, revision: groupCatalogRevision,
+                               available: historyLoaded && core.databaseIssue == nil, runtimeReady: core.listenPort > 0)
+    }
+
+    private var selectedChat: ActiveDetailPane? {
+        switch selectedSession {
+        case .direct(let id):
+            guard case .loaded(let devices) = core.deviceHistory,
+                  let device = devices.first(where: { $0.id == id }) else { return nil }
+            return .chat(device)
+        case .group(let id):
+            return core.databaseIssue == nil ? .groupChat(id) : nil
+        case nil:
             return nil
         }
-        return devices.first(where: { $0.id == selectedDeviceId })
     }
 
     /// 桌面模式与精简模式共用同一组内容分支，避免模式切换时 SwiftUI 销毁并重建
@@ -335,10 +480,7 @@ struct RootView: View {
         if layoutMode == .desktop {
             switch desktopDetail {
             case .chat:
-                if let device = selectedDevice {
-                    return .chat(device)
-                }
-                return .emptyChat
+                return selectedChat ?? .emptyChat
             case .discovery:
                 return .discovery
             case .manualConnect:
@@ -351,10 +493,7 @@ struct RootView: View {
             case .devices:
                 return .devices
             case .chat:
-                if let device = selectedDevice {
-                    return .chat(device)
-                }
-                return .devices
+                return selectedChat ?? .devices
             case .discovery:
                 return .discovery
             case .manualConnect:
@@ -376,7 +515,7 @@ struct RootView: View {
             case .settings:
                 compactPage = .settings
             case .chat:
-                compactPage = selectedDevice != nil ? .chat : .devices
+                compactPage = selectedChat != nil ? .chat : .devices
             }
         } else {
             switch compactPage {
@@ -396,13 +535,38 @@ struct RootView: View {
     }
 
     private func openChat(for device: HistoricalDevice) {
-        selectedDeviceId = device.id
+        openSession(.direct(device.id))
+    }
+
+    private func openSession(_ session: SessionID) {
+        selectedSession = session
         withAnimation(.easeInOut(duration: 0.2)) {
             if layoutMode == .desktop {
                 desktopDetail = .chat
             } else {
                 compactPage = .chat
             }
+        }
+    }
+
+    private func openGroupCreation(preselectedPeer: String? = nil) {
+        groupCreation = GroupCreationEntry(preselectedPeer: preselectedPeer)
+    }
+
+    private func closeDissolvedGroup(_ id: String) {
+        groupSessions.removeAll { $0.id == id }
+        if selectedSession == .group(id) {
+            selectedSession = nil
+            if compactPage == .chat { compactPage = .devices }
+        }
+    }
+
+    private func closeDirectSession(_ peerId: String) {
+        guard selectedSession == .direct(peerId) else { return }
+        selectedSession = nil
+        core.closeChat(peerId: peerId)
+        if layoutMode == .compact && compactPage == .chat {
+            compactPage = .devices
         }
     }
 
@@ -473,7 +637,7 @@ struct RootView: View {
             Spacer(minLength: 8)
 
             Button(action: openDiscoveryPage) {
-                Image(systemName: "plus.circle")
+                Image(systemName: "link")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(isDiscoveryActive ? .accentColor : .secondary)
                     .frame(width: 28, height: 26)
@@ -484,6 +648,20 @@ struct RootView: View {
             .buttonStyle(.plain)
             .help("发现并配对新设备")
             .accessibilityLabel("配对新设备")
+
+            Button {
+                openGroupCreation()
+            } label: {
+                Image(systemName: "person.badge.plus")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .frame(width: 28, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("新建群聊")
+            .accessibilityLabel("新建群聊")
+            .disabled(core.databaseIssue != nil)
 
             LayoutModeSwitchControl(currentMode: layoutMode, onSelect: switchLayoutMode)
 
@@ -506,22 +684,26 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func makeDevicesPane(isSidebar: Bool) -> some View {
-        DevicesView(
-            isSidebar: isSidebar,
-            selectedDeviceId: isSidebar && desktopDetail == .chat ? selectedDeviceId : nil,
-            openSettings: openSettingsPage,
-            openDiscovery: openDiscoveryPage,
-            openManualConnect: openManualConnectPage,
+    private func makeSessionsPane(isSidebar: Bool) -> some View {
+        SessionsView(
+            selectedSession: isSidebar ? selectedSession : nil,
+            groupSessions: groupSessions,
             openChat: openChat,
+            openGroup: { openSession(.group($0)) },
             status: core.status,
-            localIdentity: core.localIdentity,
             listenPort: core.listenPort,
             history: core.deviceHistory,
             databaseIssue: core.databaseIssue,
-            resetLocalHistory: { await core.resetLocalHistory() },
+            resetLocalHistory: {
+                guard await core.resetLocalHistory() else { return false }
+                groupSessions = []
+                if case .group? = selectedSession { selectedSession = nil }
+                groupCatalogRevision &+= 1
+                return true
+            },
             onlineDevices: core.onlineDevices,
             onlineDeviceIDs: core.onlineDeviceIDs,
+            peerAvatars: core.peerDeviceAvatars,
             relayCandidates: core.relayCandidates,
             conversationSummaries: core.conversationSummaries,
             unreadCounts: core.unreadCounts,
@@ -529,7 +711,10 @@ struct RootView: View {
             pairingModeActive: core.pairingModeActive,
             pairingRemainingSeconds: core.pairingRemainingSeconds,
             exitPairingMode: { Task { await core.exitPairingMode() } },
-            refreshHistory: { core.refreshHistory() },
+            refreshHistory: {
+                core.refreshHistory()
+                groupCatalogRevision &+= 1
+            },
             connectPaired: { deviceId in
                 Task { await core.connectPaired(deviceId: deviceId) }
             },
@@ -539,19 +724,20 @@ struct RootView: View {
             clearSession: { deviceId in
                 Task {
                     if await core.clearSession(deviceId: deviceId) {
-                        if selectedDeviceId == deviceId {
-                            selectedDeviceId = nil
-                            core.closeChat(peerId: deviceId)
-                            if layoutMode == .compact && compactPage == .chat {
-                                compactPage = .devices
-                            }
-                        }
+                        closeDirectSession(deviceId)
                     }
                 }
             },
             setDevicePinned: { deviceId, pinned in
                 let ok = await core.setDevicePinned(deviceId: deviceId, pinned: pinned)
                 if !ok {
+                    showToast("无法更新置顶状态，请重试", error: true)
+                }
+            },
+            setGroupPinned: { groupId, pinned in
+                if await core.groupRequest(.init(action: "set_pinned", groupId: groupId, pinned: pinned)) != nil {
+                    groupCatalogRevision &+= 1
+                } else {
                     showToast("无法更新置顶状态，请重试", error: true)
                 }
             },
@@ -638,13 +824,7 @@ struct RootView: View {
             clearSession: {
                 Task {
                     if await core.clearSession(deviceId: device.id) {
-                        if selectedDeviceId == device.id {
-                            selectedDeviceId = nil
-                        }
-                        core.closeChat(peerId: device.id)
-                        if layoutMode == .compact {
-                            compactPage = .devices
-                        }
+                        closeDirectSession(device.id)
                     }
                 }
             },
@@ -655,6 +835,8 @@ struct RootView: View {
                 await core.switchPeerTransport(deviceId: device.id, to: path)
             },
             showsBackButton: showsBackButton,
+            createGroup: device.pairingState == .available && core.databaseIssue == nil
+                ? { openGroupCreation(preselectedPeer: device.id) } : nil,
             onOpenChatSession: { token in
                 Task { await core.openChat(peerId: device.id, sessionToken: token) }
             },
@@ -721,6 +903,7 @@ struct RootView: View {
     @ViewBuilder
     private func makeSettingsPane(goBack: @escaping () -> Void) -> some View {
         SettingsView(
+            core: core,
             goBack: goBack,
             networkInfo: core.networkInfo,
             hostname: core.hostname,
@@ -785,7 +968,7 @@ struct RootView: View {
             Text("选择一个会话开始聊天")
                 .font(.headline)
                 .foregroundColor(.primary)
-            Text("在左侧列表中点击已配对设备，或配对新设备建立安全连接。")
+            Text("在左侧列表中选择单聊或群聊，也可以配对新设备建立会话。")
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -793,7 +976,7 @@ struct RootView: View {
             Button {
                 openDiscoveryPage()
             } label: {
-                Label("配对新设备", systemImage: "plus.circle")
+                Label("配对新设备", systemImage: "link")
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
@@ -857,27 +1040,33 @@ struct RootView: View {
 
     var body: some View {
         let showsDesktopSidebar = layoutMode == .desktop && desktopDetail == .chat
+        let catalogKey = groupCatalogKey
         VStack(spacing: 0) {
             windowTopBar
             Divider()
 
-            HStack(spacing: 0) {
-                if showsDesktopSidebar {
-                    makeDevicesPane(isSidebar: true)
-                        .frame(width: 276)
-                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-
-                    Divider()
-                        .transition(.opacity)
-                }
-
+            ConversationWorkspace(showsSidebar: showsDesktopSidebar) {
+                makeSessionsPane(isSidebar: true)
+            } detail: {
                 Group {
                     switch activeDetailPane {
                     case .devices:
-                        makeDevicesPane(isSidebar: false)
+                        makeSessionsPane(isSidebar: false)
                     case .chat(let device):
                         makeChatPane(for: device, showsBackButton: layoutMode == .compact)
+                    case .groupChat(let id):
+                        GroupChatView(
+                            core: core,
+                            groupId: id,
+                            summary: groupSessions.first { $0.id == id },
+                            goBack: layoutMode == .compact ? { compactPage = .devices } : nil,
+                            onDissolved: {
+                                closeDissolvedGroup(id)
+                                groupCatalogRevision &+= 1
+                            },
+                            onGroupChanged: { groupCatalogRevision &+= 1 }
+                        )
+                        .id(id)
                     case .emptyChat:
                         desktopEmptyChatPane
                     case .discovery:
@@ -912,16 +1101,35 @@ struct RootView: View {
                         })
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
             .animation(.easeInOut(duration: 0.24), value: layoutMode)
             .animation(.easeInOut(duration: 0.22), value: desktopDetail)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .overlay { modalOverlay }
+        .sheet(item: $groupCreation) { entry in
+            GroupMemberSheet(core: core, mode: .create(preselectedPeer: entry.preselectedPeer)) { response in
+                if let id = response.id {
+                    groupCatalogRevision &+= 1
+                    openSession(.group(id))
+                }
+            }
+        }
+        .task(id: catalogKey) {
+            if core.databaseIssue != nil {
+                groupSessions = []
+            } else if catalogKey.available,
+                      let groups = await core.groupRequest(.init(action: "list"))?.groups,
+                      !Task.isCancelled, catalogKey == groupCatalogKey, groups != groupSessions {
+                if case .group(let id) = selectedSession,
+                   groupSessions.contains(where: { $0.id == id }),
+                   !groups.contains(where: { $0.id == id }) {
+                    closeDissolvedGroup(id)
+                }
+                groupSessions = groups
+            }
+        }
         .overlay(alignment: .bottom) {
             if let toast {
                 Text(toast.text)
@@ -965,6 +1173,853 @@ struct RootView: View {
     }
 }
 
+@MainActor
+private struct GroupMemberSheet: View {
+    enum Mode {
+        case create(preselectedPeer: String?)
+        case add(groupId: String, roster: [String: String], slots: Int)
+    }
+
+    private struct CandidateLoadKey: Equatable {
+        let onlineIDs: Set<String>
+        let retry: Int
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var core: CoreBridge
+    let mode: Mode
+    let onSuccess: (GroupChatResponse) -> Void
+    @State private var candidates: [GroupChatResponse.Candidate]?
+    @State private var groupName = ""
+    @State private var selectedMembers: Set<String> = []
+    @State private var didPreselect = false
+    @State private var loading = true
+    @State private var retry = 0
+    @State private var submitting = false
+    @State private var submissionError: String?
+
+    private var isCreating: Bool {
+        if case .create = mode { return true }
+        return false
+    }
+
+    private var limit: Int {
+        if case .add(_, _, let slots) = mode { return slots }
+        return 11
+    }
+
+    private var trimmedName: String { groupName.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var canSubmit: Bool {
+        !submitting && !loading && candidates != nil && (!isCreating || !trimmedName.isEmpty)
+            && !selectedMembers.isEmpty && selectedMembers.count <= limit
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(isCreating ? "新建群聊" : "添加成员").font(.headline)
+            if isCreating {
+                TextField("群名称", text: $groupName)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(submitting)
+            }
+            Text(isCreating
+                 ? "从已配对会话中选择 1–11 个设备。已验证兼容的离线设备可选。"
+                 : "最多还可添加 \(limit) 个设备。已验证兼容的离线设备上线后自动加入。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if loading && candidates == nil {
+                ProgressView().controlSize(.small)
+            } else if let candidates {
+                if case .create(let preselectedPeer?) = mode,
+                   !candidates.contains(where: { $0.id == preselectedPeer && unavailableReason(for: $0) == nil }) {
+                    Text("当前设备不可加入群聊，请选择其他会话。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if candidates.isEmpty {
+                    Text("暂无设备会话。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ThinScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(candidates) { candidate in
+                                memberRow(candidate)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 170)
+                    .disabled(submitting)
+                }
+            } else {
+                Text("无法读取设备会话。").font(.caption).foregroundStyle(.red)
+                Button("重试") { retry &+= 1 }
+            }
+            if let submissionError {
+                Text(submissionError).font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                if candidates?.isEmpty == false {
+                    Text("已选 \(selectedMembers.count)/\(limit)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(submitting)
+                Button(isCreating ? "创建" : "添加", action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
+            }
+        }
+        .padding(20)
+        .frame(width: 320)
+        .interactiveDismissDisabled(submitting)
+        .task(id: CandidateLoadKey(onlineIDs: core.onlineDeviceIDs, retry: retry)) {
+            await loadCandidates()
+        }
+    }
+
+    private func unavailableReason(for candidate: GroupChatResponse.Candidate) -> String? {
+        if case .add(_, let roster, _) = mode {
+            if let state = roster[candidate.id] {
+                return state == "active" ? "已是群成员" : "已离开的成员不可再次加入"
+            }
+            return candidate.unavailableReason ?? candidate.addUnavailableReason
+        }
+        return candidate.unavailableReason
+    }
+
+    private func memberRow(_ candidate: GroupChatResponse.Candidate) -> some View {
+        let id = candidate.id
+        let reason = unavailableReason(for: candidate)
+        return Toggle(isOn: Binding(get: { selectedMembers.contains(id) }, set: { selected in
+            if selected {
+                guard reason == nil, selectedMembers.count < limit else { return }
+                selectedMembers.insert(id)
+            } else {
+                selectedMembers.remove(id)
+            }
+        })) {
+            HStack(spacing: 8) {
+                DeviceAvatarIcon(avatar: core.peerDeviceAvatars[id], size: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(candidate.name)
+                    if let reason {
+                        Text(reason).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .disabled(reason != nil || (selectedMembers.count >= limit && !selectedMembers.contains(id)))
+    }
+
+    private func loadCandidates() async {
+        loading = true
+        let result = await core.groupRequest(.init(action: "list"))
+        guard !Task.isCancelled else { return }
+        loading = false
+        candidates = result?.candidates
+        guard let choices = candidates else { return }
+        selectedMembers.formIntersection(choices.lazy.filter { unavailableReason(for: $0) == nil }.map(\.id))
+        if !didPreselect, selectedMembers.count < limit, case .create(let id?) = mode,
+           choices.contains(where: { $0.id == id && unavailableReason(for: $0) == nil }) {
+            selectedMembers.insert(id)
+            didPreselect = true
+        }
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        submitting = true
+        submissionError = nil
+        let members = selectedMembers.sorted()
+        let request: GroupChatRequest
+        switch mode {
+        case .create:
+            request = .init(action: "create", name: trimmedName, members: members)
+        case .add(let id, _, _):
+            request = .init(action: "add_members", groupId: id, members: members)
+        }
+        Task {
+            guard let response = await core.groupRequest(request), !isCreating || response.id != nil else {
+                submitting = false
+                submissionError = isCreating ? "无法创建群聊，请检查群名称和所选会话后重试。"
+                    : "无法添加成员，请检查群状态和所选会话后重试。"
+                return
+            }
+            onSuccess(response)
+            dismiss()
+        }
+    }
+}
+
+@MainActor
+private struct GroupChatView: View {
+    private struct AddMembersEntry: Identifiable {
+        let id = UUID()
+        let roster: [String: String]
+        let slots: Int
+    }
+
+    let core: CoreBridge
+    let groupId: String
+    let summary: GroupChatResponse.Group?
+    let goBack: (() -> Void)?
+    let onDissolved: () -> Void
+    let onGroupChanged: () -> Void
+    @State private var timeline: GroupChatResponse?
+    @State private var draft = ChatComposerDraft()
+    @State private var error: String?
+    @State private var busy = false
+    @State private var confirmingExit = false
+    @State private var successor: String?
+    @State private var readThrough: Int64?
+    @State private var refreshRevision = 0
+    @State private var timelineUnavailable = false
+    @State private var backfilled = 0
+    @State private var backfillTarget: String?
+    @State private var showingGroupInfo = false
+    @State private var addMembersEntry: AddMembersEntry?
+    @State private var groupNameDraft: String?
+
+    private var groupStatus: String? { timeline?.status ?? summary?.status }
+    private var isActive: Bool { groupStatus == "active" }
+    private var memberSlotsAvailable: Int? { isActive && isOwner ? timeline?.memberSlotsAvailable : nil }
+
+    private var eligibleSuccessors: [GroupChatResponse.Member] {
+        (timeline?.members ?? []).filter { $0.state == "active" && $0.joined == true && $0.id != timeline?.localId }
+            .sorted {
+                let rank: (GroupChatResponse.Member) -> Int = { ($0.online == true ? 2 : 0) + ($0.paired == true ? 1 : 0) }
+                return rank($0) == rank($1) ? $0.id < $1.id : rank($0) > rank($1)
+            }
+    }
+
+    private var isOwner: Bool {
+        guard let id = timeline?.localId else { return false }
+        return timeline?.ownerId == id
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            groupHistory
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if isActive {
+                Divider()
+                ChatComposer(
+                    draft: $draft,
+                    markdownSupported: true,
+                    sendMessage: { text, format in
+                        guard let body = format.outgoingBody(text) else { return nil }
+                        return await sendGroupRequest(.init(action: "send", groupId: groupId, text: body, markdown: format == .markdown))?.id
+                    },
+                    sendSticker: { hash in
+                        await sendGroupRequest(.init(action: "sticker", groupId: groupId, hash: hash))?.id
+                    },
+                    loadStickerPacks: { await core.loadStickerPacks() },
+                    importStickerPack: { path, isZip in await core.importStickerPack(sourcePath: path, isZip: isZip) },
+                    deleteStickerPack: { id in await core.deleteStickerPack(packId: id) },
+                    sendFiles: { await shareAttachments($0, image: false) },
+                    sendImages: { await shareAttachments($0, image: true) }
+                )
+                .disabled(busy)
+            }
+        }
+        .disabled(showingGroupInfo)
+        .allowsHitTesting(!showingGroupInfo)
+        .accessibilityHidden(showingGroupInfo)
+        .overlay {
+            if showingGroupInfo {
+                GeometryReader { geometry in
+                    groupInfoPanel
+                        .frame(width: min(340, geometry.size.width))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                }
+                .background(.black.opacity(0.08))
+            }
+        }
+        .task(id: refreshRevision) {
+            while !Task.isCancelled {
+                await refresh()
+                do { try await Task.sleep(for: .seconds(2)) } catch { break }
+            }
+        }
+        .sheet(isPresented: $confirmingExit) { exitSheet }
+        .sheet(item: $addMembersEntry) { entry in
+            GroupMemberSheet(core: core, mode: .add(groupId: groupId, roster: entry.roster, slots: entry.slots)) { _ in
+                refreshRevision &+= 1
+                onGroupChanged()
+            }
+        }
+    }
+
+    private var groupHistory: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                if let goBack {
+                    Button(action: goBack) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("返回会话列表")
+                    .accessibilityLabel("返回会话列表")
+                }
+                Text(timeline?.name ?? summary?.name ?? "群聊")
+                    .font(.system(size: 17, weight: .bold))
+                    .lineLimit(1)
+                Spacer()
+                if timeline != nil {
+                    Button {
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        showingGroupInfo = true
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("群信息")
+                    .accessibilityLabel("群信息")
+                }
+            }
+            Divider()
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            } else if timelineUnavailable {
+                Text("无法读取群聊，正在重试…").font(.caption).foregroundStyle(.secondary)
+            }
+            if timeline?.controlPending == true {
+                Text("群聊变更已保存在本机，等待送达。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollViewReader { proxy in
+                if backfilled > 0 {
+                    Button("补收了 \(backfilled) 条分区消息 · 查看历史") {
+                        if let target = backfillTarget ?? timeline?.events?.first(where: { !isSystemNotice($0) })?.id {
+                            proxy.scrollTo(target, anchor: .top)
+                        }
+                        backfilled = 0
+                    }.font(.caption)
+                }
+                ThinScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(timeline?.events ?? []) { event in
+                            eventRow(event).id(event.id)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .onChange(of: timeline?.events?.last?.id) { id in
+                    if let id { proxy.scrollTo(id, anchor: .bottom) }
+                }
+            }
+            .modifier(ChatTimelineFileDrop(isEnabled: isActive && !busy, sendFiles: { await shareAttachments($0, image: false) }))
+            if !isActive {
+                if groupStatus != nil {
+                    Text("已离开群聊，历史记录只读。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if !timelineUnavailable {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private var groupInfoPanel: some View {
+        let members = timeline?.members ?? []
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("群信息").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button { groupNameDraft = nil; showingGroupInfo = false } label: {
+                    Image(systemName: "xmark")
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭群信息")
+                .accessibilityLabel("关闭群信息")
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            Divider()
+            ThinScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        DefaultConversationAvatar(isGroup: true, size: 40)
+                            .accessibilityHidden(true)
+                        Text(timeline?.name ?? summary?.name ?? "群聊").font(.title3.bold())
+                        Spacer()
+                        if isOwner && isActive && groupNameDraft == nil {
+                            Button {
+                                error = nil
+                                groupNameDraft = timeline?.name ?? summary?.name ?? ""
+                            } label: {
+                                Image(systemName: "pencil").frame(width: 28, height: 28).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("编辑群名称")
+                            .accessibilityLabel("编辑群名称")
+                            .disabled(busy)
+                        }
+                    }
+                    if isOwner && isActive, let draftName = groupNameDraft {
+                        let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let valid = !name.isEmpty && name.utf8.count <= 128
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("群名称", text: Binding(get: { groupNameDraft ?? "" }, set: { groupNameDraft = $0 }))
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { if valid { renameGroup(name) } }
+                            if name.utf8.count > 128 {
+                                Text("群名称不能超过 128 字节").font(.caption).foregroundStyle(.red)
+                            }
+                            HStack {
+                                Spacer()
+                                Button("取消") { groupNameDraft = nil; error = nil }
+                                Button("保存") { renameGroup(name) }.buttonStyle(.borderedProminent).disabled(!valid)
+                            }
+                        }
+                        .disabled(busy)
+                    }
+                    Divider()
+                    HStack {
+                        Text("群成员").font(.headline).accessibilityAddTraits(.isHeader)
+                        Text("\(members.count)").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        if let slots = memberSlotsAvailable {
+                            Button {
+                                let roster = Dictionary(uniqueKeysWithValues: members.lazy.map { ($0.id, $0.state ?? "active") })
+                                addMembersEntry = AddMembersEntry(roster: roster, slots: slots)
+                            } label: {
+                                Image(systemName: "plus").frame(width: 28, height: 28).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("添加成员")
+                            .help(slots == 0 ? "群聊已达到成员上限" : "添加成员")
+                            .disabled(busy || slots == 0)
+                        }
+                    }
+                    VStack(spacing: 2) {
+                        ForEach(members) { member in
+                            let isLocal = member.id == timeline?.localId
+                            GroupInfoMemberRow(member: member, isLocal: isLocal,
+                                               isOwner: member.id == timeline?.ownerId,
+                                               avatar: isLocal ? core.localDeviceAvatar : core.peerDeviceAvatars[member.id])
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            }
+            if isActive, timeline?.localId != nil {
+                Divider()
+                Button("退出群聊", role: .destructive) {
+                    error = nil
+                    successor = nil
+                    confirmingExit = true
+                }
+                .foregroundStyle(.red)
+                .disabled(busy)
+                .padding(16)
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+                    .padding([.horizontal, .bottom], 16)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Color(nsColor: .separatorColor))
+                .frame(width: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func isSystemNotice(_ event: GroupChatResponse.Event) -> Bool {
+        event.kind == "group_created" || event.kind == "group_members_added"
+    }
+
+    @ViewBuilder
+    private func eventRow(_ event: GroupChatResponse.Event) -> some View {
+        if isSystemNotice(event) {
+            Text(event.payload?.text ?? (event.kind == "group_created" ? "群聊已创建" : "有新成员加入群聊"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                .frame(maxWidth: .infinity)
+        } else {
+            GroupMessageRow(
+                event: event, localId: timeline?.localId,
+                senderName: timeline?.members?.first { $0.id == event.senderId }?.name,
+                canDownload: groupStatus == "active", downloadDisabled: busy,
+                peerAvatars: core.peerDeviceAvatars
+            ) { fileId in
+                Task {
+                    _ = await sendGroupRequest(.init(action: "download", groupId: groupId, fileId: fileId,
+                                                    destination: core.effectiveDownloadDirectoryURL.path))
+                }
+            }
+        }
+    }
+
+    private func shareAttachments(_ urls: [URL], image: Bool) async {
+        guard isActive, !busy else { return }
+        busy = true
+        defer { busy = false }
+        error = nil
+        var shared = 0
+        for url in urls {
+            if await core.groupRequest(.init(action: "share", groupId: groupId, path: url.path, image: image)) != nil {
+                shared += 1
+            }
+        }
+        if shared > 0 { refreshRevision &+= 1 }
+        if shared < urls.count { error = "有附件无法分享，请确认文件仍可访问且群聊未关闭。" }
+    }
+
+    private var exitSheet: some View {
+        let candidates = isOwner ? eligibleSuccessors : []
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("退出群聊").font(.headline)
+            if !isActive {
+                Text("群聊状态已变更，无法继续退出操作。")
+            } else if isOwner {
+                Text("群聊只能有一位群主。退出前请选择转移或解散。若对方离线，变更会留在本机，重连后再送达。")
+                if !candidates.isEmpty {
+                    Picker("继任群主", selection: $successor) {
+                        Text("请选择成员").tag(nil as String?)
+                        ForEach(candidates) { candidate in
+                            Text("\(candidate.name) · \(candidate.id.prefix(12))").tag(Optional(candidate.id))
+                        }
+                    }
+                    .disabled(busy)
+                    Button("转移群主并退出") { confirmExit("transfer", successor: successor) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy || !candidates.contains { $0.id == successor })
+                }
+                Text("解散后无法恢复，群聊将从所有成员的会话列表移除，本地历史不会删除。")
+                    .foregroundStyle(.secondary)
+                Button("解散群聊", role: .destructive) { confirmExit("dissolve") }.disabled(busy)
+            } else {
+                Text("退出后将停止发送和接收消息。历史记录仍可查看。")
+                Button("确认退出", role: .destructive) { confirmExit("leave") }.disabled(busy)
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+            Button("取消", role: .cancel) { confirmingExit = false }
+                .keyboardShortcut(.cancelAction)
+                .disabled(busy)
+        }
+        .padding(20)
+        .frame(width: 320)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func renameGroup(_ name: String) {
+        Task {
+            if await sendGroupRequest(.init(action: "rename", groupId: groupId, name: name)) != nil {
+                groupNameDraft = nil
+                onGroupChanged()
+            }
+        }
+    }
+
+    private func confirmExit(_ action: String, successor: String? = nil) {
+        Task {
+            if await sendGroupRequest(.init(action: action, groupId: groupId, successorId: successor)) != nil {
+                confirmingExit = false
+                showingGroupInfo = false
+            }
+        }
+    }
+
+    private func sendGroupRequest(_ request: GroupChatRequest) async -> GroupChatResponse? {
+        guard isActive, !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        error = nil
+        guard let result = await core.groupRequest(request) else {
+            error = "操作失败，请检查群状态、成员和网络连接。"
+            return nil
+        }
+        if request.action == "dissolve" {
+            onDissolved()
+        } else {
+            refreshRevision &+= 1
+        }
+        return result
+    }
+
+    private func refresh() async {
+        let result = await core.groupRequest(.init(action: "timeline", groupId: groupId))
+        guard !Task.isCancelled else { return }
+        guard let details = result else {
+            timelineUnavailable = timeline == nil
+            return
+        }
+        if details.status == "dissolved" {
+            onDissolved()
+            return
+        }
+        timelineUnavailable = false
+        timeline = details
+        if let count = details.backfilled, count > 0 {
+            backfilled = count
+            backfillTarget = details.backfillTarget
+        }
+        if core.isChatWindowActive, !showingGroupInfo, let latest = details.latest,
+           readThrough != latest || details.readPending == true || (details.backfilled ?? 0) > 0 {
+            let request = GroupChatRequest(action: "read", groupId: groupId, through: latest,
+                                           seen: details.readPendingIds ?? [])
+            if await core.groupRequest(request) != nil, !Task.isCancelled {
+                readThrough = latest
+            }
+        }
+    }
+}
+
+private enum ChatTimestamp {
+    private static let today = formatter("HH:mm:ss")
+    private static let historical = formatter("yyyy-MM-dd HH:mm:ss")
+
+    private static func formatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    static func format(_ milliseconds: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000.0)
+        return (Calendar.current.isDateInToday(date) ? today : historical).string(from: date)
+    }
+}
+
+struct GroupMessageHeader: View {
+    let sender: String?
+    let timestamp: Int64?
+    let showsTimestamp: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let sender {
+                Text(sender).lineLimit(1)
+            }
+            if let timestamp {
+                Text(ChatTimestamp.format(timestamp)).fixedSize()
+                    .opacity(showsTimestamp ? 1 : 0)
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+struct GroupMessageRow: View {
+    let event: GroupChatResponse.Event
+    let localId: String?
+    let senderName: String?
+    let canDownload: Bool
+    let downloadDisabled: Bool
+    var peerAvatars: [String: DeviceAvatarImage] = [:]
+    let onDownload: (String) -> Void
+
+    @State private var hoveringBubble = false
+    @State private var hoveringThumbnail = false
+
+    var body: some View {
+        let isOutgoing = event.senderId == localId
+        VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+            GroupMessageHeader(sender: isOutgoing ? nil : (senderName ?? String(event.senderId.prefix(12))),
+                               timestamp: event.createdAt, showsTimestamp: hoveringBubble || hoveringThumbnail)
+            if let b64 = event.payload?.thumbBase64,
+               let data = Data(base64Encoded: b64), let image = NSImage(data: data) {
+                Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 220, maxHeight: 150)
+                    .overlay(HoverTrackingView { hoveringThumbnail = $0 })
+            }
+            ChatTextBubbleLine(text: text, markdown: event.markdown, isMarkdown: event.kind == "markdown",
+                               isOutgoing: isOutgoing, onHover: { hoveringBubble = $0 }) { EmptyView() }
+            if let asset = event.asset {
+                HStack {
+                    Text("\(formatByteSize(asset.size)) · \(assetStatus(asset.state))")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if canDownload, asset.state != "available", asset.state != "fetching" {
+                        Button("下载") { onDownload(asset.id) }.disabled(downloadDisabled)
+                    }
+                }
+            }
+            if isOutgoing, let members = event.readMembers, !members.isEmpty {
+                GroupReadReceipt(members: members, peerAvatars: peerAvatars)
+            }
+        }
+    }
+
+    private var text: String {
+        if event.kind == "member_leave" { return "已退出群聊" }
+        guard let payload = event.payload else { return "等待同步消息密钥" }
+        return payload.text ?? payload.name ?? payload.title ?? "群消息"
+    }
+
+    private func assetStatus(_ state: String) -> String {
+        switch state {
+        case "available": return "本机可用"
+        case "fetching": return "正在下载"
+        case "source_offline": return "来源离线或尚未尝试下载"
+        case "file_missing": return "原件已被移走或删除"
+        case "file_modified": return "原件已修改，无法下载"
+        case "blocked_by_relay_limit": return "超过中继上限，请在局域网下载"
+        case "lost": return "原件已失效"
+        default: return "原件不可用或已停止共享"
+        }
+    }
+}
+
+struct GroupInfoMemberRow: View {
+    let member: GroupChatResponse.Member
+    let isLocal: Bool
+    let isOwner: Bool
+    var avatar: DeviceAvatarImage? = nil
+
+    var body: some View {
+        let left = member.state != "active"
+        let online = !left && (isLocal || member.online == true)
+        GroupRosterRow(deviceId: member.id, avatar: avatar, paired: !isLocal && member.paired == true) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(member.name)
+                if isLocal { Text("本机").font(.caption).foregroundStyle(.secondary) }
+            }
+            Spacer(minLength: 0)
+            if isOwner {
+                Label("群主", systemImage: "crown.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                    .fixedSize()
+            }
+            let status = left ? "已离开" : online ? "在线" : "离线"
+            HStack(spacing: 4) {
+                Circle().frame(width: 6, height: 6).accessibilityHidden(true)
+                Text(status).font(.caption2)
+            }
+            .foregroundStyle(online ? Color(nsColor: .systemGreen) : .secondary)
+            .fixedSize()
+        }
+    }
+}
+
+private struct GroupRosterRow<Content: View>: View {
+    let deviceId: String
+    let avatar: DeviceAvatarImage?
+    var paired = false
+    @ViewBuilder let content: () -> Content
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            DeviceAvatarIcon(avatar: avatar, size: 30)
+                .accessibilityHidden(true)
+                .overlay(alignment: .bottomTrailing) {
+                    if paired {
+                        Image(systemName: "link")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 14, height: 14)
+                            .background(Color.accentColor, in: Circle())
+                            .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor)))
+                            .offset(x: 2, y: 2)
+                            .accessibilityLabel("已配对")
+                    }
+                }
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(hovering ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .help(paired ? "设备号：\(deviceId) · 已配对" : "设备号：\(deviceId)")
+    }
+}
+
+struct GroupReadReceipt: View {
+    let members: [GroupChatResponse.Event.ReadMember]
+    let peerAvatars: [String: DeviceAvatarImage]
+    @State private var isPresented = false
+    @State private var showsRead = false
+
+    var body: some View {
+        let unreadCount = members.reduce(into: 0) { if !$1.read { $0 += 1 } }
+        Button {
+            showsRead = false
+            isPresented = true
+        } label: {
+            Text(unreadCount == 0 ? "全部已读" : "\(unreadCount)人未读")
+                .font(.caption)
+                .foregroundStyle(unreadCount == 0 ? Color.secondary : .accentColor)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(unreadCount == 0)
+        .help(unreadCount == 0 ? "" : "查看已读和未读成员")
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 18) {
+                    receiptTab("未读", count: unreadCount, read: false)
+                    receiptTab("已读", count: members.count - unreadCount, read: true)
+                }
+                .padding(.bottom, 8)
+                Divider()
+                ThinScrollView {
+                    let visibleMembers = members.filter { $0.read == showsRead }
+                    VStack(alignment: .leading, spacing: 2) {
+                        if visibleMembers.isEmpty {
+                            Text("暂无成员").foregroundStyle(.secondary)
+                        }
+                        ForEach(visibleMembers) { member in
+                            GroupRosterRow(deviceId: member.id, avatar: peerAvatars[member.id]) { Text(member.name) }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 10)
+                }
+                .id(showsRead)
+            }
+            .padding(14)
+            .frame(width: 280, height: 320)
+        }
+    }
+
+    private func receiptTab(_ title: String, count: Int, read: Bool) -> some View {
+        let selected = showsRead == read
+        return Button { showsRead = read } label: {
+            Text("\(title)(\(count))")
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                .frame(minHeight: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 private func formatCountdown(_ seconds: Int) -> String {
     let clamped = max(0, seconds)
     let minutes = clamped / 60
@@ -997,22 +2052,55 @@ private func updateInstallStatusText(_ state: UpdateInstallState) -> String? {
     }
 }
 
-private struct DevicesView: View {
+private struct SessionRowStyle: ViewModifier {
+    let isGroup: Bool
+    let avatar: DeviceAvatarImage?
+    let selected: Bool
+    let hovered: Bool
+    let pinned: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8)
+        let fill = selected ? Color.accentColor.opacity(0.14)
+            : hovered ? Color.primary.opacity(0.075)
+            : pinned ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.04)
+        let stroke = selected ? Color.accentColor.opacity(0.45)
+            : hovered ? Color(nsColor: .separatorColor).opacity(0.75)
+            : pinned ? Color.accentColor.opacity(0.22) : Color(nsColor: .separatorColor).opacity(0.45)
+        return HStack(spacing: 8) {
+            Group {
+                if isGroup {
+                    DefaultConversationAvatar(isGroup: true, size: 30)
+                } else {
+                    DeviceAvatarIcon(avatar: avatar, size: 30)
+                }
+            }
+            .accessibilityLabel(isGroup ? "群聊" : "单聊")
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(stroke, lineWidth: selected ? 1 : 0.75))
+            .contentShape(shape)
+    }
+}
+
+private struct SessionsView: View {
     @State private var confirmingResetHistory = false
-    let isSidebar: Bool
-    let selectedDeviceId: String?
-    let openSettings: () -> Void
-    let openDiscovery: () -> Void
-    let openManualConnect: () -> Void
+    let selectedSession: SessionID?
+    let groupSessions: [GroupChatResponse.Group]
     let openChat: (HistoricalDevice) -> Void
+    let openGroup: (String) -> Void
     let status: CoreStatus?
-    let localIdentity: LocalIdentityState
     let listenPort: UInt16
     let history: DeviceHistoryState
     let databaseIssue: DatabaseAccessIssue?
     let resetLocalHistory: () async -> Bool
     let onlineDevices: [OnlinePeerInfo]
     let onlineDeviceIDs: Set<String>
+    let peerAvatars: [String: DeviceAvatarImage]
     let relayCandidates: [RelayCandidateInfo]
     let conversationSummaries: [String: DeviceConversationSummary]
     let unreadCounts: [String: Int]
@@ -1025,6 +2113,7 @@ private struct DevicesView: View {
     let unpairDevice: (String) -> Void
     let clearSession: (String) -> Void
     let setDevicePinned: (String, Bool) async -> Void
+    let setGroupPinned: (String, Bool) async -> Void
     let updateDeviceNote: (String, String?) async -> Bool
     let updateBannerRelease: AppReleaseInfo?
     let updateInstallState: UpdateInstallState
@@ -1037,7 +2126,7 @@ private struct DevicesView: View {
 
     @State private var editingNoteDeviceId: String?
     @State private var draftNoteText = ""
-    @State private var hoveredDeviceId: String?
+    @State private var hoveredSession: SessionID?
     @State private var confirmUnpairDevice: HistoricalDevice?
     @State private var confirmClearSessionDevice: HistoricalDevice?
 
@@ -1098,14 +2187,12 @@ private struct DevicesView: View {
     }
 
     @ViewBuilder
-    private func sessionRow(_ device: HistoricalDevice) -> some View {
+    private func sessionRow(_ device: HistoricalDevice, session: SessionListItem) -> some View {
         let isOnline = device.pairingState == .available && onlineDeviceIDs.contains(device.id)
         let onlineInfo = onlineDevices.first(where: { $0.deviceId == device.id })
         let summary = conversationSummaries[device.id]
         let unread = unreadCounts[device.id] ?? 0
         let deviceRelayCandidates = relayCandidates.filter { $0.deviceId == device.id }
-        let isSelected = selectedDeviceId == device.id
-        let isHovered = hoveredDeviceId == device.id
         let canReconnect = device.pairingState == .available
             && !isOnline
             && (device.address != nil || !deviceRelayCandidates.isEmpty)
@@ -1130,7 +2217,7 @@ private struct DevicesView: View {
                         .accessibilityLabel("已置顶")
                 }
 
-                Text(formattedDeviceTitle(device))
+                Text(session.title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.primary)
                     .lineLimit(1)
@@ -1138,8 +2225,8 @@ private struct DevicesView: View {
 
                 Spacer(minLength: 4)
 
-                if let summary, summary.latestTimestampMs > 0 {
-                    Text(formatShortTime(summary.latestTimestampMs))
+                if session.latestTimestampMs > 0 {
+                    Text(formatShortTime(session.latestTimestampMs))
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .fixedSize()
@@ -1151,9 +2238,7 @@ private struct DevicesView: View {
                     .frame(width: 20, height: 20)
                     .background(badge.tint.opacity(0.13))
                     .clipShape(Circle())
-                    .overlay(
-                        TransportBadgeHoverPopover(title: badge.title, subtitle: badge.subtitle)
-                    )
+                    .help([badge.title, badge.subtitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))
                     .accessibilityLabel(badge.title)
             }
 
@@ -1225,55 +2310,12 @@ private struct DevicesView: View {
 
                     Spacer(minLength: 4)
 
-                    if unread > 0 {
-                        Text(unread > 99 ? "99+" : "\(unread)")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.red)
-                            .clipShape(Capsule())
-                            .accessibilityLabel("未读消息 \(unread) 条")
-                    }
+                    unreadBadge(unread)
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(
-                    isSelected
-                        ? Color.accentColor.opacity(0.14)
-                        : isHovered
-                            ? Color.primary.opacity(0.075)
-                            : device.isPinned
-                                ? Color.accentColor.opacity(0.08)
-                                : Color.primary.opacity(0.04)
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(
-                    isSelected
-                        ? Color.accentColor.opacity(0.45)
-                        : isHovered
-                            ? Color(nsColor: .separatorColor).opacity(0.75)
-                            : device.isPinned
-                                ? Color.accentColor.opacity(0.22)
-                                : Color(nsColor: .separatorColor).opacity(0.45),
-                    lineWidth: isSelected ? 1 : 0.75
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 8))
-        .onHover { hovering in
-            if hovering {
-                hoveredDeviceId = device.id
-            } else if hoveredDeviceId == device.id {
-                hoveredDeviceId = nil
-            }
-        }
+        .modifier(rowStyle(id: session.id, pinned: session.isPinned))
+        .onHover { updateHover(session.id, hovering: $0) }
         .onTapGesture {
             if editingNoteDeviceId != device.id {
                 openChat(device)
@@ -1320,8 +2362,95 @@ private struct DevicesView: View {
         }
     }
 
+    private func rowStyle(id: SessionID, pinned: Bool) -> SessionRowStyle {
+        let isGroup = if case .group = id { true } else { false }
+        let avatar: DeviceAvatarImage? = if case .direct(let deviceId) = id { peerAvatars[deviceId] } else { nil }
+        return SessionRowStyle(isGroup: isGroup, avatar: avatar, selected: selectedSession == id,
+                               hovered: hoveredSession == id, pinned: pinned)
+    }
+
+    private func updateHover(_ id: SessionID, hovering: Bool) {
+        if hovering {
+            hoveredSession = id
+        } else if hoveredSession == id {
+            hoveredSession = nil
+        }
+    }
+
+    @ViewBuilder
+    private func unreadBadge(_ unread: Int) -> some View {
+        if unread > 0 {
+            Text(unread > 99 ? "99+" : "\(unread)")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.red)
+                .clipShape(Capsule())
+                .accessibilityLabel("未读消息 \(unread) 条")
+        }
+    }
+
+    private func groupRow(_ group: GroupChatResponse.Group, session: SessionListItem) -> some View {
+        let status: String? = switch group.status {
+        case "active": nil
+        case "dissolved": "群聊已解散"
+        default: "已离开群聊"
+        }
+        let preview = if group.latestPreview.isEmpty { status ?? "暂无消息" }
+            else if let sender = group.latestSender { "\(sender)：\(group.latestPreview)" }
+            else { group.latestPreview }
+        return Button {
+            openGroup(group.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    if session.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9))
+                            .foregroundColor(.accentColor.opacity(0.85))
+                            .accessibilityLabel("已置顶")
+                    }
+                    Text(session.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if session.latestTimestampMs > 0 {
+                        Text(formatShortTime(session.latestTimestampMs))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                            .fixedSize()
+                    }
+                }
+                .frame(minHeight: 20)
+                HStack(spacing: 5) {
+                    Text(preview)
+                        .font(.system(size: 11.5, weight: group.unread > 0 ? .medium : .regular))
+                        .foregroundColor(group.unread > 0 ? .primary : .secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    unreadBadge(group.unread)
+                }
+            }
+            .modifier(rowStyle(id: session.id, pinned: session.isPinned))
+        }
+        .buttonStyle(.plain)
+        .onHover { updateHover(session.id, hovering: $0) }
+        .contextMenu {
+            Button {
+                Task { await setGroupPinned(group.id, !session.isPinned) }
+            } label: {
+                Label(session.isPinned ? "取消置顶" : "置顶会话", systemImage: session.isPinned ? "pin.slash" : "pin")
+            }
+        }
+        .accessibilityAddTraits(selectedSession == session.id ? .isSelected : [])
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let devices: [HistoricalDevice] = if case .loaded(let devices) = history { devices } else { [] }
+        let sessionCount = devices.count + groupSessions.count
+        return VStack(spacing: 0) {
             if pairingModeActive {
                 HStack(spacing: 8) {
                     Image(systemName: "dot.radiowaves.left.and.right")
@@ -1350,8 +2479,8 @@ private struct DevicesView: View {
                 Text("会话")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.secondary)
-                if case .loaded(let devices) = history, !devices.isEmpty {
-                    Text("\(devices.count)")
+                if sessionCount > 0 {
+                    Text("\(sessionCount)")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(.secondary)
                         .padding(.horizontal, 5)
@@ -1369,14 +2498,14 @@ private struct DevicesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(history == .loading)
-                .help("刷新设备列表")
+                .help("刷新会话列表")
                 .accessibilityLabel("刷新")
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
             .padding(.bottom, 6)
 
-            ScrollView {
+            ThinScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if let release = updateBannerRelease {
                         VStack(alignment: .leading, spacing: 6) {
@@ -1513,16 +2642,13 @@ private struct DevicesView: View {
                             .font(.callout)
                             .foregroundColor(.secondary)
                             .padding(.vertical, 8)
-                    case .loaded(let devices):
-                        let sortedDevices = SessionListSorter.sort(devices, summaries: conversationSummaries)
-                        let pinnedDevices = sortedDevices.filter(\.isPinned)
-                        let normalDevices = sortedDevices.filter { !$0.isPinned }
-                        if devices.isEmpty {
+                    case .loaded:
+                        if sessionCount == 0 {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("暂无已配对或历史设备。")
+                                Text("暂无会话。")
                                     .font(.callout)
                                     .foregroundColor(.secondary)
-                                Text("点击顶部“+”按钮可发现并配对新设备。")
+                                Text("点击顶部的链接图标可发现并配对新设备。")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -1534,19 +2660,22 @@ private struct DevicesView: View {
                                 RoundedRectangle(cornerRadius: 8)
                                     .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.75)
                             )
-                        } else {
-                            VStack(spacing: 7) {
-                                ForEach(pinnedDevices) { device in
-                                    sessionRow(device)
-                                }
-                                if !pinnedDevices.isEmpty && !normalDevices.isEmpty {
-                                    Divider()
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                }
-                                ForEach(normalDevices) { device in
-                                    sessionRow(device)
-                                }
+                        }
+                    }
+
+                    let sessions = SessionListSorter.sort(devices: devices, groups: groupSessions, summaries: conversationSummaries)
+                    let firstUnpinned = sessions.firstIndex { !$0.isPinned }
+                    let dividerBefore = firstUnpinned.flatMap { $0 > 0 ? sessions[$0].id : nil }
+                    LazyVStack(spacing: 7) {
+                        ForEach(sessions) { session in
+                            if session.id == dividerBefore {
+                                Divider()
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                            }
+                            switch session.conversation {
+                            case .direct(let device): sessionRow(device, session: session)
+                            case .group(let group): groupRow(group, session: session)
                             }
                         }
                     }
@@ -1786,26 +2915,25 @@ private struct SelectableMessageText: NSViewRepresentable {
 /// flexible-width negotiation otherwise gives different proposals when the menu moves sides.
 private struct ChatTextBubbleLayout: Layout {
     let isOutgoing: Bool
-    private let spacing: CGFloat = 6
-
-    private func measure(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (text: CGSize, menu: CGSize) {
-        let menu = subviews[1].sizeThatFits(.unspecified)
+    private func measure(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (text: CGSize, menu: CGSize, spacing: CGFloat) {
+        let menu = subviews.dropFirst().first?.sizeThatFits(.unspecified) ?? .zero
+        let spacing: CGFloat = menu.width > 0 ? 6 : 0
         let width = proposal.width.map { max(0, $0 - menu.width - spacing) }
         let text = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil))
-        return (text, menu)
+        return (text, menu, spacing)
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let (text, menu) = measure(proposal, subviews)
+        let (text, menu, spacing) = measure(proposal, subviews)
         return CGSize(width: text.width + spacing + menu.width, height: max(text.height, menu.height))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let (text, menu) = measure(proposal, subviews)
+        let (text, menu, spacing) = measure(proposal, subviews)
         let textX = isOutgoing ? bounds.minX + menu.width + spacing : bounds.minX
         let menuX = isOutgoing ? bounds.minX : bounds.minX + text.width + spacing
         subviews[0].place(at: CGPoint(x: textX, y: bounds.maxY), anchor: .bottomLeading, proposal: ProposedViewSize(text))
-        subviews[1].place(at: CGPoint(x: menuX, y: bounds.maxY), anchor: .bottomLeading, proposal: ProposedViewSize(menu))
+        subviews.dropFirst().first?.place(at: CGPoint(x: menuX, y: bounds.maxY), anchor: .bottomLeading, proposal: ProposedViewSize(menu))
     }
 }
 
@@ -1816,7 +2944,7 @@ struct ChatTextBubbleLine<MenuContent: View>: View {
     var displayMode: ChatMarkdownDisplayMode = .preview
     var onToggleDisplay: (() -> Void)? = nil
     let isOutgoing: Bool
-    let onHover: (Bool) -> Void
+    var onHover: ((Bool) -> Void)? = nil
     @ViewBuilder let menu: () -> MenuContent
 
     var body: some View {
@@ -1843,7 +2971,9 @@ struct ChatTextBubbleLine<MenuContent: View>: View {
                 }
             menu()
         }
-        .overlay(HoverTrackingView(onChange: onHover))
+        .overlay {
+            if let onHover { HoverTrackingView(onChange: onHover) }
+        }
         .frame(maxWidth: .infinity, alignment: isOutgoing ? .trailing : .leading)
         .padding(isOutgoing ? .leading : .trailing, 48)
     }
@@ -2451,6 +3581,437 @@ struct ChatComposerDraft {
     }
 }
 
+private struct ChatComposer: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @Binding var draft: ChatComposerDraft
+    var isAvailable = true
+    let markdownSupported: Bool
+    let sendMessage: (String, ChatMessageFormat) async -> String?
+    let sendSticker: (String) async -> String?
+    let loadStickerPacks: () async -> [StickerPackInfo]?
+    let importStickerPack: (String, Bool) async -> Bool
+    let deleteStickerPack: (String) async -> Bool
+    let sendFiles: ([URL]) async -> Void
+    let sendImages: ([URL]) async -> Void
+
+    @State private var stickerPacks: [StickerPackInfo] = []
+    @State private var stickerLoadFailed = false
+    @State private var showStickerPicker = false
+    @State private var stickerBusy = false
+    @State private var stickerActiveTab = "default"
+    @State private var stickerRecent: [String] = []
+
+    var body: some View {
+        if isAvailable {
+            VStack(spacing: 6) {
+                ChatInputField(
+                    text: $draft.text,
+                    onSubmit: submitMessage,
+                    onFilesReceived: { urls in
+                        guard isEnabled else { return }
+                        Task { await sendFiles(urls) }
+                    },
+                    onImagesReceived: { urls in
+                        guard isEnabled else { return }
+                        Task { await sendImages(urls) }
+                    }
+                )
+                .frame(height: 56)
+
+                HStack(spacing: 8) {
+                    Text("Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Menu {
+                        Button("分享图片…") { chooseAttachment(image: true) }
+                        Button("分享文件…") { chooseAttachment(image: false) }
+                    } label: {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Color.primary.opacity(0.8))
+                            .frame(width: 26, height: 26)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("附件")
+                    .help("选择图片或文件")
+                    Button {
+                        showStickerPicker.toggle()
+                        if showStickerPicker { reloadStickerPacks() }
+                    } label: {
+                        Image(systemName: "face.smiling")
+                            .font(.system(size: 15))
+                    }
+                    .buttonStyle(ChatComposerIconStyle(highlighted: showStickerPicker))
+                    .accessibilityLabel("表情")
+                    .help("选择表情")
+                    .popover(isPresented: $showStickerPicker, arrowEdge: .bottom) {
+                        stickerPopoverView
+                    }
+                    Button {
+                        draft.format = draft.format == .markdown ? .plain : .markdown
+                    } label: {
+                        ChatComposerGlyph.markdown.icon
+                    }
+                    .buttonStyle(ChatComposerIconStyle(highlighted: draft.format == .markdown))
+                    .accessibilityLabel("Markdown")
+                    .accessibilityAddTraits(draft.format == .markdown ? .isSelected : [])
+                    .help("仅将当前消息以 Markdown 发送")
+                    Button(action: submitMessage) {
+                        ChatComposerGlyph.send.icon
+                    }
+                    .buttonStyle(ChatComposerIconStyle(highlighted: draft.canSend))
+                    .disabled(!draft.canSend)
+                    .help("发送")
+                    .accessibilityLabel("发送")
+                }
+                if draft.format == .markdown, !markdownSupported {
+                    Text("当前连接不支持 Markdown，对方将看到源文。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+            .padding(12)
+            .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                isEnabled && ChatFileDrop.send(providers, using: sendFiles)
+            }
+        }
+    }
+
+    private func submitMessage() {
+        guard isAvailable, isEnabled, let submission = draft.begin() else { return }
+        showStickerPicker = false
+        Task {
+            let sentId = await sendMessage(submission.text, submission.format)
+            draft.finish(submission, succeeded: sentId != nil)
+        }
+    }
+
+    private func chooseAttachment(image: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if image { panel.allowedContentTypes = [.image] }
+        panel.begin { response in
+            guard response == .OK else { return }
+            let urls = panel.urls
+            Task {
+                if image {
+                    await sendImages(urls)
+                } else {
+                    await sendFiles(urls)
+                }
+            }
+        }
+    }
+
+    private func reloadStickerPacks() {
+        stickerLoadFailed = false
+        Task { @MainActor in
+            if let packs = await loadStickerPacks(), !packs.isEmpty {
+                stickerPacks = packs
+            } else {
+                stickerLoadFailed = true
+            }
+        }
+    }
+
+    private func importStickerFolder() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                stickerBusy = true
+                let previousIds = Set(stickerPacks.map(\.id))
+                let ok = await importStickerPack(url.path, false)
+                if ok, let packs = await loadStickerPacks() {
+                    stickerPacks = packs
+                    if let added = packs.first(where: { !$0.builtin && !previousIds.contains($0.id) }) {
+                        stickerActiveTab = added.id
+                    }
+                }
+                stickerBusy = false
+            }
+        }
+    }
+
+    private var builtinStickerPack: StickerPackInfo? {
+        stickerPacks.first(where: \.builtin)
+    }
+
+    private var customStickerPacks: [StickerPackInfo] {
+        stickerPacks.filter { !$0.builtin }
+    }
+
+    private var favoritesPack: StickerPackInfo? {
+        customStickerPacks.first(where: { $0.name == "收到的表情" })
+    }
+
+    private var stickerPackTabs: [StickerPackInfo] {
+        customStickerPacks.filter { $0.name != "收到的表情" }
+    }
+
+    private var activeCustomPack: StickerPackInfo? {
+        stickerPackTabs.first(where: { $0.id == stickerActiveTab })
+    }
+
+    private var stickerTabTitle: String {
+        if stickerActiveTab == "favorites" { return "收藏表情" }
+        if let pack = activeCustomPack { return pack.name }
+        return "默认表情"
+    }
+
+    private var activeStickerEntries: [StickerEntryInfo] {
+        if stickerActiveTab == "favorites" {
+            return favoritesPack?.entries ?? []
+        }
+        if let pack = activeCustomPack {
+            return pack.entries
+        }
+        return builtinStickerPack?.entries ?? []
+    }
+
+    private var recentStickerEntries: [StickerEntryInfo] {
+        var byHash: [String: StickerEntryInfo] = [:]
+        for pack in stickerPacks {
+            for entry in pack.entries where byHash[entry.hash] == nil {
+                byHash[entry.hash] = entry
+            }
+        }
+        return Array(stickerRecent.lazy.compactMap { byHash[$0] }.prefix(12))
+    }
+
+    private func sendStickerFromPicker(_ entry: StickerEntryInfo) {
+        showStickerPicker = false
+        stickerRecent.removeAll { $0 == entry.hash }
+        stickerRecent.insert(entry.hash, at: 0)
+        if stickerRecent.count > 24 { stickerRecent.removeLast() }
+        Task {
+            stickerBusy = true
+            _ = await sendSticker(entry.hash)
+            stickerBusy = false
+        }
+    }
+
+    @ViewBuilder
+    private func stickerGrid(_ entries: [StickerEntryInfo], emptyText: String) -> some View {
+        if entries.isEmpty {
+            Text(emptyText)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 24)
+        } else {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 8), spacing: 2) {
+                ForEach(entries) { entry in
+                    Button {
+                        sendStickerFromPicker(entry)
+                    } label: {
+                        Group {
+                            if let thumbPath = entry.thumbPath,
+                               let image = NSImage(contentsOfFile: thumbPath) {
+                                Image(nsImage: image)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                            } else {
+                                Text(String(entry.title.prefix(2))).font(.caption2)
+                            }
+                        }
+                        .frame(width: 36, height: 36)
+                        .padding(2)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(stickerBusy)
+                    .help(entry.title)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stickerTabButton<Label: View>(_ id: String, title: String, @ViewBuilder label: () -> Label) -> some View {
+        let active = stickerActiveTab == id
+        Button {
+            stickerActiveTab = id
+        } label: {
+            label()
+                .frame(width: 24, height: 24)
+                .padding(5)
+                .background(active ? Color(nsColor: .separatorColor).opacity(0.35) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var stickerPopoverView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(stickerTabTitle).font(.callout.weight(.semibold))
+                Spacer()
+                if let pack = activeCustomPack {
+                    Button("删除表情包") {
+                        Task {
+                            _ = await deleteStickerPack(pack.id)
+                            stickerActiveTab = "default"
+                            reloadStickerPacks()
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                    .disabled(stickerBusy)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+            ThinScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if stickerLoadFailed && stickerPacks.isEmpty {
+                        Button("无法读取表情包，重试", action: reloadStickerPacks)
+                            .font(.caption)
+                            .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+                    } else if stickerPacks.isEmpty {
+                        Text("正在读取表情包…").font(.caption).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+                    } else if stickerActiveTab == "default" {
+                        if !recentStickerEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("最近使用").font(.caption).foregroundColor(.secondary)
+                                stickerGrid(recentStickerEntries, emptyText: "")
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(builtinStickerPack?.name ?? "默认表情").font(.caption).foregroundColor(.secondary)
+                            stickerGrid(activeStickerEntries, emptyText: "暂无内置表情")
+                        }
+                    } else if stickerActiveTab == "favorites" {
+                        stickerGrid(activeStickerEntries, emptyText: "暂无收藏表情，收到贴纸后点「添加到表情」即可收藏。")
+                    } else {
+                        stickerGrid(activeStickerEntries, emptyText: "这个表情包里还没有表情。")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            HStack(spacing: 4) {
+                stickerTabButton("default", title: "默认表情") {
+                    Image(systemName: "face.smiling").font(.system(size: 15))
+                }
+                stickerTabButton("favorites", title: "收藏表情") {
+                    Image(systemName: "heart").font(.system(size: 15))
+                }
+                ForEach(stickerPackTabs) { pack in
+                    stickerTabButton(pack.id, title: pack.name) {
+                        if let coverHash = pack.coverHash,
+                           let cover = pack.entries.first(where: { $0.hash == coverHash }) ?? pack.entries.first,
+                           let thumbPath = cover.thumbPath,
+                           let image = NSImage(contentsOfFile: thumbPath) {
+                            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                        } else {
+                            Text(String(pack.name.prefix(1))).font(.caption2)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+                Button {
+                    importStickerFolder()
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 15))
+                        .frame(width: 24, height: 24)
+                        .padding(5)
+                }
+                .buttonStyle(.plain)
+                .disabled(stickerBusy)
+                .help("导入表情包文件夹")
+                .accessibilityLabel("导入表情包文件夹")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+        .frame(width: 352, height: 342)
+    }
+}
+
+private struct ChatTimelineFileDrop: ViewModifier {
+    let isEnabled: Bool
+    let sendFiles: ([URL]) async -> Void
+    @State private var isTargeted = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if isTargeted && isEnabled {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .background(Color.accentColor.opacity(0.08))
+                        .padding(8)
+                        .overlay {
+                            Text("松开以发送普通文件（不支持文件夹）")
+                                .font(.callout.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                        }
+                }
+            }
+            .onDrop(of: [UTType.fileURL], isTargeted: $isTargeted) { providers in
+                isEnabled && ChatFileDrop.send(providers, using: sendFiles)
+            }
+    }
+}
+
+private enum ChatFileDrop {
+    static func send(_ providers: [NSItemProvider], using sendFiles: @escaping ([URL]) async -> Void) -> Bool {
+        guard !providers.isEmpty else { return false }
+        Task {
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await loadFileURL(from: provider) {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty {
+                await sendFiles(urls)
+            }
+        }
+        return true
+    }
+
+    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+}
+
 struct ChatView: View {
     let device: HistoricalDevice
     let isOnline: Bool
@@ -2485,6 +4046,7 @@ struct ChatView: View {
     let connectPaired: () -> Void
     let switchTransport: (PeerTransportPath) async -> Bool
     var showsBackButton: Bool = true
+    var createGroup: (() -> Void)? = nil
     var onOpenChatSession: ((UUID) -> Void)? = nil
     var onCloseChatSession: ((UUID) -> Void)? = nil
 
@@ -2497,7 +4059,6 @@ struct ChatView: View {
     @State private var showTransportPopover = false
     @State private var pendingSwitchPath: PeerTransportPath?
     @State private var showSwitchTransferWarning = false
-    @State private var isDropTargeted = false
     @State private var followsBottom = true
     @State private var isScrollingToBottom = false
     @State private var visibleTimelineIds: [String] = []
@@ -2506,11 +4067,6 @@ struct ChatView: View {
     @State private var pendingOlderAnchor: String?
     @State private var hoveredTimelineId: String?
     @State private var markdownSourceIDs: Set<String> = []
-    @State private var stickerPacks: [StickerPackInfo] = []
-    @State private var showStickerPicker = false
-    @State private var stickerBusy = false
-    @State private var stickerActiveTab = "default"
-    @State private var stickerRecent: [String] = []
     @State private var lastOlderLoadAt = Date.distantPast
 
     private var deviceTitle: String {
@@ -2518,10 +4074,6 @@ struct ChatView: View {
             return "\(note) (\(device.name))"
         }
         return device.name
-    }
-
-    private var canSend: Bool {
-        draft.canSend
     }
 
     private var timelineItems: [ChatTimelineItem] {
@@ -2678,7 +4230,7 @@ struct ChatView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            Text(formatTimestamp(createdAtMs))
+            Text(ChatTimestamp.format(createdAtMs))
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .opacity(hoveredTimelineId == id ? 1 : 0)
@@ -2821,235 +4373,6 @@ struct ChatView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: isOutgoing ? .trailing : .leading)
-    }
-
-    private func reloadStickerPacks() {
-        Task {
-            if let packs = await loadStickerPacks() {
-                await MainActor.run { stickerPacks = packs }
-            }
-        }
-    }
-
-    private func importStickerFolder() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            Task { @MainActor in
-                stickerBusy = true
-                let previousIds = Set(stickerPacks.map(\.id))
-                let ok = await importStickerPack(url.path, false)
-                if ok, let packs = await loadStickerPacks() {
-                    stickerPacks = packs
-                    if let added = packs.first(where: { !$0.builtin && !previousIds.contains($0.id) }) {
-                        stickerActiveTab = added.id
-                    }
-                }
-                stickerBusy = false
-            }
-        }
-    }
-
-    private var builtinStickerPack: StickerPackInfo? {
-        stickerPacks.first(where: \.builtin)
-    }
-
-    private var customStickerPacks: [StickerPackInfo] {
-        stickerPacks.filter { !$0.builtin }
-    }
-
-    private var favoritesPack: StickerPackInfo? {
-        customStickerPacks.first(where: { $0.name == "收到的表情" })
-    }
-
-    private var stickerPackTabs: [StickerPackInfo] {
-        customStickerPacks.filter { $0.name != "收到的表情" }
-    }
-
-    private var activeCustomPack: StickerPackInfo? {
-        stickerPackTabs.first(where: { $0.id == stickerActiveTab })
-    }
-
-    private var stickerTabTitle: String {
-        if stickerActiveTab == "favorites" { return "收藏表情" }
-        if let pack = activeCustomPack { return pack.name }
-        return "默认表情"
-    }
-
-    private var activeStickerEntries: [StickerEntryInfo] {
-        if stickerActiveTab == "favorites" {
-            return favoritesPack?.entries ?? []
-        }
-        if let pack = activeCustomPack {
-            return pack.entries
-        }
-        return builtinStickerPack?.entries ?? []
-    }
-
-    private var recentStickerEntries: [StickerEntryInfo] {
-        var byHash: [String: StickerEntryInfo] = [:]
-        for pack in stickerPacks {
-            for entry in pack.entries where byHash[entry.hash] == nil {
-                byHash[entry.hash] = entry
-            }
-        }
-        return stickerRecent.compactMap { byHash[$0] }.prefix(12).map { $0 }
-    }
-
-    private func sendStickerFromPicker(_ entry: StickerEntryInfo) {
-        showStickerPicker = false
-        stickerRecent = [entry.hash] + stickerRecent.filter { $0 != entry.hash }
-        if stickerRecent.count > 24 { stickerRecent = Array(stickerRecent.prefix(24)) }
-        Task {
-            stickerBusy = true
-            _ = await sendSticker(entry.hash)
-            stickerBusy = false
-        }
-    }
-
-    @ViewBuilder
-    private func stickerGrid(_ entries: [StickerEntryInfo], emptyText: String) -> some View {
-        if entries.isEmpty {
-            Text(emptyText)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 24)
-        } else {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 8), spacing: 2) {
-                ForEach(entries) { entry in
-                    Button {
-                        sendStickerFromPicker(entry)
-                    } label: {
-                        Group {
-                            if let thumbPath = entry.thumbPath,
-                               let image = NSImage(contentsOfFile: thumbPath) {
-                                Image(nsImage: image)
-                                    .resizable()
-                                    .interpolation(.high)
-                                    .aspectRatio(contentMode: .fit)
-                            } else {
-                                Text(String(entry.title.prefix(2))).font(.caption2)
-                            }
-                        }
-                        .frame(width: 36, height: 36)
-                        .padding(2)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(stickerBusy)
-                    .help(entry.title)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func stickerTabButton<Label: View>(_ id: String, title: String, @ViewBuilder label: () -> Label) -> some View {
-        let active = stickerActiveTab == id
-        Button {
-            stickerActiveTab = id
-        } label: {
-            label()
-                .frame(width: 24, height: 24)
-                .padding(5)
-                .background(active ? Color(nsColor: .separatorColor).opacity(0.35) : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-        .help(title)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
-
-    @ViewBuilder
-    private var stickerPopoverView: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(stickerTabTitle).font(.callout.weight(.semibold))
-                Spacer()
-                if let pack = activeCustomPack {
-                    Button("删除表情包") {
-                        Task {
-                            _ = await deleteStickerPack(pack.id)
-                            stickerActiveTab = "default"
-                            reloadStickerPacks()
-                        }
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption2)
-                    .disabled(stickerBusy)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if stickerPacks.isEmpty {
-                        Text("正在读取表情包…").font(.caption).foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
-                    } else if stickerActiveTab == "default" {
-                        if !recentStickerEntries.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("最近使用").font(.caption).foregroundColor(.secondary)
-                                stickerGrid(recentStickerEntries, emptyText: "")
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(builtinStickerPack?.name ?? "默认表情").font(.caption).foregroundColor(.secondary)
-                            stickerGrid(activeStickerEntries, emptyText: "暂无内置表情")
-                        }
-                    } else if stickerActiveTab == "favorites" {
-                        stickerGrid(activeStickerEntries, emptyText: "暂无收藏表情，收到贴纸后点「添加到表情」即可收藏。")
-                    } else {
-                        stickerGrid(activeStickerEntries, emptyText: "这个表情包里还没有表情。")
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Divider()
-            HStack(spacing: 4) {
-                stickerTabButton("default", title: "默认表情") {
-                    Image(systemName: "face.smiling").font(.system(size: 15))
-                }
-                stickerTabButton("favorites", title: "收藏表情") {
-                    Image(systemName: "heart").font(.system(size: 15))
-                }
-                ForEach(stickerPackTabs) { pack in
-                    stickerTabButton(pack.id, title: pack.name) {
-                        if let coverHash = pack.coverHash,
-                           let cover = pack.entries.first(where: { $0.hash == coverHash }) ?? pack.entries.first,
-                           let thumbPath = cover.thumbPath,
-                           let image = NSImage(contentsOfFile: thumbPath) {
-                            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-                        } else {
-                            Text(String(pack.name.prefix(1))).font(.caption2)
-                        }
-                    }
-                }
-                Spacer(minLength: 0)
-                Button {
-                    importStickerFolder()
-                } label: {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 15))
-                        .frame(width: 24, height: 24)
-                        .padding(5)
-                }
-                .buttonStyle(.plain)
-                .disabled(stickerBusy)
-                .help("导入表情包文件夹")
-                .accessibilityLabel("导入表情包文件夹")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-        }
-        .frame(width: 352, height: 342)
     }
 
     @ViewBuilder
@@ -3238,24 +4561,6 @@ struct ChatView: View {
         return msg.readAtMs != nil ? .accentColor : .secondary
     }
 
-    private static let todayTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter
-    }()
-
-    private static let fullTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return formatter
-    }()
-
-    private func formatTimestamp(_ ms: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
-        let formatter = Calendar.current.isDateInToday(date) ? Self.todayTimeFormatter : Self.fullTimeFormatter
-        return formatter.string(from: date)
-    }
-
     private func formatByteCount(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
     }
@@ -3307,7 +4612,7 @@ struct ChatView: View {
     }
 
     private func chatTimelineScrollView(_ proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
-        ScrollView {
+        ThinScrollView {
             chatTimelineRows
                 .padding([.top, .horizontal], 16)
                 .background {
@@ -3427,8 +4732,8 @@ struct ChatView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("返回设备列表")
-                    .accessibilityLabel("返回设备列表")
+                    .help("返回会话列表")
+                    .accessibilityLabel("返回会话列表")
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -3487,17 +4792,33 @@ struct ChatView: View {
                 }
 
                 if device.pairingState == .available {
-                    Button("清空记录", role: .destructive) {
+                    Button(role: .destructive) {
                         showClearAlert = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 13, weight: .medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help("清空记录")
+                    .accessibilityLabel("清空记录")
                 } else {
                     Button("清理会话", role: .destructive) {
                         showClearSessionAlert = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                }
+
+                if let createGroup {
+                    Button(action: createGroup) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("与此设备创建群聊")
+                    .accessibilityLabel("新建群聊")
                 }
             }
             .padding(.horizontal, 16)
@@ -3534,22 +4855,7 @@ struct ChatView: View {
             }
 
             chatTimelineView
-            .overlay {
-                if isDropTargeted && isOnline {
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
-                        .background(Color.accentColor.opacity(0.08))
-                        .padding(8)
-                        .overlay {
-                            Text("松开以发送普通文件（不支持文件夹）")
-                                .font(.callout.weight(.semibold))
-                                .foregroundColor(.accentColor)
-                        }
-                }
-            }
-            .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleFileDrop(providers: providers)
-            }
+                .modifier(ChatTimelineFileDrop(isEnabled: isOnline, sendFiles: sendFiles))
 
             Divider()
 
@@ -3569,76 +4875,19 @@ struct ChatView: View {
                 .background(Color.orange.opacity(0.08))
             }
 
-            if isOnline {
-                VStack(spacing: 6) {
-                    ChatInputField(
-                        text: $draft.text,
-                        onSubmit: submitMessage,
-                        onFilesReceived: { urls in
-                            Task { await sendFiles(urls) }
-                        },
-                        onImagesReceived: { urls in
-                            Task { await sendImages(urls) }
-                        }
-                    )
-                    .frame(height: 56)
-
-                    HStack(spacing: 8) {
-                        Text("Enter 发送 · Shift+Enter 换行 · 可拖入/粘贴文件")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Button {
-                            showStickerPicker.toggle()
-                            if showStickerPicker { reloadStickerPacks() }
-                        } label: {
-                            Image(systemName: "face.smiling")
-                                .font(.system(size: 15))
-                        }
-                        .buttonStyle(ChatComposerIconStyle(highlighted: showStickerPicker))
-                        .accessibilityLabel("表情")
-                        .help("选择表情")
-                        .popover(isPresented: $showStickerPicker, arrowEdge: .bottom) {
-                            stickerPopoverView
-                        }
-                        Button {
-                            draft.format = draft.format == .markdown ? .plain : .markdown
-                        } label: {
-                            ChatComposerGlyph.markdown.icon
-                        }
-                        .buttonStyle(ChatComposerIconStyle(highlighted: draft.format == .markdown))
-                        .accessibilityLabel("Markdown")
-                        .accessibilityAddTraits(draft.format == .markdown ? .isSelected : [])
-                        .help("仅将当前消息以 Markdown 发送")
-                        Button {
-                            submitMessage()
-                        } label: {
-                            ChatComposerGlyph.send.icon
-                        }
-                        .buttonStyle(ChatComposerIconStyle(highlighted: canSend))
-                        .disabled(!canSend)
-                        .help("发送")
-                        .accessibilityLabel("发送")
-                    }
-                    if draft.format == .markdown, onlineInfo?.markdownSupported != true {
-                        Text("当前连接不支持 Markdown，对方将看到源文。")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                )
-                .padding(12)
-                .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
-                    handleFileDrop(providers: providers)
-                }
-            } else {
+            ChatComposer(
+                draft: $draft,
+                isAvailable: isOnline,
+                markdownSupported: onlineInfo?.markdownSupported == true,
+                sendMessage: sendMessage,
+                sendSticker: sendSticker,
+                loadStickerPacks: loadStickerPacks,
+                importStickerPack: importStickerPack,
+                deleteStickerPack: deleteStickerPack,
+                sendFiles: sendFiles,
+                sendImages: sendImages
+            )
+            if !isOnline {
                 Text("设备当前离线，可浏览历史消息与文件；在线且通过双向身份认证后方可发送（不提供离线队列）。")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -3764,45 +5013,6 @@ struct ChatView: View {
         }
         .padding(12)
         .frame(width: 300)
-    }
-
-    private func submitMessage() {
-        guard isOnline, let submission = draft.begin() else { return }
-        showStickerPicker = false
-        Task {
-            let sentId = await sendMessage(submission.text, submission.format)
-            draft.finish(submission, succeeded: sentId != nil)
-        }
-    }
-
-    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
-        guard isOnline, !providers.isEmpty else { return false }
-        Task {
-            var urls: [URL] = []
-            for provider in providers {
-                if let url = await loadFileURL(from: provider) {
-                    urls.append(url)
-                }
-            }
-            if !urls.isEmpty {
-                await sendFiles(urls)
-            }
-        }
-        return true
-    }
-
-    private func loadFileURL(from provider: NSItemProvider) async -> URL? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
-                } else if let url = item as? URL {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
     }
 }
 
@@ -4088,7 +5298,7 @@ private struct IncomingFileOfferSheet: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
-            ScrollView {
+            ThinScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(offer.files) { file in
                         HStack {
@@ -4278,7 +5488,7 @@ private struct DiscoveryView: View {
 
             Divider()
 
-            ScrollView {
+            ThinScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     // 配对模式单调计时与开关卡片
                     VStack(alignment: .leading, spacing: 12) {
@@ -4698,7 +5908,7 @@ private struct ManualConnectView: View {
 
             Divider()
 
-            ScrollView {
+            ThinScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("当跨子网、路由器隔离或 Bonjour 受限时，可手动输入对端 IP 地址与端口。手动地址仅作为未授信候选，不替代双方短码核对与公钥认证。")
                         .font(.callout)
@@ -5018,6 +6228,7 @@ private struct PairingConfirmationSheet: View {
 }
 
 private struct SettingsView: View {
+    @ObservedObject var core: CoreBridge
     let goBack: () -> Void
     let networkInfo: NetworkInfoState
     let hostname: String?
@@ -5083,9 +6294,10 @@ private struct SettingsView: View {
 
             Divider()
 
-            ScrollView {
+            ThinScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     SettingsSection(title: "设备") {
+                        DeviceAvatarSettingRow(core: core)
                         IdentitySettingRow(state: localIdentity, refresh: refreshIdentity)
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: "network")
@@ -5851,6 +7063,202 @@ private struct UnavailableSettingRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct DeviceAvatarSettingRow: View {
+    @ObservedObject var core: CoreBridge
+    @State private var error: DeviceAvatarError?
+
+    private var source: String {
+        if core.hasCustomDeviceAvatar { return "自定义头像" }
+        return core.localDeviceAvatar != nil ? "macOS 登录账户头像" : "默认图标"
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            DeviceAvatarIcon(avatar: core.localDeviceAvatar, size: 48).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("本机头像").accessibilityAddTraits(.isHeader)
+                Text(source).foregroundStyle(.secondary)
+                Text("头像会同步给支持此功能的设备。支持静态位图或 GIF，文件最大 256 KiB；GIF 最大 512 × 512 像素、120 帧。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("选择图片…", action: chooseImage)
+                        .accessibilityLabel("选择本机头像图片")
+                    Button("恢复系统头像") {
+                        error = nil
+                        Task { error = await core.resetDeviceAvatar() }
+                    }
+                }
+                .disabled(core.isUpdatingDeviceAvatar)
+                if core.isUpdatingDeviceAvatar {
+                    ProgressView().controlSize(.small).accessibilityLabel("正在更新设备头像")
+                }
+                if let error {
+                    Label(error.message, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .accessibilityElement(children: .combine)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.callout)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+    }
+
+    private func chooseImage() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        panel.prompt = "设为头像"
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                error = nil
+                error = await core.importDeviceAvatar(from: url)
+            }
+        }
+    }
+}
+
+struct DefaultConversationAvatar: View {
+    var isGroup = false
+    let size: CGFloat
+
+    private static let direct = load("default-direct-avatar")
+    private static let group = load("default-group-avatar")
+
+    private static func load(_ name: String) -> NSImage? {
+        Bundle.main.url(forResource: name, withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+    }
+
+    var body: some View {
+        Group {
+            if let artwork = isGroup ? Self.group : Self.direct {
+                Image(nsImage: artwork).resizable()
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+    }
+}
+
+private struct DeviceAvatarIcon: View {
+    let avatar: DeviceAvatarImage?
+    let size: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if let avatar, let first = avatar.frames.first {
+                if avatar.frames.count > 1 && !reduceMotion {
+                    AnimatedDeviceAvatar(avatar: avatar)
+                        .allowsHitTesting(false)
+                } else {
+                    Image(decorative: first.image, scale: 1)
+                        .resizable()
+                        .scaledToFill()
+                }
+            } else {
+                DefaultConversationAvatar(size: size)
+            }
+        }
+        .frame(width: size, height: size)
+        .background(Color.accentColor.opacity(0.13), in: Circle())
+        .clipShape(Circle())
+    }
+}
+
+private struct AnimatedDeviceAvatar: NSViewRepresentable {
+    let avatar: DeviceAvatarImage
+
+    func makeNSView(context: Context) -> AnimatedDeviceAvatarView {
+        AnimatedDeviceAvatarView(frame: .zero)
+    }
+
+    func updateNSView(_ view: AnimatedDeviceAvatarView, context: Context) {
+        view.configure(avatar)
+    }
+}
+
+final class AnimatedDeviceAvatarView: NSView {
+    private var avatar: DeviceAvatarImage?
+    private let imageLayer = CALayer()
+    private static let animationKey = "device-avatar-frames"
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.addSublayer(imageLayer)
+        imageLayer.contentsGravity = .resizeAspectFill
+        imageLayer.masksToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = bounds
+        imageLayer.cornerRadius = min(bounds.width, bounds.height) / 2
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updatePlayback()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        updatePlayback()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updatePlayback()
+    }
+
+    func configure(_ avatar: DeviceAvatarImage) {
+        guard self.avatar !== avatar else { return }
+        self.avatar = avatar
+        imageLayer.contents = avatar.frames.first?.image
+        imageLayer.removeAnimation(forKey: Self.animationKey)
+        updatePlayback()
+    }
+
+    var frameAnimation: CAKeyframeAnimation? {
+        imageLayer.animation(forKey: Self.animationKey) as? CAKeyframeAnimation
+    }
+
+    private func updatePlayback() {
+        guard window != nil, !isHiddenOrHasHiddenAncestor, let frames = avatar?.frames, frames.count > 1 else {
+            imageLayer.removeAnimation(forKey: Self.animationKey)
+            return
+        }
+        guard imageLayer.animation(forKey: Self.animationKey) == nil else { return }
+        let duration = frames.reduce(0) { $0 + $1.duration }
+        var elapsed: TimeInterval = 0
+        var keyTimes = frames.map { frame in
+            let keyTime = NSNumber(value: elapsed / duration)
+            elapsed += frame.duration
+            return keyTime
+        }
+        keyTimes.append(1)
+        let animation = CAKeyframeAnimation(keyPath: "contents")
+        animation.values = frames.map(\.image)
+        animation.keyTimes = keyTimes
+        animation.duration = duration
+        animation.calculationMode = .discrete
+        animation.repeatCount = .infinity
+        imageLayer.add(animation, forKey: Self.animationKey)
     }
 }
 
