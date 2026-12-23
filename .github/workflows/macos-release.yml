@@ -42,6 +42,8 @@ jobs:
     name: Build & Package macOS (${{ inputs.arch || 'universal' }})
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
 
     steps:
       - name: Checkout repository
@@ -306,17 +308,10 @@ jobs:
             "${VERSION}" \
             "${INSTALLER_IDENTITY}"
 
-          mkdir -p "${DIST_DIR}/stage-dmg"
-          ditto "${STAGE_DIR}/DropCat.app" "${DIST_DIR}/stage-dmg/DropCat.app"
-          ln -s /Applications "${DIST_DIR}/stage-dmg/Applications"
-          hdiutil create \
-            -volname "抛猫" \
-            -srcfolder "${DIST_DIR}/stage-dmg" \
-            -ov \
-            -format UDZO \
-            "${DIST_DIR}/${DMG_NAME}"
+          ln -s /Applications "${STAGE_DIR}/Applications"
+          make create-dmg DMG_SOURCE_DIR="${STAGE_DIR}" DMG_OUTPUT="${DIST_DIR}/${DMG_NAME}"
 
-          rm -rf "${STAGE_DIR}" "${DIST_DIR}/stage-dmg"
+          rm -rf "${STAGE_DIR}"
 
           {
             echo "zip_name=${ZIP_NAME}"

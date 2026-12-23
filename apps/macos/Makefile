@@ -8,7 +8,7 @@ APP_DISPLAY_NAME := 抛猫
 SIGN_IDENTITY ?= "Developer ID Application: chao Wang (83UAUWR23C)"
 INSTALLER_SIGN_IDENTITY ?= "Developer ID Installer: chao Wang (83UAUWR23C)"
 
-.PHONY: generate build release test check-universal package-zip package-dmg package-pkg package clean
+.PHONY: generate build release test check-universal package-zip package-dmg create-dmg package-pkg package clean
 
 generate:
 	xcodegen generate --spec project.yml
@@ -40,8 +40,21 @@ package-dmg: release
 	codesign --force --deep --sign $(SIGN_IDENTITY) --options runtime --timestamp "$(DIST_DIR)/stage-dmg/$(APP_BUNDLE_NAME).app"
 	codesign --verify --deep --strict "$(DIST_DIR)/stage-dmg/$(APP_BUNDLE_NAME).app"
 	ln -s /Applications "$(DIST_DIR)/stage-dmg/Applications"
-	hdiutil create -volname "$(APP_DISPLAY_NAME)" -srcfolder "$(DIST_DIR)/stage-dmg" -ov -format UDZO "$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.dmg"
+	$(MAKE) create-dmg DMG_SOURCE_DIR="$(DIST_DIR)/stage-dmg" DMG_OUTPUT="$(DIST_DIR)/$(APP_DISPLAY_NAME)-$(APP_VERSION)-macOS-universal.dmg"
 	rm -rf "$(DIST_DIR)/stage-dmg"
+
+# du -A measures logical bytes, including files that occupy fewer blocks on APFS.
+# Leave 32 MiB for filesystem metadata and allocation overhead in the image.
+create-dmg:
+	@test -n "$(DMG_SOURCE_DIR)" && test -n "$(DMG_OUTPUT)"
+	@set -e; \
+		df -h "$(DMG_SOURCE_DIR)" "$${TMPDIR:-/tmp}"; \
+		usage=$$(/usr/bin/du -skA "$(DMG_SOURCE_DIR)"); \
+		set -- $$usage; \
+		image_mib=$$(( ($$1 + 1023) / 1024 + 32 )); \
+		echo "DMG 容量：$$image_mib MiB（压缩前）"; \
+		hdiutil create -volname "$(APP_DISPLAY_NAME)" -srcfolder "$(DMG_SOURCE_DIR)" \
+			-megabytes "$$image_mib" -ov -format UDZO "$(DMG_OUTPUT)"
 
 package-pkg: release
 	mkdir -p "$(DIST_DIR)"

@@ -12497,41 +12497,30 @@ mod tests {
         let svc_a = Arc::new(
             CoreService::open(dir_a.path().join("a.sqlite"), &crate::test_database_key()).unwrap(),
         );
-        let svc_b = Arc::new(CoreService::open(&db_b, &crate::test_database_key()).unwrap());
-        let signer_1 = TestExternalP256Signer::generate();
-        let signer_2 = TestExternalP256Signer::generate();
-        let id_1 = crate::tls_identity::device_id_from_p256_spki(signer_1.spki_der())
-            .unwrap()
-            .to_string();
-        let id_2 = crate::tls_identity::device_id_from_p256_spki(signer_2.spki_der())
-            .unwrap()
-            .to_string();
-        let (signer_a, signer_b) = if id_1 < id_2 {
-            (signer_1, signer_2)
-        } else {
-            (signer_2, signer_1)
-        };
-
-        // Only explicit dials may establish a session in this test, including after B restarts.
-        let rt_a = LanRuntime::start_inner(Arc::clone(&svc_a), signer_a, "A".into(), 0, true).unwrap();
-        let rt_b = LanRuntime::start_inner(
-            Arc::clone(&svc_b),
-            Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
-            "B".into(),
-            0,
-            true,
-        )
-        .unwrap();
-        pair_two_runtimes(&svc_a, &rt_a, &svc_b, &rt_b);
-        let id_a = rt_a.local_device_id();
-        let id_b = rt_b.local_device_id();
+        let svc_b1 = Arc::new(CoreService::open(&db_b, &crate::test_database_key()).unwrap());
+        let (signer_a, signer_b) = (TestExternalP256Signer::generate(), TestExternalP256Signer::generate());
+        let id_a = crate::tls_identity::device_id_from_p256_spki(signer_a.spki_der()).unwrap();
+        let id_b = crate::tls_identity::device_id_from_p256_spki(signer_b.spki_der()).unwrap();
         let id_a_str = id_a.to_string();
         let id_b_str = id_b.to_string();
-        rt_b.stop();
-        assert!(wait_until(Duration::from_secs(5), || rt_a.online_peers().is_empty()));
 
-        // Start a fresh rt_b1 and connect rt_a -> rt_b1 through a blackholeable proxy (simulating AWDL).
-        let svc_b1 = Arc::new(CoreService::open(&db_b, &crate::test_database_key()).unwrap());
+        // Start already paired: completing SAS would independently schedule a direct dial,
+        // even with the periodic reconnect worker paused.
+        for (service, peer_id, spki, name) in [
+            (&svc_a, &id_b_str, signer_b.spki_der(), "B"),
+            (&svc_b1, &id_a_str, signer_a.spki_der(), "A"),
+        ] {
+            service.with_storage(|store| {
+                store.save_device(&StoredDevice {
+                    id: peer_id.clone(), public_key: spki.to_vec(), name: name.into(), note: None,
+                    last_known_address: None, pairing_state: PairingState::None, pinned_at: None,
+                })?;
+                store.update_pairing_state(peer_id, PairingState::PendingConfirmation)?;
+                store.update_pairing_state(peer_id, PairingState::CommitUncertain)?;
+                store.update_pairing_state(peer_id, PairingState::Available)
+            }, true).unwrap();
+        }
+        let rt_a = LanRuntime::start_inner(Arc::clone(&svc_a), signer_a, "A".into(), 0, true).unwrap();
         let rt_b1 = LanRuntime::start_inner(
             Arc::clone(&svc_b1),
             Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
@@ -12542,38 +12531,35 @@ mod tests {
         .unwrap();
         let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_addr = proxy_listener.local_addr().unwrap();
-        let blackhole = Arc::new(AtomicBool::new(false));
-        let stop_proxy = Arc::new(AtomicBool::new(false));
-        let blackhole_clone = Arc::clone(&blackhole);
-        let stop_clone = Arc::clone(&stop_proxy);
+        proxy_listener.set_nonblocking(true).unwrap();
+        let (blackhole, blackhole_rx) = tokio::sync::oneshot::channel::<()>();
+        let (frozen_tx, frozen) = mpsc::channel();
+        let (stop_proxy, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let b1_port = rt_b1.listen_port();
-        let proxy_thread = thread::spawn(move || {
-            let Ok((mut client_side, _)) = proxy_listener.accept() else { return };
-            let Ok(mut server_side) = TcpStream::connect(("127.0.0.1", b1_port)) else { return };
-            for stream in [&client_side, &server_side] {
-                stream.set_nodelay(true).unwrap();
-                stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-            }
-            let mut buf = [0u8; 4096];
-            while !stop_clone.load(Ordering::Relaxed) {
-                if blackhole_clone.load(Ordering::Relaxed) {
-                    // Keep client_side open without forwarding or sending FIN/RST (half-open zombie).
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
+        let proxy_thread = thread::spawn(move || -> io::Result<()> {
+            tokio::runtime::Builder::new_current_thread().enable_io().build()?.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(proxy_listener)?;
+                tokio::select! {
+                    _ = stop_rx => Ok(()),
+                    result = async {
+                        let (mut client, _) = listener.accept().await?;
+                        let mut upstream = tokio::net::TcpStream::connect(("127.0.0.1", b1_port)).await?;
+                        client.set_nodelay(true)?;
+                        upstream.set_nodelay(true)?;
+                        tokio::select! {
+                            result = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                                result?;
+                                Err(io::ErrorKind::UnexpectedEof.into())
+                            }
+                            _ = blackhole_rx => {
+                                // Forwarding has stopped. Keep the sockets open until teardown.
+                                let _ = frozen_tx.send(());
+                                std::future::pending::<io::Result<()>>().await
+                            }
+                        }
+                    } => result,
                 }
-                if let Ok(n) = client_side.read(&mut buf) {
-                    if n == 0 { break; }
-                    if server_side.write_all(&buf[..n]).is_err() { break; }
-                }
-                if let Ok(n) = server_side.read(&mut buf) {
-                    if n == 0 { break; }
-                    if client_side.write_all(&buf[..n]).is_err() { break; }
-                }
-            }
-            // Hold client_side until stop_clone becomes true.
-            while !stop_clone.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(20));
-            }
+            })
         });
 
         rt_a.transport_registry().register(
@@ -12582,15 +12568,18 @@ mod tests {
             Some(id_b_str.clone()),
         );
         rt_a.connect_paired(id_b, proxy_addr).unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
-            rt_a.online_peers()
+        let connected = wait_until(Duration::from_secs(5), || {
+            proxy_thread.is_finished() || (rt_a.online_peers()
                 .iter()
                 .any(|p| p.device_id == id_b_str && p.transport_kind == TransportKind::Awdl)
-                && rt_b1.online_peers().iter().any(|p| p.device_id == id_a_str)
-        }));
+                && rt_b1.online_peers().iter().any(|p| p.device_id == id_a_str))
+        });
+        assert!(!proxy_thread.is_finished(), "AWDL proxy stopped: {:?}", proxy_thread.join());
+        assert!(connected, "initial authenticated session did not establish through the AWDL proxy");
 
         // Freeze the AWDL proxy into a blackhole and restart B as rt_b2 (no FIN/RST reaches rt_a).
-        blackhole.store(true, Ordering::SeqCst);
+        blackhole.send(()).unwrap();
+        frozen.recv_timeout(Duration::from_secs(3)).unwrap();
         rt_b1.stop();
         let svc_b2 = Arc::new(CoreService::open(&db_b, &crate::test_database_key()).unwrap());
         let rt_b2 = LanRuntime::start_inner(
@@ -12634,8 +12623,8 @@ mod tests {
                 .is_some_and(|(items, _)| items.iter().any(|m| m.text == "recovered-after-restart"))
         }));
 
-        stop_proxy.store(true, Ordering::SeqCst);
-        let _ = proxy_thread.join();
+        stop_proxy.send(()).unwrap();
+        proxy_thread.join().unwrap().unwrap();
         rt_a.stop();
         rt_b2.stop();
     }
