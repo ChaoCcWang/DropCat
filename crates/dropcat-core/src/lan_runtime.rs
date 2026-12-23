@@ -1165,6 +1165,23 @@ impl LanRuntime {
         display_name: String,
         preferred_port: u16,
     ) -> Result<Arc<Self>, CoreError> {
+        Self::start_inner(
+            service,
+            local_signer,
+            display_name,
+            preferred_port,
+            #[cfg(test)]
+            false,
+        )
+    }
+
+    fn start_inner(
+        service: Arc<CoreService>,
+        local_signer: Arc<dyn ExternalP256Signer>,
+        display_name: String,
+        preferred_port: u16,
+        #[cfg(test)] pause_auto_reconnect: bool,
+    ) -> Result<Arc<Self>, CoreError> {
         let local_spki = local_signer.spki_der().to_vec();
         validate_p256_spki(&local_spki)?;
         let local_id = crate::tls_identity::device_id_from_p256_spki(&local_spki)?;
@@ -1222,7 +1239,7 @@ impl LanRuntime {
             relay_pairing_bridges: Mutex::new(HashSet::new()),
             device_relay: Mutex::default(),
             #[cfg(test)]
-            auto_reconnect_paused_for_test: AtomicBool::new(false),
+            auto_reconnect_paused_for_test: AtomicBool::new(pause_auto_reconnect),
             #[cfg(test)]
             wired_interface_for_test: AtomicBool::new(false),
             #[cfg(test)]
@@ -12495,12 +12512,14 @@ mod tests {
             (signer_2, signer_1)
         };
 
-        let rt_a = LanRuntime::start(Arc::clone(&svc_a), signer_a, "A".into(), 0).unwrap();
-        let rt_b = LanRuntime::start(
+        // Only explicit dials may establish a session in this test, including after B restarts.
+        let rt_a = LanRuntime::start_inner(Arc::clone(&svc_a), signer_a, "A".into(), 0, true).unwrap();
+        let rt_b = LanRuntime::start_inner(
             Arc::clone(&svc_b),
             Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
             "B".into(),
             0,
+            true,
         )
         .unwrap();
         pair_two_runtimes(&svc_a, &rt_a, &svc_b, &rt_b);
@@ -12513,11 +12532,12 @@ mod tests {
 
         // Start a fresh rt_b1 and connect rt_a -> rt_b1 through a blackholeable proxy (simulating AWDL).
         let svc_b1 = Arc::new(CoreService::open(&db_b, &crate::test_database_key()).unwrap());
-        let rt_b1 = LanRuntime::start(
+        let rt_b1 = LanRuntime::start_inner(
             Arc::clone(&svc_b1),
             Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
             "B".into(),
             0,
+            true,
         )
         .unwrap();
         let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12530,8 +12550,10 @@ mod tests {
         let proxy_thread = thread::spawn(move || {
             let Ok((mut client_side, _)) = proxy_listener.accept() else { return };
             let Ok(mut server_side) = TcpStream::connect(("127.0.0.1", b1_port)) else { return };
-            let _ = client_side.set_read_timeout(Some(Duration::from_millis(20)));
-            let _ = server_side.set_read_timeout(Some(Duration::from_millis(20)));
+            for stream in [&client_side, &server_side] {
+                stream.set_nodelay(true).unwrap();
+                stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            }
             let mut buf = [0u8; 4096];
             while !stop_clone.load(Ordering::Relaxed) {
                 if blackhole_clone.load(Ordering::Relaxed) {
@@ -12571,11 +12593,12 @@ mod tests {
         blackhole.store(true, Ordering::SeqCst);
         rt_b1.stop();
         let svc_b2 = Arc::new(CoreService::open(&db_b, &crate::test_database_key()).unwrap());
-        let rt_b2 = LanRuntime::start(
+        let rt_b2 = LanRuntime::start_inner(
             Arc::clone(&svc_b2),
             Arc::clone(&signer_b) as Arc<dyn ExternalP256Signer>,
             "B".into(),
             0,
+            true,
         )
         .unwrap();
         // Confirm rt_a still holds the half-open zombie AWDL session.
@@ -12592,7 +12615,10 @@ mod tests {
             "half-open zombie session must be evicted by fast liveness probe"
         );
 
-        // Next reconnect from rt_b2 now succeeds immediately and delivers messages.
+        // The explicit retry must not be coalesced with the first attempt.
+        assert!(wait_until(Duration::from_secs(3), || {
+            !rt_b2.reconnect_inflight.lock().unwrap().contains(&id_a_str)
+        }));
         rt_b2.connect_paired(id_a, a_addr).unwrap();
         assert!(wait_until(Duration::from_secs(5), || {
             rt_a.online_peers().iter().any(|p| p.device_id == id_b_str)

@@ -3153,10 +3153,11 @@ mod tests {
             .next()
             .unwrap()
             .unwrap();
-        assert_eq!(
-            partial.metadata().unwrap().len(),
-            crate::wire::MAX_GROUP_ASSET_CHUNK_BYTES as u64
-        );
+        // Windows directory entries can report stale sizes while the receiver still has the file open.
+        let partial_bytes = std::fs::read(partial.path()).unwrap();
+        let first_chunk = &data[..crate::wire::MAX_GROUP_ASSET_CHUNK_BYTES];
+        assert_eq!(partial_bytes.len(), first_chunk.len());
+        assert!(partial_bytes == first_chunk, "partial file must contain the first chunk");
         connect(&a, &b);
         std::fs::write(download.path().join("payload.bin"), b"existing").unwrap();
         b.fetch_group_attachment(&id, &available, download.path())
