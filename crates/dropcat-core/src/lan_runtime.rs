@@ -1345,7 +1345,7 @@ impl LanRuntime {
         let _ = self.service.notify_change();
     }
 
-    fn display_name(&self) -> String {
+    pub(crate) fn display_name(&self) -> String {
         self.local_name
             .lock()
             .map(|g| g.clone())

@@ -2527,6 +2527,38 @@ mod tests {
             assert_eq!(groups["groups"][0]["latest_sender"], "A");
             assert_eq!(groups["groups"][0]["unread"], 1);
         }
+        let owner_id = a.local_id.to_string();
+        let assert_member_name = |details: &serde_json::Value, id: &str, expected: &str| {
+            let entry = details["members"].as_array().unwrap().iter()
+                .find(|entry| entry["id"] == id).unwrap();
+            assert_eq!(entry["name"], expected);
+        };
+        let assert_sender_name = |expected: &str| {
+            let details = timeline(&sb, &b);
+            assert_member_name(&details, &owner_id, expected);
+            assert_eq!(details["events"][0], notice);
+            let list = sb.group_request(Some(&b), GroupRequest::List).unwrap();
+            assert_eq!(list["groups"][0]["latest_sender"], expected);
+        };
+        assert_member_name(&timeline(&sb, &b), &selected[1], "C"); // No direct device record for C.
+        a.set_display_name("自定义名称".into());
+        wait(|| [&sb, &sc].into_iter().all(|service| {
+            service.device_snapshot().unwrap().devices.iter()
+                .any(|device| device.id == owner_id && device.name == "自定义名称")
+        }));
+        assert_member_name(&timeline(&sa, &a), &owner_id, "自定义名称");
+        assert_sender_name("自定义名称");
+        sb.update_device_note(&owner_id, Some("  本机备注  ".into())).unwrap();
+        assert_sender_name("本机备注 (自定义名称)");
+        assert_member_name(&timeline(&sc, &c), &owner_id, "自定义名称");
+        a.set_display_name("A".into());
+        wait(|| sb.device_snapshot().unwrap().devices.iter()
+            .any(|device| device.id == owner_id && device.name == "A"));
+        assert_sender_name("本机备注 (A)");
+        sb.update_device_note(&owner_id, Some(" \t ".into())).unwrap();
+        assert_sender_name("A");
+        sb.update_device_note(&owner_id, None).unwrap();
+        assert_sender_name("A");
         for rt in [&a, &b, &c] {
             rt.stop();
         }

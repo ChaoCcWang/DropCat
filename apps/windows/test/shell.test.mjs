@@ -947,7 +947,7 @@ test('群聊气泡按本机设备 ID 区分方向，入群通知不作为气泡'
       group_request: ({ request }) => request.action === 'list'
         ? { groups: [{ id: 'group', name: '项目群' }], candidates: [] }
         : { name: '项目群', status: 'active', local_id: 'self', owner_id: 'owner',
-            members: [{ id: 'self', name: '相同昵称' }, { id: 'owner', name: '相同昵称' }], events },
+            members: [{ id: 'self', name: '本机备注 (<PC>)' }, { id: 'owner', name: '本机备注 (<PC>)' }], events },
     },
   });
   t.after(() => h.win.triggerBeforeUnload());
@@ -962,7 +962,7 @@ test('群聊气泡按本机设备 ID 区分方向，入群通知不作为气泡'
   assert.equal(peer?.querySelector('.msg-bubble')?.textContent, '**群消息**');
   assert.equal(own.querySelector('.timeline-sender'), null);
   assert.equal(asset.querySelector('.timeline-sender'), null);
-  assert.equal(peer.querySelector('.timeline-sender')?.textContent, '相同昵称');
+  assert.equal(peer.querySelector('.timeline-sender')?.textContent, '本机备注 (<PC>)');
   assert.equal(own?.querySelector('time')?.textContent, '2020-04-02 15:16:17');
   assert.equal(peer?.querySelector('time')?.textContent, '2020-04-02 15:16:18');
   assert.equal(h.root.querySelector('[data-group-event="legacy"]').querySelector('time'), null);
@@ -1161,7 +1161,7 @@ test('群主退出必须确认，只有已入群成员可以继任', async (t) =
       if (request.action === 'list') return { groups: [{ id: 'g', name: '项目群' }], candidates: [] };
       if (request.action === 'timeline') return { id: 'g', name: '项目群', status: 'active', local_id: 'owner', owner_id: 'owner',
         members: [{ id: 'owner', name: '负责人', state: 'active', joined: true },
-          { id: 'ready', name: '已入群', state: 'active', joined: true, paired: true, online },
+          { id: 'ready', name: '同事的本机备注 (办公电脑)', state: 'active', joined: true, paired: true, online },
           { id: 'invited', name: '未接受', state: 'active', joined: false },
           { id: 'former', name: '旧成员', state: 'removed', joined: true, online: true }], events: [] };
       return {};
@@ -1188,7 +1188,7 @@ test('群主退出必须确认，只有已入群成员可以继任', async (t) =
   assert.equal(paired.querySelector('.group-member-presence').textContent, '在线');
   assert.equal(paired.querySelector('.group-paired-badge').getAttribute('aria-label'), '已配对');
   assert.equal(paired.getAttribute('title'), '设备号：ready');
-  assert.match(paired.textContent, /已入群/);
+  assert.equal(paired.querySelector('.group-roster-name').textContent, '同事的本机备注 (办公电脑)');
   assert.doesNotMatch(paired.textContent, /ready|已配对/);
   assert.ok(roster().every((row) => row.querySelector('.group-roster-avatar').querySelector('.default-avatar')));
   assert.equal(invited.querySelector('.group-paired-badge'), null);

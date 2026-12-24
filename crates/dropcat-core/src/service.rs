@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -726,8 +727,8 @@ impl CoreService {
                                 let sender = if local.as_deref() == Some(m.sender_id.as_str()) {
                                     "我".to_owned()
                                 } else {
-                                    let name = m.sender_name.as_deref().map(format_preview_text).unwrap_or_default();
-                                    if name.is_empty() { m.sender_id.chars().take(12).collect() } else { name }
+                                    let device = s.device(&m.sender_id)?;
+                                    format_preview_text(&group_member_display_name(device.as_ref(), None, m.sender_name.as_deref(), &m.sender_id))
                                 };
                                 (m.timestamp_ms, preview, Some(sender))
                             }
@@ -743,8 +744,7 @@ impl CoreService {
                         let add_unavailable = if unavailable.is_none() {
                             group_candidate_unavailable_reason(d.pairing_state, minor, crate::wire::GROUP_MEMBER_ADD_MINOR)
                         } else { None };
-                        let name = d.note.as_deref().filter(|note| !note.trim().is_empty())
-                            .map_or_else(|| d.name.clone(), |note| format!("{} ({})", note.trim(), d.name));
+                        let name = device_display_name(&d.name, d.note.as_deref());
                         json!({"id": d.id, "name": name, "unavailable_reason": unavailable,
                             "add_unavailable_reason": add_unavailable})
                     }).collect::<Vec<_>>();
@@ -753,17 +753,23 @@ impl CoreService {
             }
             GroupRequest::Timeline { group_id, limit } => {
                 let local = runtime.map(|r| r.local_device_id().to_string());
+                let local_name = runtime.map(LanRuntime::display_name);
                 let online = runtime.map(|r| r.group_online_ids(&group_id)).transpose()?.unwrap_or_default();
                 self.with_storage(|s| {
                     let g = s.get_group(&group_id)?.ok_or(StorageError::NotFound)?;
                     let roster = s.list_group_members(&group_id)?;
+                    let devices = roster.iter().map(|m| s.device(&m.device_id)).collect::<Result<Vec<_>, _>>()?;
+                    let mut display_names = Vec::with_capacity(roster.len());
                     let mut members = Vec::with_capacity(roster.len());
-                    for m in &roster {
-                        members.push(json!({"id": m.device_id, "name": m.display_name, "state": m.state.as_str(),
+                    for (m, device) in roster.iter().zip(&devices) {
+                        let is_local = local.as_deref() == Some(m.device_id.as_str());
+                        let name = group_member_display_name(device.as_ref(), local_name.as_deref().filter(|_| is_local),
+                            Some(&m.display_name), &m.device_id);
+                        members.push(json!({"id": m.device_id, "name": name, "state": m.state.as_str(),
                             "online": online.contains(&m.device_id),
-                            "joined": local.as_deref() == Some(m.device_id.as_str())
-                                || s.has_group_subkey_cert(&group_id, &m.device_id)?,
-                            "paired": s.device(&m.device_id)?.is_some_and(|d| d.pairing_state == PairingState::Available)}));
+                            "joined": is_local || s.has_group_subkey_cert(&group_id, &m.device_id)?,
+                            "paired": device.as_ref().is_some_and(|d| d.pairing_state == PairingState::Available)}));
+                        display_names.push(name);
                     }
                     let events = s.list_group_timeline(&group_id, limit.unwrap_or(100).clamp(1, 500))?;
                     let backfilled = local.as_deref().map_or(Ok(0), |id| s.group_unread_and_backfill_counts(&group_id, id).map(|(_, count)| count))?;
@@ -803,9 +809,10 @@ impl CoreService {
                         if e.event_kind.is_message() {
                             if own {
                                 let mask = s.group_message_read_mask(&e)?;
-                                read_members = Some(roster.iter().filter(|m| m.member_slot != e.sender_slot
-                                    && m.joined_epoch <= e.epoch && m.removed_at_epoch.is_none_or(|removed| e.epoch < removed))
-                                    .map(|m| json!({"id": m.device_id, "name": m.display_name, "read": mask & (1u64 << m.member_slot) != 0}))
+                                read_members = Some(roster.iter().zip(&display_names)
+                                    .filter(|(m, _)| m.member_slot != e.sender_slot
+                                        && m.joined_epoch <= e.epoch && m.removed_at_epoch.is_none_or(|removed| e.epoch < removed))
+                                    .map(|(m, name)| json!({"id": m.device_id, "name": name, "read": mask & (1u64 << m.member_slot) != 0}))
                                     .collect::<Vec<_>>());
                             } else {
                                 if payload.is_some() {
@@ -2140,6 +2147,36 @@ fn valid_device_avatar(bytes: &[u8]) -> bool {
             }).is_ok_and(|count| count == info.frames)
         }
         _ => false,
+    }
+}
+
+fn device_display_name<'a>(name: &'a str, note: Option<&'a str>) -> Cow<'a, str> {
+    match note.map(str::trim).filter(|note| !note.is_empty()) {
+        Some(note) if !name.is_empty() => Cow::Owned(format!("{note} ({name})")),
+        Some(note) => Cow::Borrowed(note),
+        None => Cow::Borrowed(name),
+    }
+}
+
+// Resolve names only for local display. Never put device notes in signed group manifests.
+fn group_member_display_name<'a>(
+    device: Option<&'a StoredDevice>,
+    local_name: Option<&'a str>,
+    manifest_name: Option<&'a str>,
+    device_id: &str,
+) -> Cow<'a, str> {
+    // A device's advertised name already falls back to its system name if no custom name is set.
+    let name = [local_name, device.map(|d| d.name.as_str()), manifest_name]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or_default();
+    let display_name = device_display_name(name, device.and_then(|d| d.note.as_deref()));
+    if display_name.is_empty() {
+        Cow::Owned(device_id.chars().take(12).collect())
+    } else {
+        display_name
     }
 }
 
