@@ -6271,6 +6271,20 @@ private struct SettingsView: View {
     @State private var draftRelayURL = ""
     @State private var editingDeviceName = false
     @State private var editingRelayURL = false
+    @State private var deviceDetailsExpanded = false
+
+    private var identityNeedsAttention: Bool {
+        switch localIdentity {
+        case .keyUnavailable, .failed:
+            return true
+        case .loading, .ready:
+            return false
+        }
+    }
+
+    private var showDeviceDetails: Bool {
+        deviceDetailsExpanded || identityNeedsAttention
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -6298,22 +6312,6 @@ private struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     SettingsSection(title: "设备") {
                         DeviceAvatarSettingRow(core: core)
-                        IdentitySettingRow(state: localIdentity, refresh: refreshIdentity)
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "network")
-                                .frame(width: 20)
-                                .foregroundColor(.secondary)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("本机监听端口")
-                                Text(verbatim: listenPort > 0 ? String(listenPort) : "未启动")
-                                    .foregroundColor(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .font(.callout)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 13)
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: "megaphone")
                                 .frame(width: 20)
@@ -6368,43 +6366,95 @@ private struct SettingsView: View {
                         .font(.callout)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 13)
-                        HStack(spacing: 12) {
-                            Image(systemName: "desktopcomputer")
-                                .frame(width: 20)
-                                .foregroundColor(.secondary)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("系统设备名称")
-                                Text(deviceName ?? (networkInfo == .loading ? "正在读取…" : "不可用"))
-                                    .foregroundColor(.secondary)
-                                    .textSelection(.enabled)
+                        Button {
+                            guard !identityNeedsAttention else { return }
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                deviceDetailsExpanded.toggle()
                             }
-                            Spacer(minLength: 8)
-                            Text("仅供展示")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        .font(.callout)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 13)
-                        HStack(spacing: 12) {
-                            Image(systemName: "desktopcomputer")
-                                .frame(width: 20)
-                                .foregroundColor(.secondary)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("系统主机名")
-                                Text(hostname ?? (networkInfo == .loading ? "正在读取…" : "不可用"))
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "info.circle")
+                                    .frame(width: 20)
+                                    .foregroundColor(identityNeedsAttention ? .orange : .secondary)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("设备与网络详情")
+                                        .foregroundColor(.primary)
+                                    Text(identityNeedsAttention
+                                         ? "本机身份异常，请检查"
+                                         : "监听端口 \(listenPort > 0 ? String(listenPort) : "未启动") · 身份指纹与网络接口")
+                                        .font(.caption)
+                                        .foregroundColor(identityNeedsAttention ? .orange : .secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: showDeviceDetails ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(.secondary)
-                                    .textSelection(.enabled)
                             }
-                            Spacer(minLength: 8)
-                            Text("仅供展示")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            .font(.callout)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
                         }
-                        .font(.callout)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 13)
-                        NetworkSettingRow(state: networkInfo, refresh: refreshNetwork)
+                        .buttonStyle(.plain)
+                        .disabled(identityNeedsAttention)
+                        .accessibilityLabel(showDeviceDetails ? "收起设备与网络详情" : "展开设备与网络详情")
+                        if showDeviceDetails {
+                            Divider()
+                                .padding(.leading, 46)
+                            IdentitySettingRow(state: localIdentity, refresh: refreshIdentity)
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: "network")
+                                    .frame(width: 20)
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("本机监听端口")
+                                    Text(verbatim: listenPort > 0 ? String(listenPort) : "未启动")
+                                        .foregroundColor(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .font(.callout)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 13)
+                            HStack(spacing: 12) {
+                                Image(systemName: "desktopcomputer")
+                                    .frame(width: 20)
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("系统设备名称")
+                                    Text(deviceName ?? (networkInfo == .loading ? "正在读取…" : "不可用"))
+                                        .foregroundColor(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer(minLength: 8)
+                                Text("仅供展示")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .font(.callout)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 13)
+                            HStack(spacing: 12) {
+                                Image(systemName: "desktopcomputer")
+                                    .frame(width: 20)
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("系统主机名")
+                                    Text(hostname ?? (networkInfo == .loading ? "正在读取…" : "不可用"))
+                                        .foregroundColor(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer(minLength: 8)
+                                Text("仅供展示")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .font(.callout)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 13)
+                            NetworkSettingRow(state: networkInfo, refresh: refreshNetwork)
+                        }
                     }
 
                     SettingsSection(title: "点对点直连") {
@@ -6682,6 +6732,8 @@ private struct SettingsView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 13)
                     }
+
+                    WebModeSettingsSection(core: core)
 
                     SettingsSection(title: "系统") {
                         HStack(alignment: .top, spacing: 12) {
@@ -7027,6 +7079,292 @@ private struct NetworkSettingRow: View {
     }
 }
 
+private struct WebModeSettingsSection: View {
+    @ObservedObject var core: CoreBridge
+    @State private var showConfigSheet = false
+    @State private var initialized = false
+    @State private var copiedLink = false
+    @State private var copiedResetTask: Task<Void, Never>?
+
+    private func toggleWebEnabled(_ enabled: Bool) {
+        var next = core.webSettings
+        next.webEnabled = enabled
+        Task { await core.applyWebConfig(next) }
+    }
+
+    private func copyBrowserLink() {
+        Task {
+            if await core.copyWebLink() {
+                copiedLink = true
+                copiedResetTask?.cancel()
+                copiedResetTask = Task {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { copiedLink = false }
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        SettingsSection(title: "Web 模式") {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "globe")
+                    .frame(width: 20)
+                    .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("启用本地 Web 模式")
+                    if core.webStatus.running, let url = core.webStatus.url {
+                        Text("运行中：\(url) · 活跃连接 \(core.webStatus.activeConnections) 个")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    } else {
+                        Text("仅绑定 127.0.0.1（端口 \(core.webSettings.webPort)）")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    if copiedLink {
+                        Text("已复制浏览器链接（30 秒内有效，一次性）")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
+                    if let err = core.webConfigError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 4) {
+                    Button {
+                        showConfigSheet = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("端口与协议设置")
+                    .accessibilityLabel("端口与协议设置")
+                    .disabled(core.isUpdatingWebConfig)
+
+                    Button(action: copyBrowserLink) {
+                        Image(systemName: copiedLink ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(copiedLink ? .green : (core.webStatus.running ? .secondary : .secondary.opacity(0.45)))
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制浏览器链接（点击时生成一次性令牌）")
+                    .accessibilityLabel("复制浏览器链接")
+                    .disabled(!core.webStatus.running || core.isUpdatingWebConfig)
+
+                    Button {
+                        Task { await core.openWebInBrowser() }
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(core.webStatus.running ? .accentColor : .secondary.opacity(0.45))
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("在浏览器中打开")
+                    .accessibilityLabel("在浏览器中打开")
+                    .disabled(!core.webStatus.running || core.isUpdatingWebConfig)
+
+                    Toggle("", isOn: Binding(
+                        get: { core.webSettings.webEnabled },
+                        set: { enabled in toggleWebEnabled(enabled) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(core.isUpdatingWebConfig)
+                }
+            }
+            .font(.callout)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+        }
+        .sheet(isPresented: $showConfigSheet) {
+            WebModeConfigSheet(core: core)
+        }
+        .onAppear {
+            if !initialized {
+                initialized = true
+                Task { await core.refreshWebModeStatus() }
+            }
+        }
+        .onDisappear {
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
+        }
+    }
+}
+
+private struct WebModeConfigSheet: View {
+    @ObservedObject var core: CoreBridge
+    @Environment(\.dismiss) private var dismiss
+    @State private var portText: String = "47891"
+    @State private var tlsMode: String = "off"
+    @State private var certPath: String = ""
+    @State private var keyPath: String = ""
+    @State private var validationError: String?
+
+    private func syncFromCore() {
+        portText = String(core.webSettings.webPort)
+        tlsMode = core.webSettings.webTlsMode
+        certPath = core.webSettings.webTlsCertPath ?? ""
+        keyPath = core.webSettings.webTlsKeyPath ?? ""
+        validationError = nil
+    }
+
+    private func saveAndApply() {
+        let trimmedPort = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedPort = UInt16(trimmedPort), parsedPort >= 1024 else {
+            validationError = "端口需为 1024–65535 之间的整数。"
+            return
+        }
+        validationError = nil
+        let cleanCert = certPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = keyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = WebModeSettingsModel(
+            webEnabled: core.webSettings.webEnabled,
+            webPort: parsedPort,
+            webTlsMode: tlsMode,
+            webTlsCertPath: cleanCert.isEmpty ? nil : cleanCert,
+            webTlsKeyPath: cleanKey.isEmpty ? nil : cleanKey
+        )
+        Task {
+            let ok = await core.applyWebConfig(next)
+            if ok {
+                dismiss()
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Web 模式端口与协议设置")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+
+            Text("仅绑定 127.0.0.1 本机回环；未启用或无网页连接时不订阅也不转发业务消息。修改端口会变更浏览器来源，需要重新授予浏览器通知权限。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    Text("回环端口")
+                        .frame(width: 72, alignment: .leading)
+                    TextField("47891", text: $portText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                        .disabled(core.isUpdatingWebConfig)
+                }
+                GridRow {
+                    Text("传输协议")
+                        .frame(width: 72, alignment: .leading)
+                    Picker("", selection: $tlsMode) {
+                        Text("HTTP / WS").tag("off")
+                        Text("HTTPS / WSS（自签证书）").tag("self_signed")
+                        Text("HTTPS / WSS（自定义 PEM）").tag("custom_pem")
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(core.isUpdatingWebConfig)
+                }
+            }
+
+            if tlsMode == "custom_pem" {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("PEM 证书路径（.pem / .crt）", text: $certPath)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("PEM 私钥路径（.pem / .key）", text: $keyPath)
+                        .textFieldStyle(.roundedBorder)
+                }
+                .disabled(core.isUpdatingWebConfig)
+            }
+
+            if tlsMode == "self_signed" {
+                HStack(spacing: 10) {
+                    Button("一键生成自签证书") {
+                        Task { _ = await core.generateWebSelfSignedCert() }
+                    }
+                    .disabled(core.isUpdatingWebConfig)
+                    if let fp = core.webStatus.certFingerprint, !fp.isEmpty {
+                        Text("指纹：\(fp.prefix(24))…")
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+            if let fp = core.webStatus.certFingerprint, !fp.isEmpty, tlsMode != "self_signed" {
+                Text("当前证书指纹：\(fp)")
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            if let err = validationError ?? core.webConfigError, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if core.webStatus.running {
+                    Button("撤销所有 Web 会话") {
+                        Task { await core.revokeWebSessions() }
+                    }
+                    .disabled(core.isUpdatingWebConfig)
+                }
+                Spacer()
+                Button("取消") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("保存并应用") {
+                    saveAndApply()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(core.isUpdatingWebConfig)
+            }
+        }
+        .font(.callout)
+        .padding(20)
+        .frame(width: 440)
+        .onAppear {
+            syncFromCore()
+        }
+    }
+}
+
 private struct SettingsSection<Content: View>: View {
     let title: String
     @ViewBuilder var content: Content
@@ -7081,10 +7419,10 @@ private struct DeviceAvatarSettingRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("本机头像").accessibilityAddTraits(.isHeader)
                 Text(source).foregroundStyle(.secondary)
-                Text("头像会同步给支持此功能的设备。支持静态位图或 GIF，文件最大 256 KiB；GIF 最大 512 × 512 像素、120 帧。")
+                Text("支持静态图与 GIF（≤ 256 KiB）")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .help("头像会同步给支持此功能的设备。支持静态位图或 GIF，文件最大 256 KiB；GIF 最大 512 × 512 像素、120 帧。")
                 HStack {
                     Button("选择图片…", action: chooseImage)
                         .accessibilityLabel("选择本机头像图片")

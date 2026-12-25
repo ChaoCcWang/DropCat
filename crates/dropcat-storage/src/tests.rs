@@ -100,6 +100,11 @@ fn persistence_and_unpair_keep_history() {
         file_transfer_prompt: false,
         relay_enabled: true,
         relay_url: Some("wss://relay.example.com/ws".into()),
+        web_enabled: true,
+        web_port: 47901,
+        web_tls_mode: WebTlsMode::SelfSigned,
+        web_tls_cert_path: Some("/tmp/cert.pem".into()),
+        web_tls_key_path: Some("/tmp/key.pem".into()),
     };
     store.save_settings(&settings).unwrap();
     store.unpair_device("peer").unwrap();
@@ -385,6 +390,7 @@ fn migrate_v1_preserves_data_and_notification_preference() {
             file_transfer_prompt: true,
             relay_enabled: false,
             relay_url: None,
+            ..Settings::default()
         }
     );
     assert_eq!(store.device("peer").unwrap().unwrap().name, "Laptop");
@@ -1948,4 +1954,145 @@ fn history_v9_migration_adds_sticker_columns_and_preserves_v8_messages() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].text, "v8 message");
     assert!(messages[0].sticker.is_none());
+}
+
+#[test]
+fn authoritative_unread_count_and_monotonic_read_watermark() {
+    let mut store = Storage::open_in_memory(&test_key()).unwrap();
+    setup(&store);
+
+    let incoming = |id: &str, created_at: i64| Message {
+        sender_id: "peer".into(),
+        id: id.into(),
+        conversation_id: "chat".into(),
+        direction: Direction::Incoming,
+        text: id.into(),
+        format: MessageFormat::Plain,
+        status: MessageStatus::Received,
+        created_at,
+        recalled_at: None,
+        read_at: None,
+        sticker: None,
+    };
+
+    assert_eq!(store.unread_count("chat").unwrap(), 0);
+    store.insert_message(&incoming("in-1", 10)).unwrap();
+    store.insert_message(&incoming("in-2", 20)).unwrap();
+    store
+        .insert_message(&Message {
+            sender_id: "self".into(),
+            id: "out-1".into(),
+            conversation_id: "chat".into(),
+            direction: Direction::Outgoing,
+            text: "sent".into(),
+            format: MessageFormat::Plain,
+            status: MessageStatus::Acknowledged,
+            created_at: 25,
+            recalled_at: None,
+            read_at: None,
+            sticker: None,
+        })
+        .unwrap(); // outgoing does not count
+    assert_eq!(store.unread_count("chat").unwrap(), 2);
+
+    // Advancing watermark to in-1 leaves in-2 unread.
+    let advanced = store
+        .advance_read_state(&ReadState {
+            conversation_id: "chat".into(),
+            last_read_created_at: 10,
+            last_read_kind: TimelineKind::Message,
+            last_read_id: "in-1".into(),
+            updated_at: 100,
+        })
+        .unwrap();
+    assert!(advanced);
+    assert_eq!(store.unread_count("chat").unwrap(), 1);
+
+    // Stale or equal cursor must not regress watermark.
+    let regressed = store
+        .advance_read_state(&ReadState {
+            conversation_id: "chat".into(),
+            last_read_created_at: 5,
+            last_read_kind: TimelineKind::Message,
+            last_read_id: "in-0".into(),
+            updated_at: 200,
+        })
+        .unwrap();
+    assert!(!regressed);
+    assert_eq!(store.read_state("chat").unwrap().unwrap().last_read_id, "in-1");
+    assert_eq!(store.unread_count("chat").unwrap(), 1);
+
+    // Recalling an unread message drops unread count automatically.
+    store
+        .set_message_recalled("peer", "in-2", Direction::Incoming, 250, true)
+        .unwrap();
+    assert_eq!(store.unread_count("chat").unwrap(), 0);
+}
+
+#[test]
+fn history_v13_migration_backfills_missing_read_state_and_adds_web_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let mut store = Storage::open(&db, &test_key()).unwrap();
+    setup(&store);
+    store
+        .insert_message(&Message {
+            sender_id: "peer".into(),
+            id: "old-1".into(),
+            conversation_id: "chat".into(),
+            direction: Direction::Incoming,
+            text: "legacy unread".into(),
+            format: MessageFormat::Plain,
+            status: MessageStatus::Received,
+            created_at: 100,
+            recalled_at: None,
+            read_at: None,
+            sticker: None,
+        })
+        .unwrap();
+    drop(store);
+
+    // Simulate a v12 history database without web_* columns or conversation_read_state row.
+    let conn = open_encrypted_file(&db);
+    conn.execute_batch(
+        "DELETE FROM conversation_read_state;
+         ALTER TABLE settings DROP COLUMN web_enabled;
+         ALTER TABLE settings DROP COLUMN web_port;
+         ALTER TABLE settings DROP COLUMN web_tls_mode;
+         ALTER TABLE settings DROP COLUMN web_tls_cert_path;
+         ALTER TABLE settings DROP COLUMN web_tls_key_path;
+         PRAGMA user_version=12;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = Storage::open(&db, &test_key()).unwrap();
+    assert_eq!(db_version(&store.history), HISTORY_SCHEMA_VERSION);
+    assert_eq!(store.unread_count("chat").unwrap(), 0);
+    assert_eq!(
+        store.read_state("chat").unwrap().unwrap().last_read_id,
+        "old-1"
+    );
+    let settings = store.settings().unwrap();
+    assert!(!settings.web_enabled);
+    assert_eq!(settings.web_port, DEFAULT_WEB_PORT);
+    assert_eq!(settings.web_tls_mode, WebTlsMode::Off);
+
+    // New messages arriving after migration count as unread.
+    store
+        .insert_message(&Message {
+            sender_id: "peer".into(),
+            id: "new-2".into(),
+            conversation_id: "chat".into(),
+            direction: Direction::Incoming,
+            text: "fresh".into(),
+            format: MessageFormat::Plain,
+            status: MessageStatus::Received,
+            created_at: 200,
+            recalled_at: None,
+            read_at: None,
+            sticker: None,
+        })
+        .unwrap();
+    assert_eq!(store.unread_count("chat").unwrap(), 1);
 }

@@ -79,13 +79,18 @@ export function computeAnchoredPan(pan, oldScale, newScale, anchorX, anchorY) {
 
 export function clampPan(pan, imageWidth, imageHeight, rotation, scale, viewportWidth, viewportHeight) {
   const oriented = orientedDimensions(imageWidth, imageHeight, rotation);
+  if (!(oriented.width > 0) || !(oriented.height > 0) || !(scale > 0)) {
+    return { x: 0, y: 0 };
+  }
   const scaledW = oriented.width * scale;
   const scaledH = oriented.height * scale;
   const maxX = Math.max(0, (scaledW - viewportWidth) / 2);
   const maxY = Math.max(0, (scaledH - viewportHeight) / 2);
+  const px = Number.isFinite(pan?.x) ? pan.x : 0;
+  const py = Number.isFinite(pan?.y) ? pan.y : 0;
   return {
-    x: Math.min(Math.max(pan.x, -maxX), maxX) + 0,
-    y: Math.min(Math.max(pan.y, -maxY), maxY) + 0,
+    x: Math.min(Math.max(px, -maxX), maxX) + 0,
+    y: Math.min(Math.max(py, -maxY), maxY) + 0,
   };
 }
 
@@ -123,11 +128,17 @@ const viewerIcons = {
   save: '<path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   broken: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15l5-5 4 4 3-3 6 6M9 9h.01"/>',
+  close: '<path d="M18 6L6 18M6 6l12 12"/>',
 };
 
 const viewerIcon = (name) => `<svg class="iv-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${viewerIcons[name] || ''}</svg>`;
 
-export function mountImageViewer(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window } = {}) {
+export function mountImageViewer(root, {
+  invoke: call = invoke,
+  listen: subscribe = listen,
+  window: hostWindow = globalThis.window,
+  embedded = false,
+} = {}) {
   let closing = false;
   let loadGeneration = 0;
   let toastTimer;
@@ -220,9 +231,13 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
   function updateStageTransform() {
     const imgWrap = stage.querySelector('.iv-canvas-item');
     if (!imgWrap || !state.asset) return;
-    imgWrap.style.width = `${state.asset.width}px`;
-    imgWrap.style.height = `${state.asset.height}px`;
-    imgWrap.style.transform = `translate(-50%, -50%) translate(${state.pan.x}px, ${state.pan.y}px) scale(${state.zoom}) rotate(${state.rotation}deg)`;
+    if (state.asset.width > 0 && state.asset.height > 0) {
+      imgWrap.style.width = `${state.asset.width}px`;
+      imgWrap.style.height = `${state.asset.height}px`;
+    }
+    const panX = Number.isFinite(state.pan?.x) ? state.pan.x : 0;
+    const panY = Number.isFinite(state.pan?.y) ? state.pan.y : 0;
+    imgWrap.style.transform = `translate(-50%, -50%) translate(${panX}px, ${panY}px) scale(${state.zoom}) rotate(${state.rotation}deg)`;
     stage.dataset.pannable = canPan() ? '1' : '0';
     stage.dataset.dragging = dragState ? '1' : '0';
   }
@@ -230,10 +245,11 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
   function renderTopbar() {
     const item = currentItem();
     const title = item?.file_name || state.asset?.file_name || '图片浏览器';
-    if (hostWindow?.document) {
+    if (!embedded && hostWindow?.document) {
       hostWindow.document.title = item ? `${title} - 图片浏览器` : '图片浏览器';
     }
-    const resolution = state.asset ? `${state.asset.width} × ${state.asset.height}` : '';
+    const hasDims = Boolean(state.asset && state.asset.width > 0 && state.asset.height > 0);
+    const resolution = hasDims ? `${state.asset.width} × ${state.asset.height}` : '';
     const byteSize = state.asset?.byte_size ?? item?.total_bytes ?? 0;
     const sizeText = byteSize > 0 ? formatByteCount(byteSize) : '';
     const counter = state.items.length > 0 ? `${state.currentIndex + 1} / ${state.items.length}` : '';
@@ -242,6 +258,7 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
         ${resolution ? `<span class="iv-meta-item">${escapeHtml(resolution)}</span>` : ''}
         ${sizeText ? `<span class="iv-meta-item">${escapeHtml(sizeText)}</span>` : ''}
         ${counter ? `<span class="iv-counter">${escapeHtml(counter)}</span>` : ''}
+        ${embedded ? `<button type="button" class="iv-close-btn" data-action="close" aria-label="关闭" title="关闭 (Esc)">${viewerIcon('close')}</button>` : ''}
       </div>`;
   }
 
@@ -263,8 +280,8 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
       stage.innerHTML = `<div class="iv-empty-state" role="alert">
         ${viewerIcon('broken')}
         <div class="iv-empty-title">${escapeHtml(state.error)}</div>
-        ${item?.local_path ? `<div class="iv-empty-path" title="${escapeHtml(item.local_path)}">${escapeHtml(item.local_path)}</div>` : ''}
-        ${item?.local_path ? '<button type="button" class="iv-empty-btn" data-action="open-folder">打开所在目录</button>' : ''}
+        ${!embedded && item?.local_path ? `<div class="iv-empty-path" title="${escapeHtml(item.local_path)}">${escapeHtml(item.local_path)}</div>` : ''}
+        ${!embedded && item?.local_path ? '<button type="button" class="iv-empty-btn" data-action="open-folder">打开所在目录</button>' : ''}
       </div>`;
       return;
     }
@@ -284,6 +301,24 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
       return;
     }
     stage.innerHTML = `<div class="iv-canvas-item"><img class="iv-image" data-src-path="${escapeHtml(state.asset._path)}" src="${escapeHtml(state.asset.data_url)}" alt="${escapeHtml(state.asset.file_name || '图片')}" draggable="false"></div>`;
+    const imgEl = stage.querySelector('img.iv-image');
+    if (imgEl && (!(state.asset.width > 0) || !(state.asset.height > 0))) {
+      const targetPath = state.asset._path;
+      const syncNaturalSize = () => {
+        if (closing || !state.asset || state.asset._path !== targetPath) return;
+        const nw = Number(imgEl.naturalWidth) || 0;
+        const nh = Number(imgEl.naturalHeight) || 0;
+        if (nw > 0 && nh > 0) {
+          state.asset.width = nw;
+          state.asset.height = nh;
+          renderTopbar();
+          if (state.fitMode) applyFitToWindow();
+          else updateStageTransform();
+        }
+      };
+      if (imgEl.complete && imgEl.naturalWidth > 0) syncNaturalSize();
+      else imgEl.addEventListener?.('load', syncNaturalSize, { once: true });
+    }
     updateStageTransform();
   }
 
@@ -307,8 +342,8 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
       <button type="button" class="iv-tool-btn" data-action="rotate-right" aria-label="顺时针旋转 90°" title="顺时针旋转 90° (R)"${hasAsset ? '' : ' disabled'}>${viewerIcon('rotateRight')}</button>
       <span class="iv-divider" aria-hidden="true"></span>
       <button type="button" class="iv-tool-btn" data-action="copy" aria-label="复制图片" title="复制图片 (Ctrl+C)"${hasAsset ? '' : ' disabled'}>${viewerIcon('copy')}</button>
-      <button type="button" class="iv-tool-btn" data-action="save" aria-label="另存为" title="另存为… (Ctrl+S)"${hasAsset ? '' : ' disabled'}>${viewerIcon('save')}</button>
-      <button type="button" class="iv-tool-btn" data-action="open-folder" aria-label="打开所在目录" title="打开所在目录"${hasItem ? '' : ' disabled'}>${viewerIcon('folder')}</button>`;
+      <button type="button" class="iv-tool-btn" data-action="save" aria-label="${embedded ? '下载图片' : '另存为'}" title="${embedded ? '下载图片 (Ctrl+S)' : '另存为… (Ctrl+S)'}"${hasAsset ? '' : ' disabled'}>${viewerIcon('save')}</button>
+      ${embedded ? '' : `<button type="button" class="iv-tool-btn" data-action="open-folder" aria-label="打开所在目录" title="打开所在目录"${hasItem ? '' : ' disabled'}>${viewerIcon('folder')}</button>`}`;
   }
 
   function renderThumbs() {
@@ -537,7 +572,7 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
       await call('copy_image_to_clipboard', { path: item.local_path });
       showToast('已复制图片');
     } catch (error) {
-      showToast(typeof error === 'string' && error.trim() ? error : '复制图片失败', true);
+      showToast(typeof error === 'string' && error.trim() ? error : (error?.message || '复制图片失败'), true);
     }
   }
 
@@ -546,9 +581,9 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
     if (!item || !state.asset) return;
     try {
       const saved = await call('save_image_as', { path: item.local_path, fileName: item.file_name });
-      if (saved) showToast('已保存图片');
+      if (saved) showToast(embedded ? '已开始下载图片' : '已保存图片');
     } catch (error) {
-      showToast(typeof error === 'string' && error.trim() ? error : '保存图片失败', true);
+      showToast(typeof error === 'string' && error.trim() ? error : (error?.message || '保存图片失败'), true);
     }
   }
 
@@ -576,6 +611,7 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
       case 'copy': void handleCopy(); break;
       case 'save': void handleSaveAs(); break;
       case 'open-folder': void handleOpenFolder(); break;
+      case 'close': void call('close_image_viewer'); break;
       case 'select-thumb': {
         const idx = Number(target?.dataset?.index);
         if (Number.isInteger(idx)) void selectIndex(idx);
@@ -658,27 +694,31 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
     const lower = key.toLowerCase();
     const mod = Boolean(event.ctrlKey || event.metaKey);
 
+    const stop = () => {
+      event.preventDefault?.();
+      if (embedded) event.stopPropagation?.();
+    };
     if (mod) {
-      if (lower === 'c') { event.preventDefault?.(); void handleCopy(); return; }
-      if (lower === 's') { event.preventDefault?.(); void handleSaveAs(); return; }
-      if (lower === 'w') { event.preventDefault?.(); void call('close_image_viewer'); return; }
-      if (key === '+' || key === '=') { event.preventDefault?.(); applyZoom(stepZoom(state.zoom, true)); return; }
-      if (key === '-') { event.preventDefault?.(); applyZoom(stepZoom(state.zoom, false)); return; }
-      if (key === '0') { event.preventDefault?.(); applyFitToWindow(); return; }
-      if (key === '1') { event.preventDefault?.(); applyActualSize(); return; }
+      if (lower === 'c') { stop(); void handleCopy(); return; }
+      if (lower === 's') { stop(); void handleSaveAs(); return; }
+      if (lower === 'w') { stop(); void call('close_image_viewer'); return; }
+      if (key === '+' || key === '=') { stop(); applyZoom(stepZoom(state.zoom, true)); return; }
+      if (key === '-') { stop(); applyZoom(stepZoom(state.zoom, false)); return; }
+      if (key === '0') { stop(); applyFitToWindow(); return; }
+      if (key === '1') { stop(); applyActualSize(); return; }
       return;
     }
 
     switch (key) {
-      case 'Escape': event.preventDefault?.(); void call('close_image_viewer'); break;
-      case 'ArrowLeft': event.preventDefault?.(); if (canPrev()) void selectIndex(state.currentIndex - 1); break;
-      case 'ArrowRight': event.preventDefault?.(); if (canNext()) void selectIndex(state.currentIndex + 1); break;
-      case '+': case '=': event.preventDefault?.(); applyZoom(stepZoom(state.zoom, true)); break;
-      case '-': case '_': event.preventDefault?.(); applyZoom(stepZoom(state.zoom, false)); break;
-      case '0': case 'f': case 'F': event.preventDefault?.(); applyFitToWindow(); break;
-      case '1': event.preventDefault?.(); applyActualSize(); break;
-      case 'l': case 'L': case '[': event.preventDefault?.(); rotateBy(-90); break;
-      case 'r': case 'R': case ']': event.preventDefault?.(); rotateBy(90); break;
+      case 'Escape': stop(); void call('close_image_viewer'); break;
+      case 'ArrowLeft': stop(); if (canPrev()) void selectIndex(state.currentIndex - 1); break;
+      case 'ArrowRight': stop(); if (canNext()) void selectIndex(state.currentIndex + 1); break;
+      case '+': case '=': stop(); applyZoom(stepZoom(state.zoom, true)); break;
+      case '-': case '_': stop(); applyZoom(stepZoom(state.zoom, false)); break;
+      case '0': case 'f': case 'F': stop(); applyFitToWindow(); break;
+      case '1': stop(); applyActualSize(); break;
+      case 'l': case 'L': case '[': stop(); rotateBy(-90); break;
+      case 'r': case 'R': case ']': stop(); rotateBy(90); break;
       default: break;
     }
   }
@@ -703,7 +743,7 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
   }
 
   function onContextMenu(event) {
-    event.preventDefault?.();
+    if (!embedded) event.preventDefault?.();
   }
 
   function close() {
@@ -720,7 +760,7 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
     stage.removeEventListener('pointermove', onPointerMove);
     stage.removeEventListener('pointerup', onPointerUp);
     stage.removeEventListener('pointercancel', onPointerUp);
-    root.ownerDocument?.removeEventListener('keydown', onKeyDown);
+    root.ownerDocument?.removeEventListener('keydown', onKeyDown, embedded);
     hostWindow?.removeEventListener?.('resize', onResize);
   }
 
@@ -732,7 +772,8 @@ export function mountImageViewer(root, { invoke: call = invoke, listen: subscrib
   stage.addEventListener('pointermove', onPointerMove);
   stage.addEventListener('pointerup', onPointerUp);
   stage.addEventListener('pointercancel', onPointerUp);
-  root.ownerDocument?.addEventListener('keydown', onKeyDown);
+  root.ownerDocument?.addEventListener('keydown', onKeyDown, embedded);
+  if (embedded) stage.focus?.();
   hostWindow?.addEventListener?.('resize', onResize);
   hostWindow?.addEventListener?.('beforeunload', close, { once: true });
 

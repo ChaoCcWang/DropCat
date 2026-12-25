@@ -2577,8 +2577,20 @@ impl LanRuntime {
         &self,
         peer_id: &str,
     ) -> Result<Option<StoredReadState>, CoreError> {
+        self.mark_conversation_read_through(peer_id, None)
+    }
+
+    /// Monotonically advances the read watermark through an optional explicit cursor
+    /// and sends a read receipt when the peer supports the extension.
+    pub fn mark_conversation_read_through(
+        &self,
+        peer_id: &str,
+        cursor: Option<&dropcat_storage::TimelineCursor>,
+    ) -> Result<Option<StoredReadState>, CoreError> {
         let now_ms = current_unix_millis();
-        let state = self.service.mark_conversation_read(peer_id, now_ms)?;
+        let state = self
+            .service
+            .mark_conversation_read_through(peer_id, cursor, now_ms)?;
         if let Some(state) = &state {
             self.send_read_receipt_if_supported(peer_id, state);
         }

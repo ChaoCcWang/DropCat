@@ -30,11 +30,11 @@ targets:
         CFBundleDisplayName: DropCat
         CFBundleName: DropCat
         CFBundleIconFile: AppIcon.icns
-        CFBundleShortVersionString: "0.1.20"
+        CFBundleShortVersionString: "0.1.21"
         CFBundleSignature: "????"
         CFBundleSupportedPlatforms:
           - MacOSX
-        CFBundleVersion: "20"
+        CFBundleVersion: "21"
         LSApplicationCategoryType: public.app-category.productivity
         LSHasLocalizedDisplayName: true
         LSMinimumSystemVersion: "13.0"
@@ -104,6 +104,25 @@ targets:
           mkdir -p "$iconset" "$(dirname "$SCRIPT_OUTPUT_FILE_0")"
           cp "$SCRIPT_INPUT_FILE_0"/*.png "$iconset/"
           /usr/bin/iconutil -c icns "$iconset" -o "$SCRIPT_OUTPUT_FILE_0"
+      - name: 打包共享 Web 前端静态产物
+        basedOnDependencyAnalysis: false
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          web_root="$SRCROOT/../../apps/windows"
+          web_dist="$web_root/dist"
+          if [ ! -f "$web_dist/index.html" ] && command -v npm >/dev/null 2>&1; then
+            if [ ! -d "$web_root/node_modules" ]; then
+              npm --prefix "$web_root" ci
+            fi
+            npm --prefix "$web_root" run build
+          fi
+          if [ -f "$web_dist/index.html" ]; then
+            dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/web-ui"
+            rm -rf "$dest"
+            mkdir -p "$dest"
+            ditto "$web_dist" "$dest"
+          fi
   DropCatTests:
     type: bundle.unit-test
     platform: macOS

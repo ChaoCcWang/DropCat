@@ -356,8 +356,11 @@ final class LocalNetworkPermissionProbe {
 
 @MainActor
 final class MacSystemIntegration {
-    /// 默认诊断日志文件路径（~/Library/Logs/DropCat/dropcat.log）。
+    /// 默认诊断日志文件路径（~/Library/Logs/DropCat/dropcat.log；指定 `DROPCAT_DATA_DIR` 时写到该目录）。
     nonisolated static func defaultLogFileURL() -> URL {
+        if let isolated = CoreBridge.isolatedDataDirectoryOverride {
+            return isolated.appendingPathComponent("dropcat.log")
+        }
         let logsRoot = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
         return logsRoot

@@ -125,6 +125,20 @@ jobs:
 
           echo "Resolved version=${VERSION}, build=${BUILD_NUMBER}, arch=${ARCH}, create_release=${CREATE_RELEASE}"
 
+      - name: Setup Node.js (shared Web UI build)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/windows/package-lock.json
+
+      - name: Build shared Web UI assets
+        working-directory: apps/windows
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -146,8 +160,11 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Run Rust core tests
-        run: cargo test --locked --manifest-path crates/dropcat-core/Cargo.toml
+      - name: Run Rust core and web tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path crates/dropcat-web/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-core/Cargo.toml
 
       - name: Generate Xcode project
         working-directory: apps/macos
@@ -199,6 +216,8 @@ jobs:
           mkdir -p "${APP_PATH}/Contents/Resources/en.lproj" "${APP_PATH}/Contents/Resources/zh_CN.lproj"
           plutil -convert binary1 "${PWD}/DropCat/en.lproj/InfoPlist.strings" -o "${APP_PATH}/Contents/Resources/en.lproj/InfoPlist.strings"
           plutil -convert binary1 "${PWD}/DropCat/zh_CN.lproj/InfoPlist.strings" -o "${APP_PATH}/Contents/Resources/zh_CN.lproj/InfoPlist.strings"
+
+          test -f "${APP_PATH}/Contents/Resources/web-ui/index.html"
 
           # 同步本次发布的版本号与构建号
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "${APP_PATH}/Contents/Info.plist"

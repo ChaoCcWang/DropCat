@@ -1,3 +1,4 @@
+pub mod change_hub;
 pub mod crypto_session;
 pub mod diag_log;
 pub mod file_transfer;
@@ -8,6 +9,7 @@ pub mod network_info;
 pub mod pairing;
 pub mod pairing_mode;
 pub mod relay_runtime;
+pub mod runtime_controller;
 pub mod sas_pairing;
 pub mod service;
 pub mod sticker;

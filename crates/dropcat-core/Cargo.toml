@@ -1,6 +1,6 @@
 [package]
 name = "dropcat-core"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2021"
 rust-version = "1.77.2"
 
@@ -18,6 +18,8 @@ base64 = "=0.22.1"
 chacha20poly1305 = "=0.10.1"
 dropcat-relay-proto = { path = "../dropcat-relay-proto" }
 dropcat-storage = { path = "../dropcat-storage", default-features = false }
+dropcat-web = { path = "../dropcat-web" }
+getrandom = "=0.2.16"
 hkdf = "=0.12.4"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 if-addrs = "=0.13.4"

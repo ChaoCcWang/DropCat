@@ -14,6 +14,39 @@ export function formatDeviceTitle(device) {
   return note ? `${note} (${device.name})` : device.name;
 }
 
+export function formatWebTabTitle(totalUnread) {
+  const count = Number(totalUnread);
+  if (!Number.isFinite(count) || count <= 0) return '抛猫';
+  return count > 99 ? '(99+) 抛猫' : `(${Math.floor(count)}) 抛猫`;
+}
+
+const isWebDisconnected = (state) => Boolean(state.webMode && state.webConnection?.state !== 'connected');
+
+function renderWebConnectionPill(connection) {
+  if (!connection) return '';
+  const map = {
+    connecting: { cls: 'connecting', text: '正在连接本地服务…' },
+    connected: { cls: 'connected', text: '本地服务已连接' },
+    reconnecting: { cls: 'reconnecting', text: connection.retryInSeconds > 0 ? `本地服务重连中 (${connection.retryInSeconds}s)` : '本地服务重连中…' },
+    unavailable: { cls: 'unavailable', text: '本地服务不可用' },
+  };
+  const info = map[connection.state] ?? map.connecting;
+  return `<span class="web-conn-pill ${info.cls}" role="status" aria-live="polite" title="浏览器与本机抛猫进程的连接状态（独立于对端设备在线状态）"><span class="web-conn-dot" aria-hidden="true"></span><span>${e(info.text)}</span></span>`;
+}
+
+function renderWebConnectionBanner(state) {
+  if (!isWebDisconnected(state)) return '';
+  const conn = state.webConnection;
+  const unavailable = conn?.state === 'unavailable';
+  const detail = conn?.detail || (unavailable
+    ? '本地抛猫服务不可用或会话已失效，请从客户端或 CLI 重新打开。'
+    : '与本地抛猫服务的连接已断开，已保留当前聊天记录与草稿，发送与配对等写操作已暂时禁用。');
+  return `<div class="web-conn-banner ${unavailable ? 'unavailable' : 'reconnecting'}" role="alert">
+    <div class="web-conn-banner-text"><strong>${e(unavailable ? '本地服务不可用' : '正在重连本地服务')}</strong><span>${e(detail)}</span></div>
+    ${unavailable ? '' : button('立即重连', 'web-reconnect', { css: small })}
+  </div>`;
+}
+
 const byteUnits = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
 const byteFormatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
 export function formatBytes(bytes) {
@@ -444,6 +477,11 @@ const iconPaths = {
   alert: '<path d="M12 3.5 2.5 19.5h19L12 3.5Zm0 6v4.5m0 3.2h.01"/>',
   chatEmpty: '<path d="M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-4 3v-3H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"/>',
   crown: '<path d="M3 6l4.5 4L12 4l4.5 6L21 6l-2.5 11h-13ZM6 21h12"/>',
+  groupNew: '<circle cx="9.5" cy="8" r="3.5"/><path d="M3 19a6.5 6.5 0 0 1 13 0M18.5 8v6m-3-3h6"/>',
+  externalLink: '<path d="M14 5h5v5M10 14 19 5M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  sliders: '<path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="17" r="2" fill="currentColor"/>',
+  chevronDown: '<path d="m5 9 7 7 7-7"/>',
 };
 
 const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
@@ -801,14 +839,14 @@ function downloadDir(snapshot) {
   return snapshot?.effective_download_dir || snapshot?.default_download_dir || null;
 }
 
-function renderOffer(offer, directory, busy, message) {
+function renderOffer(offer, directory, busy, message, allowPickDir = true) {
   const id = offer.request_id;
   return `<section class="inline-panel file-offer-panel" aria-labelledby="inline-panel-title">
     ${panelHeader('收到文件传输请求', `来自已认证设备：${offer.peer_name}`, 'incoming')}
     <p class="offer-summary">共 ${e(offer.files.length)} 个文件，合计 ${e(formatBytes(offer.total_bytes))}（确认前不会写入文件内容，同名文件将自动重命名保留原文件）：</p>
     <ul class="offer-file-list" aria-label="待接收文件">${offer.files.map((file) => `<li class="offer-file-row"><span class="offer-file-name" title="${e(file.name)}">${e(file.name)}</span><span class="offer-file-size">${e(formatBytes(file.size))}</span></li>`).join('')}</ul>
-    <div class="offer-dir-row"><div class="offer-dir-info"><strong>保存位置</strong><span>${e(directory ?? '不可用，请选择保存位置')}</span></div>
-      ${button('选择其他位置…', 'pick-offer-dir', { id, css: small, blocked: busy })}
+    <div class="offer-dir-row"><div class="offer-dir-info"><strong>保存位置</strong><span>${e(directory ?? '客户端默认下载目录')}</span></div>
+      ${allowPickDir ? button('选择其他位置…', 'pick-offer-dir', { id, css: small, blocked: busy }) : ''}
     </div>
     ${notice(message)}
     <div class="inline-panel-actions">${button('拒绝', 'reject-offer', { id, css: danger, blocked: busy })}
@@ -1008,15 +1046,19 @@ function renderWindowTopBar(state, seconds) {
     tipLines.push(`本机指纹：${identity.device_id.slice(0, 24)}…`);
   }
   const desktop = state.layoutMode === 'desktop';
+  const groupCreateActive = state.page === 'groups' && !state.groups.selected;
   const discoveryActive = state.page === 'discovery';
   const settingsActive = state.page === 'settings';
+  const disconnected = isWebDisconnected(state);
   return `<div class="window-topbar-left" title="${e(tipLines.join('\n'))}">
+    <img class="window-brand-icon" src="/icon.png" alt="" aria-hidden="true">
     <span class="window-brand">抛猫</span>
+    ${state.webMode ? renderWebConnectionPill(state.webConnection) : ''}
     ${state.pairingActive ? `<span class="window-pairing-pill">${icon('radio')}<span>配对中 <span data-countdown>${e(timerText(seconds))}</span></span></span>` : ''}
   </div>
   <div class="window-topbar-actions">
-    ${button('新建群聊', 'group-new', { css: small, blocked: state.busy.has('group-action') })}
     ${iconButton('发现并配对新设备', 'link', 'discovery', { css: `sm${discoveryActive ? ' active' : ''}` })}
+    ${iconButton('新建群聊', 'groupNew', 'group-new', { css: `sm${groupCreateActive ? ' active' : ''}`, blocked: state.busy.has('group-action') || disconnected })}
     <div class="layout-mode-switch" role="group" aria-label="界面模式切换">
       <button type="button" class="layout-mode-btn${desktop ? ' active' : ''}" ${dataAction('layout-desktop')} aria-pressed="${desktop ? 'true' : 'false'}" title="桌面模式（左右分栏）" aria-label="桌面模式（左右分栏）">${icon('layoutDesktop')}</button>
       <button type="button" class="layout-mode-btn${!desktop ? ' active' : ''}" ${dataAction('layout-compact')} aria-pressed="${!desktop ? 'true' : 'false'}" title="精简模式（单栏）" aria-label="精简模式（单栏）">${icon('layoutCompact')}</button>
@@ -1549,7 +1591,8 @@ function renderChatComposer(state, composer) {
   const relayBanner = relayRoute
     ? `<div class="chat-relay-banner" role="status">当前${e(relayRoute)}（仅支持单文件小于 200 MiB；大文件请改用直连或有线）</div>`
     : '';
-  const busy = composerBusy(state, composer);
+  const disconnected = isWebDisconnected(state);
+  const busy = composerBusy(state, composer) || disconnected;
   const blocked = busy || !composer.draft.trim();
   const markdownFallback = !group && composer.draftFormat === 'markdown' && online?.markdown_supported !== true
     ? '<span class="chat-composer-hint" role="status">当前连接不支持 Markdown，对方将看到源文。</span>'
@@ -1632,16 +1675,31 @@ function renderSettings(state) {
         ${state.hasLocalAvatar ? button('恢复默认头像', 'reset-device-avatar', { css: small, blocked: avatarBusy }) : ''}
       </div>
     </div></div>`;
-  const deviceGroup = settingRow('本机头像', avatarGroup + settingText('头像会同步给支持此功能的设备。支持静态图片和动态 GIF，文件最大 256 KiB；GIF 最大 512 × 512 像素、120 帧。'))
-    + settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
+  const identityNeedsAttention = identity?.status === 'key_unavailable' || identity?.status === 'failed';
+  const deviceDetailsOpen = Boolean(state.deviceDetailsExpanded || identityNeedsAttention);
+  const deviceDetailsSummary = identityNeedsAttention
+    ? settingText('本机身份异常，请检查', identity?.status === 'failed' ? 'danger' : 'warning')
+    : settingText(`监听端口 ${listenPort > 0 ? listenPort : '未启动'} · 身份指纹与网络接口`);
+  const deviceDetailsToggle = `<button type="button" class="setting-row setting-disclosure" data-action="toggle-device-details" aria-expanded="${deviceDetailsOpen ? 'true' : 'false'}"${disabled(identityNeedsAttention)}>
+    <div class="setting-main"><strong>设备与网络详情</strong>${deviceDetailsSummary}</div>
+    <div class="setting-controls"><span class="setting-disclosure-chevron" aria-hidden="true">${icon(deviceDetailsOpen ? 'chevronDown' : 'forward')}</span></div>
+  </button>`;
+  const deviceDetailsRows = settingRow('本机设备身份（SHA-256 指纹）', identityInfo, identityControls) + resetRow
     + settingRow('本机监听端口', settingText(listenPort > 0 ? String(listenPort) : '未启动', listenPort > 0 ? 'mono' : ''))
-    + settingRow('广播展示名称（留空使用系统名）', nameControl)
     + settingRow('系统主机名', settingText(network.hostname || (state.networkLoading ? '正在读取…' : '不可用')))
     + settingRow('网络接口与 IP', settingList(network.addresses, (item) => `${item.interface_name}: ${item.address}/${item.prefix_length}${item.is_loopback ? '（回环）' : ''}`, '未发现网络地址', network.addressError), networkControls);
+  const deviceGroup = settingRow('本机头像', avatarGroup + '<div class="setting-desc" title="头像会同步给支持此功能的设备。支持静态图片和动态 GIF，文件最大 256 KiB；GIF 最大 512 × 512 像素、120 帧。">支持静态图与 GIF（≤ 256 KiB）</div>')
+    + settingRow('广播展示名称（留空使用系统名）', nameControl)
+    + deviceDetailsToggle
+    + (deviceDetailsOpen ? `<div class="setting-disclosure-body">${deviceDetailsRows}</div>` : '');
+  const caps = state.capabilities ?? {};
+  const disconnected = isWebDisconnected(state);
   const fileGroup = settingRow('默认保存位置', settingText(directory ?? '不可用'),
-    button('选择…', 'pick-download-dir', { css: small, blocked: !settings || settingsBusy })
-    + (settings?.download_directory ? button('恢复默认', 'reset-download-dir', { css: small, blocked: settingsBusy }) : ''))
-    + settingToggle('接收文件前确认', 'file_transfer_prompt', settings?.file_transfer_prompt !== false, !settings || settingsBusy,
+    caps.pick_directory === false
+      ? settingText('由本机客户端管理')
+      : button('选择…', 'pick-download-dir', { css: small, blocked: !settings || settingsBusy })
+        + (settings?.download_directory ? button('恢复默认', 'reset-download-dir', { css: small, blocked: settingsBusy }) : ''))
+    + settingToggle('接收文件前确认', 'file_transfer_prompt', settings?.file_transfer_prompt !== false, !settings || settingsBusy || disconnected,
       settingText(settings?.file_transfer_prompt === false
         ? '自动接收并保存到默认保存位置；同名自动重命名不覆盖'
         : '每次接收前确认；同名自动重命名不覆盖'));
@@ -1674,9 +1732,56 @@ function renderSettings(state) {
     + (deviceRelay.error ? settingText(deviceRelay.error, 'warning') : ''))
     + (!deviceRelay.settings && deviceRelay.error ? settingRow('设备中继设置', '',
       button('重试读取', 'refresh-device-relay', { css: small, blocked: deviceRelay.loading })) : '');
-  const systemGroup = settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`))
-    + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' ? '' : settingToggle(label, key, settings?.[key], !settings || settingsBusy)).join('');
-  const appVersion = state.core?.app_version || '0.1.20';
+  const systemGroup = (caps.launch_at_login === false ? ''
+    : settingToggle('登录时启动', 'launch_at_login', login?.state === 'enabled', !login || login.state === 'unavailable' || settingsBusy, settingText(`实际系统状态：${login?.label ?? '正在读取…'}`)))
+    + Array.from(toggleNames, ([key, label]) => key === 'relay_enabled' || (state.webMode && key === 'background_on_close')
+      ? ''
+      : settingToggle(label, key, settings?.[key], !settings || settingsBusy || disconnected)).join('');
+
+  let webSection = '';
+  if (state.webMode) {
+    const perm = state.webNotificationPermission;
+    const permText = perm === 'granted' ? '浏览器通知权限：已授权'
+      : perm === 'denied' ? '浏览器通知权限：已被拒绝，请在浏览器地址栏网站设置中手动允许（页内提醒与标签页未读数不受影响）'
+      : perm === 'unsupported' ? '当前浏览器不支持系统通知 API（页内提醒与标签页未读数不受影响）'
+      : '浏览器通知权限：未申请（开启下方开关时向浏览器请求授权）';
+    const webNotifGroup = settingToggle(
+      '启用浏览器系统通知',
+      'web_browser_notifications',
+      Boolean(state.webBrowserNotifications),
+      perm === 'unsupported',
+      settingText('独立于桌面客户端通知设置，仅对当前浏览器来源生效；多标签页打开时自动去重，不会重复弹窗。')
+        + settingText(permText, perm === 'denied' || perm === 'unsupported' ? 'warning' : '')
+    );
+    webSection = settingGroup('浏览器通知', webNotifGroup);
+  } else if (state.webServerStatus !== null || state.settings) {
+    const ws = state.webServerStatus;
+    const draft = state.webDraft ?? {
+      enabled: Boolean(ws?.enabled ?? settings?.web_enabled),
+      port: String(ws?.port ?? settings?.web_port ?? 47891),
+      tls_mode: ws?.tls_mode ?? settings?.web_tls_mode ?? 'off',
+      cert_path: settings?.web_tls_cert_path ?? '',
+      key_path: settings?.web_tls_key_path ?? '',
+    };
+    const webBusy = state.busy.has('web-config');
+    const statusText = ws?.running
+      ? `运行中：${ws.url} · 活跃连接 ${ws.active_connections ?? 0} 个`
+      : `仅绑定 127.0.0.1（端口 ${draft.port || 47891}）`;
+    const webControls = iconButton('端口与协议设置', 'sliders', 'web-open-config', { css: 'sm', blocked: webBusy })
+      + iconButton('复制浏览器链接', 'copy', 'web-copy-link', { css: 'sm', blocked: webBusy || !ws?.running })
+      + iconButton('在浏览器中打开', 'externalLink', 'web-open-browser', { css: 'sm', blocked: webBusy || !ws?.running })
+      + toggle('启用本地 Web 模式', 'web_mode_enabled', Boolean(draft.enabled), webBusy);
+    const webRow = settingRow(
+      '启用本地 Web 模式',
+      settingText(statusText)
+        + (state.webConfigError || ws?.last_error ? settingText(state.webConfigError || ws.last_error, 'warning') : ''),
+      webControls,
+      'web-setting-controls'
+    );
+    webSection = settingGroup('Web 模式', webRow);
+  }
+
+  const appVersion = state.core?.app_version || '0.1.21';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -1685,19 +1790,65 @@ function renderSettings(state) {
   else if (upd.status === 'none') updateDesc = settingText(`当前版本 v${upd.currentVersion || appVersion}，GitHub 尚未发布正式 Release。`);
   else if (upd.status === 'error') updateDesc = settingText(upd.message || '检查更新失败，请稍后重试。', 'warning');
   else if (upd.status === 'available' && upd.release) {
-    updateDesc = settingText(`发现新版本 v${upd.release.version}（当前 v${upd.currentVersion || appVersion}），可自动下载并打开安装包`)
+    updateDesc = settingText(`发现新版本 v${upd.release.version}（当前 v${upd.currentVersion || appVersion}）${caps.native_updater === false ? '' : '，可自动下载并打开安装包'}`)
       + (upd.release.notes ? `<div class="setting-desc update-notes">${e(upd.release.notes)}</div>` : '')
-      + `<div class="update-inline-actions">${button('下载并安装', 'open-update-download', { css: 'btn-primary btn-sm', blocked: state.busy.has('update-install') })}${button('查看发布页', 'open-update-page', { css: small })}</div>`;
+      + `<div class="update-inline-actions">${caps.native_updater === false ? '' : button('下载并安装', 'open-update-download', { css: 'btn-primary btn-sm', blocked: state.busy.has('update-install') })}${button('查看发布页', 'open-update-page', { css: small })}</div>`;
   }
   const updateControls = button(checkingUpdate ? '检查中…' : '检查更新', 'check-updates', { css: small, blocked: checkingUpdate })
     + (upd.status === 'error' ? button('打开发布页', 'open-update-page', { css: small }) : '');
   const aboutGroup = settingRow('抛猫（DropCat）', settingText(`版本 ${appVersion} · 局域网安全文件与消息工具`))
-    + settingRow('软件更新（GitHub Release）', updateDesc, updateControls);
+    + (caps.native_updater === false ? '' : settingRow('软件更新（GitHub Release）', updateDesc, updateControls));
   return `${state.settingsError ? notice({ text: '无法读取设置，请刷新后重试。', error: true }) : ''}
     ${state.settingsError ? button('刷新设置', 'refresh-settings', { blocked: state.settingsLoading }) : ''}
-    ${settingGroup('设备', deviceGroup)}${settingGroup('设备中继', deviceRelayGroup)}${settingGroup('中继发现', relayGroup)}${settingGroup('文件', fileGroup)}${settingGroup('系统', systemGroup)}
-    ${settingGroup('日志与诊断', settingRow('运行日志文件', settingText(logPath ?? '不可用'), button('打开日志目录', 'open-log', { css: small, blocked: !logPath || state.busy.has('open-log') })))}
+    ${settingGroup('设备', deviceGroup)}${settingGroup('设备中继', deviceRelayGroup)}${settingGroup('中继发现', relayGroup)}${settingGroup('文件', fileGroup)}${webSection}${settingGroup('系统', systemGroup)}
+    ${settingGroup('日志与诊断', settingRow('运行日志文件', settingText(logPath ?? '不可用'), caps.open_in_explorer === false ? '' : button('打开日志目录', 'open-log', { css: small, blocked: !logPath || state.busy.has('open-log') })))}
     ${settingGroup('关于', aboutGroup)}`;
+}
+
+function renderWebConfigModal(state) {
+  const ws = state.webServerStatus;
+  const settings = state.settings;
+  const draft = state.webDraft ?? {
+    enabled: Boolean(ws?.enabled ?? settings?.web_enabled),
+    port: String(ws?.port ?? settings?.web_port ?? 47891),
+    tls_mode: ws?.tls_mode ?? settings?.web_tls_mode ?? 'off',
+    cert_path: settings?.web_tls_cert_path ?? '',
+    key_path: settings?.web_tls_key_path ?? '',
+  };
+  const webBusy = state.busy.has('web-config');
+  return `<div class="web-config-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="web-config-modal-title">
+    <div class="web-config-modal">
+      <div class="web-config-modal-header">
+        <h3 id="web-config-modal-title">Web 模式端口与协议设置</h3>
+        ${iconButton('关闭', 'close', 'web-close-config', { css: 'sm' })}
+      </div>
+      ${settingText('仅绑定 127.0.0.1 本机回环；未启用或无网页连接时不订阅也不转发业务消息。修改端口会变更浏览器来源并需重新授予通知权限。')}
+      <form class="web-config-form" data-form="web-config">
+        <div class="web-config-grid">
+          <label class="web-field"><span>回环端口（默认 47891）</span><input class="text-input mono" id="web-port-input" type="number" min="1024" max="65535" value="${e(draft.port)}"${disabled(webBusy)}></label>
+          <label class="web-field"><span>传输协议</span><select class="text-input" id="web-tls-mode"${disabled(webBusy)}>
+            <option value="off"${draft.tls_mode === 'off' ? ' selected' : ''}>HTTP / WS（默认）</option>
+            <option value="self_signed"${draft.tls_mode === 'self_signed' ? ' selected' : ''}>HTTPS / WSS（本机自签证书）</option>
+            <option value="custom_pem"${draft.tls_mode === 'custom_pem' ? ' selected' : ''}>HTTPS / WSS（自定义 PEM 证书）</option>
+          </select></label>
+        </div>
+        ${draft.tls_mode === 'custom_pem' ? `<div class="web-config-grid">
+          <label class="web-field"><span>PEM 证书路径</span><input class="text-input mono" id="web-cert-path" value="${e(draft.cert_path)}" placeholder="/path/to/cert.pem"${disabled(webBusy)}></label>
+          <label class="web-field"><span>PEM 私钥路径</span><input class="text-input mono" id="web-key-path" value="${e(draft.key_path)}" placeholder="/path/to/key.pem"${disabled(webBusy)}></label>
+        </div>` : ''}
+        ${draft.tls_mode === 'self_signed' ? `<div class="update-inline-actions">${button('一键生成自签证书', 'web-generate-cert', { css: small, blocked: webBusy })}</div>` : ''}
+        ${ws?.cert_fingerprint ? settingText(`TLS 证书指纹：${ws.cert_fingerprint}`, 'mono') : ''}
+        ${state.webConfigError || ws?.last_error ? settingText(state.webConfigError || ws.last_error, 'warning') : ''}
+        <div class="web-config-modal-footer">
+          ${ws?.running ? button('撤销所有 Web 会话', 'web-revoke-sessions', { css: small, blocked: webBusy }) : ''}
+          <div class="web-config-modal-footer-right">
+            ${cancellation('web-close-config')}
+            <button type="submit" class="btn btn-primary btn-sm"${disabled(webBusy)}>保存并应用</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>`;
 }
 
 function firstOffer(state) {
@@ -1709,7 +1860,7 @@ const errorText = (error, fallback) => typeof error === 'string' && error.trim()
 
 // The controller only requires a root element and injected platform services;
 // the production entry point below supplies Tauri, and tests supply doubles.
-export function mountApp(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window, fetch: fetcher = createInvokeFetcher(call) } = {}) {
+export function mountApp(root, { invoke: call = invoke, listen: subscribe = listen, window: hostWindow = globalThis.window, fetch: fetcher = createInvokeFetcher(call), host = null } = {}) {
   let closing = false;
   let coreRevision = 0;
   let countdown;
@@ -1719,8 +1870,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   let fileRateTimer;
   let modeRevision = 0;
   let summariesInitialized = false;
+  let suppressNotificationsAfterReconnect = false;
   let updateRevision = 0;
   let introFrame;
+  const isWeb = host?.mode === 'web';
+  const defaultCapabilities = {
+    mode: isWeb ? 'web' : 'tauri',
+    native_file_picker: !isWeb,
+    open_in_explorer: !isWeb,
+    pick_directory: !isWeb,
+    launch_at_login: !isWeb,
+    window_layout: !isWeb,
+    native_updater: !isWeb,
+    browser_upload: isWeb,
+    browser_notifications: isWeb,
+  };
   const readIncoming = new Map();
   const notifiedIncoming = new Map();
   const unlisteners = new Set();
@@ -1756,13 +1920,23 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     } catch {}
   }
   const state = {
+    webMode: isWeb,
+    capabilities: host?.capabilities ? { ...defaultCapabilities, ...host.capabilities } : defaultCapabilities,
+    webConnection: isWeb ? (host?.connection ?? { state: 'connecting', detail: '正在连接本地抛猫服务…' }) : null,
+    webBrowserNotifications: isWeb ? Boolean(host?.isBrowserNotificationsEnabled?.()) : false,
+    webNotificationPermission: isWeb ? (host?.notificationPermission?.() ?? 'default') : 'default',
+    webServerStatus: null,
+    webDraft: null,
+    webConfigOpen: false,
+    webConfigError: null,
     layoutMode: initialLayoutMode,
     page: 'devices', view: {}, core: null, snapshot: null, devices: null, candidates: [], scan: null, chat: null,
     pairingActive: false, deadline: 0, _remainingSeconds: 0, manual: { open: false, host: '', port: '47890' },
     clearSessionId: null,
     settings: null, hasLocalAvatar: false, deviceRelay: {}, network: {}, offerChoice: null, busy: new Set(),
     unreadCounts: new Map(),
-    nameEditing: false, relayEditing: false, toast: null,
+    lastConfirmedTotalUnread: 0,
+    nameEditing: false, relayEditing: false, deviceDetailsExpanded: false, toast: null,
     update: { status: 'idle' },
     dismissedUpdateVersion: dismissedStored,
     stickerPacks: null, stickerPickerOpen: false, stickerActiveTab: 'default', stickerRecent: [],
@@ -1770,15 +1944,16 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   };
 
   if (root.className === 'boot-screen') root.className = '';
-  root.innerHTML = `<main class="shell" id="main-content" data-layout="${e(initialLayoutMode)}"><div class="inline-panel-host"></div><header class="window-topbar"></header><div class="device-relay-intro-host"></div><div class="workspace"><aside id="conversation-sidebar" class="sidebar-pane" aria-label="会话列表"></aside><div class="conversation-divider" role="separator" aria-label="调整会话列表宽度" aria-orientation="vertical" aria-controls="conversation-sidebar" tabindex="0" hidden></div><div class="page-host">
+  root.innerHTML = `<main class="shell" id="main-content" data-layout="${e(initialLayoutMode)}"><div class="inline-panel-host"></div><header class="window-topbar"></header><div class="web-conn-banner-host"></div><div class="device-relay-intro-host"></div><div class="workspace"><aside id="conversation-sidebar" class="sidebar-pane" aria-label="会话列表"></aside><div class="conversation-divider" role="separator" aria-label="调整会话列表宽度" aria-orientation="vertical" aria-controls="conversation-sidebar" tabindex="0" hidden></div><div class="page-host">
     <header class="top-bar"></header><div class="page-strip"></div><div class="page-notice"></div>
     <div class="page-scroll" tabindex="0" aria-label="页面内容"></div><div class="page-footer"></div><div class="group-info-host"></div><div class="group-receipt-host"></div>
-  </div></div></main><div class="toast-host" role="status" aria-live="polite"></div>`;
-  const regions = Object.fromEntries(['shell', 'inline-panel-host', 'window-topbar', 'sidebar-pane', 'page-host', 'top-bar', 'device-relay-intro-host', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'toast-host']
+  </div></div></main><div class="web-config-modal-host"></div><div class="toast-host" role="status" aria-live="polite"></div>`;
+  const regions = Object.fromEntries(['shell', 'inline-panel-host', 'window-topbar', 'web-conn-banner-host', 'sidebar-pane', 'page-host', 'top-bar', 'device-relay-intro-host', 'page-strip', 'page-notice', 'page-scroll', 'page-footer', 'web-config-modal-host', 'toast-host']
     .map((key) => [key, root.querySelector(`.${key}`)]));
   const shellEl = regions['shell'];
   const panel = regions['inline-panel-host'];
   const windowTopBar = regions['window-topbar'];
+  const webConnBannerHost = regions['web-conn-banner-host'];
   const sidebarPane = regions['sidebar-pane'];
   const workspace = root.querySelector('.workspace');
   const conversationDivider = root.querySelector('.conversation-divider');
@@ -1790,6 +1965,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   const footer = regions['page-footer'];
   const groupInfo = root.querySelector('.group-info-host');
   const groupReceipt = root.querySelector('.group-receipt-host');
+  const webConfigModalHost = regions['web-config-modal-host'];
   const toastHost = regions['toast-host'];
   let windowLayoutApplied = false;
   let windowLayoutRevision = 0;
@@ -2014,10 +2190,14 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const pairing = state.snapshot?.active_pairing;
     const offer = firstOffer(state);
     const chosenDir = offer && state.offerChoice?.id === offer.request_id ? state.offerChoice.path : downloadDir(state.snapshot);
+    const panelBusy = state.busy.has('pairing') || isWebDisconnected(state);
+    const offerBusy = state.busy.has('offer') || isWebDisconnected(state);
     patch(panel, historyError ? '' : pairing && pairing.phase !== phase.idle
-      ? renderPairing(pairing, state.busy.has('pairing'), state.panelNotice)
-      : offer ? renderOffer(offer, chosenDir, state.busy.has('offer'), state.panelNotice) : '');
+      ? renderPairing(pairing, panelBusy, state.panelNotice)
+      : offer ? renderOffer(offer, chosenDir, offerBusy, state.panelNotice, state.capabilities.pick_directory !== false) : '');
     patch(windowTopBar, renderWindowTopBar(state, seconds), !changed);
+    patch(webConnBannerHost, renderWebConnectionBanner(state), !changed);
+    syncWebTabTitle();
     const showSidebar = !historyError && desktop && state.page !== 'settings' && state.page !== 'discovery';
     sidebarPane.dataset.collapsed = showSidebar ? '0' : '1';
     patch(sidebarPane, showSidebar ? renderDevices(state, { isSidebar: true }) : '', !changed);
@@ -2045,6 +2225,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       ${cancellation('cancel-clear')}${button('确认清空', 'clear-history', { css: 'btn-sm btn-danger', blocked: chat.busy })}</div></div>`
       : chatPage && chat.showTransportPanel ? renderTransportStrip(state) : '', !changed);
     patch(feedback, state.page === 'groups' && state.groups.infoOpen && state.groups.renameDraft != null ? '' : notice(state.view.notice), !changed);
+    patch(webConfigModalHost, !state.webMode && state.webConfigOpen ? renderWebConfigModal(state) : '', !changed);
     patch(toastHost, renderToast(), !changed);
     const jumpToLatest = changed || chat?.scrollToLatest;
     const preserve = jumpToLatest ? null : chat?.preserveScroll;
@@ -2329,7 +2510,44 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  async function sendSystemNotification(title, body, peerId) {
+  function computeTotalUnread() {
+    let total = 0;
+    for (const count of state.unreadCounts.values()) {
+      total += Math.max(0, Number(count) || 0);
+    }
+    for (const group of state.groups.catalog?.groups ?? []) {
+      total += Math.max(0, Number(group.unread) || 0);
+    }
+    return total;
+  }
+
+  function syncWebTabTitle() {
+    if (!state.webMode || !root.ownerDocument) return;
+    // Preserve last confirmed unread count while disconnected; never flash zero.
+    if (state.webConnection?.state === 'connected') {
+      state.lastConfirmedTotalUnread = computeTotalUnread();
+    }
+    const nextTitle = formatWebTabTitle(state.lastConfirmedTotalUnread);
+    if (root.ownerDocument.title !== nextTitle) {
+      root.ownerDocument.title = nextTitle;
+    }
+  }
+
+  async function sendSystemNotification(title, body, peerId, notifKey = null) {
+    if (state.webMode && host?.sendBrowserNotification) {
+      host.sendBrowserNotification({
+        key: notifKey,
+        title,
+        body,
+        peerId,
+        onClick: (targetPeerId) => {
+          if (!targetPeerId || closing) return;
+          const dev = state.devices?.find((item) => item.id === targetPeerId);
+          if (dev) navigate('chat', dev);
+        },
+      });
+      return;
+    }
     // Browser test doubles do not expose Tauri internals; keep the legacy path
     // there so the shell tests can observe notifications.
     if (!hostWindow.__TAURI_INTERNALS__) {
@@ -2396,23 +2614,74 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function markActiveChatRead() {
     const chat = state.chat;
-    if (closing || state.page !== 'chat' || !chat?.hasLoadedTimeline || !isMainWindowActive()) return;
+    if (closing || isWebDisconnected(state) || state.page !== 'chat' || !chat?.hasLoadedTimeline || !isMainWindowActive()) return;
     const peerId = chat.peerId;
     const dev = state.devices?.find((item) => item.id === peerId);
     const count = Number(dev?.incoming_count ?? 0);
     readIncoming.set(peerId, count);
-    const hadUnread = state.unreadCounts.delete(peerId);
-    if (chat.needsReadReceipt) {
+    const latestIncoming = [...(chat.timeline ?? [])]
+      .reverse()
+      .find((item) => item.data?.direction === 'incoming' && !item.data?.recalled_at_ms);
+    const cursor = latestIncoming ? timelineItemCursor(latestIncoming) : undefined;
+    const hadUnread = state.unreadCounts.has(peerId);
+    if (chat.needsReadReceipt || (hadUnread && cursor)) {
       chat.needsReadReceipt = false;
-      void call('mark_conversation_read', { peerId }).catch(() => {});
+      const args = cursor ? { peerId, cursor } : { peerId };
+      void call('mark_conversation_read', args).catch(() => {});
     }
-    if (hadUnread && state.layoutMode === 'desktop') {
-      render();
+    if (hadUnread) {
+      state.unreadCounts.delete(peerId);
+      syncWebTabTitle();
+      if (state.layoutMode === 'desktop') render();
     }
   }
 
   function syncUnreadFromDevices(devices) {
     if (!Array.isArray(devices)) return;
+    const activePeer = state.page === 'chat' && state.chat?.hasLoadedTimeline && isMainWindowActive()
+      ? state.chat.peerId : null;
+    const hasAuthoritative = devices.some((dev) => typeof dev.unread_count === 'number');
+
+    if (hasAuthoritative) {
+      const nextUnread = new Map();
+      const suppressPopup = !summariesInitialized || suppressNotificationsAfterReconnect;
+      for (const dev of devices) {
+        const count = Number(dev.incoming_count ?? 0);
+        const authoritative = Math.max(0, Number(dev.unread_count ?? 0));
+        const prevNotified = notifiedIncoming.get(dev.id) ?? count;
+        if (authoritative > 0) {
+          if (activePeer === dev.id) {
+            markActiveChatRead();
+          } else {
+            nextUnread.set(dev.id, authoritative);
+          }
+        }
+        if (count > prevNotified && !suppressPopup && activePeer !== dev.id) {
+          const peerName = formatDeviceTitle(dev);
+          const preview = dev.latest_preview || '收到新消息';
+          const shouldNotify = state.webMode
+            ? state.webBrowserNotifications
+            : state.settings?.message_notifications !== false;
+          if (shouldNotify) {
+            void sendSystemNotification(
+              `来自 ${peerName} 的新消息`,
+              preview,
+              dev.id,
+              `msg:${dev.id}:${count}:${dev.latest_timestamp_ms ?? 0}`
+            );
+          }
+        }
+        notifiedIncoming.set(dev.id, count);
+        readIncoming.set(dev.id, Math.max(0, count - authoritative));
+      }
+      state.unreadCounts = nextUnread;
+      summariesInitialized = true;
+      suppressNotificationsAfterReconnect = false;
+      syncWebTabTitle();
+      return;
+    }
+
+    // Fallback for legacy test doubles that do not include `unread_count`.
     if (!summariesInitialized) {
       for (const dev of devices) {
         const count = Number(dev.incoming_count ?? 0);
@@ -2420,16 +2689,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         notifiedIncoming.set(dev.id, count);
       }
       summariesInitialized = true;
+      suppressNotificationsAfterReconnect = false;
       return;
     }
-    const activePeer = state.page === 'chat' && state.chat?.hasLoadedTimeline && isMainWindowActive()
-      ? state.chat.peerId : null;
     for (const dev of devices) {
       const count = Number(dev.incoming_count ?? 0);
       const prevNotified = notifiedIncoming.get(dev.id) ?? 0;
       if (count < prevNotified) {
-        // Recall lowers incoming_count without clearing history. Move the read
-        // baseline down instead of clearing the unread badge.
         const decrease = prevNotified - count;
         const currentBase = readIncoming.get(dev.id) ?? 0;
         const readBase = Math.max(0, currentBase - decrease);
@@ -2453,15 +2719,22 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         if (delta > 0) state.unreadCounts.set(dev.id, delta);
         else state.unreadCounts.delete(dev.id);
       }
-      if (count > prevNotified) {
+      if (count > prevNotified && !suppressNotificationsAfterReconnect && activePeer !== dev.id) {
         notifiedIncoming.set(dev.id, count);
         const peerName = formatDeviceTitle(dev);
         const preview = dev.latest_preview || '收到新消息';
-        if (state.settings?.message_notifications !== false) {
+        const shouldNotify = state.webMode
+          ? state.webBrowserNotifications
+          : state.settings?.message_notifications !== false;
+        if (shouldNotify) {
           void sendSystemNotification(`来自 ${peerName} 的新消息`, preview, dev.id);
         }
+      } else if (count > prevNotified) {
+        notifiedIncoming.set(dev.id, count);
       }
     }
+    suppressNotificationsAfterReconnect = false;
+    syncWebTabTitle();
   }
 
   function clearCountdown() {
@@ -2839,13 +3112,37 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     render();
   }
 
+  async function refreshWebServerStatus() {
+    if (closing || state.webMode) return;
+    try {
+      const status = await call('get_web_status');
+      if (!closing && status && typeof status === 'object') {
+        state.webServerStatus = status;
+        state.webConfigError = status.last_error || null;
+      }
+    } catch { /* host may not expose get_web_status in unit tests */ }
+  }
+
   async function refreshSettings() {
     if (closing || state.settingsLoading || state.busy.has('settings')) return;
     state.settingsLoading = true;
     render();
     try {
       const settings = await call('get_settings');
-      if (!closing) { state.settings = settings; state.settingsError = false; }
+      if (!closing) {
+        state.settings = settings;
+        state.settingsError = false;
+        if (!state.webMode && !state.webDraft && settings) {
+          state.webDraft = {
+            enabled: Boolean(settings.web_enabled),
+            port: String(settings.web_port || 47891),
+            tls_mode: settings.web_tls_mode || 'off',
+            cert_path: settings.web_tls_cert_path || '',
+            key_path: settings.web_tls_key_path || '',
+          };
+        }
+      }
+      if (!closing) await refreshWebServerStatus();
       if (!closing) autoAcceptPendingOffers();
     } catch {
       if (!closing) state.settingsError = true;
@@ -2944,6 +3241,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       void refreshSettings();
       void refreshNetwork();
       void refreshState();
+      if (!state.deviceRelay.settings && !state.deviceRelay.loading) void readDeviceRelaySettings();
     }
   }
 
@@ -3163,7 +3461,77 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     await refreshState();
   }
 
+  async function applyDesktopWebConfig(override = {}) {
+    if (closing || state.webMode) return;
+    const base = state.webDraft ?? {
+      enabled: Boolean(state.webServerStatus?.enabled ?? state.settings?.web_enabled),
+      port: String(state.webServerStatus?.port ?? state.settings?.web_port ?? 47891),
+      tls_mode: state.webServerStatus?.tls_mode ?? state.settings?.web_tls_mode ?? 'off',
+      cert_path: state.settings?.web_tls_cert_path ?? '',
+      key_path: state.settings?.web_tls_key_path ?? '',
+    };
+    const next = { ...base, ...override };
+    state.webDraft = next;
+    const portNum = Number(next.port);
+    if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
+      state.webConfigError = 'Web 服务端口需为 1024–65535 之间的整数。';
+      render();
+      return;
+    }
+    state.webConfigError = null;
+    await perform('web-config', '无法更新 Web 模式配置。', async () => {
+      try {
+        const status = await call('update_web_config', {
+          enabled: Boolean(next.enabled),
+          port: portNum,
+          tlsMode: next.tls_mode || 'off',
+          certPath: next.cert_path?.trim() || null,
+          keyPath: next.key_path?.trim() || null,
+        });
+        if (!closing) {
+          state.webServerStatus = status;
+          state.webConfigError = null;
+          if (state.settings) {
+            state.settings = {
+              ...state.settings,
+              web_enabled: Boolean(next.enabled),
+              web_port: portNum,
+              web_tls_mode: next.tls_mode || 'off',
+              web_tls_cert_path: next.cert_path?.trim() || null,
+              web_tls_key_path: next.key_path?.trim() || null,
+            };
+          }
+          if (override?.closeOnSuccess) state.webConfigOpen = false;
+          showToast(next.enabled ? `Web 服务已运行在 ${status.url}` : 'Web 模式已关闭');
+        }
+      } catch (error) {
+        if (!closing) {
+          state.webConfigError = errorText(error, '无法更新 Web 模式配置。');
+          await refreshWebServerStatus();
+        }
+        throw error;
+      }
+    });
+  }
+
   function changeSetting(key, value) {
+    if (key === 'web_browser_notifications' && state.webMode && host?.setBrowserNotificationsEnabled) {
+      void host.setBrowserNotificationsEnabled(Boolean(value)).then((result) => {
+        if (closing) return;
+        state.webBrowserNotifications = Boolean(result?.enabled);
+        state.webNotificationPermission = result?.permission ?? host.notificationPermission?.() ?? 'default';
+        if (value && !state.webBrowserNotifications) {
+          showToast('未获得浏览器通知权限，可在地址栏网站设置中允许', true);
+        }
+        render();
+      });
+      return;
+    }
+    if (key === 'web_mode_enabled' && !state.webMode) {
+      void applyDesktopWebConfig({ enabled: Boolean(value) });
+      return;
+    }
+    if (isWebDisconnected(state)) return;
     if (key === 'device_relay_enabled') {
       void updateDeviceRelay(value, false);
     } else if (key === 'launch_at_login') {
@@ -3242,7 +3610,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.20';
+    const currentVersion = state.core?.app_version || '0.1.21';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -3280,6 +3648,11 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function click(event) {
     if (closing) return;
+    if (event.target?.classList?.contains('web-config-modal-backdrop')) {
+      state.webConfigOpen = false;
+      render();
+      return;
+    }
     const control = event.target.closest('button[data-action]');
     const action = control?.dataset.action;
     if (action) closeContextMenu();
@@ -3404,6 +3777,10 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'refresh-devices': void refreshState(); break;
       case 'refresh-scan': void refreshScan(); break;
       case 'refresh-network': void refreshNetwork(); break;
+      case 'toggle-device-details':
+        state.deviceDetailsExpanded = !state.deviceDetailsExpanded;
+        render();
+        break;
       case 'refresh-settings': void refreshSettings(); break;
       case 'refresh-device-relay': void readDeviceRelaySettings(); break;
       case 'disable-device-relay-intro': finishDeviceRelayIntro(true); break;
@@ -3785,6 +4162,76 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         openReleaseLink(release?.releasePageUrl || GITHUB_RELEASES_PAGE_URL);
         break;
       }
+      case 'web-reconnect':
+        if (state.webMode) host?.reconnectNow?.();
+        break;
+      case 'web-open-config':
+        if (!state.webMode) {
+          const ws = state.webServerStatus;
+          const s = state.settings;
+          state.webDraft = {
+            enabled: Boolean(ws?.enabled ?? s?.web_enabled),
+            port: String(ws?.port ?? s?.web_port ?? 47891),
+            tls_mode: ws?.tls_mode ?? s?.web_tls_mode ?? 'off',
+            cert_path: s?.web_tls_cert_path ?? '',
+            key_path: s?.web_tls_key_path ?? '',
+          };
+          state.webConfigError = null;
+          state.webConfigOpen = true;
+          render();
+          webConfigModalHost.querySelector('#web-port-input')?.focus();
+        }
+        break;
+      case 'web-close-config':
+        if (state.webConfigOpen) {
+          state.webConfigOpen = false;
+          render();
+        }
+        break;
+      case 'web-copy-link':
+        if (!state.webMode) {
+          void perform('web-config', '无法生成或复制浏览器链接。', async () => {
+            const url = await call('create_web_bootstrap_url');
+            if (closing) return;
+            const copied = await copyText(url);
+            if (!copied) throw new Error('无法写入系统剪贴板。');
+            showToast('已复制浏览器链接（30 秒内有效，一次性）');
+          });
+        }
+        break;
+      case 'web-open-browser':
+        if (!state.webMode) {
+          void perform('web-config', '无法在浏览器中打开抛猫。', async () => {
+            await call('open_web_in_browser');
+          });
+        }
+        break;
+      case 'web-revoke-sessions':
+        if (!state.webMode) {
+          void perform('web-config', '无法撤销 Web 会话。', async () => {
+            await call('revoke_web_sessions');
+            await refreshWebServerStatus();
+            if (!closing) showToast('已撤销所有 Web 会话');
+          });
+        }
+        break;
+      case 'web-generate-cert':
+        if (!state.webMode) {
+          void perform('web-config', '无法生成自签 TLS 证书。', async () => {
+            const info = await call('generate_web_self_signed_cert');
+            if (!closing && info) {
+              state.webDraft = {
+                ...(state.webDraft ?? { enabled: true, port: String(state.settings?.web_port ?? 47891), cert_path: '', key_path: '' }),
+                tls_mode: 'self_signed',
+              };
+              if (state.webServerStatus) {
+                state.webServerStatus = { ...state.webServerStatus, cert_fingerprint: info.fingerprint_sha256 };
+              }
+              showToast('已生成本地自签证书');
+            }
+          });
+        }
+        break;
       case 'dismiss-update':
         if (id) {
           state.dismissedUpdateVersion = id;
@@ -3810,6 +4257,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (id === 'relay-url') state.relayUrlDraft = value;
     if (id === 'manual-host') state.manual.host = value;
     if (id === 'manual-port') state.manual.port = value;
+    if ((id === 'web-port-input' || id === 'web-cert-path' || id === 'web-key-path') && !state.webMode) {
+      const base = state.webDraft ?? {
+        enabled: Boolean(state.webServerStatus?.enabled ?? state.settings?.web_enabled),
+        port: String(state.webServerStatus?.port ?? state.settings?.web_port ?? 47891),
+        tls_mode: state.webServerStatus?.tls_mode ?? state.settings?.web_tls_mode ?? 'off',
+        cert_path: state.settings?.web_tls_cert_path ?? '',
+        key_path: state.settings?.web_tls_key_path ?? '',
+      };
+      state.webDraft = {
+        ...base,
+        ...(id === 'web-port-input' ? { port: value } : {}),
+        ...(id === 'web-cert-path' ? { cert_path: value } : {}),
+        ...(id === 'web-key-path' ? { key_path: value } : {}),
+      };
+    }
     if (id === 'group-name') state.groups.name = value;
     if (id === 'group-rename-name' && state.groups.renameDraft != null) {
       state.groups.renameDraft = value;
@@ -3841,6 +4303,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       render();
     }
     if (id === 'group-successor') { state.groups.successor = value; render(); }
+    if (id === 'web-tls-mode' && !state.webMode) {
+      state.webDraft = {
+        ...(state.webDraft ?? { enabled: Boolean(state.settings?.web_enabled), port: String(state.settings?.web_port ?? 47891), cert_path: state.settings?.web_tls_cert_path ?? '', key_path: state.settings?.web_tls_key_path ?? '' }),
+        tls_mode: value,
+      };
+      render();
+    }
   }
 
   function submitForm(event) {
@@ -3848,6 +4317,21 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (!form) return;
     event.preventDefault();
     if (closing) return;
+    if (form === 'web-config' && !state.webMode) {
+      const portEl = event.target.querySelector('#web-port-input');
+      const tlsEl = event.target.querySelector('#web-tls-mode');
+      const certEl = event.target.querySelector('#web-cert-path');
+      const keyEl = event.target.querySelector('#web-key-path');
+      void applyDesktopWebConfig({
+        port: portEl ? portEl.value : state.webDraft?.port,
+        tls_mode: tlsEl ? tlsEl.value : state.webDraft?.tls_mode,
+        cert_path: certEl ? certEl.value : (state.webDraft?.cert_path ?? ''),
+        key_path: keyEl ? keyEl.value : (state.webDraft?.key_path ?? ''),
+        closeOnSuccess: true,
+      });
+      return;
+    }
+    if (isWebDisconnected(state)) return;
     if (form === 'group-create') {
       const g = state.groups;
       if (g.name.trim() && g.members.size >= 1 && g.members.size <= 11) groupAction({ action: 'create', name: g.name.trim(), members: [...g.members] });
@@ -4053,25 +4537,32 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     return chat?.files.find((item) => String(item.file_id) === id && !item.recalled_at_ms);
   }
 
-  function copyText(value) {
-    const text = String(value ?? '');
-    if (!text) return;
-    const clipboard = hostWindow?.navigator?.clipboard;
-    if (clipboard?.writeText) {
-      Promise.resolve(clipboard.writeText(text)).catch(() => {});
-      return;
-    }
+  function copyTextFallback(text) {
     const doc = root.ownerDocument;
     const area = doc?.createElement?.('textarea');
-    if (!area) return;
+    if (!area) return false;
     area.value = text;
     area.setAttribute('readonly', '');
     area.style.position = 'fixed';
     area.style.opacity = '0';
     doc.body?.appendChild(area);
     area.select?.();
-    try { doc.execCommand?.('copy'); } catch { /* clipboard fallback is best-effort */ }
+    let ok = false;
+    try { ok = doc.execCommand?.('copy') !== false; } catch { ok = false; }
     area.remove();
+    return ok;
+  }
+
+  function copyText(value) {
+    const text = String(value ?? '');
+    if (!text) return Promise.resolve(false);
+    const clipboard = hostWindow?.navigator?.clipboard;
+    if (clipboard?.writeText) {
+      return Promise.resolve(clipboard.writeText(text))
+        .then(() => true)
+        .catch(() => copyTextFallback(text));
+    }
+    return Promise.resolve(copyTextFallback(text));
   }
 
   function selectBubbleText(bubble) {
@@ -4196,12 +4687,13 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         addItem('查看图片', () => openChatImage(file));
       }
       if (file.local_path) {
-        addItem('打开目录', () => {
-          void runChat('无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: file.local_path }, '无法打开文件目录。'), false);
+        addItem(state.webMode ? '下载文件' : '打开目录', () => {
+          void runChat(state.webMode ? '无法下载文件。' : '无法打开文件目录。',
+            () => requireSuccess('open_in_explorer', { path: file.local_path }, state.webMode ? '无法下载文件。' : '无法打开文件目录。'), false);
         });
-        addItem('复制路径', () => copyText(file.local_path));
+        if (!state.webMode) addItem('复制路径', () => copyText(file.local_path));
       }
-      if (file.kind === 'image' && file.local_path) {
+      if (!state.webMode && file.kind === 'image' && file.local_path) {
         addItem('复制图片', () => {
           void call('copy_image_to_clipboard', { path: file.local_path })
             .then(() => showToast('已复制图片'))
@@ -4490,6 +4982,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     if (closing) return;
     if (event.key === 'Escape') {
       closeContextMenu();
+      if (state.webConfigOpen) {
+        event.preventDefault();
+        state.webConfigOpen = false;
+        render();
+        return;
+      }
       if (state.page === 'groups') {
         const g = state.groups;
         if (g.exit) {
@@ -4577,7 +5075,29 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     }
   }
 
-  const ready = Promise.all([
+  function onWebDragOver(event) {
+    if (!state.webMode || isWebDisconnected(state) || !activeComposer(state)) return;
+    event.preventDefault();
+  }
+  function onWebDrop(event) {
+    if (!state.webMode || isWebDisconnected(state) || !activeComposer(state)) return;
+    const files = event.dataTransfer?.files;
+    if (!files?.length || !host?.uploadDroppedFiles) return;
+    event.preventDefault();
+    void host.uploadDroppedFiles(files)
+      .then((tokens) => {
+        if (!closing && tokens.length) return sendComposerPaths(tokens, '无法发送拖入的文件。');
+      })
+      .catch((error) => {
+        if (!closing) showToast(errorText(error, '上传拖入文件失败。'), true);
+      });
+  }
+  if (state.webMode) {
+    root.addEventListener('dragover', onWebDragOver);
+    root.addEventListener('drop', onWebDrop);
+  }
+
+  const registrations = [
     register('core-status', (status) => { coreRevision += 1; state.core = status; render(); }),
     register('dropcat-state-changed', () => { scheduleStateRefresh(); }),
     register('dropcat-file-drop', (payload) => { void sendComposerPaths(payload?.paths, '无法发送拖入的文件。'); }),
@@ -4587,17 +5107,59 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       const dev = state.devices?.find((item) => item.id === peerId);
       if (dev) navigate('chat', dev);
     }),
-  ]).then(async () => {
-    if (!closing) await Promise.all([windowLayoutTask, checkCore(), refreshState(), refreshSettings(), readDeviceRelaySettings()]);
-    if (!closing) scheduleAutoUpdateCheck();
+  ];
+  if (state.webMode) {
+    registrations.push(register('dropcat-web-connection', (conn) => {
+      if (!conn) return;
+      const prev = state.webConnection?.state;
+      state.webConnection = conn;
+      if (host?.capabilities) state.capabilities = { ...defaultCapabilities, ...host.capabilities };
+      if (conn.state === 'connected' && prev !== 'connected') {
+        if (conn.reconnected || prev === 'reconnecting') {
+          // Reconnect: suppress historical notification burst and sync authoritative snapshots.
+          suppressNotificationsAfterReconnect = true;
+        }
+        void Promise.all([checkCore(), refreshState(), refreshSettings(), readDeviceRelaySettings()]);
+      }
+      render();
+    }));
+  }
+  const ready = Promise.all(registrations).then(async () => {
+    if (state.webMode && host?.ready) {
+      await host.ready.catch(() => {});
+    }
+    if (!closing && (!state.webMode || state.webConnection?.state === 'connected')) {
+      await Promise.all([windowLayoutTask, checkCore(), refreshState(), refreshSettings(), readDeviceRelaySettings()]);
+    }
+    if (!closing && state.capabilities.native_updater !== false) scheduleAutoUpdateCheck();
   });
-  return { ready, close };
+  return {
+    ready,
+    close() {
+      if (state.webMode) {
+        root.removeEventListener('dragover', onWebDragOver);
+        root.removeEventListener('drop', onWebDrop);
+        try { host?.close?.(); } catch { /* ignore */ }
+      }
+      close();
+    },
+  };
 }
 
 const app = globalThis.document?.querySelector('#app');
 if (app) {
   const isViewer = new URLSearchParams(globalThis.location?.search ?? '').get('viewer') === '1';
-  if (isViewer) mountImageViewer(app);
-  else mountApp(app);
-  globalThis.__dropcatMounted = true;
+  if (isViewer) {
+    mountImageViewer(app);
+    globalThis.__dropcatMounted = true;
+  } else if (globalThis.window?.__TAURI_INTERNALS__) {
+    mountApp(app);
+    globalThis.__dropcatMounted = true;
+  } else {
+    void import('./web-host.js').then(({ createWebHost }) => {
+      const host = createWebHost({ window: globalThis.window });
+      mountApp(app, { invoke: host.invoke, listen: host.listen, window: globalThis.window, host });
+      globalThis.__dropcatMounted = true;
+    });
+  }
 }

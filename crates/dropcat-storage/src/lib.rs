@@ -22,7 +22,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const SCHEMA_VERSION: i64 = 12;
 pub const MAX_DEVICE_AVATAR_BYTES: usize = 256 * 1024;
 const LEGACY_SCHEMA_VERSION: i64 = 7;
-pub const HISTORY_SCHEMA_VERSION: i64 = 12;
+pub const HISTORY_SCHEMA_VERSION: i64 = 13;
+pub const DEFAULT_WEB_PORT: u16 = 47891;
 pub const MAX_ENDPOINTS_PER_DEVICE: usize = 16;
 /// SQLCipher raw-key length. Keys are stored as `PRAGMA key = "x'<hex>'"`.
 pub const DATABASE_KEY_LEN: usize = 32;
@@ -355,6 +356,46 @@ pub struct Transfer {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WebTlsMode {
+    #[default]
+    Off,
+    CustomPem,
+    SelfSigned,
+}
+
+impl WebTlsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::CustomPem => "custom_pem",
+            Self::SelfSigned => "self_signed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "off" => Some(Self::Off),
+            "custom_pem" => Some(Self::CustomPem),
+            "self_signed" => Some(Self::SelfSigned),
+            _ => None,
+        }
+    }
+
+    fn from_db(value: String, column: usize) -> rusqlite::Result<Self> {
+        Self::parse(&value).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid web_tls_mode: {value}"),
+                )),
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// 空值表示使用系统设备名。
@@ -371,6 +412,16 @@ pub struct Settings {
     pub relay_enabled: bool,
     /// 可选公网 Relay 服务地址（如 `wss://relay.example.com/ws`），URL 本身即访问凭证。
     pub relay_url: Option<String>,
+    /// 是否启用本地 Web 模式（默认关闭；未启用时不监听端口、不转发事件）。
+    pub web_enabled: bool,
+    /// 本地 Web 服务回环端口（默认 47891，可动态修改）。
+    pub web_port: u16,
+    /// 本地 Web HTTPS/WSS 模式（默认关闭）。
+    pub web_tls_mode: WebTlsMode,
+    /// 自定义 PEM 证书路径（`web_tls_mode == CustomPem` 时有效）。
+    pub web_tls_cert_path: Option<String>,
+    /// 自定义 PEM 私钥路径（`web_tls_mode == CustomPem` 时有效）。
+    pub web_tls_key_path: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -385,6 +436,11 @@ impl Default for Settings {
             file_transfer_prompt: true,
             relay_enabled: false,
             relay_url: None,
+            web_enabled: false,
+            web_port: DEFAULT_WEB_PORT,
+            web_tls_mode: WebTlsMode::Off,
+            web_tls_cert_path: None,
+            web_tls_key_path: None,
         }
     }
 }
@@ -1015,6 +1071,31 @@ impl Storage {
         Ok(())
     }
 
+    /// Monotonically advances the read watermark for a conversation.
+    /// Returns `true` when the persisted watermark moved forward.
+    pub fn advance_read_state(&self, state: &ReadState) -> Result<bool> {
+        let changed = self.history.execute(
+            "INSERT INTO conversation_read_state
+             (conversation_id, last_read_created_at, last_read_kind, last_read_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+               last_read_created_at=excluded.last_read_created_at,
+               last_read_kind=excluded.last_read_kind,
+               last_read_id=excluded.last_read_id,
+               updated_at=excluded.updated_at
+             WHERE (excluded.last_read_created_at, excluded.last_read_kind, excluded.last_read_id)
+                 > (conversation_read_state.last_read_created_at, conversation_read_state.last_read_kind, conversation_read_state.last_read_id)",
+            params![
+                state.conversation_id,
+                state.last_read_created_at,
+                state.last_read_kind.as_str(),
+                state.last_read_id,
+                state.updated_at,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Latest timeline items, newest first.
     pub fn timeline_latest(&self, conversation_id: &str, limit: usize) -> Result<TimelinePage> {
         self.query_timeline(conversation_id, None, "DESC", limit)
@@ -1149,7 +1230,7 @@ impl Storage {
         }
     }
 
-    /// Total incoming items that are still visible, for device-list unread counts.
+    /// Total incoming items that are still visible.
     pub fn incoming_count(&self, conversation_id: &str) -> Result<u64> {
         let mut stmt = self.history.prepare_cached(
             "SELECT COUNT(*) FROM (
@@ -1159,6 +1240,33 @@ impl Storage {
              ) WHERE direction='incoming' AND recalled_at IS NULL",
         )?;
         let count: i64 = stmt.query_row([conversation_id], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Authoritative unread incoming items strictly after the persisted read watermark.
+    pub fn unread_count(&self, conversation_id: &str) -> Result<u64> {
+        let Some(read_state) = self.read_state(conversation_id)? else {
+            return self.incoming_count(conversation_id);
+        };
+        let mut stmt = self.history.prepare_cached(
+            "SELECT COUNT(*) FROM (
+                 SELECT 'message' AS item_kind, id, created_at, direction, recalled_at
+                 FROM messages WHERE conversation_id=?1
+                 UNION ALL
+                 SELECT 'file' AS item_kind, id, created_at, direction, recalled_at
+                 FROM files WHERE conversation_id=?1
+             ) WHERE direction='incoming' AND recalled_at IS NULL
+               AND (created_at, item_kind, id) > (?2, ?3, ?4)",
+        )?;
+        let count: i64 = stmt.query_row(
+            params![
+                conversation_id,
+                read_state.last_read_created_at,
+                read_state.last_read_kind.as_str(),
+                read_state.last_read_id,
+            ],
+            |r| r.get(0),
+        )?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
@@ -1307,9 +1415,14 @@ impl Storage {
         Ok(self
             .history
             .query_row(
-                "SELECT device_name, download_directory, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url FROM settings WHERE id=1",
+                "SELECT device_name, download_directory, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url, web_enabled, web_port, web_tls_mode, web_tls_cert_path, web_tls_key_path FROM settings WHERE id=1",
                 [],
                 |r| {
+                    let raw_port: i64 = r.get(11)?;
+                    let web_port = u16::try_from(raw_port)
+                        .ok()
+                        .filter(|p| *p >= 1024)
+                        .unwrap_or(DEFAULT_WEB_PORT);
                     Ok(Settings {
                         device_name: r.get(0)?,
                         download_directory: r.get(1)?,
@@ -1321,6 +1434,11 @@ impl Storage {
                         file_transfer_prompt: r.get(7)?,
                         relay_enabled: r.get(8)?,
                         relay_url: r.get(9)?,
+                        web_enabled: r.get(10)?,
+                        web_port,
+                        web_tls_mode: WebTlsMode::from_db(r.get(12)?, 12)?,
+                        web_tls_cert_path: r.get(13)?,
+                        web_tls_key_path: r.get(14)?,
                     })
                 },
             )
@@ -1328,9 +1446,31 @@ impl Storage {
             .unwrap_or_default())
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        let web_port = if settings.web_port >= 1024 {
+            i64::from(settings.web_port)
+        } else {
+            i64::from(DEFAULT_WEB_PORT)
+        };
         self.history.execute(
-            "INSERT INTO settings (id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO UPDATE SET device_name=excluded.device_name, download_directory=excluded.download_directory, notifications_enabled=excluded.notifications_enabled, pairing_notifications=excluded.pairing_notifications, file_notifications=excluded.file_notifications, message_notifications=excluded.message_notifications, launch_at_login=excluded.launch_at_login, background_on_close=excluded.background_on_close, file_transfer_prompt=excluded.file_transfer_prompt, relay_enabled=excluded.relay_enabled, relay_url=excluded.relay_url",
-            params![settings.device_name, settings.download_directory, settings.pairing_notifications || settings.file_notifications || settings.message_notifications, settings.pairing_notifications, settings.file_notifications, settings.message_notifications, settings.launch_at_login, settings.background_on_close, settings.file_transfer_prompt, settings.relay_enabled, settings.relay_url],
+            "INSERT INTO settings (id, device_name, download_directory, notifications_enabled, pairing_notifications, file_notifications, message_notifications, launch_at_login, background_on_close, file_transfer_prompt, relay_enabled, relay_url, web_enabled, web_port, web_tls_mode, web_tls_cert_path, web_tls_key_path) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) ON CONFLICT(id) DO UPDATE SET device_name=excluded.device_name, download_directory=excluded.download_directory, notifications_enabled=excluded.notifications_enabled, pairing_notifications=excluded.pairing_notifications, file_notifications=excluded.file_notifications, message_notifications=excluded.message_notifications, launch_at_login=excluded.launch_at_login, background_on_close=excluded.background_on_close, file_transfer_prompt=excluded.file_transfer_prompt, relay_enabled=excluded.relay_enabled, relay_url=excluded.relay_url, web_enabled=excluded.web_enabled, web_port=excluded.web_port, web_tls_mode=excluded.web_tls_mode, web_tls_cert_path=excluded.web_tls_cert_path, web_tls_key_path=excluded.web_tls_key_path",
+            params![
+                settings.device_name,
+                settings.download_directory,
+                settings.pairing_notifications || settings.file_notifications || settings.message_notifications,
+                settings.pairing_notifications,
+                settings.file_notifications,
+                settings.message_notifications,
+                settings.launch_at_login,
+                settings.background_on_close,
+                settings.file_transfer_prompt,
+                settings.relay_enabled,
+                settings.relay_url,
+                settings.web_enabled,
+                web_port,
+                settings.web_tls_mode.as_str(),
+                settings.web_tls_cert_path,
+                settings.web_tls_key_path,
+            ],
         )?;
         Ok(())
     }
@@ -1562,6 +1702,9 @@ fn initialize_history(conn: &mut Connection, key: &DatabaseKey) -> Result<()> {
         }
         if version < 10 {
             tx.execute_batch(groups::MIGRATION_HISTORY_V10)?;
+        }
+        if version < 13 {
+            migrate_history_v13(&tx)?;
         }
     }
     if version < 11 {
@@ -1799,6 +1942,7 @@ fn create_history_from_legacy(
             [],
         )?;
     }
+    conn.execute_batch(BACKFILL_READ_STATE_V13)?;
     conn.execute_batch("DETACH DATABASE legacy;")?;
     conn.pragma_update(None, "journal_mode", "DELETE")?;
     sync_file(history_temp)?;
@@ -2310,9 +2454,76 @@ CREATE TABLE settings (
     background_on_close INTEGER NOT NULL CHECK(background_on_close IN (0, 1)),
     file_transfer_prompt INTEGER NOT NULL DEFAULT 1 CHECK(file_transfer_prompt IN (0, 1)),
     relay_enabled INTEGER NOT NULL DEFAULT 0 CHECK(relay_enabled IN (0, 1)),
-    relay_url TEXT
+    relay_url TEXT,
+    web_enabled INTEGER NOT NULL DEFAULT 0 CHECK(web_enabled IN (0, 1)),
+    web_port INTEGER NOT NULL DEFAULT 47891 CHECK(web_port BETWEEN 1024 AND 65535),
+    web_tls_mode TEXT NOT NULL DEFAULT 'off' CHECK(web_tls_mode IN ('off', 'custom_pem', 'self_signed')),
+    web_tls_cert_path TEXT,
+    web_tls_key_path TEXT
 );
 "#;
+
+const BACKFILL_READ_STATE_V13: &str = r#"
+INSERT OR IGNORE INTO conversation_read_state
+    (conversation_id, last_read_created_at, last_read_kind, last_read_id, updated_at)
+SELECT conversation_id, created_at, item_kind, id, created_at
+FROM (
+    SELECT conversation_id, created_at, item_kind, id,
+           ROW_NUMBER() OVER (
+               PARTITION BY conversation_id
+               ORDER BY created_at DESC, item_kind DESC, id DESC
+           ) AS rn
+    FROM (
+        SELECT conversation_id, created_at, 'message' AS item_kind, id
+        FROM messages
+        WHERE direction='incoming' AND recalled_at IS NULL
+        UNION ALL
+        SELECT conversation_id, created_at, 'file' AS item_kind, id
+        FROM files
+        WHERE direction='incoming' AND recalled_at IS NULL
+    )
+) WHERE rn = 1;
+"#;
+
+fn migrate_history_v13(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(settings)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            existing.insert(name);
+        }
+    }
+    for (col, ddl) in [
+        (
+            "web_enabled",
+            "ALTER TABLE settings ADD COLUMN web_enabled INTEGER NOT NULL DEFAULT 0 CHECK(web_enabled IN (0, 1))",
+        ),
+        (
+            "web_port",
+            "ALTER TABLE settings ADD COLUMN web_port INTEGER NOT NULL DEFAULT 47891 CHECK(web_port BETWEEN 1024 AND 65535)",
+        ),
+        (
+            "web_tls_mode",
+            "ALTER TABLE settings ADD COLUMN web_tls_mode TEXT NOT NULL DEFAULT 'off' CHECK(web_tls_mode IN ('off', 'custom_pem', 'self_signed'))",
+        ),
+        (
+            "web_tls_cert_path",
+            "ALTER TABLE settings ADD COLUMN web_tls_cert_path TEXT",
+        ),
+        (
+            "web_tls_key_path",
+            "ALTER TABLE settings ADD COLUMN web_tls_key_path TEXT",
+        ),
+    ] {
+        if !existing.contains(col) {
+            tx.execute_batch(ddl)?;
+        }
+    }
+    tx.execute_batch(BACKFILL_READ_STATE_V13)?;
+    Ok(())
+}
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE devices (

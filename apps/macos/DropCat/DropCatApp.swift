@@ -186,6 +186,7 @@ final class PermissionOnboarding: ObservableObject {
             openLocalNetworkSettings: { MacSystemIntegration.openLocalNetworkSettings() },
             isEnabled: ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
                 && NSClassFromString("XCTestCase") == nil
+                && CoreBridge.isolatedDataDirectoryOverride == nil
         )
     }
 
@@ -675,6 +676,11 @@ private struct DropCatMenuBarContent: View {
             appDelegate.openMainWindowAction = openAction
             appDelegate.showMainWindow(openWindow: openAction)
         }
+        if core.webStatus.running {
+            Button("在浏览器中打开抛猫") {
+                Task { await core.openWebInBrowser() }
+            }
+        }
         if let release = updater.availableRelease {
             switch updater.installState {
             case .idle:
@@ -747,8 +753,9 @@ struct DropCatApp: App {
     /// 只允许运行一个抛猫实例：重复启动时激活已有实例并退出，
     /// 避免两个进程争抢同一监听端口（第二个实例会退回随机端口）与配对/设备身份状态。
     private static func terminateIfDuplicateInstanceRunning() {
-        // XCTest 宿主与正式应用使用同一 bundle id，测试期间跳过该检查。
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+        // XCTest 宿主与显式指定 `DROPCAT_DATA_DIR` 的隔离开发实例跳过单实例互斥检查。
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              CoreBridge.isolatedDataDirectoryOverride == nil else {
             return
         }
         guard let bundleId = Bundle.main.bundleIdentifier else { return }

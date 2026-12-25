@@ -14,13 +14,24 @@ use dropcat_core::relay_runtime::{
     test_connection as test_relay_connection_core, RelayCandidateSource, RelayConnectionState,
     RelayRuntime, RelayStatus, RelayTestResult,
 };
+use dropcat_core::change_hub::ChangeTopic;
+use dropcat_core::runtime_controller::{
+    storage_tls_to_web, ControllerBackend, HostDiscoveredCandidate, HostIdentitySnapshot,
+    HostLoginItemStatus, PlatformHostHooks, RuntimeAccess, RuntimeController,
+};
 use dropcat_core::service::{CoreService, FileTransferRecord, TimelineItem, TimelineQuery};
 use dropcat_core::transport::TransportKind;
 use dropcat_core::{DeviceId, PROTOCOL_VERSION};
 use dropcat_storage::{
     DatabaseKey, DatabaseStatus, Direction as StoredDirection, FileKind as StoredFileKind,
     Message as StoredMessage, MessageFormat as StoredMessageFormat, MessageStatus as StoredMessageStatus, PairingState,
-    Settings as StoredSettings, TransferStatus as StoredTransferStatus,
+    Settings as StoredSettings, TimelineCursor as StoredTimelineCursor,
+    TimelineKind as StoredTimelineKind, TransferStatus as StoredTransferStatus,
+    WebTlsMode as StoredWebTlsMode, DEFAULT_WEB_PORT,
+};
+use dropcat_web::{
+    generate_self_signed_cert, SelfSignedCertInfo, UploadStore, WebServerConfig, WebServerModule,
+    WebServerStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +254,7 @@ pub struct AppSnapshotDto {
     pub firewall_hint: String,
     /// 非空表示加密历史库无法打开；此时服务运行在仅配对数据的降级模式。
     pub history_error: Option<String>,
+    pub total_unread: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -257,6 +269,7 @@ pub struct DeviceDto {
     pub latest_timestamp_ms: i64,
     pub latest_is_incoming: bool,
     pub incoming_count: u64,
+    pub unread_count: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -371,6 +384,24 @@ pub struct SettingsDto {
     pub relay_enabled: bool,
     #[serde(default)]
     pub relay_url: Option<String>,
+    #[serde(default)]
+    pub web_enabled: bool,
+    #[serde(default = "default_web_port")]
+    pub web_port: u16,
+    #[serde(default = "default_web_tls_mode")]
+    pub web_tls_mode: String,
+    #[serde(default)]
+    pub web_tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub web_tls_key_path: Option<String>,
+}
+
+fn default_web_port() -> u16 {
+    DEFAULT_WEB_PORT
+}
+
+fn default_web_tls_mode() -> String {
+    StoredWebTlsMode::Off.as_str().to_owned()
 }
 
 impl From<StoredSettings> for SettingsDto {
@@ -386,29 +417,30 @@ impl From<StoredSettings> for SettingsDto {
             file_transfer_prompt: s.file_transfer_prompt,
             relay_enabled: s.relay_enabled,
             relay_url: s.relay_url,
+            web_enabled: s.web_enabled,
+            web_port: s.web_port,
+            web_tls_mode: s.web_tls_mode.as_str().to_owned(),
+            web_tls_cert_path: s.web_tls_cert_path,
+            web_tls_key_path: s.web_tls_key_path,
         }
     }
 }
 
 impl From<SettingsDto> for StoredSettings {
     fn from(s: SettingsDto) -> Self {
+        let trim_opt = |v: Option<String>| {
+            v.and_then(|raw| {
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            })
+        };
         Self {
-            device_name: s.device_name.and_then(|v| {
-                let t = v.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.to_owned())
-                }
-            }),
-            download_directory: s.download_directory.and_then(|v| {
-                let t = v.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.to_owned())
-                }
-            }),
+            device_name: trim_opt(s.device_name),
+            download_directory: trim_opt(s.download_directory),
             pairing_notifications: s.pairing_notifications,
             file_notifications: s.file_notifications,
             message_notifications: s.message_notifications,
@@ -416,14 +448,16 @@ impl From<SettingsDto> for StoredSettings {
             background_on_close: s.background_on_close,
             file_transfer_prompt: s.file_transfer_prompt,
             relay_enabled: s.relay_enabled,
-            relay_url: s.relay_url.and_then(|v| {
-                let t = v.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.to_owned())
-                }
-            }),
+            relay_url: trim_opt(s.relay_url),
+            web_enabled: s.web_enabled,
+            web_port: if s.web_port >= 1024 {
+                s.web_port
+            } else {
+                DEFAULT_WEB_PORT
+            },
+            web_tls_mode: StoredWebTlsMode::parse(&s.web_tls_mode).unwrap_or(StoredWebTlsMode::Off),
+            web_tls_cert_path: trim_opt(s.web_tls_cert_path),
+            web_tls_key_path: trim_opt(s.web_tls_key_path),
         }
     }
 }
@@ -482,6 +516,8 @@ pub struct AppState {
     discovery: LanDiscoveryManager,
     preferred_port: u16,
     enable_mdns: bool,
+    web_static_dir: Mutex<PathBuf>,
+    web_module: Mutex<Option<Arc<WebServerModule>>>,
 }
 
 impl AppState {
@@ -581,7 +617,198 @@ impl AppState {
             discovery: LanDiscoveryManager::new(),
             preferred_port,
             enable_mdns,
+            web_static_dir: Mutex::new(default_web_static_dir()),
+            web_module: Mutex::new(None),
         }))
+    }
+
+    pub fn set_web_static_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.web_static_dir.lock() {
+            *guard = dir;
+        }
+    }
+
+    pub fn current_revision(&self) -> u64 {
+        self.service.change_hub().current_revision()
+    }
+
+    pub fn notify_discovery_changed(&self) {
+        self.service.notify_topic(ChangeTopic::DISCOVERY);
+    }
+
+    pub fn start_web_if_enabled(self: &Arc<Self>) {
+        if self.history_error.is_some() {
+            return;
+        }
+        let s = self.get_settings();
+        if !s.web_enabled {
+            return;
+        }
+        if let Err(err) = self.update_web_config(
+            true,
+            s.web_port,
+            &s.web_tls_mode,
+            s.web_tls_cert_path,
+            s.web_tls_key_path,
+        ) {
+            log_warn("win", format!("启动本地 Web 模式失败：{err}"));
+        }
+    }
+
+    pub fn web_status(&self) -> WebServerStatus {
+        if let Ok(guard) = self.web_module.lock() {
+            if let Some(module) = guard.as_ref() {
+                return module.status();
+            }
+        }
+        let s = self.get_settings();
+        let tls_mode = storage_tls_to_web(
+            StoredWebTlsMode::parse(&s.web_tls_mode).unwrap_or(StoredWebTlsMode::Off),
+        );
+        WebServerStatus {
+            enabled: s.web_enabled,
+            running: false,
+            scheme: if tls_mode == dropcat_web::WebTlsMode::Off {
+                "http".into()
+            } else {
+                "https".into()
+            },
+            port: s.web_port,
+            url: None,
+            tls_mode,
+            cert_fingerprint: None,
+            active_connections: 0,
+            last_error: None,
+        }
+    }
+
+    pub fn update_web_config(
+        self: &Arc<Self>,
+        enabled: bool,
+        port: u16,
+        tls_mode: &str,
+        cert_path: Option<String>,
+        key_path: Option<String>,
+    ) -> Result<WebServerStatus, String> {
+        let parsed_mode =
+            StoredWebTlsMode::parse(tls_mode).ok_or_else(|| "无效的 Web TLS 模式。".to_owned())?;
+        let clean_opt = |v: Option<String>| {
+            v.and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            })
+        };
+        let cert_clean = clean_opt(cert_path);
+        let key_clean = clean_opt(key_path);
+        let static_dir = self
+            .web_static_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_web_static_dir());
+        let config = WebServerConfig {
+            enabled,
+            port,
+            tls_mode: storage_tls_to_web(parsed_mode),
+            cert_path: cert_clean.as_ref().map(PathBuf::from),
+            key_path: key_clean.as_ref().map(PathBuf::from),
+            static_dir: static_dir.clone(),
+            data_dir: self.data_dir.clone(),
+        };
+
+        let status = if !enabled {
+            if let Ok(mut guard) = self.web_module.lock() {
+                if let Some(prev) = guard.take() {
+                    prev.stop();
+                }
+            }
+            WebServerStatus {
+                enabled: false,
+                running: false,
+                scheme: if parsed_mode == StoredWebTlsMode::Off {
+                    "http".into()
+                } else {
+                    "https".into()
+                },
+                port,
+                url: None,
+                tls_mode: storage_tls_to_web(parsed_mode),
+                cert_fingerprint: None,
+                active_connections: 0,
+                last_error: None,
+            }
+        } else {
+            let module = {
+                let mut guard = self
+                    .web_module
+                    .lock()
+                    .map_err(|_| "Web 模块状态锁不可用。".to_owned())?;
+                if let Some(existing) = guard.as_ref() {
+                    Arc::clone(existing)
+                } else {
+                    let uploads = UploadStore::new(self.data_dir.join("web-uploads"));
+                    let bridge = Arc::new(WindowsWebBridge(Arc::clone(self)));
+                    let controller = RuntimeController::new(
+                        Arc::clone(&bridge) as Arc<dyn RuntimeAccess>,
+                        bridge as Arc<dyn PlatformHostHooks>,
+                        uploads.clone(),
+                    );
+                    let backend = ControllerBackend::new(controller);
+                    let created = Arc::new(WebServerModule::new(
+                        backend,
+                        uploads,
+                        WebServerConfig::disabled(static_dir, self.data_dir.clone()),
+                    ));
+                    *guard = Some(Arc::clone(&created));
+                    created
+                }
+            };
+            module.apply_config(config)?
+        };
+
+        let existing = self
+            .service
+            .with_storage(|s| s.settings(), false)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let updated = StoredSettings {
+            web_enabled: enabled,
+            web_port: port,
+            web_tls_mode: parsed_mode,
+            web_tls_cert_path: cert_clean,
+            web_tls_key_path: key_clean,
+            ..existing
+        };
+        self.service
+            .with_storage(|s| s.save_settings(&updated), true)
+            .map_err(|e| format!("保存 Web 模式配置失败：{e}"))?;
+        Ok(status)
+    }
+
+    pub fn generate_web_self_signed_cert(&self) -> Result<SelfSignedCertInfo, String> {
+        generate_self_signed_cert(&self.data_dir)
+    }
+
+    pub fn create_web_bootstrap_url(&self) -> Result<String, String> {
+        let guard = self
+            .web_module
+            .lock()
+            .map_err(|_| "Web 模块状态锁不可用。".to_owned())?;
+        let module = guard
+            .as_ref()
+            .ok_or_else(|| "本地 Web 服务尚未启动，请先开启 Web 模式。".to_owned())?;
+        module.create_bootstrap_url()
+    }
+
+    pub fn revoke_web_sessions(&self) {
+        if let Ok(guard) = self.web_module.lock() {
+            if let Some(module) = guard.as_ref() {
+                module.revoke_all_sessions();
+            }
+        }
     }
 
     /// 请求在下次启动、任何数据库连接打开前重置加密历史。
@@ -652,6 +879,11 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        if let Ok(mut web_guard) = self.web_module.lock() {
+            if let Some(web) = web_guard.take() {
+                web.stop();
+            }
+        }
         self.discovery.stop();
         if let Ok(mut relay_guard) = self.relay.lock() {
             if let Some(relay) = relay_guard.take() {
@@ -810,6 +1042,15 @@ impl AppState {
             login_item_status: query_login_item_status(),
             firewall_hint: firewall_hint_text(),
             history_error: self.history_error.clone(),
+            total_unread: self
+                .service
+                .unread_summary(
+                    self.current_runtime()
+                        .map(|r| r.local_device_id().to_string())
+                        .as_deref(),
+                )
+                .map(|u| u.total_unread)
+                .unwrap_or(0),
         }
     }
 
@@ -898,6 +1139,7 @@ impl AppState {
                     latest_timestamp_ms: summary.map(|s| s.latest_timestamp_ms).unwrap_or(0),
                     latest_is_incoming: summary.map(|s| s.latest_is_incoming).unwrap_or(false),
                     incoming_count: summary.map(|s| s.incoming_count).unwrap_or(0),
+                    unread_count: summary.map(|s| s.unread_count).unwrap_or(0),
                 }
             })
             .collect();
@@ -1284,9 +1526,28 @@ impl AppState {
         })
     }
 
-    pub fn mark_conversation_read(&self, peer_id: &str) -> Result<bool, String> {
+    pub fn mark_conversation_read(
+        &self,
+        peer_id: &str,
+        cursor: Option<TimelineCursorDto>,
+    ) -> Result<bool, String> {
+        let stored_cursor = match cursor {
+            Some(c) => {
+                let kind = match c.kind.as_str() {
+                    "message" => StoredTimelineKind::Message,
+                    "file" => StoredTimelineKind::File,
+                    _ => return Err("已读游标类型无效。".into()),
+                };
+                Some(StoredTimelineCursor {
+                    created_at: c.created_at_ms,
+                    kind,
+                    id: c.id,
+                })
+            }
+            None => None,
+        };
         if let Some(rt) = self.current_runtime() {
-            rt.mark_conversation_read(peer_id)
+            rt.mark_conversation_read_through(peer_id, stored_cursor.as_ref())
                 .map_err(|e| e.to_string())?;
         } else {
             let now_ms = SystemTime::now()
@@ -1294,7 +1555,7 @@ impl AppState {
                 .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
             self.service
-                .mark_conversation_read(peer_id, now_ms)
+                .mark_conversation_read_through(peer_id, stored_cursor.as_ref(), now_ms)
                 .map_err(|e| e.to_string())?;
         }
         Ok(true)
@@ -1517,7 +1778,19 @@ impl AppState {
     }
 
     pub fn save_settings(&self, settings: SettingsDto) -> Result<bool, String> {
-        let stored = StoredSettings::from(settings);
+        let existing = self
+            .service
+            .with_storage(|s| s.settings(), false)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let mut stored = StoredSettings::from(settings);
+        // Web transport config is managed through `update_web_config` so general
+        // settings saves never accidentally reset active Web server settings.
+        stored.web_enabled = existing.web_enabled;
+        stored.web_port = existing.web_port;
+        stored.web_tls_mode = existing.web_tls_mode;
+        stored.web_tls_cert_path = existing.web_tls_cert_path;
+        stored.web_tls_key_path = existing.web_tls_key_path;
         let custom_name = stored.device_name.clone();
         let relay_enabled = stored.relay_enabled;
         let relay_url = stored.relay_url.clone();
@@ -1849,6 +2122,145 @@ fn file_kind_str(kind: StoredFileKind) -> &'static str {
         StoredFileKind::File => "file",
         StoredFileKind::Image => "image",
     }
+}
+
+struct WindowsWebBridge(Arc<AppState>);
+
+impl RuntimeAccess for WindowsWebBridge {
+    fn service(&self) -> Arc<CoreService> {
+        Arc::clone(&self.0.service)
+    }
+
+    fn runtime(&self) -> Option<Arc<LanRuntime>> {
+        self.0.current_runtime()
+    }
+
+    fn relay(&self) -> Option<Arc<RelayRuntime>> {
+        self.0.current_relay()
+    }
+}
+
+impl PlatformHostHooks for WindowsWebBridge {
+    fn identity_snapshot(&self) -> HostIdentitySnapshot {
+        let snap = self
+            .0
+            .identity_snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(IdentitySnapshot {
+                status: "failed".into(),
+                device_id: None,
+                protection_level: "unknown".into(),
+                detail: "身份状态锁不可用".into(),
+            });
+        HostIdentitySnapshot {
+            status: snap.status,
+            device_id: snap.device_id,
+            protection_level: snap.protection_level,
+            detail: snap.detail,
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.0.data_dir.clone()
+    }
+
+    fn default_download_dir(&self) -> PathBuf {
+        default_download_dir()
+    }
+
+    fn effective_download_dir(&self) -> PathBuf {
+        self.0.effective_download_dir()
+    }
+
+    fn log_file_path(&self) -> PathBuf {
+        self.0.log_file_path.clone()
+    }
+
+    fn history_error(&self) -> Option<String> {
+        self.0.history_error.clone()
+    }
+
+    fn login_item_status(&self) -> HostLoginItemStatus {
+        let s = query_login_item_status();
+        HostLoginItemStatus {
+            state: s.state,
+            label: s.label,
+        }
+    }
+
+    fn firewall_hint(&self) -> String {
+        firewall_hint_text()
+    }
+
+    fn discovered_candidates(&self) -> Vec<HostDiscoveredCandidate> {
+        self.0
+            .discovered_candidates()
+            .into_iter()
+            .map(|c| HostDiscoveredCandidate {
+                id: c.id,
+                display_name: c.display_name,
+                interface_description: c.interface_description,
+                address: c.address,
+                port: c.port,
+                source: c.source,
+                device_id_prefix: c.device_id_prefix,
+            })
+            .collect()
+    }
+
+    fn discovery_scan_plan(&self) -> Result<serde_json::Value, String> {
+        let plan = self.0.discovery_scan_plan()?;
+        serde_json::to_value(plan).map_err(|e| e.to_string())
+    }
+
+    fn on_pairing_mode_changed(&self, active: bool, listen_port: u16) {
+        if active {
+            if self.0.enable_mdns {
+                let name = resolve_display_name(&self.0.service);
+                let did_prefix = self
+                    .0
+                    .identity_snapshot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.device_id.as_ref().map(|id| id.chars().take(16).collect()));
+                let token = generate_session_token();
+                self.0.discovery.start(&name, listen_port, token, did_prefix);
+            }
+        } else {
+            self.0.discovery.stop();
+        }
+        self.0.notify_discovery_changed();
+    }
+
+    fn connect_pairing_override(&self, host: &str, port: u16) -> Option<Result<bool, String>> {
+        Some(self.0.connect_pairing(host, port))
+    }
+
+    fn reset_identity(&self) -> Result<HostIdentitySnapshot, String> {
+        let snap = self.0.reset_identity();
+        Ok(HostIdentitySnapshot {
+            status: snap.status,
+            device_id: snap.device_id,
+            protection_level: snap.protection_level,
+            detail: snap.detail,
+        })
+    }
+}
+
+fn default_web_static_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [dir.join("web-ui"), dir.join("resources").join("web-ui")] {
+                if candidate.join("index.html").is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("dist")
 }
 
 #[cfg(test)]

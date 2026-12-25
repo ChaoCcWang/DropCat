@@ -29,7 +29,16 @@ use crate::sticker::{
     MAX_STICKER_THUMB_BYTES,
 };
 
+use crate::change_hub::{ChangeHub, ChangeTopic};
 use crate::lan_runtime::{ActivePairingSnapshot, LanRuntime, ACTIVE_PAIRING_PHASE_IDLE};
+use crate::runtime_controller::{
+    storage_tls_to_web, ControllerBackend, HostDiscoveredCandidate, HostIdentitySnapshot,
+    PlatformHostHooks, RuntimeAccess, RuntimeController,
+};
+use dropcat_storage::WebTlsMode as StoredWebTlsMode;
+use dropcat_web::{
+    generate_self_signed_cert, UploadStore, WebServerConfig, WebServerModule,
+};
 use crate::pairing::{
     PairingAbortReason, PairingCandidate, PairingPhase, PairingSession, PairingVerifier,
     RateLimitConfig,
@@ -218,6 +227,15 @@ pub struct ConversationSummary {
     pub latest_timestamp_ms: i64,
     pub latest_is_incoming: bool,
     pub incoming_count: u64,
+    pub unread_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct UnreadSummary {
+    pub direct: std::collections::HashMap<String, u64>,
+    pub groups: std::collections::HashMap<String, u64>,
+    pub total_unread: u64,
+    pub revision: u64,
 }
 
 pub fn message_direction_code(direction: StoredDirection) -> u8 {
@@ -268,6 +286,7 @@ pub struct StoredDeviceSnapshot {
 
 struct ServiceState {
     storage: Storage,
+    change_hub: Arc<ChangeHub>,
     device_relay_can_forward: bool,
     device_avatar_revision: u64,
     pairing_window: u64,
@@ -278,11 +297,16 @@ struct ServiceState {
 
 impl ServiceState {
     fn record_change(&mut self) -> EventSequence {
+        self.record_change_with_topic(ChangeTopic::STATE)
+    }
+
+    fn record_change_with_topic(&mut self, topic: ChangeTopic) -> EventSequence {
         self.sequence = self.sequence.saturating_add(1);
         if self.event_sequences.len() >= EVENT_BUFFER_LIMIT {
             self.event_sequences.pop_front();
         }
         self.event_sequences.push_back(self.sequence);
+        self.change_hub.notify(topic);
         EventSequence(self.sequence)
     }
 
@@ -324,6 +348,7 @@ pub enum GroupRequest {
 /// 应用级核心服务：串行管理唯一的 SQLite 存储连接并维护单调事件序号。
 pub struct CoreService {
     state: Mutex<ServiceState>,
+    change_hub: Arc<ChangeHub>,
     markdown: Mutex<crate::markdown::Cache>,
     stickers: Mutex<StickerStore>,
     sticker_fs: Option<StickerFs>,
@@ -395,12 +420,15 @@ impl CoreService {
         let device_relay_can_forward = storage
             .device_relay_settings()
             .is_ok_and(|settings| settings.enabled && settings.intro_seen);
+        let change_hub = ChangeHub::new();
         Self {
+            change_hub: Arc::clone(&change_hub),
             markdown: Mutex::default(),
             stickers: Mutex::new(stickers),
             sticker_fs,
             state: Mutex::new(ServiceState {
                 storage,
+                change_hub,
                 device_relay_can_forward,
                 device_avatar_revision: 0,
                 pairing_window: 0,
@@ -412,6 +440,15 @@ impl CoreService {
                 ),
             }),
         }
+    }
+
+    /// Process-local lazy change hub. Zero allocations or forwarding when nobody is subscribed.
+    pub fn change_hub(&self) -> Arc<ChangeHub> {
+        Arc::clone(&self.change_hub)
+    }
+
+    pub fn notify_topic(&self, topic: ChangeTopic) -> u64 {
+        self.change_hub.notify(topic)
     }
 
     /// 进入配对模式（使用单调时钟计时，不受系统时间调整影响）。
@@ -1346,7 +1383,19 @@ impl CoreService {
         peer_id: &str,
         now_ms: i64,
     ) -> Result<Option<StoredReadState>, CoreError> {
-        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        self.mark_conversation_read_through(peer_id, None, now_ms)
+    }
+
+    /// Monotonically advances the read watermark for `peer_id` through an explicit
+    /// rendered cursor (or the latest visible incoming item if `cursor` is `None`).
+    /// Emits a `ChangeTopic::UNREAD` notification when the watermark actually advances.
+    pub fn mark_conversation_read_through(
+        &self,
+        peer_id: &str,
+        cursor: Option<&StoredTimelineCursor>,
+        now_ms: i64,
+    ) -> Result<Option<StoredReadState>, CoreError> {
+        let mut guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
         let Some(conv) = guard
             .storage
             .conversation_for_device(peer_id)
@@ -1354,25 +1403,120 @@ impl CoreService {
         else {
             return Ok(None);
         };
-        let Some(entry) = guard
-            .storage
-            .latest_incoming_timeline_entry(&conv.id)
-            .map_err(|_| CoreError::Unavailable)?
-        else {
-            return Ok(None);
+        let state = match cursor {
+            Some(c) => StoredReadState {
+                conversation_id: conv.id,
+                last_read_created_at: c.created_at,
+                last_read_kind: c.kind,
+                last_read_id: c.id.clone(),
+                updated_at: now_ms,
+            },
+            None => {
+                let Some(entry) = guard
+                    .storage
+                    .latest_incoming_timeline_entry(&conv.id)
+                    .map_err(|_| CoreError::Unavailable)?
+                else {
+                    return Ok(None);
+                };
+                StoredReadState {
+                    conversation_id: conv.id,
+                    last_read_created_at: entry.created_at(),
+                    last_read_kind: entry.kind(),
+                    last_read_id: entry.id().to_owned(),
+                    updated_at: now_ms,
+                }
+            }
         };
-        let state = StoredReadState {
-            conversation_id: conv.id,
-            last_read_created_at: entry.created_at(),
-            last_read_kind: entry.kind(),
-            last_read_id: entry.id().to_owned(),
-            updated_at: now_ms,
+        let changed = if cursor.is_some() {
+            guard
+                .storage
+                .advance_read_state(&state)
+                .map_err(|_| CoreError::Unavailable)?
+        } else {
+            let prev = guard
+                .storage
+                .read_state(&state.conversation_id)
+                .map_err(|_| CoreError::Unavailable)?;
+            guard
+                .storage
+                .set_read_state(&state)
+                .map_err(|_| CoreError::Unavailable)?;
+            prev.as_ref().is_none_or(|p| {
+                p.last_read_created_at != state.last_read_created_at
+                    || p.last_read_kind != state.last_read_kind
+                    || p.last_read_id != state.last_read_id
+            })
         };
+        if changed {
+            guard.record_change_with_topic(ChangeTopic::UNREAD.union(ChangeTopic::DEVICES));
+            Ok(Some(state))
+        } else if cursor.is_some() {
+            let persisted = guard
+                .storage
+                .read_state(&state.conversation_id)
+                .map_err(|_| CoreError::Unavailable)?;
+            Ok(persisted)
+        } else {
+            Ok(Some(state))
+        }
+    }
+
+    pub fn file_by_id(&self, file_id: &str) -> Result<Option<StoredFileRecord>, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
         guard
             .storage
-            .set_read_state(&state)
+            .file(file_id)
+            .map_err(|_| CoreError::Unavailable)
+    }
+
+    /// Authoritative unread counts across all direct conversations and active groups.
+    pub fn unread_summary(&self, local_device_id: Option<&str>) -> Result<UnreadSummary, CoreError> {
+        let guard = self.state.lock().map_err(|_| CoreError::Unavailable)?;
+        let devices = guard
+            .storage
+            .devices()
             .map_err(|_| CoreError::Unavailable)?;
-        Ok(Some(state))
+        let mut direct = std::collections::HashMap::new();
+        let mut total_unread: u64 = 0;
+        for dev in devices {
+            let Some(conv) = guard
+                .storage
+                .conversation_for_device(&dev.id)
+                .map_err(|_| CoreError::Unavailable)?
+            else {
+                continue;
+            };
+            let count = guard
+                .storage
+                .unread_count(&conv.id)
+                .map_err(|_| CoreError::Unavailable)?;
+            if count > 0 {
+                direct.insert(dev.id, count);
+                total_unread = total_unread.saturating_add(count);
+            }
+        }
+        let mut groups = std::collections::HashMap::new();
+        if let Some(local_id) = local_device_id {
+            if let Ok(group_list) = guard.storage.list_groups() {
+                for group in group_list {
+                    if let Ok((unread, _)) =
+                        guard.storage.group_unread_and_backfill_counts(&group.id, local_id)
+                    {
+                        if unread > 0 {
+                            groups.insert(group.id, unread);
+                            total_unread = total_unread.saturating_add(unread);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(UnreadSummary {
+            direct,
+            groups,
+            total_unread,
+            revision: self.change_hub.current_revision(),
+        })
     }
 
     pub fn read_state_for_peer(
@@ -1968,6 +2112,10 @@ impl CoreService {
                 .storage
                 .incoming_count(&conv.id)
                 .map_err(|_| CoreError::Unavailable)?;
+            let unread_count = guard
+                .storage
+                .unread_count(&conv.id)
+                .map_err(|_| CoreError::Unavailable)?;
             let (latest_ts, latest_preview, latest_is_incoming) = match latest {
                 Some(StoredTimelineEntry::Message(message)) => {
                     let preview = if message.recalled_at.is_some() {
@@ -1997,13 +2145,14 @@ impl CoreService {
                 }
                 None => (0, String::new(), false),
             };
-            if latest_ts > 0 || incoming_count > 0 {
+            if latest_ts > 0 || incoming_count > 0 || unread_count > 0 {
                 summaries.push(ConversationSummary {
                     device_id: dev.id,
                     latest_preview,
                     latest_timestamp_ms: latest_ts,
                     latest_is_incoming,
                     incoming_count,
+                    unread_count,
                 });
             }
         }
@@ -2203,11 +2352,134 @@ fn format_preview_text(raw: &str) -> String {
     out
 }
 
+struct FfiWebHostState {
+    data_dir: Mutex<PathBuf>,
+    static_dir: Mutex<PathBuf>,
+    default_download_dir: Mutex<PathBuf>,
+    log_file_path: Mutex<PathBuf>,
+    identity: Mutex<HostIdentitySnapshot>,
+    discovered_candidates: Mutex<Vec<HostDiscoveredCandidate>>,
+}
+
+impl FfiWebHostState {
+    fn new(db_path: &str) -> Arc<Self> {
+        let data_dir = Path::new(db_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let downloads = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|| data_dir.join("Downloads"));
+        Arc::new(Self {
+            log_file_path: Mutex::new(data_dir.join("logs").join("dropcat.log")),
+            static_dir: Mutex::new(data_dir.join("web-ui")),
+            data_dir: Mutex::new(data_dir),
+            default_download_dir: Mutex::new(downloads),
+            identity: Mutex::new(HostIdentitySnapshot {
+                status: "loading".into(),
+                device_id: None,
+                protection_level: "macOS Keychain".into(),
+                detail: String::new(),
+            }),
+            discovered_candidates: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+struct FfiRuntimeAccess {
+    service: Arc<CoreService>,
+    runtime: Arc<Mutex<Option<Arc<LanRuntime>>>>,
+    relay: Arc<Mutex<Option<Arc<RelayRuntime>>>>,
+}
+
+impl RuntimeAccess for FfiRuntimeAccess {
+    fn service(&self) -> Arc<CoreService> {
+        Arc::clone(&self.service)
+    }
+
+    fn runtime(&self) -> Option<Arc<LanRuntime>> {
+        self.runtime.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn relay(&self) -> Option<Arc<RelayRuntime>> {
+        self.relay.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+struct FfiHostHooks {
+    service: Arc<CoreService>,
+    state: Arc<FfiWebHostState>,
+}
+
+impl PlatformHostHooks for FfiHostHooks {
+    fn identity_snapshot(&self) -> HostIdentitySnapshot {
+        self.state
+            .identity
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(HostIdentitySnapshot {
+                status: "failed".into(),
+                device_id: None,
+                protection_level: "macOS Keychain".into(),
+                detail: "身份状态不可用".into(),
+            })
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.state
+            .data_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    fn default_download_dir(&self) -> PathBuf {
+        self.state
+            .default_download_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.data_dir())
+    }
+
+    fn effective_download_dir(&self) -> PathBuf {
+        let custom = self
+            .service
+            .with_storage(|s| s.settings(), false)
+            .ok()
+            .and_then(|(s, _)| s.download_directory);
+        if let Some(dir) = custom {
+            let pb = PathBuf::from(&dir);
+            if pb.is_dir() {
+                return pb;
+            }
+        }
+        self.default_download_dir()
+    }
+
+    fn log_file_path(&self) -> PathBuf {
+        self.state
+            .log_file_path
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.data_dir().join("dropcat.log"))
+    }
+
+    fn discovered_candidates(&self) -> Vec<HostDiscoveredCandidate> {
+        self.state
+            .discovered_candidates
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// 跨 FFI 暴露的不透明核心句柄；必须由 `dropcat_core_destroy` 释放。
 pub struct DropCatCoreHandle {
     service: Arc<CoreService>,
-    runtime: Mutex<Option<Arc<LanRuntime>>>,
-    relay: Mutex<Option<Arc<RelayRuntime>>>,
+    runtime: Arc<Mutex<Option<Arc<LanRuntime>>>>,
+    relay: Arc<Mutex<Option<Arc<RelayRuntime>>>>,
+    web_host: Arc<FfiWebHostState>,
+    web: Mutex<Option<Arc<WebServerModule>>>,
 }
 
 /// 创建核心句柄的结果码；与 `DropCatCore.h` 中的 `DROPCAT_CREATE_*` 保持一致。
@@ -2260,8 +2532,10 @@ unsafe fn create_core(
         CORE_CREATE_OK,
         Box::into_raw(Box::new(DropCatCoreHandle {
             service: Arc::new(service),
-            runtime: Mutex::new(None),
-            relay: Mutex::new(None),
+            runtime: Arc::new(Mutex::new(None)),
+            relay: Arc::new(Mutex::new(None)),
+            web_host: FfiWebHostState::new(path),
+            web: Mutex::new(None),
         })),
     )
 }
@@ -2310,6 +2584,11 @@ pub unsafe extern "C" fn dropcat_core_create_ex(
 pub unsafe extern "C" fn dropcat_core_destroy(handle: *mut DropCatCoreHandle) {
     if !handle.is_null() {
         let boxed = Box::from_raw(handle);
+        if let Ok(mut web_guard) = boxed.web.lock() {
+            if let Some(web) = web_guard.take() {
+                web.stop();
+            }
+        }
         if let Ok(mut relay_guard) = boxed.relay.lock() {
             if let Some(relay) = relay_guard.take() {
                 relay.stop();
@@ -4390,8 +4669,7 @@ pub unsafe extern "C" fn dropcat_core_save_settings(
         launch_at_login: launch_at_login != 0,
         background_on_close: background_on_close != 0,
         file_transfer_prompt: file_transfer_prompt != 0,
-        relay_enabled: existing.relay_enabled,
-        relay_url: existing.relay_url,
+        ..existing
     };
     let Ok((_, seq)) = handle
         .service
@@ -4892,6 +5170,517 @@ pub unsafe extern "C" fn dropcat_core_write_log(
         msg_str,
     );
     0
+}
+
+/// v2 conversation summaries including authoritative persisted `unread_count`.
+///
+/// # Safety
+/// `handle` and `callback` must be valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_conversation_summaries_v2(
+    handle: *const DropCatCoreHandle,
+    callback: Option<
+        extern "C" fn(*mut c_void, *const c_char, *const c_char, i64, u8, u64, u64),
+    >,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(handle), Some(callback)) = (handle.as_ref(), callback) else {
+        return -1;
+    };
+    let Ok(summaries) = handle.service.conversation_summaries() else {
+        return -2;
+    };
+    let rows: Result<Vec<_>, _> = summaries
+        .into_iter()
+        .map(|s| {
+            Ok((
+                CString::new(s.device_id)?,
+                CString::new(s.latest_preview)?,
+                s.latest_timestamp_ms,
+                u8::from(s.latest_is_incoming),
+                s.incoming_count,
+                s.unread_count,
+            ))
+        })
+        .collect::<Result<_, std::ffi::NulError>>();
+    let Ok(rows) = rows else {
+        return -3;
+    };
+    for (dev_id, preview, ts, is_inc, incoming_count, unread_count) in rows {
+        callback(
+            context,
+            dev_id.as_ptr(),
+            preview.as_ptr(),
+            ts,
+            is_inc,
+            incoming_count,
+            unread_count,
+        );
+    }
+    0
+}
+
+/// Monotonically advances the read watermark for `peer_id` through an optional explicit cursor.
+/// If `item_id` is NULL/empty, advances to the latest visible incoming timeline entry.
+/// `kind`: 1 = message, 2 = file.
+///
+/// # Safety
+/// `handle` and `peer_id` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_mark_conversation_read_cursor(
+    handle: *const DropCatCoreHandle,
+    peer_id: *const c_char,
+    created_at_ms: i64,
+    kind: u8,
+    item_id: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if peer_id.is_null() {
+        return -1;
+    }
+    let Ok(peer_str) = CStr::from_ptr(peer_id).to_str() else {
+        return -1;
+    };
+    let cursor = if !item_id.is_null() {
+        let Ok(id_str) = CStr::from_ptr(item_id).to_str() else {
+            return -1;
+        };
+        if id_str.is_empty() {
+            None
+        } else {
+            let tk = match kind {
+                1 => StoredTimelineKind::Message,
+                2 => StoredTimelineKind::File,
+                _ => return -1,
+            };
+            Some(StoredTimelineCursor {
+                created_at: created_at_ms,
+                kind: tk,
+                id: id_str.to_owned(),
+            })
+        }
+    } else {
+        None
+    };
+    if let Some(rt) = current_runtime(handle) {
+        return match rt.mark_conversation_read_through(peer_str, cursor.as_ref()) {
+            Ok(_) => 0,
+            Err(_) => -2,
+        };
+    }
+    let now_ms = crate::lan_runtime::current_unix_millis();
+    match handle
+        .service
+        .mark_conversation_read_through(peer_str, cursor.as_ref(), now_ms)
+    {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+fn ensure_web_module(handle: &DropCatCoreHandle) -> Result<Arc<WebServerModule>, String> {
+    let mut guard = handle
+        .web
+        .lock()
+        .map_err(|_| "Web 模块状态锁不可用。".to_owned())?;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    let data_dir = handle
+        .web_host
+        .data_dir
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let static_dir = handle
+        .web_host
+        .static_dir
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| data_dir.join("web-ui"));
+    let uploads = UploadStore::new(data_dir.join("web-uploads"));
+    let access: Arc<dyn RuntimeAccess> = Arc::new(FfiRuntimeAccess {
+        service: Arc::clone(&handle.service),
+        runtime: Arc::clone(&handle.runtime),
+        relay: Arc::clone(&handle.relay),
+    });
+    let hooks: Arc<dyn PlatformHostHooks> = Arc::new(FfiHostHooks {
+        service: Arc::clone(&handle.service),
+        state: Arc::clone(&handle.web_host),
+    });
+    let controller = RuntimeController::new(access, hooks, uploads.clone());
+    let backend = ControllerBackend::new(controller);
+    let module = Arc::new(WebServerModule::new(
+        backend,
+        uploads,
+        WebServerConfig::disabled(static_dir, data_dir),
+    ));
+    *guard = Some(Arc::clone(&module));
+    Ok(module)
+}
+
+fn invoke_str_callback(
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+    value: &str,
+) {
+    if let Some(cb) = callback {
+        if let Ok(c) = CString::new(value) {
+            cb(context, c.as_ptr());
+        }
+    }
+}
+
+/// Configures host paths & identity metadata used by the dynamic Web module on macOS.
+///
+/// # Safety
+/// `handle` must be valid; optional string pointers may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_web_set_host_state(
+    handle: *const DropCatCoreHandle,
+    static_dir: *const c_char,
+    data_dir: *const c_char,
+    download_dir: *const c_char,
+    log_path: *const c_char,
+    identity_json: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let set_path = |ptr: *const c_char, target: &Mutex<PathBuf>| {
+        if !ptr.is_null() {
+            if let Ok(s) = CStr::from_ptr(ptr).to_str() {
+                if !s.is_empty() {
+                    if let Ok(mut guard) = target.lock() {
+                        *guard = PathBuf::from(s);
+                    }
+                }
+            }
+        }
+    };
+    set_path(static_dir, &handle.web_host.static_dir);
+    set_path(data_dir, &handle.web_host.data_dir);
+    set_path(download_dir, &handle.web_host.default_download_dir);
+    set_path(log_path, &handle.web_host.log_file_path);
+    if !identity_json.is_null() {
+        if let Ok(raw) = CStr::from_ptr(identity_json).to_str() {
+            if let Ok(snap) = serde_json::from_str::<HostIdentitySnapshot>(raw) {
+                if let Ok(mut guard) = handle.web_host.identity.lock() {
+                    *guard = snap;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Updates the host's discovered Bonjour/AWDL candidate list for Web pairing UI and notifies
+/// lazy subscribers (zero work if Web is disabled or has 0 connected tabs).
+///
+/// # Safety
+/// `handle` and `candidates_json` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_web_set_discovered_candidates(
+    handle: *const DropCatCoreHandle,
+    candidates_json: *const c_char,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if candidates_json.is_null() {
+        return -1;
+    }
+    let Ok(raw) = CStr::from_ptr(candidates_json).to_str() else {
+        return -1;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<HostDiscoveredCandidate>>(raw) else {
+        return -1;
+    };
+    if let Ok(mut guard) = handle.web_host.discovered_candidates.lock() {
+        *guard = list;
+    }
+    handle.service.notify_topic(ChangeTopic::DISCOVERY);
+    0
+}
+
+/// Reads persisted Web mode settings as JSON via callback.
+///
+/// # Safety
+/// `handle` and `callback` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_get_web_settings(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Ok((s, _)) = handle.service.with_storage(|st| st.settings(), false) else {
+        return -2;
+    };
+    let payload = serde_json::json!({
+        "web_enabled": s.web_enabled,
+        "web_port": s.web_port,
+        "web_tls_mode": s.web_tls_mode.as_str(),
+        "web_tls_cert_path": s.web_tls_cert_path,
+        "web_tls_key_path": s.web_tls_key_path,
+    })
+    .to_string();
+    invoke_str_callback(callback, context, &payload);
+    0
+}
+
+/// Persists Web mode settings and dynamically starts, reconfigures, or stops the Web server.
+/// When `enabled == 0`, the dynamic Web module is stopped and unloaded (`None`).
+///
+/// # Safety
+/// `handle` must be valid; `tls_mode`, `cert_path`, `key_path` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_web_apply_config(
+    handle: *const DropCatCoreHandle,
+    enabled: u8,
+    port: u16,
+    tls_mode: *const c_char,
+    cert_path: *const c_char,
+    key_path: *const c_char,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let opt_str = |ptr: *const c_char| -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        CStr::from_ptr(ptr)
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let mode_str = opt_str(tls_mode).unwrap_or_else(|| "off".into());
+    let Some(parsed_mode) = StoredWebTlsMode::parse(&mode_str) else {
+        invoke_str_callback(callback, context, "无效的 Web TLS 模式。");
+        return -1;
+    };
+    let cert_str = opt_str(cert_path);
+    let key_str = opt_str(key_path);
+    let enabled_bool = enabled != 0;
+
+    let data_dir = handle
+        .web_host
+        .data_dir
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let static_dir = handle
+        .web_host
+        .static_dir
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| data_dir.join("web-ui"));
+
+    let config = WebServerConfig {
+        enabled: enabled_bool,
+        port,
+        tls_mode: storage_tls_to_web(parsed_mode),
+        cert_path: cert_str.as_ref().map(PathBuf::from),
+        key_path: key_str.as_ref().map(PathBuf::from),
+        static_dir,
+        data_dir,
+    };
+
+    let status = if !enabled_bool {
+        if let Ok(mut guard) = handle.web.lock() {
+            if let Some(prev) = guard.take() {
+                prev.stop();
+            }
+        }
+        dropcat_web::WebServerStatus {
+            enabled: false,
+            running: false,
+            scheme: if parsed_mode == StoredWebTlsMode::Off {
+                "http".into()
+            } else {
+                "https".into()
+            },
+            port,
+            url: None,
+            tls_mode: storage_tls_to_web(parsed_mode),
+            cert_fingerprint: None,
+            active_connections: 0,
+            last_error: None,
+        }
+    } else {
+        let module = match ensure_web_module(handle) {
+            Ok(m) => m,
+            Err(err) => {
+                invoke_str_callback(callback, context, &err);
+                return -2;
+            }
+        };
+        match module.apply_config(config) {
+            Ok(status) => status,
+            Err(err) => {
+                invoke_str_callback(callback, context, &err);
+                return -2;
+            }
+        }
+    };
+
+    let existing = handle
+        .service
+        .with_storage(|s| s.settings(), false)
+        .map(|(s, _)| s)
+        .unwrap_or_default();
+    let updated = dropcat_storage::Settings {
+        web_enabled: enabled_bool,
+        web_port: port,
+        web_tls_mode: parsed_mode,
+        web_tls_cert_path: cert_str,
+        web_tls_key_path: key_str,
+        ..existing
+    };
+    let _ = handle.service.with_storage(|s| s.save_settings(&updated), true);
+
+    if let Ok(json_str) = serde_json::to_string(&status) {
+        invoke_str_callback(callback, context, &json_str);
+    }
+    0
+}
+
+/// Queries live WebServerStatus as JSON without loading the Web module if disabled.
+///
+/// # Safety
+/// `handle` and `callback` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_web_status(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let status = if let Ok(guard) = handle.web.lock() {
+        if let Some(module) = guard.as_ref() {
+            module.status()
+        } else {
+            let s = handle
+                .service
+                .with_storage(|st| st.settings(), false)
+                .map(|(s, _)| s)
+                .unwrap_or_default();
+            dropcat_web::WebServerStatus {
+                enabled: s.web_enabled,
+                running: false,
+                scheme: if s.web_tls_mode == StoredWebTlsMode::Off {
+                    "http".into()
+                } else {
+                    "https".into()
+                },
+                port: s.web_port,
+                url: None,
+                tls_mode: storage_tls_to_web(s.web_tls_mode),
+                cert_fingerprint: None,
+                active_connections: 0,
+                last_error: None,
+            }
+        }
+    } else {
+        return -2;
+    };
+    if let Ok(json_str) = serde_json::to_string(&status) {
+        invoke_str_callback(callback, context, &json_str);
+    }
+    0
+}
+
+/// Issues a one-time short-lived browser launch URL (`{scheme}://127.0.0.1:{port}/#bootstrap={token}`).
+///
+/// # Safety
+/// `handle` and `callback` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_web_create_bootstrap_url(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let Ok(guard) = handle.web.lock() else {
+        return -2;
+    };
+    let Some(module) = guard.as_ref() else {
+        invoke_str_callback(callback, context, "本地 Web 服务尚未启动。");
+        return -2;
+    };
+    match module.create_bootstrap_url() {
+        Ok(url) => {
+            invoke_str_callback(callback, context, &url);
+            0
+        }
+        Err(err) => {
+            invoke_str_callback(callback, context, &err);
+            -2
+        }
+    }
+}
+
+/// Revokes all active Web session cookies and disconnects open WebSocket tabs.
+///
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_web_revoke_sessions(handle: *const DropCatCoreHandle) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    if let Ok(guard) = handle.web.lock() {
+        if let Some(module) = guard.as_ref() {
+            module.revoke_all_sessions();
+        }
+    }
+    0
+}
+
+/// Generates an independent local self-signed TLS certificate for WSS under `data_dir/web-tls/`.
+///
+/// # Safety
+/// `handle` and `callback` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn dropcat_core_web_generate_self_signed_cert(
+    handle: *const DropCatCoreHandle,
+    callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = handle.as_ref() else {
+        return -1;
+    };
+    let data_dir = handle
+        .web_host
+        .data_dir
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    match generate_self_signed_cert(&data_dir) {
+        Ok(info) => {
+            if let Ok(json_str) = serde_json::to_string(&info) {
+                invoke_str_callback(callback, context, &json_str);
+            }
+            0
+        }
+        Err(err) => {
+            invoke_str_callback(callback, context, &err);
+            -2
+        }
+    }
 }
 
 /// 查询当前配对模式状态（`*out_active = 1` 表示有效，`*out_remaining_ms` 为剩余毫秒）。
@@ -5615,6 +6404,14 @@ impl CoreService {
         let _ = self.ensure_sticker_on_disk(hash)?;
         let fs = self.require_sticker_fs()?;
         fs.read_thumb(hash).map_err(|_| CoreError::Unavailable)
+    }
+
+    /// Returns the original sticker bytes and MIME type without re-encoding (preserving GIF animation).
+    pub fn sticker_original_bytes(&self, hash_hex: &str) -> Result<(Vec<u8>, StickerMime), CoreError> {
+        let hash = StickerHash::parse_hex(hash_hex).ok_or(CoreError::InvalidInput)?;
+        let (blob_path, mime) = self.ensure_sticker_on_disk(hash)?;
+        let bytes = std::fs::read(&blob_path).map_err(|_| CoreError::Unavailable)?;
+        Ok((bytes, mime))
     }
 
     /// Creates a temporary file path with a supported image extension for
@@ -7993,8 +8790,10 @@ mod sticker_service_tests {
         let service = Arc::new(CoreService::open(&db, &key).unwrap());
         let handle = Box::into_raw(Box::new(DropCatCoreHandle {
             service: Arc::clone(&service),
-            runtime: Mutex::new(None),
-            relay: Mutex::new(None),
+            runtime: Arc::new(Mutex::new(None)),
+            relay: Arc::new(Mutex::new(None)),
+            web_host: FfiWebHostState::new(&db.to_string_lossy()),
+            web: Mutex::new(None),
         }));
 
         extern "C" fn collect_packs(context: *mut c_void, json: *const c_char) {

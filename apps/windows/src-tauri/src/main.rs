@@ -472,11 +472,78 @@ async fn timeline_page(
 async fn mark_conversation_read(
     state: State<'_, Arc<AppState>>,
     peer_id: String,
+    cursor: Option<TimelineCursorDto>,
 ) -> Result<bool, String> {
     let st = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || st.mark_conversation_read(&peer_id))
+    tauri::async_runtime::spawn_blocking(move || st.mark_conversation_read(&peer_id, cursor))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_web_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<dropcat_web::WebServerStatus, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || Ok(st.web_status()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_web_config(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+    port: u16,
+    tls_mode: String,
+    cert_path: Option<String>,
+    key_path: Option<String>,
+) -> Result<dropcat_web::WebServerStatus, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.update_web_config(enabled, port, &tls_mode, cert_path, key_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn generate_web_self_signed_cert(
+    state: State<'_, Arc<AppState>>,
+) -> Result<dropcat_web::SelfSignedCertInfo, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.generate_web_self_signed_cert())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn create_web_bootstrap_url(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.create_web_bootstrap_url())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_web_in_browser(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let st = Arc::clone(state.inner());
+    let url = tauri::async_runtime::spawn_blocking(move || st.create_web_bootstrap_url())
+        .await
+        .map_err(|e| e.to_string())??;
+    crate::platform::open_chat_url(&url)?;
+    Ok(url)
+}
+
+#[tauri::command]
+async fn revoke_web_sessions(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        st.revoke_web_sessions();
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1356,6 +1423,12 @@ fn main() {
             fetch_update_resource,
             get_settings,
             save_settings,
+            get_web_status,
+            update_web_config,
+            generate_web_self_signed_cert,
+            create_web_bootstrap_url,
+            open_web_in_browser,
+            revoke_web_sessions,
             get_device_relay_settings,
             update_device_relay_settings,
             test_relay_connection,
@@ -1384,13 +1457,27 @@ fn main() {
                 }
             }
 
-            // 2. 构建系统托盘（显示主窗口、开关配对模式、明确退出抛猫）
+            // 1.5 按需恢复本地 Web 模式（仅在配置已启用时动态加载服务）
+            if let Ok(res_dir) = app.path().resource_dir() {
+                let candidate = res_dir.join("web-ui");
+                if candidate.join("index.html").is_file() {
+                    state_for_setup.set_web_static_dir(candidate);
+                }
+            }
+            state_for_setup.start_web_if_enabled();
+
+            // 2. 构建系统托盘（显示主窗口、在浏览器打开、开关配对模式、明确退出抛猫）
             let show_item = MenuItem::with_id(app, "show", "显示抛猫主窗口", true, None::<&str>)?;
+            let open_web_item =
+                MenuItem::with_id(app, "open_web", "在浏览器中打开抛猫", true, None::<&str>)?;
             let pair_on =
                 MenuItem::with_id(app, "pair_on", "开启配对模式（3 分钟）", true, None::<&str>)?;
             let pair_off = MenuItem::with_id(app, "pair_off", "退出配对模式", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出抛猫", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &pair_on, &pair_off, &quit_item])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[&show_item, &open_web_item, &pair_on, &pair_off, &quit_item],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
@@ -1403,6 +1490,13 @@ fn main() {
             tray_builder
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
+                    "open_web" => {
+                        if let Ok(url) = st_tray.create_web_bootstrap_url() {
+                            let _ = crate::platform::open_chat_url(&url);
+                        } else {
+                            show_main_window(app);
+                        }
+                    }
                     "pair_on" => {
                         let _ = st_tray.enter_pairing_mode(180);
                         let _ = app.emit(
@@ -1464,17 +1558,26 @@ fn main() {
             std::thread::Builder::new()
                 .name("dropcat-win-events".into())
                 .spawn(move || {
-                    let mut last_seq = u64::MAX;
-                    let mut last_cand_count = usize::MAX;
+                    let mut last_rev = u64::MAX;
+                    let mut last_cand_key = String::new();
                     while !stop_poll.load(Ordering::SeqCst) {
-                        let seq = st_poll.current_sequence();
-                        let cand_count = st_poll.discovered_candidates().len();
-                        if seq != last_seq || cand_count != last_cand_count {
-                            last_seq = seq;
-                            last_cand_count = cand_count;
+                        let rev = st_poll.current_revision();
+                        let cand_key: String = st_poll
+                            .discovered_candidates()
+                            .into_iter()
+                            .map(|c| format!("{}|{}:{}", c.id, c.address, c.port))
+                            .collect::<Vec<_>>()
+                            .join(";");
+                        let cand_changed = cand_key != last_cand_key;
+                        if cand_changed {
+                            last_cand_key = cand_key;
+                            st_poll.notify_discovery_changed();
+                        }
+                        if rev != last_rev || cand_changed {
+                            last_rev = st_poll.current_revision();
                             let _ = handle_for_poll.emit(
                                 "dropcat-state-changed",
-                                StateChangedPayload { sequence: seq },
+                                StateChangedPayload { sequence: last_rev },
                             );
                         }
                         std::thread::sleep(Duration::from_millis(250));

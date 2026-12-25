@@ -794,4 +794,80 @@ int32_t dropcat_core_test_relay_connection(
 int32_t dropcat_core_init_log(const char *path);
 int32_t dropcat_core_write_log(uint8_t level, const char *tag, const char *message);
 
+// v2 会话摘要：包含运行时基于持久化已读水位计算的权威 unread_count。
+int32_t dropcat_core_conversation_summaries_v2(
+    const DropCatCoreHandle *handle,
+    void (*callback)(
+        void *context,
+        const char *device_id,
+        const char *latest_preview,
+        int64_t latest_timestamp_ms,
+        uint8_t latest_is_incoming,
+        uint64_t incoming_count,
+        uint64_t unread_count
+    ),
+    void *context
+);
+
+// 按精确游标单调推进已读水位（item_id 为 NULL 时退回最新入站项；kind: 1=message, 2=file）。
+int32_t dropcat_core_mark_conversation_read_cursor(
+    const DropCatCoreHandle *handle,
+    const char *peer_id,
+    int64_t created_at_ms,
+    uint8_t kind,
+    const char *item_id
+);
+
+// 动态 Web 模式宿主状态、发现候选与启停/证书/唤起/撤销接口。
+int32_t dropcat_core_web_set_host_state(
+    const DropCatCoreHandle *handle,
+    const char *static_dir,
+    const char *data_dir,
+    const char *download_dir,
+    const char *log_path,
+    const char *identity_json
+);
+
+int32_t dropcat_core_web_set_discovered_candidates(
+    const DropCatCoreHandle *handle,
+    const char *candidates_json
+);
+
+int32_t dropcat_core_get_web_settings(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *json_str),
+    void *context
+);
+
+int32_t dropcat_core_web_apply_config(
+    const DropCatCoreHandle *handle,
+    uint8_t enabled,
+    uint16_t port,
+    const char *tls_mode,
+    const char *cert_path,
+    const char *key_path,
+    void (*callback)(void *context, const char *status_or_error),
+    void *context
+);
+
+int32_t dropcat_core_web_status(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *status_json),
+    void *context
+);
+
+int32_t dropcat_core_web_create_bootstrap_url(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *url_or_error),
+    void *context
+);
+
+int32_t dropcat_core_web_revoke_sessions(const DropCatCoreHandle *handle);
+
+int32_t dropcat_core_web_generate_self_signed_cert(
+    const DropCatCoreHandle *handle,
+    void (*callback)(void *context, const char *info_or_error),
+    void *context
+);
+
 #endif

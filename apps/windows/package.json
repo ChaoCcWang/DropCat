@@ -1,11 +1,12 @@
 {
   "name": "dropcat-windows",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "vite build",
+    "build:watch": "vite build --watch",
     "test": "node --test test/shell.test.mjs",
     "check:windows": "npm run test && npm run build && cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc",
     "preview": "vite preview --host 127.0.0.1",

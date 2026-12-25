@@ -143,3 +143,43 @@ final class InMemoryDatabaseKeyStore: DatabaseKeyStore, @unchecked Sendable {
         return storedKey
     }
 }
+
+/// 隔离开发目录专用的文件密钥存储（0600），仅在显式指定 `DROPCAT_DATA_DIR` 时启用，
+/// 避免开发/验证实例读写生产钥匙串。
+final class FileDatabaseKeyStore: DatabaseKeyStore, @unchecked Sendable {
+    private let fileURL: URL
+    private let lock = NSLock()
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    func loadKey() throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+        return try Data(contentsOf: fileURL)
+    }
+
+    func saveKey(_ key: Data) throws {
+        try DatabaseKeyMaterial.validate(key)
+        lock.lock()
+        defer { lock.unlock() }
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try key.write(to: fileURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    }
+
+    func deleteKey() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            try FileManager.default.removeItem(at: fileURL)
+        }
+    }
+}

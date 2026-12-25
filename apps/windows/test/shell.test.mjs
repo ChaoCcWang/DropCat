@@ -8,6 +8,7 @@ import {
   formatBytes,
   formatDeviceTitle,
   formatMessageTime,
+  formatWebTabTitle,
   GITHUB_EXPANDED_ASSETS_URL,
   GITHUB_LATEST_MANIFEST_URL,
   GITHUB_LATEST_RELEASE_PAGE_URL,
@@ -36,6 +37,7 @@ import {
   orientedDimensions,
   stepZoom,
 } from '../src/image-viewer.js';
+import { createWebHost } from '../src/web-host.js';
 
 const flush = async () => {
   await new Promise((resolve) => setImmediate(resolve));
@@ -591,13 +593,25 @@ function createHarness(overrides = {}) {
       case 'reset_identity':
         state.snapshot.identity = { status: 'ready', device_id: 'ff'.repeat(32), protection_level: 'Windows DPAPI 用户级加密', detail: '' };
         return structuredClone(state.snapshot.identity);
+      case 'get_web_status':
+        return {
+          enabled: false,
+          running: false,
+          scheme: 'http',
+          port: 47891,
+          url: null,
+          tls_mode: 'off',
+          cert_fingerprint: null,
+          active_connections: 0,
+          last_error: null,
+        };
       default:
         throw new Error(`Unexpected command: ${cmd}`);
     }
   });
 
   const emit = (name, payload) => eventHandlers.get(name)?.({ payload });
-  const app = mountApp(root, { invoke, listen, window: win, fetch: overrides.fetch });
+  const app = mountApp(root, { invoke, listen, window: win, fetch: overrides.fetch, host: overrides.host });
   return { root, win, doc, state, calls, unlistened, emit, app };
 }
 
@@ -773,10 +787,12 @@ test('navigation flow (devices -> discovery -> chat -> settings), unauthenticate
   h.root.querySelector('button[data-action="settings"]').dispatch('click');
   await flush();
   assert.equal(h.root.querySelector('.page-host').dataset.page, 'settings');
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /抛猫（DropCat）/);
+  h.root.querySelector('button[data-action="toggle-device-details"]').dispatch('click');
+  await flush();
   const settingsHtml = h.root.querySelector('.page-scroll').innerHTML;
   assert.match(settingsHtml, /Windows DPAPI 用户级加密/);
   assert.match(settingsHtml, /DESKTOP-TEST/);
-  assert.match(settingsHtml, /抛猫（DropCat）/);
   // Reset identity button must NOT be shown when identity.status === 'ready'
   assert.doesNotMatch(settingsHtml, /重置身份/);
 
@@ -3156,12 +3172,25 @@ test('desktop and compact layout modes switch from top bar, persist, and toggle 
   // Listen port is not shown in the main top bar, and is displayed in Settings
   assert.doesNotMatch(h.root.querySelector('.window-topbar').innerHTML, /47890/);
 
-  // Opening settings in desktop mode hides the session sidebar and displays listen port
+  // Opening settings in desktop mode hides the session sidebar; technical device details start collapsed
   h.root.querySelector('button[data-action="settings"]').dispatch('click');
   await flush();
   assert.equal(h.root.querySelector('.sidebar-pane').innerHTML, '');
   assert.equal(h.root.querySelector('.sidebar-pane').dataset.collapsed, '1');
+  const detailsToggle = h.root.querySelector('button[data-action="toggle-device-details"]');
+  assert.ok(detailsToggle);
+  assert.equal(detailsToggle.getAttribute('aria-expanded'), 'false');
+  assert.match(detailsToggle.textContent, /监听端口 47890/);
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /网络接口与 IP/);
+  detailsToggle.dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('button[data-action="toggle-device-details"]').getAttribute('aria-expanded'), 'true');
   assert.match(h.root.querySelector('.page-scroll').innerHTML, /本机监听端口[\s\S]*47890/);
+  assert.match(h.root.querySelector('.page-scroll').innerHTML, /网络接口与 IP/);
+  h.root.querySelector('button[data-action="toggle-device-details"]').dispatch('click');
+  await flush();
+  assert.equal(h.root.querySelector('button[data-action="toggle-device-details"]').getAttribute('aria-expanded'), 'false');
+  assert.doesNotMatch(h.root.querySelector('.page-scroll').innerHTML, /网络接口与 IP/);
   h.root.querySelector('button[data-action="settings"]').dispatch('click');
   await flush();
   assert.match(h.root.querySelector('.sidebar-pane').innerHTML, /dev-online/);
@@ -3530,4 +3559,349 @@ test('ipv6_direct transport renders badge, supports manual switch, and hides rel
   assert.equal(h.root.querySelector('.chat-relay-banner'), null, 'ipv6_direct session hides relay 200 MiB banner');
 
   h.win.triggerBeforeUnload();
+});
+
+test('web mode: tab title, authoritative unread across reconnect without historical notification spam, and disconnect write lock', async () => {
+  assert.equal(formatWebTabTitle(0), '抛猫');
+  assert.equal(formatWebTabTitle(12), '(12) 抛猫');
+  assert.equal(formatWebTabTitle(99), '(99) 抛猫');
+  assert.equal(formatWebTabTitle(100), '(99+) 抛猫');
+
+  const webNotifs = [];
+  let webNotifEnabled = true;
+  let reconnectCalls = 0;
+  const host = {
+    mode: 'web',
+    connection: { state: 'connected', detail: '已连接本地抛猫服务' },
+    capabilities: {
+      mode: 'web',
+      native_file_picker: false,
+      open_in_explorer: false,
+      pick_directory: false,
+      launch_at_login: false,
+      window_layout: false,
+      native_updater: false,
+      browser_upload: true,
+      browser_notifications: true,
+    },
+    isBrowserNotificationsEnabled: () => webNotifEnabled,
+    notificationPermission: () => 'granted',
+    setBrowserNotificationsEnabled: async (enabled) => {
+      webNotifEnabled = enabled;
+      return { enabled, permission: 'granted' };
+    },
+    sendBrowserNotification: (item) => {
+      webNotifs.push(item);
+      return true;
+    },
+    reconnectNow: () => { reconnectCalls += 1; },
+  };
+
+  const h = createHarness({
+    host,
+    handlers: {
+      devices_snapshot() {
+        return h.state.devices.map((d) => ({ ...d }));
+      },
+      group_request(args) {
+        if (args.request.action === 'list') {
+          return {
+            groups: [{ id: 'g-1', name: '项目组', unread: h.state.groupUnread ?? 1, latest_preview: 'hi', latest_timestamp_ms: 10 }],
+            candidates: [],
+          };
+        }
+        return {};
+      },
+    },
+  });
+  h.state.devices[0].incoming_count = 2;
+  h.state.devices[0].unread_count = 2;
+  h.state.groupUnread = 1;
+
+  await h.app.ready;
+  await flush();
+  // Initial authoritative unread = 2 direct + 1 group = 3 -> "(3) 抛猫"
+  assert.equal(h.doc.title, '(3) 抛猫');
+  assert.equal(webNotifs.length, 0, 'initial load must not fire historical notifications');
+
+  // Open chat & write a draft, then disconnect local service.
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const textarea = h.root.querySelector('#chat-text');
+  textarea.value = '保留中的草稿';
+  textarea.dispatch('input');
+  await flush();
+
+  h.emit('dropcat-web-connection', { state: 'reconnecting', detail: '与本地服务断开', retryInSeconds: 2 });
+  await flush();
+
+  assert.ok(h.root.querySelector('.web-conn-banner'), 'shows local-service reconnecting banner');
+  assert.equal(h.root.querySelector('#send-message-button').disabled, true, 'disables send while disconnected');
+  assert.equal(h.root.querySelector('#chat-text').value, '保留中的草稿', 'preserves unsent draft across disconnect');
+  assert.equal(h.doc.title, '(1) 抛猫', 'preserves last confirmed unread title during disconnect (1 group unread)');
+
+  // Manual reconnect button delegates to host.reconnectNow().
+  h.root.querySelector('button[data-action="web-reconnect"]').dispatch('click');
+  assert.equal(reconnectCalls, 1);
+
+  // While disconnected, desktop read old messages and 1 new direct message arrived (group read too).
+  h.state.devices[0].incoming_count = 4;
+  h.state.devices[0].unread_count = 0;
+  h.state.devices[1].incoming_count = 1;
+  h.state.devices[1].unread_count = 1;
+  h.state.groupUnread = 0;
+
+  h.emit('dropcat-web-connection', { state: 'connected', reconnected: true, detail: '已连接本地抛猫服务' });
+  await flush();
+  await flush();
+
+  assert.equal(h.root.querySelector('.web-conn-banner'), null, 'banner clears on reconnect');
+  assert.equal(h.doc.title, '(1) 抛猫', 'reconciles authoritative unread count from client on reconnect');
+  assert.equal(webNotifs.length, 0, 'does not replay notifications for messages received during disconnect');
+
+  // While connected, a new message on non-active peer triggers independent Web notification.
+  h.state.devices[1].incoming_count = 2;
+  h.state.devices[1].unread_count = 2;
+  h.emit('dropcat-state-changed', { sequence: 99 });
+  await flush();
+  await flush();
+  assert.equal(h.doc.title, '(2) 抛猫');
+  assert.equal(webNotifs.length, 1, 'fires independent browser notification for live incoming message');
+
+  // Settings in Web mode shows independent browser notification toggle & hides desktop-only controls.
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  const settingsHtml = h.root.querySelector('.page-scroll').innerHTML;
+  assert.match(settingsHtml, /启用浏览器系统通知/);
+  assert.doesNotMatch(settingsHtml, /data-setting="launch_at_login"/);
+  assert.doesNotMatch(settingsHtml, /data-action="open-log"/);
+
+  h.win.triggerBeforeUnload();
+});
+
+test('desktop settings copy browser link generates a fresh bootstrap key only on click', async (t) => {
+  let issuedCount = 0;
+  let webRunning = false;
+  const copied = [];
+  const h = createHarness({
+    handlers: {
+      get_web_status: () => ({
+        enabled: webRunning,
+        running: webRunning,
+        port: 47891,
+        tls_mode: 'off',
+        url: webRunning ? 'http://127.0.0.1:47891' : null,
+        active_connections: 0,
+      }),
+      create_web_bootstrap_url: () => {
+        issuedCount += 1;
+        return `http://127.0.0.1:47891/#bootstrap=key-${issuedCount}`;
+      },
+    },
+  });
+  h.win.navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
+  const heldTimeouts = new Map();
+  let heldTimerId = 1;
+  const origSetTimeout = h.win.setTimeout.bind(h.win);
+  const origClearTimeout = h.win.clearTimeout.bind(h.win);
+  h.win.setTimeout = (fn, ms) => {
+    if (ms >= 1000) {
+      const id = heldTimerId++;
+      heldTimeouts.set(id, fn);
+      return id;
+    }
+    return origSetTimeout(fn, ms);
+  };
+  h.win.clearTimeout = (id) => {
+    if (heldTimeouts.delete(id)) return;
+    origClearTimeout(id);
+  };
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+
+  // Stopped state: copy button disabled, no key generated
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  await flush();
+  let copyBtn = h.root.querySelector('button[data-action="web-copy-link"]');
+  assert.ok(copyBtn);
+  assert.equal(copyBtn.disabled, true);
+  assert.equal(issuedCount, 0);
+
+  // Running state: opening settings still does not pre-generate a key
+  webRunning = true;
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  h.root.querySelector('button[data-action="settings"]').dispatch('click');
+  await flush();
+  await flush();
+  copyBtn = h.root.querySelector('button[data-action="web-copy-link"]');
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(issuedCount, 0);
+
+  // Clicking generates a fresh one-time key and writes it to clipboard
+  copyBtn.dispatch('click');
+  await flush();
+  await flush();
+  assert.equal(issuedCount, 1);
+  assert.deepEqual(copied, ['http://127.0.0.1:47891/#bootstrap=key-1']);
+  assert.match(h.root.querySelector('.toast-host').textContent, /已复制浏览器链接/);
+
+  // Clicking again generates a new key
+  h.root.querySelector('button[data-action="web-copy-link"]').dispatch('click');
+  await flush();
+  await flush();
+  assert.equal(issuedCount, 2);
+  assert.deepEqual(copied, [
+    'http://127.0.0.1:47891/#bootstrap=key-1',
+    'http://127.0.0.1:47891/#bootstrap=key-2',
+  ]);
+});
+
+test('Web in-page image viewer supports initial selection, zoom/rotate/pan, clipboard copy, download, and close without overwriting tab title', async (t) => {
+  const doc = new FakeNode('#document', null);
+  doc.title = '(3) 抛猫';
+  doc.body = new FakeNode('body', doc);
+  doc.appendChild(doc.body);
+  const downloads = [];
+  let drawnCanvas = false;
+  doc.createElement = (tag) => {
+    const el = new FakeNode(tag, doc);
+    if (tag === 'a') {
+      el.click = () => { downloads.push({ href: el.href, download: el.download }); };
+    }
+    if (tag === 'canvas') {
+      el.getContext = () => ({
+        drawImage() { drawnCanvas = true; },
+      });
+      el.toBlob = (cb, mime) => cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type: mime || 'image/png' }));
+    }
+    return el;
+  };
+  doc.getElementBounds = (node) => (node.className === 'iv-stage'
+    ? { left: 0, top: 0, width: 900, height: 600 }
+    : null);
+
+  const createdUrls = [];
+  const revokedUrls = [];
+  const clipboardWrites = [];
+  class FakeClipboardItem {
+    constructor(data) { this.data = data; }
+  }
+  const winListeners = new Map();
+  const win = {
+    document: doc,
+    location: { protocol: 'http:', host: '127.0.0.1:47891', pathname: '/', search: '', hash: '' },
+    navigator: {
+      clipboard: {
+        write: async (items) => {
+          for (const item of items) {
+            const blob = await item.data['image/png'];
+            clipboardWrites.push({ type: blob.type, size: blob.size });
+          }
+        },
+      },
+    },
+    ClipboardItem: FakeClipboardItem,
+    URL: {
+      createObjectURL(blob) {
+        const u = `blob:http://127.0.0.1:47891/${createdUrls.length + 1}-${blob.type}`;
+        createdUrls.push(u);
+        return u;
+      },
+      revokeObjectURL(u) { revokedUrls.push(u); },
+    },
+    createImageBitmap: async (blob) => ({
+      width: blob.type === 'image/jpeg' ? 1600 : 800,
+      height: blob.type === 'image/jpeg' ? 1200 : 600,
+      close() {},
+    }),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
+    setTimeout(fn, ms) {
+      if (ms >= 1000) return 999;
+      return setImmediate(fn);
+    },
+    clearTimeout(id) { if (id !== 999) clearImmediate(id); },
+  };
+
+  const host = createWebHost({
+    window: win,
+    fetch: async (url) => {
+      if (url.includes('/media/file/img-2')) {
+        return { ok: true, blob: async () => new Blob([new Uint8Array(2048)], { type: 'image/jpeg' }) };
+      }
+      return { ok: true, blob: async () => new Blob([new Uint8Array(1024)], { type: 'image/png' }) };
+    },
+  });
+  t.after(() => host.close());
+
+  const items = [
+    { file_id: 'img-1', file_name: 'one.png', local_path: 'web-file:img-1', total_bytes: 1024, created_at_ms: 1000 },
+    { file_id: 'img-2', file_name: 'two.jpg', local_path: 'web-file:img-2', total_bytes: 2048, created_at_ms: 2000 },
+  ];
+
+  await host.invoke('open_image_viewer', { items, initialFileId: 'img-2' });
+  await flush();
+  await flush();
+
+  const modal = doc.body.querySelector('.web-image-modal-backdrop');
+  assert.ok(modal, 'opens in-page image viewer modal');
+  assert.equal(doc.title, '(3) 抛猫', 'embedded modal preserves main browser tab unread title');
+  assert.match(modal.querySelector('.iv-topbar').innerHTML, /two\.jpg/, 'selects requested initialFileId');
+  assert.match(modal.querySelector('.iv-topbar').innerHTML, /1600 × 1200/, 'reads real image dimensions');
+  assert.match(modal.querySelector('.iv-topbar').innerHTML, /2 \/ 2/);
+  assert.ok(!modal.querySelector('button[data-action="open-folder"]'), 'hides native open-folder button in Web mode');
+  assert.ok(modal.querySelector('button[data-action="close"]'), 'renders close button in modal topbar');
+
+  // Zoom in, zoom out, actual size, rotate, and pan produce valid CSS transforms with no NaN.
+  modal.querySelector('button[data-action="actual"]').dispatch('click');
+  const canvasItem = modal.querySelector('.iv-canvas-item');
+  assert.equal(canvasItem.style.width, '1600px');
+  assert.equal(canvasItem.style.height, '1200px');
+  assert.match(canvasItem.style.transform, /scale\(1\)/);
+  assert.doesNotMatch(canvasItem.style.transform, /NaN/);
+
+  modal.querySelector('button[data-action="zoom-in"]').dispatch('click');
+  assert.match(modal.querySelector('.iv-zoom-pill').textContent, /125%/);
+  assert.match(canvasItem.style.transform, /scale\(1\.25\)/);
+  assert.doesNotMatch(canvasItem.style.transform, /NaN/);
+
+  modal.querySelector('button[data-action="zoom-out"]').dispatch('click');
+  assert.match(modal.querySelector('.iv-zoom-pill').textContent, /100%/);
+
+  modal.querySelector('button[data-action="rotate-right"]').dispatch('click');
+  assert.match(canvasItem.style.transform, /rotate\(90deg\)/);
+
+  // Copy JPEG image converts via canvas to image/png and writes clipboard.
+  modal.querySelector('button[data-action="copy"]').dispatch('click');
+  await flush();
+  await flush();
+  assert.equal(drawnCanvas, true);
+  assert.equal(clipboardWrites.length, 1);
+  assert.equal(clipboardWrites[0].type, 'image/png');
+  assert.match(modal.querySelector('.iv-toast-host').textContent, /已复制图片/);
+
+  // Download image uses file download endpoint and preserves file_name.
+  modal.querySelector('button[data-action="save"]').dispatch('click');
+  await flush();
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].href, '/api/v1/files/img-2/download');
+  assert.equal(downloads[0].download, 'two.jpg');
+  assert.match(modal.querySelector('.iv-toast-host').textContent, /已开始下载图片/);
+
+  // Embedded viewer does not suppress browser context menu.
+  const ctxEvent = modal.querySelector('.image-viewer-shell').dispatch('contextmenu');
+  assert.equal(ctxEvent.defaultPrevented, false);
+
+  // Closing removes modal and revokes object URLs.
+  modal.querySelector('button[data-action="close"]').dispatch('click');
+  await flush();
+  assert.equal(doc.body.querySelector('.web-image-modal-backdrop'), null);
+  assert.deepEqual(revokedUrls, createdUrls);
+
+  host.close();
 });

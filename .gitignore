@@ -4,6 +4,7 @@
 **/dist/
 **/build/
 **/release-dist-local/
+**/release-dist/
 /.openssl-win64/
 **/DerivedData/
 *.xcuserstate

@@ -134,6 +134,79 @@ struct SystemKeychainIdentityBackend: KeychainIdentityBackend {
     }
 }
 
+/// 隔离开发目录专用的非持久 Keychain 后端：通过内存 `SecKey` 与目录内 0600 文件保存 P-256 私钥，
+/// 仅在显式指定 `DROPCAT_DATA_DIR` 时使用，不接触生产钥匙串。
+final class FileBackedIdentityBackend: KeychainIdentityBackend, @unchecked Sendable {
+    private let keyFileURL: URL
+    private let lock = NSLock()
+
+    init(keyFileURL: URL) {
+        self.keyFileURL = keyFileURL
+    }
+
+    func loadPrivateKey(tag: Data) throws -> SecKey? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: keyFileURL.path) else {
+            return nil
+        }
+        let raw = try Data(contentsOf: keyFileURL)
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrKeySizeInBits as String: 256,
+        ]
+        var error: Unmanaged<CFError>?
+        guard let key = SecKeyCreateWithData(raw as CFData, attrs as CFDictionary, &error) else {
+            let msg = error?.takeRetainedValue().localizedDescription ?? "无法解码隔离身份密钥"
+            throw DeviceIdentityError.keyMissingOrInaccessible(msg)
+        }
+        return key
+    }
+
+    func createPrivateKey(tag: Data, preferSecureEnclave: Bool) throws -> (SecKey, IdentityProtectionLevel) {
+        lock.lock()
+        defer { lock.unlock() }
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+            kSecAttrIsPermanent as String: false,
+        ]
+        var error: Unmanaged<CFError>?
+        guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error) else {
+            let msg = error?.takeRetainedValue().localizedDescription ?? "无法创建隔离 P-256 密钥"
+            throw DeviceIdentityError.keyMissingOrInaccessible(msg)
+        }
+        guard let raw = SecKeyCopyExternalRepresentation(key, &error) as Data? else {
+            let msg = error?.takeRetainedValue().localizedDescription ?? "无法序列化隔离 P-256 密钥"
+            throw DeviceIdentityError.storageFailed(msg)
+        }
+        try FileManager.default.createDirectory(
+            at: keyFileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try raw.write(to: keyFileURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFileURL.path)
+        return (key, .softwareKeychain)
+    }
+
+    func deletePrivateKey(tag: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if FileManager.default.fileExists(atPath: keyFileURL.path) {
+            try FileManager.default.removeItem(at: keyFileURL)
+        }
+    }
+
+    func exportUncompressedPublicKey(from privateKey: SecKey) throws -> Data {
+        try SystemKeychainIdentityBackend().exportUncompressedPublicKey(from: privateKey)
+    }
+
+    func signSHA256DER(message: Data, with privateKey: SecKey) throws -> Data {
+        try SystemKeychainIdentityBackend().signSHA256DER(message: message, with: privateKey)
+    }
+}
+
 /// 负责初始化、校验与使用本机长期设备身份。
 /// 元数据文件仅保存公开的 SHA-256 指纹，用于检测私钥丢失或被静默替换，绝不保存私钥。
 final class DeviceIdentityStore: @unchecked Sendable {

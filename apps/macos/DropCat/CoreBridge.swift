@@ -739,6 +739,95 @@ struct DeviceConversationSummary: Equatable, Sendable {
     let latestTimestampMs: Int64
     let latestIsIncoming: Bool
     let incomingCount: UInt64
+    let unreadCount: UInt64
+
+    init(
+        deviceId: String,
+        latestPreview: String,
+        latestTimestampMs: Int64,
+        latestIsIncoming: Bool,
+        incomingCount: UInt64,
+        unreadCount: UInt64 = 0
+    ) {
+        self.deviceId = deviceId
+        self.latestPreview = latestPreview
+        self.latestTimestampMs = latestTimestampMs
+        self.latestIsIncoming = latestIsIncoming
+        self.incomingCount = incomingCount
+        self.unreadCount = unreadCount
+    }
+}
+
+struct WebModeSettingsModel: Equatable, Codable, Sendable {
+    var webEnabled: Bool
+    var webPort: UInt16
+    var webTlsMode: String
+    var webTlsCertPath: String?
+    var webTlsKeyPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case webEnabled = "web_enabled"
+        case webPort = "web_port"
+        case webTlsMode = "web_tls_mode"
+        case webTlsCertPath = "web_tls_cert_path"
+        case webTlsKeyPath = "web_tls_key_path"
+    }
+
+    static let defaults = WebModeSettingsModel(
+        webEnabled: false,
+        webPort: 47891,
+        webTlsMode: "off",
+        webTlsCertPath: nil,
+        webTlsKeyPath: nil
+    )
+}
+
+struct WebServerStatusModel: Equatable, Codable, Sendable {
+    var enabled: Bool
+    var running: Bool
+    var scheme: String
+    var port: UInt16
+    var url: String?
+    var tlsMode: String
+    var certFingerprint: String?
+    var activeConnections: Int
+    var lastError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, running, scheme, port, url
+        case tlsMode = "tls_mode"
+        case certFingerprint = "cert_fingerprint"
+        case activeConnections = "active_connections"
+        case lastError = "last_error"
+    }
+
+    static let disabled = WebServerStatusModel(
+        enabled: false,
+        running: false,
+        scheme: "http",
+        port: 47891,
+        url: nil,
+        tlsMode: "off",
+        certFingerprint: nil,
+        activeConnections: 0,
+        lastError: nil
+    )
+}
+
+struct WebModeError: Error, Equatable, Sendable {
+    let message: String
+}
+
+struct WebSelfSignedCertInfo: Equatable, Codable, Sendable {
+    let certPath: String
+    let keyPath: String
+    let fingerprintSha256: String
+
+    enum CodingKeys: String, CodingKey {
+        case certPath = "cert_path"
+        case keyPath = "key_path"
+        case fingerprintSha256 = "fingerprint_sha256"
+    }
 }
 
 private let externalIdentitySignCallback: DropCatExternalSignFn = { context, msg, msgLen, outSig, outCap, outLen in
@@ -1379,14 +1468,15 @@ private final class ConversationSummariesReceiver {
     var summaries: [DeviceConversationSummary] = []
 }
 
-private let receiveConversationSummary: @convention(c) (
+private let receiveConversationSummaryV2: @convention(c) (
     UnsafeMutableRawPointer?,
     UnsafePointer<CChar>?,
     UnsafePointer<CChar>?,
     Int64,
     UInt8,
+    UInt64,
     UInt64
-) -> Void = { context, devId, preview, ts, isInc, count in
+) -> Void = { context, devId, preview, ts, isInc, incomingCount, unreadCount in
     guard let context, let devId, let preview else { return }
     Unmanaged<ConversationSummariesReceiver>.fromOpaque(context).takeUnretainedValue().summaries.append(
         DeviceConversationSummary(
@@ -1394,9 +1484,20 @@ private let receiveConversationSummary: @convention(c) (
             latestPreview: String(cString: preview),
             latestTimestampMs: ts,
             latestIsIncoming: isInc != 0,
-            incomingCount: count
+            incomingCount: incomingCount,
+            unreadCount: unreadCount
         )
     )
+}
+
+private final class CStringReceiver {
+    var value: String?
+}
+
+private let receiveCString: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void = {
+    context, strPtr in
+    guard let context, let strPtr else { return }
+    Unmanaged<CStringReceiver>.fromOpaque(context).takeUnretainedValue().value = String(cString: strPtr)
 }
 
 private final class DiscoveryPlanReceiver {
@@ -2027,13 +2128,28 @@ private final class SerialCoreHandle: @unchecked Sendable {
         }
     }
 
-    func markConversationRead(path: String, peerId: String) -> Bool {
+    func markConversationRead(
+        path: String,
+        peerId: String,
+        cursor: (createdAtMs: Int64, kind: UInt8, id: String)? = nil
+    ) -> Bool {
         queue.sync {
             guard let active = ensureOpenLocked(path: path) else {
                 return false
             }
             return peerId.withCString { peerPtr in
-                dropcat_core_mark_conversation_read(active, peerPtr) == 0
+                if let cursor {
+                    return cursor.id.withCString { idPtr in
+                        dropcat_core_mark_conversation_read_cursor(
+                            active,
+                            peerPtr,
+                            cursor.createdAtMs,
+                            cursor.kind,
+                            idPtr
+                        ) == 0
+                    }
+                }
+                return dropcat_core_mark_conversation_read_cursor(active, peerPtr, 0, 0, nil) == 0
             }
         }
     }
@@ -2528,9 +2644,158 @@ private final class SerialCoreHandle: @unchecked Sendable {
             let receiver = ConversationSummariesReceiver()
             let context = Unmanaged.passUnretained(receiver).toOpaque()
             let code = withExtendedLifetime(receiver) {
-                dropcat_core_conversation_summaries(active, receiveConversationSummary, context)
+                dropcat_core_conversation_summaries_v2(active, receiveConversationSummaryV2, context)
             }
             return code == 0 ? receiver.summaries : nil
+        }
+    }
+
+    func webSetHostState(
+        path: String,
+        staticDir: String,
+        dataDir: String,
+        downloadDir: String,
+        logPath: String,
+        identityJson: String
+    ) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return }
+            staticDir.withCString { sPtr in
+                dataDir.withCString { dPtr in
+                    downloadDir.withCString { dlPtr in
+                        logPath.withCString { lPtr in
+                            identityJson.withCString { iPtr in
+                                _ = dropcat_core_web_set_host_state(active, sPtr, dPtr, dlPtr, lPtr, iPtr)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func webSetDiscoveredCandidates(path: String, candidatesJson: String) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return }
+            candidatesJson.withCString { ptr in
+                _ = dropcat_core_web_set_discovered_candidates(active, ptr)
+            }
+        }
+    }
+
+    func webSettings(path: String) -> WebModeSettingsModel {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return .defaults }
+            let receiver = CStringReceiver()
+            let ctx = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_get_web_settings(active, receiveCString, ctx)
+            }
+            guard code == 0, let raw = receiver.value?.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(WebModeSettingsModel.self, from: raw) else {
+                return .defaults
+            }
+            return decoded
+        }
+    }
+
+    func webStatus(path: String) -> WebServerStatusModel {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return .disabled }
+            let receiver = CStringReceiver()
+            let ctx = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_web_status(active, receiveCString, ctx)
+            }
+            guard code == 0, let raw = receiver.value?.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(WebServerStatusModel.self, from: raw) else {
+                return .disabled
+            }
+            return decoded
+        }
+    }
+
+    func webApplyConfig(path: String, settings: WebModeSettingsModel) -> Result<WebServerStatusModel, WebModeError> {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return .failure(WebModeError(message: "核心存储尚未初始化。"))
+            }
+            let receiver = CStringReceiver()
+            let ctx = Unmanaged.passUnretained(receiver).toOpaque()
+            let code: Int32 = withExtendedLifetime(receiver) {
+                settings.webTlsMode.withCString { modePtr in
+                    let callWithKey: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32 = { certPtr, keyPtr in
+                        dropcat_core_web_apply_config(
+                            active,
+                            settings.webEnabled ? 1 : 0,
+                            settings.webPort,
+                            modePtr,
+                            certPtr,
+                            keyPtr,
+                            receiveCString,
+                            ctx
+                        )
+                    }
+                    if let cert = settings.webTlsCertPath, !cert.isEmpty {
+                        return cert.withCString { certPtr in
+                            if let key = settings.webTlsKeyPath, !key.isEmpty {
+                                return key.withCString { keyPtr in callWithKey(certPtr, keyPtr) }
+                            }
+                            return callWithKey(certPtr, nil)
+                        }
+                    } else if let key = settings.webTlsKeyPath, !key.isEmpty {
+                        return key.withCString { keyPtr in callWithKey(nil, keyPtr) }
+                    }
+                    return callWithKey(nil, nil)
+                }
+            }
+            if code == 0, let raw = receiver.value?.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(WebServerStatusModel.self, from: raw) {
+                return .success(decoded)
+            }
+            return .failure(WebModeError(message: receiver.value ?? "无法更新本地 Web 模式配置。"))
+        }
+    }
+
+    func webCreateBootstrapUrl(path: String) -> Result<String, WebModeError> {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return .failure(WebModeError(message: "核心存储尚未初始化。"))
+            }
+            let receiver = CStringReceiver()
+            let ctx = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_web_create_bootstrap_url(active, receiveCString, ctx)
+            }
+            if code == 0, let url = receiver.value, !url.isEmpty {
+                return .success(url)
+            }
+            return .failure(WebModeError(message: receiver.value ?? "无法生成浏览器启动地址。"))
+        }
+    }
+
+    func webRevokeSessions(path: String) {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else { return }
+            _ = dropcat_core_web_revoke_sessions(active)
+        }
+    }
+
+    func webGenerateSelfSignedCert(path: String) -> Result<WebSelfSignedCertInfo, WebModeError> {
+        queue.sync {
+            guard let active = ensureOpenLocked(path: path) else {
+                return .failure(WebModeError(message: "核心存储尚未初始化。"))
+            }
+            let receiver = CStringReceiver()
+            let ctx = Unmanaged.passUnretained(receiver).toOpaque()
+            let code = withExtendedLifetime(receiver) {
+                dropcat_core_web_generate_self_signed_cert(active, receiveCString, ctx)
+            }
+            if code == 0, let raw = receiver.value?.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(WebSelfSignedCertInfo.self, from: raw) {
+                return .success(decoded)
+            }
+            return .failure(WebModeError(message: receiver.value ?? "无法生成本地自签证书。"))
         }
     }
 
@@ -2670,7 +2935,12 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var pairingModeActive = false
     @Published private(set) var pairingRemainingSeconds = 0
     @Published private(set) var discoveryScanPlan: DiscoveryScanPlanState = .idle
-    @Published private(set) var discoveredCandidates: [DiscoveredCandidate] = []
+    @Published private(set) var discoveredCandidates: [DiscoveredCandidate] = [] {
+        didSet {
+            guard webStatus.running, discoveredCandidates != oldValue else { return }
+            syncWebDiscoveredCandidates(discoveredCandidates)
+        }
+    }
     @Published private(set) var discoveryStatus: LanDiscoveryStatus = .idle
     @Published private(set) var listenPort: UInt16 = 0
     @Published private(set) var activePairing: ActivePairingState = .idle
@@ -2714,6 +2984,10 @@ final class CoreBridge: ObservableObject {
     @Published private(set) var downloadDirectoryNotice: String?
     @Published private(set) var awdlP2PEnabled: Bool
     @Published private(set) var awdlState: AwdlTransportState = .idle
+    @Published private(set) var webSettings: WebModeSettingsModel = .defaults
+    @Published private(set) var webStatus: WebServerStatusModel = .disabled
+    @Published private(set) var webConfigError: String?
+    @Published private(set) var isUpdatingWebConfig = false
 
     var totalUnreadCount: Int {
         unreadCounts.values.reduce(0, +)
@@ -2726,6 +3000,28 @@ final class CoreBridge: ObservableObject {
     /// 本机设备 ID 前缀，供配对模式页面与对端核对。
     var localDeviceIDPrefix: String? { localDeviceIdPrefix }
 
+    /// 开发/验证隔离数据目录（`DROPCAT_DATA_DIR`）；未设置时使用真实 Application Support 与 Keychain。
+    nonisolated static var isolatedDataDirectoryOverride: URL? {
+        guard let raw = ProcessInfo.processInfo.environment["DROPCAT_DATA_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: raw, isDirectory: true)
+    }
+
+    private nonisolated static func makeDefaultDeviceIdentityStore(in directory: URL) -> DeviceIdentityStore {
+        let metadataURL = directory.appendingPathComponent("identity-fingerprint.txt")
+        if isolatedDataDirectoryOverride != nil {
+            let keyFileURL = directory.appendingPathComponent(".dev-identity.key")
+            return DeviceIdentityStore(
+                backend: FileBackedIdentityBackend(keyFileURL: keyFileURL),
+                metadataURL: metadataURL
+            )
+        }
+        return DeviceIdentityStore(metadataURL: metadataURL)
+    }
+
     /// 测试进程内共享固定密钥，避免真实 Keychain 交互，同时允许跨 CoreBridge
     /// 实例重新打开同一个临时数据库。生产环境始终使用 Keychain。
     private static let defaultDatabaseKeyStore: DatabaseKeyStore = {
@@ -2733,6 +3029,9 @@ final class CoreBridge: ObservableObject {
             return InMemoryDatabaseKeyStore(
                 initialKey: Data(repeating: 0x37, count: DatabaseKeyMaterial.length)
             )
+        }
+        if let isolated = isolatedDataDirectoryOverride {
+            return FileDatabaseKeyStore(fileURL: isolated.appendingPathComponent(".dev-history.key"))
         }
         return KeychainDatabaseKeyStore()
     }()
@@ -3187,6 +3486,7 @@ final class CoreBridge: ObservableObject {
             startupSettingsTask = Task { [weak self] in
                 guard let self, self.generation == currentGeneration, !Task.isCancelled else { return }
                 await self.refreshSettings()
+                await self.restoreWebModeIfEnabled()
             }
             systemAvatarTask = Task { [weak self] in
                 await self?.refreshSystemDeviceAvatar()
@@ -3244,8 +3544,7 @@ final class CoreBridge: ObservableObject {
                     store = identityStore
                 } else {
                     let directory = try Self.defaultAppSupportDirectory()
-                    let metadataURL = directory.appendingPathComponent("identity-fingerprint.txt")
-                    store = DeviceIdentityStore(metadataURL: metadataURL)
+                    store = Self.makeDefaultDeviceIdentityStore(in: directory)
                 }
                 return (store, store.loadOrInitialize())
             } catch {
@@ -3255,6 +3554,9 @@ final class CoreBridge: ObservableObject {
 
         guard runtimeGeneration == currentGeneration, !Task.isCancelled else { return false }
         localIdentity = identityState
+        Task { [weak self] in
+            await self?.syncWebHostState()
+        }
 
         guard let store = resolvedStore, case .ready(let identity) = identityState else {
             listenPort = 0
@@ -3530,6 +3832,13 @@ final class CoreBridge: ObservableObject {
             )
             return directory
         }
+        if let isolated = isolatedDataDirectoryOverride {
+            try FileManager.default.createDirectory(
+                at: isolated,
+                withIntermediateDirectories: true
+            )
+            return isolated
+        }
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -3743,8 +4052,7 @@ final class CoreBridge: ObservableObject {
                         identityStore = store
                     } else {
                         let directory = try Self.defaultAppSupportDirectory()
-                        let metadataURL = directory.appendingPathComponent("identity-fingerprint.txt")
-                        identityStore = DeviceIdentityStore(metadataURL: metadataURL)
+                        identityStore = Self.makeDefaultDeviceIdentityStore(in: directory)
                     }
                     return identityStore.loadOrInitialize()
                 } catch {
@@ -3754,6 +4062,9 @@ final class CoreBridge: ObservableObject {
             guard let self, self.identityGeneration == currentGeneration, !Task.isCancelled else { return }
             self.localIdentity = state
             self.identityWorker = nil
+            Task { [weak self] in
+                await self?.syncWebHostState()
+            }
         }
     }
 
@@ -4499,18 +4810,32 @@ final class CoreBridge: ObservableObject {
         if let summary = conversationSummaries[peerId] {
             lastReadIncomingCounts[peerId] = summary.incomingCount
         }
-        if unreadCounts[peerId] != nil {
+        let hadUnread = unreadCounts[peerId] != nil
+        if hadUnread {
             unreadCounts.removeValue(forKey: peerId)
             updateDockBadge()
         }
-        guard chatNeedsReadReceipt else { return }
+        let latestIncomingCursor: (createdAtMs: Int64, kind: UInt8, id: String)? = chatTimeline
+            .reversed()
+            .compactMap { item -> (Int64, UInt8, String)? in
+                switch item {
+                case .message(let msg) where msg.direction == .incoming && msg.recalledAtMs == nil:
+                    return (msg.createdAtMs, 1, msg.messageId)
+                case .file(let file) where file.direction == .incoming && file.recalledAtMs == nil:
+                    return (file.createdAtMs, 2, file.fileId)
+                default:
+                    return nil
+                }
+            }
+            .first
+        guard chatNeedsReadReceipt || (hadUnread && latestIncomingCursor != nil) else { return }
         chatNeedsReadReceipt = false
         let handle = coreHandle
         let databaseURL = activeDatabaseURL
         // The FFI uses a serialized DB queue and may wait on a write lock.
         Task.detached(priority: .utility) {
             if let path = try? Self.resolveDatabaseURL(databaseURL) {
-                _ = handle.markConversationRead(path: path.path, peerId: peerId)
+                _ = handle.markConversationRead(path: path.path, peerId: peerId, cursor: latestIncomingCursor)
             }
         }
     }
@@ -4538,73 +4863,32 @@ final class CoreBridge: ObservableObject {
             conversationSummaries = nextMap
         }
 
-        if !summariesInitialized {
-            // 首次加载时把已有历史消息初始化为已读，避免重启后老历史误报未读红点。
-            for item in summaries {
-                lastReadIncomingCounts[item.deviceId] = item.incomingCount
-                lastNotifiedIncomingCounts[item.deviceId] = item.incomingCount
-            }
-            summariesInitialized = true
-            updateDockBadge()
-            return
-        }
-
-        var nextUnread = unreadCounts
-        // 清理已清空记录的设备
-        for peerId in Array(nextUnread.keys) {
-            if nextMap[peerId] == nil {
-                nextUnread.removeValue(forKey: peerId)
-                lastReadIncomingCounts[peerId] = 0
-                lastNotifiedIncomingCounts[peerId] = 0
-            }
-        }
-
+        let firstLoad = !summariesInitialized
+        var nextUnread: [String: Int] = [:]
         for item in summaries {
             let peerId = item.deviceId
-            let prevNotified = lastNotifiedIncomingCounts[peerId] ?? 0
-            // 若历史曾被清空导致计数变小，回正基线
-            if item.incomingCount < prevNotified {
-                // A recall lowers incoming_count without clearing history.
-                // Shift the read baseline down with it instead of treating the
-                // drop as a reset, which would hide still-unread messages.
-                let decrease = prevNotified - item.incomingCount
-                let currentBase = lastReadIncomingCounts[peerId] ?? 0
-                let readBase = currentBase > decrease ? currentBase - decrease : 0
-                lastReadIncomingCounts[peerId] = readBase
-                lastNotifiedIncomingCounts[peerId] = item.incomingCount
-                if item.incomingCount == 0 && item.latestTimestampMs == 0 {
-                    nextUnread.removeValue(forKey: peerId)
-                } else {
-                    let delta = item.incomingCount > readBase ? Int(item.incomingCount - readBase) : 0
-                    if delta > 0 {
-                        nextUnread[peerId] = delta
-                    } else {
-                        nextUnread.removeValue(forKey: peerId)
-                    }
-                }
-                continue
-            }
+            let prevNotified = lastNotifiedIncomingCounts[peerId] ?? item.incomingCount
+            let authoritativeUnread = Int(min(item.unreadCount, UInt64(Int.max)))
+            let isActivePeer = isChatWindowActive && chatHasLoadedTimeline && selectedChatPeerId == peerId
 
-            if isChatWindowActive && chatHasLoadedTimeline && selectedChatPeerId == peerId {
-                lastReadIncomingCounts[peerId] = item.incomingCount
-                nextUnread.removeValue(forKey: peerId)
-            } else {
-                let readBase = lastReadIncomingCounts[peerId] ?? 0
-                let delta = item.incomingCount > readBase ? Int(item.incomingCount - readBase) : 0
-                if delta > 0 {
-                    nextUnread[peerId] = delta
+            if authoritativeUnread > 0 {
+                if isActivePeer {
+                    markActiveChatRead()
                 } else {
-                    nextUnread.removeValue(forKey: peerId)
+                    nextUnread[peerId] = authoritativeUnread
                 }
             }
 
-            if item.incomingCount > prevNotified {
-                lastNotifiedIncomingCounts[peerId] = item.incomingCount
+            if !firstLoad && !isActivePeer && item.incomingCount > prevNotified {
                 let peerName = displayNameForPeer(peerId)
                 let preview = item.latestPreview.isEmpty ? "收到新消息" : item.latestPreview
                 notifyIncomingMessage(peerId: peerId, peerName: peerName, preview: preview)
             }
+            lastNotifiedIncomingCounts[peerId] = item.incomingCount
+            lastReadIncomingCounts[peerId] = item.incomingCount >= item.unreadCount
+                ? item.incomingCount - item.unreadCount : 0
         }
+        summariesInitialized = true
 
         if unreadCounts != nextUnread {
             unreadCounts = nextUnread
@@ -4615,11 +4899,8 @@ final class CoreBridge: ObservableObject {
     private func notifyIncomingMessage(peerId: String, peerName: String, preview: String) {
         let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || NSClassFromString("XCTestCase") != nil
-        guard !isRunningTests, let app = NSApp else { return }
+        guard !isRunningTests, NSApp != nil else { return }
         if appSettings.messageNotifications {
-            if !app.isActive {
-                app.requestUserAttention(.informationalRequest)
-            }
             MacSystemIntegration.postLocalNotification(
                 title: "来自 \(peerName) 的新消息",
                 body: preview,
@@ -5475,6 +5756,7 @@ final class CoreBridge: ObservableObject {
             downloadDirectoryNotice = nil
         }
         _ = await saveSettings(updated, databaseURL: databaseURL)
+        await syncWebHostState()
     }
 
     func refreshNetwork() {
@@ -5514,6 +5796,261 @@ final class CoreBridge: ObservableObject {
                 }
             }
         }
+    }
+
+    private static func resolveWebStaticDirectory() -> String {
+        if isolatedDataDirectoryOverride != nil,
+           let raw = ProcessInfo.processInfo.environment["DROPCAT_WEB_STATIC_DIR"]?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            let envDir = URL(fileURLWithPath: raw, isDirectory: true)
+            if FileManager.default.fileExists(atPath: envDir.appendingPathComponent("index.html").path) {
+                return envDir.path
+            }
+        }
+        if let bundleWeb = Bundle.main.resourceURL?.appendingPathComponent("web-ui"),
+           FileManager.default.fileExists(atPath: bundleWeb.appendingPathComponent("index.html").path) {
+            return bundleWeb.path
+        }
+        let devDist = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("apps/windows/dist")
+        return devDist.path
+    }
+
+    private func buildIdentityJsonForWeb() -> String {
+        var payload: [String: Any] = [
+            "status": "loading",
+            "protection_level": "macOS Keychain",
+            "detail": "",
+        ]
+        switch localIdentity {
+        case .loading:
+            break
+        case .ready(let id):
+            payload["status"] = "ready"
+            payload["device_id"] = id.deviceId
+            payload["protection_level"] = id.protectionLevel == .secureEnclave
+                ? "Apple Secure Enclave" : "macOS Keychain"
+        case .keyUnavailable(let expected, let detail):
+            payload["status"] = "key_unavailable"
+            if let expected { payload["device_id"] = expected }
+            payload["detail"] = detail
+        case .failed(let detail):
+            payload["status"] = "failed"
+            payload["detail"] = detail
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return json
+    }
+
+    func syncWebHostState() async {
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        let staticDir = Self.resolveWebStaticDirectory()
+        let downloadDir = effectiveDownloadDirectoryURL.path
+        let logPath = logFileURL.path
+        let identityJson = buildIdentityJsonForWeb()
+        await Task.detached(priority: .utility) {
+            guard let path = try? Self.resolveDatabaseURL(dbURL) else { return }
+            let dataDir = path.deletingLastPathComponent().path
+            handle.webSetHostState(
+                path: path.path,
+                staticDir: staticDir,
+                dataDir: dataDir,
+                downloadDir: downloadDir,
+                logPath: logPath,
+                identityJson: identityJson
+            )
+        }.value
+    }
+
+    private func syncWebDiscoveredCandidates(_ candidates: [DiscoveredCandidate]) {
+        let items: [[String: Any]] = candidates.map { c in
+            var dict: [String: Any] = [
+                "id": c.id,
+                "display_name": c.displayName,
+                "interface_description": c.interfaceDescription,
+                "address": c.serviceName ?? c.interfaceDescription,
+                "port": 0,
+                "source": c.source.rawValue,
+            ]
+            if let prefix = c.deviceIdPrefix {
+                dict["device_id_prefix"] = prefix
+            }
+            return dict
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: items),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        Task.detached(priority: .utility) {
+            if let path = try? Self.resolveDatabaseURL(dbURL) {
+                handle.webSetDiscoveredCandidates(path: path.path, candidatesJson: json)
+            }
+        }
+    }
+
+    func restoreWebModeIfEnabled() async {
+        await syncWebHostState()
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        let (loaded, currentStatus) = await Task.detached(priority: .utility) { () -> (WebModeSettingsModel, WebServerStatusModel) in
+            guard let path = try? Self.resolveDatabaseURL(dbURL) else {
+                return (.defaults, .disabled)
+            }
+            var s = handle.webSettings(path: path.path)
+            let env = ProcessInfo.processInfo.environment
+            if Self.isolatedDataDirectoryOverride != nil,
+               env["DROPCAT_WEB_AUTO_START"] == "1" {
+                s.webEnabled = true
+                if let portText = env["DROPCAT_WEB_PORT"],
+                   let port = UInt16(portText), port > 0 {
+                    s.webPort = port
+                }
+            }
+            var finalStatus: WebServerStatusModel
+            if s.webEnabled {
+                switch handle.webApplyConfig(path: path.path, settings: s) {
+                case .success(let st): finalStatus = st
+                case .failure(let err):
+                    var failed = handle.webStatus(path: path.path)
+                    failed.lastError = err.message
+                    finalStatus = failed
+                }
+            } else {
+                finalStatus = handle.webStatus(path: path.path)
+            }
+            if Self.isolatedDataDirectoryOverride != nil,
+               finalStatus.running,
+               let outPath = env["DROPCAT_WEB_BOOTSTRAP_FILE"]?
+                   .trimmingCharacters(in: .whitespacesAndNewlines),
+               !outPath.isEmpty {
+                if case .success(let bootstrapUrl) = handle.webCreateBootstrapUrl(path: path.path) {
+                    let outURL = URL(fileURLWithPath: outPath)
+                    try? FileManager.default.createDirectory(
+                        at: outURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try? (bootstrapUrl + "\n").write(to: outURL, atomically: true, encoding: .utf8)
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outURL.path)
+                }
+            }
+            return (s, finalStatus)
+        }.value
+        webSettings = loaded
+        webStatus = currentStatus
+        webConfigError = currentStatus.lastError
+    }
+
+    func refreshWebModeStatus() async {
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        let (s, st) = await Task.detached(priority: .utility) { () -> (WebModeSettingsModel, WebServerStatusModel) in
+            guard let path = try? Self.resolveDatabaseURL(dbURL) else { return (.defaults, .disabled) }
+            return (handle.webSettings(path: path.path), handle.webStatus(path: path.path))
+        }.value
+        webSettings = s
+        webStatus = st
+    }
+
+    @discardableResult
+    func applyWebConfig(_ next: WebModeSettingsModel) async -> Bool {
+        isUpdatingWebConfig = true
+        webConfigError = nil
+        defer { isUpdatingWebConfig = false }
+        await syncWebHostState()
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<WebServerStatusModel, WebModeError> in
+            guard let path = try? Self.resolveDatabaseURL(dbURL) else {
+                return .failure(WebModeError(message: "无法解析本地数据目录。"))
+            }
+            return handle.webApplyConfig(path: path.path, settings: next)
+        }.value
+        switch result {
+        case .success(let status):
+            webSettings = next
+            webStatus = status
+            webConfigError = nil
+            return true
+        case .failure(let err):
+            webConfigError = err.message
+            await refreshWebModeStatus()
+            return false
+        }
+    }
+
+    func generateWebSelfSignedCert() async -> WebSelfSignedCertInfo? {
+        isUpdatingWebConfig = true
+        webConfigError = nil
+        defer { isUpdatingWebConfig = false }
+        await syncWebHostState()
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<WebSelfSignedCertInfo, WebModeError> in
+            guard let path = try? Self.resolveDatabaseURL(dbURL) else {
+                return .failure(WebModeError(message: "无法解析本地数据目录。"))
+            }
+            return handle.webGenerateSelfSignedCert(path: path.path)
+        }.value
+        switch result {
+        case .success(let info):
+            webStatus.certFingerprint = info.fingerprintSha256
+            return info
+        case .failure(let err):
+            webConfigError = err.message
+            return nil
+        }
+    }
+
+    private func createWebBootstrapURL() async -> String? {
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<String, WebModeError> in
+            guard let path = try? Self.resolveDatabaseURL(dbURL) else {
+                return .failure(WebModeError(message: "无法解析本地数据目录。"))
+            }
+            return handle.webCreateBootstrapUrl(path: path.path)
+        }.value
+        switch result {
+        case .success(let rawUrl):
+            webConfigError = nil
+            return rawUrl
+        case .failure(let err):
+            webConfigError = err.message
+            return nil
+        }
+    }
+
+    func openWebInBrowser() async {
+        guard let rawUrl = await createWebBootstrapURL(), let url = URL(string: rawUrl) else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    @discardableResult
+    func copyWebLink() async -> Bool {
+        guard let rawUrl = await createWebBootstrapURL() else {
+            return false
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(rawUrl, forType: .string)
+    }
+
+    func revokeWebSessions() async {
+        let handle = coreHandle
+        let dbURL = activeDatabaseURL
+        await Task.detached(priority: .userInitiated) {
+            if let path = try? Self.resolveDatabaseURL(dbURL) {
+                handle.webRevokeSessions(path: path.path)
+            }
+        }.value
+        await refreshWebModeStatus()
     }
 
     func stop() {

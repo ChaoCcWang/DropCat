@@ -141,20 +141,22 @@ jobs:
           cargo tree --locked --manifest-path crates/dropcat-core/Cargo.toml | grep -F 'openssl-src'
           echo "Vendored OpenSSL is configured to build without NASM."
 
-      - name: Run Rust storage and core unit tests
+      - name: Run Rust storage, web, and core unit tests
         shell: bash
         run: |
           set -euo pipefail
           cargo test --locked --manifest-path crates/dropcat-storage/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-web/Cargo.toml
           cargo test --locked --manifest-path crates/dropcat-core/Cargo.toml
 
-      - name: Install Windows frontend dependencies and run tests
+      - name: Install Windows frontend dependencies, test, and build
         working-directory: apps/windows
         shell: bash
         run: |
           set -euo pipefail
           npm ci
           npm test
+          npm run build
 
       - name: Run Windows Tauri backend tests
         shell: bash
