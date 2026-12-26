@@ -148,6 +148,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
+            crates/dropcat-web -> target
             crates/dropcat-core -> target
 
       # rusqlite 使用 bundled-sqlcipher-vendored-openssl；确认依赖树走 openssl-src，

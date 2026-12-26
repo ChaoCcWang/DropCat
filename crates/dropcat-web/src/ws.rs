@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -13,6 +13,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::auth::AuthState;
 use crate::backend::WebRuntimeBackend;
+use crate::http::{PrefixedStream, WebStream};
 use crate::WS_PROTOCOL_VERSION;
 
 const WS_READ_TIMEOUT: Duration = Duration::from_millis(25);
@@ -189,19 +190,20 @@ struct WsRequestEnvelope {
     params: Value,
 }
 
-pub fn run_websocket_connection<S>(
-    stream: S,
-    raw_tcp: TcpStream,
+pub fn run_websocket_connection(
+    stream: PrefixedStream<WebStream>,
     backend: Arc<dyn WebRuntimeBackend>,
     auth: Arc<AuthState>,
     session_id: String,
     hub: Arc<LazySubscriptionHub>,
     server_stop: Arc<AtomicBool>,
-) where
-    S: Read + Write,
-{
-    let _ = raw_tcp.set_read_timeout(Some(WS_READ_TIMEOUT));
-    let _ = raw_tcp.set_write_timeout(Some(Duration::from_secs(10)));
+) {
+    let tcp = stream.inner().tcp_stream();
+    let _ = tcp.set_read_timeout(Some(WS_READ_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    let Ok(shutdown_clone) = tcp.try_clone() else {
+        return;
+    };
 
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(4 * 1024 * 1024);
@@ -209,10 +211,6 @@ pub fn run_websocket_connection<S>(
 
     let mut ws = WebSocket::from_raw_socket(stream, Role::Server, Some(config));
     let initial_epoch = auth.revocation_epoch();
-
-    let Ok(shutdown_clone) = raw_tcp.try_clone() else {
-        return;
-    };
     let (client_id, outbound_rx) = hub.register(shutdown_clone);
 
     let hello = json!({

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthState;
 use crate::backend::{UploadStore, WebRuntimeBackend};
-use crate::http::{handle_connection, HttpContext};
+use crate::http::{handle_connection, HttpContext, WebStream};
 use crate::tls::{
     generate_self_signed_cert, self_signed_paths, validate_custom_pem, WebTlsMode,
 };
@@ -309,18 +309,15 @@ impl WebServerModule {
                     let _ = thread::Builder::new()
                         .name("dropcat-web-conn".into())
                         .spawn(move || {
-                            let Ok(raw_tcp) = stream.try_clone() else {
-                                return;
-                            };
-                            if let Some(tls_cfg) = conn_tls {
+                            let web_stream = if let Some(tls_cfg) = conn_tls {
                                 let Ok(server_conn) = ServerConnection::new(tls_cfg) else {
                                     return;
                                 };
-                                let tls_stream = StreamOwned::new(server_conn, stream);
-                                handle_connection(tls_stream, raw_tcp, conn_ctx);
+                                WebStream::Tls(Box::new(StreamOwned::new(server_conn, stream)))
                             } else {
-                                handle_connection(stream, raw_tcp, conn_ctx);
-                            }
+                                WebStream::Plain(stream)
+                            };
+                            handle_connection(web_stream, conn_ctx);
                         });
                 }
             })

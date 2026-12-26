@@ -133,6 +133,12 @@ fn free_loopback_port() -> u16 {
 
 fn http_roundtrip(port: u16, raw_request: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     stream.write_all(raw_request.as_bytes()).unwrap();
     stream.flush().unwrap();
     let mut resp = String::new();
@@ -256,7 +262,14 @@ fn lazy_subscription_security_uploads_and_dynamic_port_reconfigure() {
         .header("Upgrade", "websocket")
         .body(())
         .unwrap();
-    let (mut ws, _) = tungstenite::connect(ws_req).unwrap();
+    let ws_tcp = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+    ws_tcp
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    ws_tcp
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let (mut ws, _) = tungstenite::client(ws_req, ws_tcp).unwrap();
     let hello_msg = ws.read().unwrap();
     let hello: Value = serde_json::from_str(hello_msg.to_text().unwrap()).unwrap();
     assert_eq!(hello["type"], "hello");
@@ -444,6 +457,8 @@ fn self_signed_https_and_wss_handshake_and_revocation() {
     let token = bootstrap_url.split("#bootstrap=").nth(1).unwrap();
     let body = json!({ "token": token }).to_string();
     let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     let conn = ClientConnection::new(client_cfg.clone(), ServerName::try_from("localhost").unwrap()).unwrap();
     let mut tls = StreamOwned::new(conn, tcp);
     let req = format!(
@@ -471,6 +486,8 @@ fn self_signed_https_and_wss_handshake_and_revocation() {
 
     // Connect over WSS using the exchanged session cookie.
     let tcp2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp2.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     let conn2 = ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
     let tls2 = StreamOwned::new(conn2, tcp2);
     let ws_req = Request::builder()

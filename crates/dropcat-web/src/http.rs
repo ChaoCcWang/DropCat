@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use rustls::{ServerConnection, StreamOwned};
+
 use crate::auth::{
     build_clear_session_cookie, build_session_cookie, extract_session_cookie, validate_host,
     validate_origin, AuthState,
@@ -17,6 +19,49 @@ use crate::backend::{
     MediaBody, MediaKind, MediaRequest, UploadStore, WebRuntimeBackend, MAX_STAGED_UPLOAD_BYTES,
 };
 use crate::ws::{run_websocket_connection, LazySubscriptionHub};
+
+/// Concrete HTTP/WS transport stream (plain TCP or rustls TLS).
+/// Exposes the actual underlying `TcpStream` directly so `SO_RCVTIMEO` / `SO_SNDTIMEO`
+/// are applied to the socket handle performing I/O (on Windows, `TcpStream::try_clone`
+/// does NOT propagate socket timeout options across duplicated handles).
+pub enum WebStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+}
+
+impl WebStream {
+    pub fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            Self::Plain(tcp) => tcp,
+            Self::Tls(tls) => &tls.sock,
+        }
+    }
+}
+
+impl Read for WebStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for WebStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_AUTH_BODY_BYTES: usize = 16 * 1024;
@@ -54,6 +99,10 @@ impl<S> PrefixedStream<S> {
             inner,
         }
     }
+
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: Read> Read for PrefixedStream<S> {
@@ -79,13 +128,13 @@ impl<S: Write> Write for PrefixedStream<S> {
     }
 }
 
-pub fn handle_connection<S: Read + Write>(
-    mut stream: S,
-    raw_tcp: TcpStream,
-    ctx: Arc<HttpContext>,
-) {
-    let _ = raw_tcp.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = raw_tcp.set_write_timeout(Some(Duration::from_secs(30)));
+pub fn handle_connection(mut stream: WebStream, ctx: Arc<HttpContext>) {
+    let _ = stream
+        .tcp_stream()
+        .set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream
+        .tcp_stream()
+        .set_write_timeout(Some(Duration::from_secs(30)));
 
     let req = match read_http_request(&mut stream) {
         Ok(Some(req)) => req,
@@ -113,7 +162,7 @@ pub fn handle_connection<S: Read + Write>(
     let session_id = extract_session_cookie(cookie);
 
     if req.method == "GET" && path == "/api/v1/ws" {
-        handle_ws_upgrade(stream, raw_tcp, &req, &ctx, host, origin, session_id);
+        handle_ws_upgrade(stream, &req, &ctx, host, origin, session_id);
         return;
     }
 
@@ -244,9 +293,8 @@ pub fn handle_connection<S: Read + Write>(
     let _ = write_json_error(&mut stream, 405, "method_not_allowed", "不支持的请求方法。");
 }
 
-fn handle_ws_upgrade<S: Read + Write>(
-    mut stream: S,
-    raw_tcp: TcpStream,
+fn handle_ws_upgrade(
+    mut stream: WebStream,
     req: &ParsedRequest,
     ctx: &Arc<HttpContext>,
     host: Option<&str>,
@@ -283,7 +331,6 @@ fn handle_ws_upgrade<S: Read + Write>(
     let prefixed = PrefixedStream::new(req.trailing.clone(), stream);
     run_websocket_connection(
         prefixed,
-        raw_tcp,
         Arc::clone(&ctx.backend),
         Arc::clone(&ctx.auth),
         sid,

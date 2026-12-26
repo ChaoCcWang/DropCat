@@ -112,6 +112,7 @@ jobs:
         with:
           workspaces: |
             crates/dropcat-storage -> target
+            crates/dropcat-web -> target
             crates/dropcat-core -> target
             apps/windows/src-tauri -> target
 
