@@ -208,20 +208,14 @@ fn connect_platform(
 #[cfg(windows)]
 fn connect_platform(
     socket_path: &Path,
-    _timeout: Option<Duration>,
+    timeout: Option<Duration>,
 ) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>), IpcError> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(socket_path)
-        .map_err(|e| {
-            IpcError::NotRunning(format!(
-                "无法连接本地抛猫服务（{}）：{e}。请先运行 `dropcat daemon start` 或启动 `dropcatd`。",
-                socket_path.display()
-            ))
-        })?;
-    let writer = file
-        .try_clone()
-        .map_err(|e| IpcError::Io(e.to_string()))?;
-    Ok((Box::new(file), Box::new(writer)))
+    let reader = crate::win_pipe::connect_client_pipe(socket_path, timeout).map_err(|e| {
+        IpcError::NotRunning(format!(
+            "无法连接本地抛猫服务（{}）：{e}。请先运行 `dropcat daemon start` 或启动 `dropcatd`。",
+            socket_path.display()
+        ))
+    })?;
+    let writer = reader.clone();
+    Ok((Box::new(reader), Box::new(writer)))
 }

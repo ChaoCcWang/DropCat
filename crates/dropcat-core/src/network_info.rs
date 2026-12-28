@@ -15,7 +15,7 @@ pub struct NetworkAddress {
 }
 
 /// 系统网络主机名仅用于展示，不是可信身份，也不一定是系统设置中的电脑名称。
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn system_hostname() -> io::Result<String> {
     let mut bytes = [0u8; 1024];
     // macOS 成功时写入以 NUL 结尾的主机名；未终止或非 UTF-8 时不猜测。
@@ -50,7 +50,7 @@ pub fn system_hostname() -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "系统主机名不是有效 UTF-16"))
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(unix, windows)))]
 pub fn system_hostname() -> io::Result<String> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

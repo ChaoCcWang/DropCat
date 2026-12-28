@@ -527,42 +527,20 @@ fn start_platform_listener(
     stop_flag: Arc<AtomicBool>,
     clients: Arc<ActiveClients>,
 ) -> Result<JoinHandle<()>, String> {
-    use std::fs::File;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-    use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    use crate::win_pipe::{
+        connect_server_pipe, create_server_pipe, encode_wide_null, OverlappedPipe, PipeHandle,
     };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 
-    let wide: Vec<u16> = socket_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = encode_wide_null(socket_path);
 
     // Verify we can create the first pipe instance synchronously before returning Ok.
-    let first_pipe = unsafe {
-        CreateNamedPipeW(
-            wide.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            64 * 1024,
-            64 * 1024,
-            0,
-            std::ptr::null(),
+    let first_pipe = create_server_pipe(&wide).map_err(|e| {
+        format!(
+            "无法创建本地 Named Pipe {}：{e}",
+            socket_path.display()
         )
-    };
-    if first_pipe == INVALID_HANDLE_VALUE {
-        return Err(format!(
-            "无法创建本地 Named Pipe {}：{}",
-            socket_path.display(),
-            io::Error::last_os_error()
-        ));
-    }
+    })?;
     let first_raw = first_pipe as usize;
 
     let handle = thread::Builder::new()
@@ -572,34 +550,17 @@ fn start_platform_listener(
             while !stop_flag.load(Ordering::Acquire) {
                 let pipe = match next_pipe.take() {
                     Some(h) => h,
-                    None => unsafe {
-                        CreateNamedPipeW(
-                            wide.as_ptr(),
-                            PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE
-                                | PIPE_READMODE_BYTE
-                                | PIPE_WAIT
-                                | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES,
-                            64 * 1024,
-                            64 * 1024,
-                            0,
-                            std::ptr::null(),
-                        )
+                    None => match create_server_pipe(&wide) {
+                        Ok(h) => h,
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
                     },
                 };
-                if pipe == INVALID_HANDLE_VALUE {
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-                let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
-                let ok = connected != 0
-                    || io::Error::last_os_error().raw_os_error()
-                        == Some(ERROR_PIPE_CONNECTED as i32);
-                if !ok || stop_flag.load(Ordering::Acquire) {
+                if connect_server_pipe(pipe).is_err() || stop_flag.load(Ordering::Acquire) {
                     unsafe {
-                        DisconnectNamedPipe(pipe);
-                        CloseHandle(pipe);
+                        let _ = CloseHandle(pipe);
                     }
                     if stop_flag.load(Ordering::Acquire) {
                         break;
@@ -607,18 +568,20 @@ fn start_platform_listener(
                     continue;
                 }
 
-                let file = unsafe { File::from_raw_handle(pipe as RawHandle) };
-                let Ok(writer) = file.try_clone() else {
-                    continue;
-                };
+                let pipe_handle = PipeHandle::from_raw(pipe, true);
+                let cancel_handle = Arc::clone(&pipe_handle);
+                let reader = OverlappedPipe::new(Arc::clone(&pipe_handle));
+                let writer = OverlappedPipe::new(pipe_handle);
                 let conn_backend = Arc::clone(&backend);
                 let conn_stop = Arc::clone(&stop_flag);
                 let conn_clients = Arc::clone(&clients);
-                let client_id = conn_clients.register(Box::new(|| {}));
+                let client_id = conn_clients.register(Box::new(move || {
+                    cancel_handle.cancel_io();
+                }));
                 let _ = thread::Builder::new()
                     .name("dropcat-ipc-conn".into())
                     .spawn(move || {
-                        handle_ipc_connection(file, writer, conn_backend, conn_stop);
+                        handle_ipc_connection(reader, writer, conn_backend, conn_stop);
                         conn_clients.unregister(client_id);
                     });
             }
@@ -630,10 +593,7 @@ fn start_platform_listener(
 
 #[cfg(windows)]
 fn wake_platform_listener(socket_path: &Path) {
-    let _ = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(socket_path);
+    let _ = crate::win_pipe::connect_client_pipe(socket_path, Some(Duration::from_millis(200)));
 }
 
 #[cfg(windows)]

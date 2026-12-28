@@ -26,7 +26,7 @@ mkdir -p "$OUT_DIR"
 cp -R "$SRC_ROOT" "$WORK_DIR/openssl"
 cd "$WORK_DIR/openssl"
 
-export CC="zig cc -target x86_64-windows-msvc -isystem $XWIN_DIR/crt/include -isystem $XWIN_DIR/sdk/include/ucrt -isystem $XWIN_DIR/sdk/include/um -isystem $XWIN_DIR/sdk/include/shared"
+export CC="zig cc -target x86_64-windows-msvc -fno-sanitize=undefined -isystem $XWIN_DIR/crt/include -isystem $XWIN_DIR/sdk/include/ucrt -isystem $XWIN_DIR/sdk/include/um -isystem $XWIN_DIR/sdk/include/shared"
 export AR="zig ar"
 export RANLIB="zig ar s"
 export CONFIGURE_INSIST=1

@@ -3,6 +3,8 @@ pub mod lock;
 pub mod paths;
 pub mod protocol;
 pub mod server;
+#[cfg(windows)]
+mod win_pipe;
 
 pub use client::{IpcClient, IpcError};
 pub use lock::{probe_runtime, HostKind, RuntimeLockGuard, RuntimeLockMetadata, RuntimeProbe};

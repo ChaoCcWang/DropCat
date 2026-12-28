@@ -3117,7 +3117,7 @@ impl Drop for LanRuntime {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn bind_ipv6_only_listener(port: u16) -> io::Result<TcpListener> {
     use std::os::fd::FromRawFd;
     unsafe {
@@ -3167,7 +3167,7 @@ fn bind_ipv6_only_listener(port: u16) -> io::Result<TcpListener> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(unix))]
 fn bind_ipv6_only_listener(port: u16) -> io::Result<TcpListener> {
     // Windows defaults AF_INET6 sockets to IPV6_V6ONLY=1, allowing clean co-binding with 0.0.0.0.
     TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port))

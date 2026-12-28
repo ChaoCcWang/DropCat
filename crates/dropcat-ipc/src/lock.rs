@@ -221,6 +221,12 @@ fn unlock_file(file: &File) -> Result<(), String> {
     Ok(())
 }
 
+/// Byte offset far past the JSON metadata so Windows mandatory byte-range
+/// locking still allows concurrent `read_lock_metadata` readers on bytes 0..EOF
+/// while remaining strictly mutually exclusive across processes/handles.
+#[cfg(windows)]
+const WINDOWS_LOCK_OFFSET: u32 = 0x7FFF_0000;
+
 #[cfg(windows)]
 fn try_lock_exclusive(file: &File) -> Result<bool, String> {
     use std::os::windows::io::AsRawHandle;
@@ -231,6 +237,7 @@ fn try_lock_exclusive(file: &File) -> Result<bool, String> {
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = WINDOWS_LOCK_OFFSET;
     let ok = unsafe {
         LockFileEx(
             file.as_raw_handle() as HANDLE,
@@ -259,6 +266,7 @@ fn unlock_file(file: &File) -> Result<(), String> {
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = WINDOWS_LOCK_OFFSET;
     let _ = unsafe { UnlockFileEx(file.as_raw_handle() as HANDLE, 0, 1, 0, &mut overlapped) };
     Ok(())
 }
