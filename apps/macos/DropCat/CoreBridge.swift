@@ -1033,10 +1033,17 @@ struct GroupChatResponse: Decodable, Sendable {
 
     struct Event: Decodable, Identifiable, Sendable {
         struct Payload: Decodable, Sendable {
-            let text: String?
-            let name: String?
-            let title: String?
-            let thumbBase64: String?
+            var text: String? = nil
+            var name: String? = nil
+            var title: String? = nil
+            var thumbBase64: String? = nil
+            var hash: String? = nil
+            var mime: String? = nil
+            var packKind: String? = nil
+            var packName: String? = nil
+            var size: Int64? = nil
+            var width: Int? = nil
+            var height: Int? = nil
         }
 
         let id: String
@@ -1046,6 +1053,12 @@ struct GroupChatResponse: Decodable, Sendable {
             let id: String
             let size: Int64
             let state: String
+            var localPath: String? = nil
+        }
+
+        struct StickerMedia: Decodable, Sendable {
+            var originalPath: String? = nil
+            var thumbPath: String? = nil
         }
 
         struct ReadMember: Decodable, Identifiable, Sendable {
@@ -1056,6 +1069,7 @@ struct GroupChatResponse: Decodable, Sendable {
 
         let payload: Payload?
         let asset: Asset?
+        var sticker: StickerMedia? = nil
         let markdown: [ChatMarkdownNode]?
         let readMembers: [ReadMember]?
         let createdAt: Int64?

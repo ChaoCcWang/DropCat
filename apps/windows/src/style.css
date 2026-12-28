@@ -1807,7 +1807,7 @@ progress.pairing-progress::-moz-progress-bar {
 }
 
 .timeline-row:not(.group-event):is(:hover, :focus-within) .timeline-head .timeline-time,
-.group-event:has(> .msg-bubble:hover) .timeline-time {
+.group-event:has(.bubble-line:hover, .bubble-line:focus-within) .timeline-time {
   opacity: 1;
 }
 
@@ -3222,9 +3222,14 @@ progress.file-progress::-moz-progress-bar {
   background: rgba(255, 255, 255, 0.12);
 }
 
-.group-form, .group-timeline, .group-conversation {
+.group-form, .group-conversation {
   display: grid;
   gap: .65rem;
+}
+.group-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
 .group-system-event {
   margin: .25rem 0;

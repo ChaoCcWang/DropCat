@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-core"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-relay"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "axum",
  "clap",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-relay-proto"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "serde",
  "serde_json",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-storage"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "getrandom 0.2.16",
  "rusqlite",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "dropcat-web"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "base64",
  "getrandom 0.2.16",

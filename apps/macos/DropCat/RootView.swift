@@ -1511,7 +1511,7 @@ private struct GroupChatView: View {
                     }.font(.caption)
                 }
                 ThinScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 20) {
                         ForEach(timeline?.events ?? []) { event in
                             eventRow(event).id(event.id)
                         }
@@ -1666,14 +1666,36 @@ private struct GroupChatView: View {
                 event: event, localId: timeline?.localId,
                 senderName: timeline?.members?.first { $0.id == event.senderId }?.name,
                 canDownload: groupStatus == "active", downloadDisabled: busy,
-                peerAvatars: core.peerDeviceAvatars
-            ) { fileId in
-                Task {
-                    _ = await sendGroupRequest(.init(action: "download", groupId: groupId, fileId: fileId,
-                                                    destination: core.effectiveDownloadDirectoryURL.path))
+                peerAvatars: core.peerDeviceAvatars,
+                onOpenImage: { assetId in openGroupImageViewer(initialId: assetId) },
+                onDownload: { fileId in
+                    Task {
+                        _ = await sendGroupRequest(.init(action: "download", groupId: groupId, fileId: fileId,
+                                                        destination: core.effectiveDownloadDirectoryURL.path))
+                    }
                 }
-            }
+            )
         }
+    }
+
+    private func openGroupImageViewer(initialId: String) {
+        let items: [ImageViewerItem] = (timeline?.events ?? []).compactMap { ev in
+            guard ev.kind == "image",
+                  let asset = ev.asset,
+                  asset.state == "available",
+                  let path = asset.localPath,
+                  !path.isEmpty
+            else { return nil }
+            return ImageViewerItem(
+                id: asset.id,
+                fileName: ev.payload?.name ?? "图片",
+                localPath: path,
+                totalBytes: UInt64(max(0, asset.size)),
+                createdAtMs: ev.createdAt ?? 0
+            )
+        }
+        guard items.contains(where: { $0.id == initialId }) else { return }
+        ImageViewerWindowController.shared.open(items: items, initialId: initialId)
     }
 
     private func shareAttachments(_ urls: [URL], image: Bool) async {
@@ -1817,14 +1839,16 @@ struct GroupMessageHeader: View {
     var body: some View {
         HStack(spacing: 6) {
             if let sender {
-                Text(sender).lineLimit(1)
+                Text(sender)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             if let timestamp {
                 Text(ChatTimestamp.format(timestamp)).fixedSize()
                     .opacity(showsTimestamp ? 1 : 0)
             }
         }
-        .font(.caption).foregroundStyle(.secondary)
+        .font(.caption2).foregroundStyle(.secondary)
     }
 }
 
@@ -1835,35 +1859,314 @@ struct GroupMessageRow: View {
     let canDownload: Bool
     let downloadDisabled: Bool
     var peerAvatars: [String: DeviceAvatarImage] = [:]
+    var onOpenImage: ((String) -> Void)? = nil
     let onDownload: (String) -> Void
 
     @State private var hoveringBubble = false
-    @State private var hoveringThumbnail = false
+    @State private var showsMarkdownSource = false
 
     var body: some View {
-        let isOutgoing = event.senderId == localId
-        VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
-            GroupMessageHeader(sender: isOutgoing ? nil : (senderName ?? String(event.senderId.prefix(12))),
-                               timestamp: event.createdAt, showsTimestamp: hoveringBubble || hoveringThumbnail)
-            if let b64 = event.payload?.thumbBase64,
-               let data = Data(base64Encoded: b64), let image = NSImage(data: data) {
-                Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 220, maxHeight: 150)
-                    .overlay(HoverTrackingView { hoveringThumbnail = $0 })
+        if event.kind == "tombstone" {
+            HStack {
+                Spacer()
+                Text("该消息已撤回")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(nsColor: .separatorColor).opacity(0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                Spacer()
             }
-            ChatTextBubbleLine(text: text, markdown: event.markdown, isMarkdown: event.kind == "markdown",
-                               isOutgoing: isOutgoing, onHover: { hoveringBubble = $0 }) { EmptyView() }
-            if let asset = event.asset {
-                HStack {
-                    Text("\(formatByteSize(asset.size)) · \(assetStatus(asset.state))")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if canDownload, asset.state != "available", asset.state != "fetching" {
-                        Button("下载") { onDownload(asset.id) }.disabled(downloadDisabled)
-                    }
+        } else {
+            let isOutgoing = event.senderId == localId
+            VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+                GroupMessageHeader(
+                    sender: isOutgoing ? nil : (senderName ?? String(event.senderId.prefix(12))),
+                    timestamp: event.createdAt,
+                    showsTimestamp: hoveringBubble
+                )
+                bubbleContent(isOutgoing: isOutgoing)
+                if isOutgoing, let members = event.readMembers, !members.isEmpty {
+                    GroupReadReceipt(members: members, peerAvatars: peerAvatars)
                 }
             }
-            if isOutgoing, let members = event.readMembers, !members.isEmpty {
-                GroupReadReceipt(members: members, peerAvatars: peerAvatars)
+            .frame(maxWidth: .infinity, alignment: isOutgoing ? .trailing : .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func bubbleContent(isOutgoing: Bool) -> some View {
+        if let payload = event.payload, event.kind == "file" {
+            fileBubbleRow(payload: payload, isOutgoing: isOutgoing)
+        } else if let payload = event.payload, event.kind == "image" {
+            imageBubbleRow(payload: payload, isOutgoing: isOutgoing)
+        } else if let payload = event.payload, event.kind == "sticker" {
+            stickerBubbleRow(payload: payload, isOutgoing: isOutgoing)
+        } else {
+            let isMarkdown = event.kind == "markdown"
+            let canPreview = isMarkdown && event.markdown?.isEmpty == false
+            let displayMode: ChatMarkdownDisplayMode = showsMarkdownSource ? .source : .preview
+            ChatTextBubbleLine(
+                text: text,
+                markdown: event.markdown,
+                isMarkdown: isMarkdown,
+                displayMode: displayMode,
+                onToggleDisplay: canPreview ? { showsMarkdownSource.toggle() } : nil,
+                isOutgoing: isOutgoing,
+                onHover: { hoveringBubble = $0 }
+            ) {
+                textHoverMenu(isMarkdown: isMarkdown, canPreview: canPreview, displayMode: displayMode)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func fileBubbleRow(payload: GroupChatResponse.Event.Payload, isOutgoing: Bool) -> some View {
+        let fileName = payload.name ?? "文件"
+        let size = event.asset?.size ?? payload.size ?? 0
+        let state = event.asset?.state
+        let localPath = (state == "available") ? event.asset?.localPath : nil
+        let downloadable = canDownload && event.asset != nil && state != "available" && state != "fetching"
+        let ext = FileNameDisplayFormatter.split(fileName).ext
+        let extUpper = ext.isEmpty ? "" : String(ext.dropFirst().uppercased())
+        let metaText: String = {
+            var parts = [formatByteSize(size)]
+            if !extUpper.isEmpty { parts.append(extUpper) }
+            if let state, let short = shortAssetStatus(state) { parts.append(short) }
+            return parts.joined(separator: " · ")
+        }()
+        let errorInfo = state.flatMap(assetErrorDetail)
+
+        HStack {
+            if isOutgoing { Spacer(minLength: 48) }
+            HStack(alignment: .bottom, spacing: 6) {
+                if isOutgoing {
+                    fileHoverMenu(localPath: localPath, downloadable: downloadable, isImage: false)
+                }
+                FileBubbleCard(
+                    fileName: fileName,
+                    metaText: metaText,
+                    isOutgoing: isOutgoing,
+                    errorText: errorInfo?.text,
+                    errorIsWarning: errorInfo?.warning ?? false
+                ) {
+                    if let path = localPath {
+                        Button {
+                            revealInFinder(path)
+                        } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 13.5))
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundColor(.secondary)
+                        .help("打开目录")
+                        .accessibilityLabel("打开目录")
+                    } else if state == "fetching" {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 20, height: 20)
+                            .accessibilityLabel("正在下载")
+                    } else if downloadable, let asset = event.asset {
+                        Button {
+                            onDownload(asset.id)
+                        } label: {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 13.5))
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundColor(.secondary)
+                        .disabled(downloadDisabled)
+                        .help("下载")
+                        .accessibilityLabel("下载")
+                    }
+                }
+                if !isOutgoing {
+                    fileHoverMenu(localPath: localPath, downloadable: downloadable, isImage: false)
+                }
+            }
+            .overlay(HoverTrackingView { hoveringBubble = $0 })
+            if !isOutgoing { Spacer(minLength: 48) }
+        }
+    }
+
+    @ViewBuilder
+    private func imageBubbleRow(payload: GroupChatResponse.Event.Payload, isOutgoing: Bool) -> some View {
+        let state = event.asset?.state
+        let localPath = (state == "available") ? event.asset?.localPath : nil
+        let downloadable = canDownload && event.asset != nil && state != "available" && state != "fetching"
+        let thumbImage = payload.thumbBase64.flatMap { Data(base64Encoded: $0) }.flatMap(NSImage.init(data:))
+
+        VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+            HStack {
+                if isOutgoing { Spacer(minLength: 48) }
+                HStack(alignment: .bottom, spacing: 6) {
+                    if isOutgoing {
+                        fileHoverMenu(localPath: localPath, downloadable: downloadable, isImage: true)
+                    }
+                    if let path = localPath, let asset = event.asset {
+                        ImageMessageBubble(localPath: path) {
+                            onOpenImage?(asset.id)
+                        }
+                    } else if let thumbImage {
+                        Button {
+                            if downloadable, let asset = event.asset { onDownload(asset.id) }
+                        } label: {
+                            Image(nsImage: thumbImage)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: 220, maxHeight: 220)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!downloadable || downloadDisabled)
+                        .help(downloadable ? "点击下载原图" : "")
+                    } else {
+                        Label("图片", systemImage: "photo")
+                            .font(.caption)
+                            .padding(12)
+                            .background(Color(nsColor: .separatorColor).opacity(0.25))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    if !isOutgoing {
+                        fileHoverMenu(localPath: localPath, downloadable: downloadable, isImage: true)
+                    }
+                }
+                .overlay(HoverTrackingView { hoveringBubble = $0 })
+                if !isOutgoing { Spacer(minLength: 48) }
+            }
+            if let asset = event.asset, asset.state != "available" {
+                HStack(spacing: 6) {
+                    Text("\(formatByteSize(asset.size)) · \(assetStatus(asset.state))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if downloadable {
+                        Button("下载原图") { onDownload(asset.id) }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                            .disabled(downloadDisabled)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stickerBubbleRow(payload: GroupChatResponse.Event.Payload, isOutgoing: Bool) -> some View {
+        let isBuiltin = payload.packKind == "builtin"
+        let title = payload.title ?? "表情"
+        let thumbData = payload.thumbBase64.flatMap { Data(base64Encoded: $0) }
+        let showTooltip = isOutgoing || isBuiltin
+        let tooltip: String = {
+            guard showTooltip else { return "" }
+            if let packName = payload.packName, !packName.isEmpty {
+                return "\(packName) · \(title)"
+            }
+            return title
+        }()
+
+        HStack(alignment: .bottom, spacing: 6) {
+            StickerBubbleContent(
+                originalPath: event.sticker?.originalPath,
+                thumbPath: event.sticker?.thumbPath,
+                thumbData: thumbData,
+                mime: payload.mime,
+                isBuiltin: isBuiltin,
+                title: title
+            )
+            .help(tooltip)
+        }
+        .overlay(HoverTrackingView { hoveringBubble = $0 })
+    }
+
+    @ViewBuilder
+    private func hoverMenuGlyph() -> some View {
+        Image(systemName: "ellipsis.circle")
+            .font(.system(size: 14))
+            .foregroundColor(.gray)
+            .frame(width: 20, height: 20)
+            .contentShape(Rectangle())
+            .opacity(hoveringBubble ? 1 : 0)
+            .allowsHitTesting(hoveringBubble)
+    }
+
+    @ViewBuilder
+    private func textHoverMenu(isMarkdown: Bool, canPreview: Bool, displayMode: ChatMarkdownDisplayMode) -> some View {
+        Menu {
+            if canPreview {
+                Button(displayMode.toggleTitle) { showsMarkdownSource.toggle() }
+            }
+            Button(isMarkdown ? "复制 Markdown 源文" : "复制") {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+            }
+        } label: {
+            hoverMenuGlyph()
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .tint(.gray)
+        .fixedSize()
+        .opacity(hoveringBubble ? 1 : 0)
+        .allowsHitTesting(hoveringBubble)
+        .accessibilityLabel("消息菜单")
+    }
+
+    @ViewBuilder
+    private func fileHoverMenu(localPath: String?, downloadable: Bool, isImage: Bool) -> some View {
+        if localPath != nil || downloadable {
+            Menu {
+                if isImage, localPath != nil, let asset = event.asset {
+                    Button("查看图片") { onOpenImage?(asset.id) }
+                }
+                if let path = localPath {
+                    Button("打开目录") { revealInFinder(path) }
+                    Button("复制路径") {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(path, forType: .string)
+                    }
+                }
+                if isImage, let path = localPath {
+                    Button("复制图片") {
+                        if let img = NSImage(contentsOfFile: path) {
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.writeObjects([img])
+                        }
+                    }
+                }
+                if downloadable, let asset = event.asset {
+                    Button(isImage ? "下载原图" : "下载") { onDownload(asset.id) }
+                        .disabled(downloadDisabled)
+                }
+            } label: {
+                hoverMenuGlyph()
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .tint(.gray)
+            .fixedSize()
+            .opacity(hoveringBubble ? 1 : 0)
+            .allowsHitTesting(hoveringBubble)
+            .accessibilityLabel("文件消息菜单")
+        }
+    }
+
+    private func revealInFinder(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
         }
     }
 
@@ -1873,11 +2176,35 @@ struct GroupMessageRow: View {
         return payload.text ?? payload.name ?? payload.title ?? "群消息"
     }
 
+    private func shortAssetStatus(_ state: String) -> String? {
+        switch state {
+        case "available": return nil
+        case "fetching": return "正在下载"
+        case "source_offline": return "未下载"
+        case "file_missing": return "原件已删除"
+        case "file_modified": return "原件已修改"
+        case "blocked_by_relay_limit": return "超中继上限"
+        case "lost": return "已失效"
+        default: return "不可用"
+        }
+    }
+
+    private func assetErrorDetail(_ state: String) -> (text: String, warning: Bool)? {
+        switch state {
+        case "file_missing": return ("原件已被移走或删除", false)
+        case "file_modified": return ("原件已修改，无法下载", false)
+        case "blocked_by_relay_limit": return ("超过中继上限，请在局域网下载", true)
+        case "lost": return ("原件已失效", false)
+        case "unavailable": return ("原件不可用或已停止共享", false)
+        default: return nil
+        }
+    }
+
     private func assetStatus(_ state: String) -> String {
         switch state {
         case "available": return "本机可用"
         case "fetching": return "正在下载"
-        case "source_offline": return "来源离线或尚未尝试下载"
+        case "source_offline": return "未下载"
         case "file_missing": return "原件已被移走或删除"
         case "file_modified": return "原件已修改，无法下载"
         case "blocked_by_relay_limit": return "超过中继上限，请在局域网下载"
@@ -4298,7 +4625,6 @@ struct ChatView: View {
     private func stickerMessageRow(_ msg: ChatMessage) -> some View {
         let isOutgoing = msg.direction == .outgoing
         let sticker = msg.sticker
-        let stickerSize: CGFloat = 32
         VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
             messageHeader(id: msg.id, createdAtMs: msg.createdAtMs, isOutgoing: isOutgoing)
             HStack(alignment: .bottom, spacing: 6) {
@@ -4309,54 +4635,16 @@ struct ChatView: View {
                         messageHoverMenu(msg, displayMode: .preview)
                     }
                 }
-                VStack(spacing: 4) {
-                    let displayPath = sticker.flatMap { $0.isAvailable ? ($0.originalPath ?? $0.thumbPath) : $0.thumbPath }
-                    if let displayPath, FileManager.default.fileExists(atPath: displayPath),
-                       let nsImage = NSImage(contentsOfFile: displayPath) {
-                        let isBuiltin = sticker?.isBuiltin == true
-                        let naturalSize = nsImage.size.width > 0 && nsImage.size.height > 0
-                            ? nsImage.size
-                            : CGSize(width: 100, height: 100)
-                        let targetSize = isBuiltin
-                            ? CGSize(width: naturalSize.width * min(1, stickerSize / max(1, naturalSize.height)),
-                                     height: min(stickerSize, naturalSize.height))
-                            : fittedStickerDisplaySize(width: naturalSize.width, height: naturalSize.height)
-                        if sticker?.mime == "image/png" {
-                            Image(nsImage: nsImage)
-                                .resizable()
-                                .interpolation(.high)
-                                .aspectRatio(contentMode: isBuiltin ? .fit : .fill)
-                                .frame(width: targetSize.width, height: targetSize.height)
-                                .clipped()
-                        } else {
-                            StickerAssetView(
-                                path: displayPath,
-                                fallbackPath: sticker?.thumbPath,
-                                title: sticker?.title ?? "表情",
-                                width: targetSize.width,
-                                height: targetSize.height
-                            )
-                            .frame(width: targetSize.width, height: targetSize.height)
-                            .clipped()
-                        }
-                    } else {
-                        HStack(spacing: 4) {
-                            Image(systemName: "face.smiling")
-                                .font(.system(size: 14))
-                            if sticker?.assetState == 0 {
-                                Text("未接收")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        .frame(height: stickerSize)
-                    }
-                    if let sticker, sticker.isPending {
-                        Text("正在接收原图…")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                }
+                StickerBubbleContent(
+                    originalPath: sticker?.isAvailable == true ? sticker?.originalPath : nil,
+                    thumbPath: sticker?.thumbPath,
+                    thumbData: nil,
+                    mime: sticker?.mime,
+                    isBuiltin: sticker?.isBuiltin == true,
+                    title: sticker?.title ?? "表情",
+                    isPending: sticker?.isPending == true,
+                    missingLabel: sticker?.assetState == 0 ? "未接收" : nil
+                )
                 if !isOutgoing {
                     messageHoverMenu(msg, displayMode: .preview)
                 }
@@ -5111,6 +5399,158 @@ private struct FileDocIcon: View {
     }
 }
 
+private struct StickerBubbleContent: View {
+    let originalPath: String?
+    let thumbPath: String?
+    let thumbData: Data?
+    let mime: String?
+    let isBuiltin: Bool
+    let title: String
+    var isPending: Bool = false
+    var missingLabel: String? = nil
+
+    private let stickerSize: CGFloat = 32
+
+    private func targetSize(for natural: CGSize) -> CGSize {
+        let size = natural.width > 0 && natural.height > 0 ? natural : CGSize(width: 100, height: 100)
+        if isBuiltin {
+            return CGSize(
+                width: size.width * min(1, stickerSize / max(1, size.height)),
+                height: min(stickerSize, size.height)
+            )
+        }
+        return fittedStickerDisplaySize(width: size.width, height: size.height)
+    }
+
+    var body: some View {
+        let displayPath = originalPath ?? thumbPath
+        VStack(spacing: 4) {
+            if let displayPath, FileManager.default.fileExists(atPath: displayPath),
+               let nsImage = NSImage(contentsOfFile: displayPath) {
+                let target = targetSize(for: nsImage.size)
+                if mime == "image/png" || originalPath == nil {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: isBuiltin ? .fit : .fill)
+                        .frame(width: target.width, height: target.height)
+                        .clipped()
+                } else {
+                    StickerAssetView(
+                        path: displayPath,
+                        fallbackPath: thumbPath,
+                        title: title,
+                        width: target.width,
+                        height: target.height
+                    )
+                    .frame(width: target.width, height: target.height)
+                    .clipped()
+                }
+            } else if let thumbData, let nsImage = NSImage(data: thumbData) {
+                let target = targetSize(for: nsImage.size)
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: isBuiltin ? .fit : .fill)
+                    .frame(width: target.width, height: target.height)
+                    .clipped()
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: "face.smiling")
+                        .font(.system(size: 14))
+                    if let missingLabel {
+                        Text(missingLabel)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .frame(height: stickerSize)
+            }
+            if isPending {
+                Text("正在接收原图…")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+private struct FileBubbleCard<Actions: View>: View {
+    let fileName: String
+    let metaText: String
+    let isOutgoing: Bool
+    var errorText: String? = nil
+    var errorIsWarning: Bool = false
+    var progressFraction: Double? = nil
+    @ViewBuilder let actions: () -> Actions
+
+    private var extText: String {
+        let ext = FileNameDisplayFormatter.split(fileName).ext
+        if ext.isEmpty { return "FILE" }
+        return String(ext.dropFirst().uppercased().prefix(5))
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            FileDocIcon(label: extText)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(fileName)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(fileName)
+
+                HStack(spacing: 6) {
+                    Text(metaText)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 4) {
+                        actions()
+                    }
+                }
+
+                if let err = errorText, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundColor(errorIsWarning ? .orange : .red)
+                }
+
+                if let progressFraction {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.green.opacity(0.14))
+                            Capsule()
+                                .fill(Color(red: 0.45, green: 0.86, blue: 0.58))
+                                .frame(width: max(6, geo.size.width * progressFraction))
+                        }
+                    }
+                    .frame(height: 4)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .frame(minWidth: 240, maxWidth: 320, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(isOutgoing ? Color(nsColor: .textBackgroundColor) : Color(nsColor: .separatorColor).opacity(0.30))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(
+                    isOutgoing ? Color.accentColor.opacity(0.35) : Color(nsColor: .separatorColor),
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
 private struct FileMessageBubble: View {
     let file: FileTransferItem
     let isOnline: Bool
@@ -5155,12 +5595,6 @@ private struct FileMessageBubble: View {
         }
     }
 
-    private var extText: String {
-        let ext = FileNameDisplayFormatter.split(file.fileName).ext
-        if ext.isEmpty { return "FILE" }
-        return String(ext.dropFirst().uppercased().prefix(5))
-    }
-
     private var metaText: String {
         var parts = [sizeText]
         let ext = FileNameDisplayFormatter.split(file.fileName).ext
@@ -5177,90 +5611,43 @@ private struct FileMessageBubble: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            FileDocIcon(label: extText)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(file.fileName)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(file.fileName)
-
-                HStack(spacing: 6) {
-                    Text(metaText)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    HStack(spacing: 4) {
-                        if let path = file.localPath, (file.status == .completed || isOutgoing) {
-                            Button {
-                                onOpenFolder(path)
-                            } label: {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 13.5))
-                                    .frame(width: 20, height: 20)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundColor(.secondary)
-                            .help("打开目录")
-                            .accessibilityLabel("打开目录")
-                        }
-                        if isOnline && isOutgoing
-                            && (file.status == .failed || file.status == .rejected),
-                           let path = file.localPath {
-                            Button {
-                                onResend(path)
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 13.5))
-                                    .frame(width: 20, height: 20)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundColor(.secondary)
-                            .help("重新发送")
-                            .accessibilityLabel("重新发送")
-                        }
-                    }
+        FileBubbleCard(
+            fileName: file.fileName,
+            metaText: metaText,
+            isOutgoing: isOutgoing,
+            errorText: file.error,
+            errorIsWarning: file.status == .rejected,
+            progressFraction: (isTransferring || file.status == .waitingForResume) ? progressFraction : nil
+        ) {
+            if let path = file.localPath, (file.status == .completed || isOutgoing) {
+                Button {
+                    onOpenFolder(path)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 13.5))
+                        .frame(width: 20, height: 20)
                 }
-
-                if let err = file.error, !err.isEmpty {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundColor(file.status == .rejected ? .orange : .red)
-                }
-
-                if isTransferring || file.status == .waitingForResume {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.green.opacity(0.14))
-                            Capsule()
-                                .fill(Color(red: 0.45, green: 0.86, blue: 0.58))
-                                .frame(width: max(6, geo.size.width * progressFraction))
-                        }
-                    }
-                    .frame(height: 4)
-                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .help("打开目录")
+                .accessibilityLabel("打开目录")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if isOnline && isOutgoing
+                && (file.status == .failed || file.status == .rejected),
+               let path = file.localPath {
+                Button {
+                    onResend(path)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13.5))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .help("重新发送")
+                .accessibilityLabel("重新发送")
+            }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .frame(minWidth: 240, maxWidth: 320, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(isOutgoing ? Color(nsColor: .textBackgroundColor) : Color(nsColor: .separatorColor).opacity(0.30))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(
-                    isOutgoing ? Color.accentColor.opacity(0.35) : Color(nsColor: .separatorColor),
-                    lineWidth: 1
-                )
-        )
     }
 }
 

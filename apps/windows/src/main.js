@@ -456,6 +456,7 @@ const iconPaths = {
   incoming: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h7m-8 2v6m-3-3 3 3 3-3"/>',
   outgoing: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h7m-8 8v-6m-3 3 3-3 3 3"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  download: '<path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
   clip: '<path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8m-5 9 6-6"/>',
   image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
   radio: '<circle cx="12" cy="12" r="2"/><path d="M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/>',
@@ -1198,6 +1199,177 @@ function renderGroupReceiptPopup(members, read) {
   </dialog>`;
 }
 
+const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function groupAssetShortStatus(state) {
+  return ({
+    available: '',
+    fetching: '正在下载',
+    source_offline: '未下载',
+    file_missing: '原件已删除',
+    file_modified: '原件已修改',
+    blocked_by_relay_limit: '超中继上限',
+    lost: '已失效',
+  })[state] ?? '不可用';
+}
+
+function groupAssetError(state) {
+  return ({
+    file_missing: { text: '原件已被移走或删除', warning: false },
+    file_modified: { text: '原件已修改，无法下载', warning: false },
+    blocked_by_relay_limit: { text: '超过中继上限，请在局域网下载', warning: true },
+    lost: { text: '原件已失效', warning: false },
+    unavailable: { text: '原件不可用或已停止共享', warning: false },
+  })[state] ?? null;
+}
+
+function groupAssetFullStatus(state) {
+  return ({
+    available: '本机可用',
+    fetching: '正在下载',
+    source_offline: '未下载',
+    file_missing: '原件已被移走或删除',
+    file_modified: '原件已修改，无法下载',
+    blocked_by_relay_limit: '超过中继上限，请在局域网下载',
+    lost: '原件已失效',
+  })[state] ?? '原件不可用或已停止共享';
+}
+
+function renderGroupEvent(event, { local, members, canSend, busy, g, webMode }) {
+  const payload = event.payload;
+  if (event.kind === 'group_created' || event.kind === 'group_members_added') {
+    return `<p class="group-system-event" data-group-event="${e(event.id)}">${e(payload?.text ?? (event.kind === 'group_created' ? '群聊已创建' : '已添加群成员'))}</p>`;
+  }
+  if (event.kind === 'tombstone') {
+    return `<article class="group-event timeline-row recalled" data-group-event="${e(event.id)}"><div class="recalled-bubble"><span>该消息已撤回</span></div></article>`;
+  }
+  const outgoing = local != null && event.sender_id === local;
+  const senderName = members.get(event.sender_id)?.name ?? event.sender_id.slice(0, 12);
+  const timeHtml = Number.isFinite(event.created_at)
+    ? `<span class="timeline-time"><time>${e(formatMessageTime(event.created_at))}</time></span>` : '';
+  const head = outgoing
+    ? `<div class="timeline-head outgoing-head">${timeHtml}</div>`
+    : `<div class="timeline-head incoming-head"><span class="timeline-sender">${e(senderName)}</span>${timeHtml}</div>`;
+  const receipt = outgoing ? renderGroupReceipt(event, g.receipt?.id === event.id) : '';
+  const thumb = payload?.thumb_base64;
+  const validThumb = typeof thumb === 'string' && base64Pattern.test(thumb);
+  const asset = event.asset;
+  const localPath = asset?.state === 'available' ? asset.local_path : null;
+  const downloadable = Boolean(asset && canSend && !['available', 'fetching'].includes(asset.state));
+
+  if (payload && event.kind === 'file') {
+    const fileName = payload.name || '文件';
+    const { ext } = splitDisplayFileName(fileName);
+    const extText = ext ? ext.replace(/^\./, '').toUpperCase() : '';
+    const badgeLabel = (extText || 'FILE').slice(0, 5);
+    const size = asset?.size ?? payload.size ?? 0;
+    const statusText = asset ? groupAssetShortStatus(asset.state) : '';
+    const metaParts = [formatBytes(size)];
+    if (extText) metaParts.push(extText);
+    if (statusText) metaParts.push(statusText);
+    const openAction = localPath && !webMode
+      ? `<button type="button" class="file-action-btn" data-action="group-open-file" data-id="${e(asset.id)}" title="打开目录" aria-label="打开目录"${disabled(busy)}>${icon('folder')}</button>`
+      : '';
+    const downloadAction = downloadable
+      ? `<button type="button" class="file-action-btn" data-action="group-download" data-id="${e(asset.id)}" title="下载" aria-label="下载"${disabled(busy)}>${icon('download')}</button>`
+      : '';
+    const actions = openAction + downloadAction;
+    const errorInfo = asset ? groupAssetError(asset.state) : null;
+    const hasMenu = Boolean((localPath && !webMode) || downloadable);
+    const menuBtn = hasMenu ? bubbleMenuButton(event.id, 'group-event') : '';
+    return `<article class="group-event timeline-row ${outgoing ? 'outgoing' : 'incoming'}" data-group-event="${e(event.id)}">
+      ${head}
+      <div class="bubble-line file-bubble-line">
+        ${outgoing ? menuBtn : ''}
+        <div class="file-bubble">
+          ${fileDocIcon(badgeLabel)}
+          <div class="file-main">
+            <div class="file-name" title="${e(fileName)}">${e(fileName)}</div>
+            <div class="file-subline">
+              <span class="file-size">${e(metaParts.join(' · '))}</span>
+              ${actions ? `<span class="file-actions">${actions}</span>` : ''}
+            </div>
+            ${errorInfo ? `<div class="file-error${errorInfo.warning ? ' warning' : ''}">${e(errorInfo.text)}</div>` : ''}
+          </div>
+        </div>
+        ${outgoing ? '' : menuBtn}
+      </div>
+      ${receipt}</article>`;
+  }
+
+  if (payload && event.kind === 'image') {
+    const alt = payload.name || '图片';
+    let imageControl;
+    if (localPath && asset) {
+      imageControl = `<button type="button" class="chat-image-button" data-action="group-open-image" data-id="${e(asset.id)}"${disabled(busy)} aria-label="查看图片" title="查看图片">
+        <img class="chat-image" data-image-path="${e(localPath)}" alt="${e(alt)}">
+      </button>`;
+    } else if (validThumb) {
+      if (downloadable && asset) {
+        imageControl = `<button type="button" class="chat-image-button" data-action="group-download" data-id="${e(asset.id)}"${disabled(busy)} aria-label="下载原图" title="点击下载原图">
+          <img class="chat-image" src="data:image/png;base64,${e(thumb)}" alt="${e(alt)}">
+        </button>`;
+      } else {
+        imageControl = `<div class="chat-image-button"><img class="chat-image" src="data:image/png;base64,${e(thumb)}" alt="${e(alt)}"></div>`;
+      }
+    } else {
+      imageControl = '<div class="chat-image-button"><span class="sticker-placeholder">图片</span></div>';
+    }
+    const hasMenu = Boolean((localPath && !webMode) || downloadable || localPath);
+    const menuBtn = hasMenu ? bubbleMenuButton(event.id, 'group-event') : '';
+    const statusMeta = asset && asset.state !== 'available'
+      ? `<div class="timeline-meta">${formatBytes(asset.size)} · ${e(groupAssetFullStatus(asset.state))}${downloadable ? ` ${button('下载原图', 'group-download', { id: asset.id, css: 'link', blocked: busy })}` : ''}</div>`
+      : '';
+    return `<article class="group-event timeline-row ${outgoing ? 'outgoing' : 'incoming'}" data-group-event="${e(event.id)}">
+      ${head}
+      <div class="bubble-line">
+        ${outgoing ? menuBtn : ''}
+        <div class="chat-image-wrap">${imageControl}</div>
+        ${outgoing ? '' : menuBtn}
+      </div>
+      ${statusMeta}${receipt}</article>`;
+  }
+
+  if (payload && event.kind === 'sticker') {
+    const packKind = payload.pack_kind === 'builtin' ? 'builtin' : 'custom';
+    const stickerKindClass = packKind === 'builtin' ? ' builtin' : ' custom';
+    const showTooltip = !(outgoing === false && packKind !== 'builtin');
+    const title = payload.title || '表情';
+    const tooltipLabel = payload.pack_name ? `${payload.pack_name} · ${title}` : title;
+    const tooltip = showTooltip && tooltipLabel ? ` title="${e(tooltipLabel)}"` : '';
+    const localStickerPath = event.sticker?.original_path || event.sticker?.thumb_path;
+    let contentMarkup;
+    if (localStickerPath) {
+      contentMarkup = `<img class="sticker-img" data-sticker-path="${e(localStickerPath)}" data-sticker-thumb="${e(event.sticker?.thumb_path || '')}" alt="${e(title)}">`;
+    } else if (validThumb) {
+      contentMarkup = `<img class="sticker-img" data-sticker-inline="1" src="data:image/png;base64,${e(thumb)}" alt="${e(title)}">`;
+    } else {
+      contentMarkup = `<div class="sticker-placeholder"><strong>${e(title)}</strong></div>`;
+    }
+    return `<article class="group-event timeline-row ${outgoing ? 'outgoing' : 'incoming'}" data-group-event="${e(event.id)}">
+      ${head}
+      <div class="bubble-line sticker-bubble-line">
+        <div class="sticker-bubble${stickerKindClass}"${payload.hash ? ` data-sticker-hash="${e(payload.hash)}"` : ''}${tooltip}>
+          ${contentMarkup}
+        </div>
+      </div>
+      ${receipt}</article>`;
+  }
+
+  const text = event.kind === 'member_leave' ? '已退出群聊' : payload ? payload.text ?? payload.name ?? payload.title ?? '群消息' : '等待同步消息密钥';
+  const canPreview = event.kind === 'markdown' && Array.isArray(event.markdown) && event.markdown.length > 0;
+  const rich = canPreview && !g.markdownSourceKeys?.has(event.id) ? renderMarkdown(event.markdown) : '';
+  const menuBtn = bubbleMenuButton(event.id, 'group-event');
+  return `<article class="group-event timeline-row ${outgoing ? 'outgoing' : 'incoming'}" data-group-event="${e(event.id)}">
+    ${head}
+    <div class="bubble-line text-bubble-line">
+      ${outgoing ? menuBtn : ''}
+      <div class="msg-bubble${rich ? ' markdown-bubble' : ''}" data-group-event-key="${e(event.id)}">${rich || e(text)}</div>
+      ${outgoing ? '' : menuBtn}
+    </div>
+    ${receipt}</article>`;
+}
+
 function renderGroups(state) {
   const g = state.groups;
   if (!g.catalog && !g.selected) return '<p role="status">正在读取会话设备…</p>';
@@ -1216,24 +1388,9 @@ function renderGroups(state) {
   } else {
     const members = new Map(details.members.map((m) => [m.id, m]));
     const canSend = groupCanSend(details);
-    const events = details.events.map((event) => {
-      const payload = event.payload;
-      if (event.kind === 'group_created' || event.kind === 'group_members_added') {
-        return `<p class="group-system-event" data-group-event="${e(event.id)}">${e(payload?.text ?? (event.kind === 'group_created' ? '群聊已创建' : '已添加群成员'))}</p>`;
-      }
-      const thumb = payload?.thumb_base64;
-      const text = event.kind === 'member_leave' ? '已退出群聊' : payload ? payload.text ?? payload.name ?? payload.title ?? '群消息' : '等待同步消息密钥';
-      const asset = event.asset;
-      const status = asset ? ({ available: '本机可用', fetching: '正在下载', source_offline: '来源离线或尚未尝试下载', file_missing: '原件已被移走或删除', file_modified: '原件已修改，无法下载', blocked_by_relay_limit: '超过中继上限，请在局域网下载', lost: '原件已失效' }[asset.state] ?? '原件不可用或已停止共享') : '';
-      const outgoing = local != null && event.sender_id === local;
-      const sender = outgoing ? '' : `<span class="timeline-sender">${e(members.get(event.sender_id)?.name ?? event.sender_id.slice(0, 12))}</span>`;
-      return `<article class="group-event timeline-row ${outgoing ? 'outgoing' : 'incoming'}" data-group-event="${e(event.id)}">
-        <div class="timeline-head">${sender}${Number.isFinite(event.created_at) ? `<time class="timeline-time">${e(formatMessageTime(event.created_at))}</time>` : ''}</div>
-        <div class="msg-bubble${event.markdown ? ' markdown-bubble' : ''}">${typeof thumb === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(thumb) ? `<img src="data:image/png;base64,${e(thumb)}" alt="消息缩略图">` : ''}${event.markdown ? renderMarkdown(event.markdown) : e(text)}</div>
-        ${asset ? `<div class="timeline-meta">${formatBytes(asset.size)} · ${e(status)}${canSend && !['available', 'fetching'].includes(asset.state)
-          ? button('下载', 'group-download', { id: asset.id, css: small, blocked: busy }) : ''}</div>` : ''}
-        ${outgoing ? renderGroupReceipt(event, g.receipt?.id === event.id) : ''}</article>`;
-    }).join('');
+    const events = details.events.map((event) => renderGroupEvent(event, {
+      local, members, canSend, busy, g, webMode: state.webMode,
+    })).join('');
     content = `<section class="group-conversation">
       ${details.control_pending ? '<p role="status">群聊变更已保存在本机，等待送达。</p>' : ''}
       ${g.backfilled > 0 ? button(`补收了 ${g.backfilled} 条分区消息 · 查看历史`, 'group-backfill', { css: small }) : ''}
@@ -1781,7 +1938,7 @@ function renderSettings(state) {
     webSection = settingGroup('Web 模式', webRow);
   }
 
-  const appVersion = state.core?.app_version || '0.1.21';
+  const appVersion = state.core?.app_version || '0.1.22';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -1940,7 +2097,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     update: { status: 'idle' },
     dismissedUpdateVersion: dismissedStored,
     stickerPacks: null, stickerPickerOpen: false, stickerActiveTab: 'default', stickerRecent: [],
-    groups: { catalog: null, selected: null, details: null },
+    groups: { catalog: null, selected: null, details: null, markdownSourceKeys: new Set() },
   };
 
   if (root.className === 'boot-screen') root.className = '';
@@ -2308,7 +2465,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       else positionContextMenu();
     }
     if (provideFocus) header.querySelector('h1')?.focus({ preventScroll: true });
-    if (chatPage) { hydrateChatImages(); hydrateStickerImages(); }
+    if (chatPage || (state.page === 'groups' && state.groups.details)) { hydrateChatImages(); hydrateStickerImages(); }
     if (state.stickerPickerOpen) hydrateStickerThumbs();
   }
 
@@ -2390,6 +2547,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
 
   function hydrateStickerImages() {
     if (closing) return;
+    root.querySelectorAll('img[data-sticker-inline]').forEach((img) => {
+      if (img.dataset.stickerInlineBound) return;
+      img.dataset.stickerInlineBound = '1';
+      img.onload = () => applyStickerBubbleSizing(img);
+      if (img.complete && img.naturalWidth > 0) applyStickerBubbleSizing(img);
+    });
     root.querySelectorAll('img[data-sticker-path]').forEach((img) => {
       const path = img.dataset.stickerPath;
       if (!path || img.dataset.stickerBound === path) return;
@@ -3054,7 +3217,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const g = state.groups;
     Object.assign(g, { selected: id, details: null, name: '', members: new Set(), preselect: peerId,
       draft: '', draftFormat: 'plain', draftRevision: 0, adding: false, exit: false, successor: '', infoOpen: false, receipt: null, readThrough: null,
-      backfilled: 0, scrollToLatest: false, renameDraft: null });
+      backfilled: 0, scrollToLatest: false, renameDraft: null, markdownSourceKeys: new Set() });
     if (!id && g.catalog) updateGroupSelection(g);
     navigate('groups', undefined, true);
   }
@@ -3610,7 +3773,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.21';
+    const currentVersion = state.core?.app_version || '0.1.22';
     if (manual) {
       state.update = { status: 'checking' };
       render();
@@ -3701,6 +3864,17 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
       case 'group-download':
         groupAction({ action: 'download', group_id: state.groups.selected, file_id: id, destination: downloadDir(state.snapshot) });
         break;
+      case 'group-open-file': {
+        const ev = state.groups.details?.events.find((item) => item.asset?.id === id && item.asset?.state === 'available' && item.asset?.local_path);
+        if (ev?.asset?.local_path && !state.webMode) {
+          void perform('group-open-file', '无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: ev.asset.local_path }, '无法打开文件目录。'));
+        }
+        break;
+      }
+      case 'group-open-image': {
+        openGroupImage(id);
+        break;
+      }
       case 'group-open-info':
         if (state.groups.infoOpen) closeGroupInfo();
         else if (state.groups.details) {
@@ -4591,9 +4765,42 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     };
   }
 
+  function groupMarkdownDisplayAction(event) {
+    const g = state.groups;
+    if (!event || event.kind !== 'markdown' || !Array.isArray(event.markdown) || !event.markdown.length) return null;
+    const showingSource = g.markdownSourceKeys?.has(event.id);
+    return {
+      title: showingSource ? '查看渲染' : '查看源码',
+      run: () => {
+        if (!g.markdownSourceKeys) g.markdownSourceKeys = new Set();
+        if (showingSource) g.markdownSourceKeys.delete(event.id);
+        else g.markdownSourceKeys.add(event.id);
+        render();
+      },
+    };
+  }
+
+  function openGroupImage(assetId) {
+    const events = state.groups.details?.events ?? [];
+    const gallery = events
+      .filter((ev) => ev.kind === 'image' && ev.asset?.state === 'available' && ev.asset?.local_path)
+      .map((ev) => ({
+        file_id: String(ev.asset.id),
+        file_name: String(ev.payload?.name || '图片'),
+        local_path: String(ev.asset.local_path),
+        total_bytes: Number(ev.asset.size) || 0,
+        created_at_ms: Number(ev.created_at) || 0,
+      }));
+    const id = String(assetId);
+    if (!gallery.some((item) => item.file_id === id)) return;
+    void perform('group-open-image', '无法打开图片浏览器。',
+      () => requireSuccess('open_image_viewer', { items: gallery, initialFileId: id }, '无法打开图片浏览器。'));
+  }
+
   function openContextMenu(event, bubble) {
     closeContextMenu();
     const doc = root.ownerDocument;
+    const groupEventKey = bubble.dataset.groupEventKey;
     const chat = state.chat;
     const key = bubble.dataset.messageKey;
     const menu = doc.createElement('div');
@@ -4602,9 +4809,12 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     const selection = hostWindow?.getSelection?.() ?? doc.getSelection?.();
     const selectionText = selection?.rangeCount > 0 && !selection.isCollapsed
       && bubble.contains(selection.anchorNode) && bubble.contains(selection.focusNode) ? selection.toString() : '';
-    const message = contextMessage(chat, key);
+    const groupEv = groupEventKey ? state.groups.details?.events.find((item) => item.id === groupEventKey) : null;
+    const message = groupEventKey ? null : contextMessage(chat, key);
     const visibleText = bubble.innerText || bubble.textContent || '';
-    const display = markdownDisplayAction(message);
+    const display = groupEv ? groupMarkdownDisplayAction(groupEv) : markdownDisplayAction(message);
+    const sourceText = groupEv ? groupEv.payload?.text : message?.text;
+    const isMarkdown = groupEv ? groupEv.kind === 'markdown' : message?.format === 'markdown';
     const addItem = (label, action) => {
       const item = doc.createElement('button');
       item.setAttribute('type', 'button');
@@ -4617,9 +4827,9 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
         closeContextMenu();
         if (action === 'select-all') {
           const currentBubble = Array.from(body.querySelectorAll('.msg-bubble'))
-            .find((item) => item.dataset.messageKey === key);
+            .find((item) => groupEventKey ? item.dataset.groupEventKey === groupEventKey : item.dataset.messageKey === key);
           if (currentBubble) selectBubbleText(currentBubble);
-        } else if (action === 'copy-source') copyText(message?.text);
+        } else if (action === 'copy-source') copyText(sourceText);
         else if (action === 'toggle-display') display?.run();
         else copyText(selectionText || visibleText);
       });
@@ -4627,17 +4837,75 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
     };
     addItem('全选', 'select-all');
     addItem('复制', 'copy');
-    if (message?.format === 'markdown') addItem('复制 Markdown 源文', 'copy-source');
+    if (isMarkdown) addItem('复制 Markdown 源文', 'copy-source');
     if (display) addItem(display.title, 'toggle-display');
     const x = Number(event.clientX) || 0;
     const y = Number(event.clientY) || 0;
     showContextMenu(menu, { left: x, right: x, top: y },
-      () => state.chat === chat && Boolean(contextMessage(chat, key)));
+      () => groupEventKey
+        ? Boolean(state.groups.details?.events.find((item) => item.id === groupEventKey))
+        : (state.chat === chat && Boolean(contextMessage(chat, key))));
   }
 
   function openBubbleMenu(rect, id, kind) {
     closeContextMenu();
     const doc = root.ownerDocument;
+    if (kind === 'group-event') {
+      const details = state.groups.details;
+      const ev = details?.events.find((item) => item.id === id);
+      if (!ev) return;
+      const menu = doc.createElement('div');
+      menu.className = 'context-menu';
+      menu.setAttribute('role', 'menu');
+      const addItem = (label, handler) => {
+        const item = doc.createElement('button');
+        item.setAttribute('type', 'button');
+        item.className = 'context-menu-item';
+        item.textContent = label;
+        item.addEventListener('click', (menuEvent) => {
+          menuEvent.preventDefault?.();
+          menuEvent.stopPropagation?.();
+          closeContextMenu();
+          handler();
+        });
+        menu.appendChild(item);
+      };
+      const asset = ev.asset;
+      const localPath = asset?.state === 'available' ? asset.local_path : null;
+      const downloadable = Boolean(asset && groupCanSend(details) && !['available', 'fetching'].includes(asset.state));
+      if (ev.payload && (ev.kind === 'file' || ev.kind === 'image')) {
+        if (ev.kind === 'image' && localPath && asset) {
+          addItem('查看图片', () => openGroupImage(asset.id));
+        }
+        if (localPath && !state.webMode) {
+          addItem('打开目录', () => {
+            void perform('group-open-file', '无法打开文件目录。', () => requireSuccess('open_in_explorer', { path: localPath }, '无法打开文件目录。'));
+          });
+          addItem('复制路径', () => copyText(localPath));
+        }
+        if (ev.kind === 'image' && localPath && !state.webMode) {
+          addItem('复制图片', () => {
+            void call('copy_image_to_clipboard', { path: localPath })
+              .then(() => showToast('已复制图片'))
+              .catch(() => showToast('复制图片失败', true));
+          });
+        }
+        if (downloadable && asset) {
+          addItem(ev.kind === 'image' ? '下载原图' : '下载', () => {
+            groupAction({ action: 'download', group_id: state.groups.selected, file_id: asset.id, destination: downloadDir(state.snapshot) });
+          });
+        }
+      } else {
+        const display = groupMarkdownDisplayAction(ev);
+        if (display) addItem(display.title, display.run);
+        const text = ev.kind === 'member_leave' ? '已退出群聊' : ev.payload ? ev.payload.text ?? ev.payload.name ?? ev.payload.title ?? '群消息' : '等待同步消息密钥';
+        addItem(ev.kind === 'markdown' ? '复制 Markdown 源文' : '复制', () => copyText(text));
+      }
+      if (!menu.childElementCount) return;
+      showContextMenu(menu, { left: rect.left, right: rect.right, top: rect.top, button: true },
+        () => Boolean(state.groups.details?.events.find((item) => item.id === id)));
+      return;
+    }
     const chat = state.chat;
     const message = kind === 'message' ? contextMessage(chat, id) : null;
     const file = kind === 'file' ? contextFile(chat, id) : null;

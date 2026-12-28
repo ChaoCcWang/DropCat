@@ -832,11 +832,24 @@ impl CoreService {
                         let payload = e.plaintext_json.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
                         let asset = match payload.as_ref().and_then(|p| p["file_id"].as_str()) {
                             Some(file) => s.get_group_asset(&group_id, file)?.filter(|a| a.owner_device_id == e.sender_id)
-                                .map(|a| json!({"id": a.file_id, "size": a.size, "sha256": a.sha256, "mime": a.mime,
-                                    "state": if a.state == dropcat_storage::groups::GroupAssetState::Available
-                                        && !a.local_path.as_deref().is_some_and(|p| Path::new(p).is_file()) { "file_missing" } else { a.state.as_str() }})),
+                                .map(|a| {
+                                    let existing_local = a.local_path.as_deref().filter(|p| Path::new(p).is_file());
+                                    let state = if a.state == dropcat_storage::groups::GroupAssetState::Available
+                                        && existing_local.is_none() { "file_missing" } else { a.state.as_str() };
+                                    json!({"id": a.file_id, "size": a.size, "sha256": a.sha256, "mime": a.mime,
+                                        "state": state, "local_path": existing_local})
+                                }),
                             None => None,
                         };
+                        let sticker = if e.event_kind == GroupEventKind::Sticker {
+                            payload.as_ref().and_then(|p| p["hash"].as_str()).and_then(|hex| {
+                                let (original_path, thumb_path) = crate::sticker::StickerHash::parse_hex(hex)
+                                    .map(|hash| self.sticker_paths_for(hash))
+                                    .unwrap_or((None, None));
+                                (original_path.is_some() || thumb_path.is_some())
+                                    .then(|| json!({"original_path": original_path, "thumb_path": thumb_path}))
+                            })
+                        } else { None };
                         let markdown = if e.event_kind == GroupEventKind::Markdown {
                             payload.as_ref().and_then(|p| p["text"].as_str()).and_then(crate::markdown::parse)
                         } else { None };
@@ -867,8 +880,8 @@ impl CoreService {
                             }
                         }
                         visible.push(json!({"id": id, "sender_id": e.sender_id,
-                            "kind": e.event_kind.as_str(), "payload": payload, "asset": asset, "markdown": markdown,
-                            "created_at": e.hlc_ms, "read_members": read_members}));
+                            "kind": e.event_kind.as_str(), "payload": payload, "asset": asset, "sticker": sticker,
+                            "markdown": markdown, "created_at": e.hlc_ms, "read_members": read_members}));
                     }
                     visible.extend(notices.map(|(_, notice)| notice));
                     let active_members = roster.iter().filter(|m| m.removed_at_epoch.is_none()).count();

@@ -604,10 +604,16 @@ impl RuntimeController {
         }
         let parsed: GroupRequest = serde_json::from_value(req_val)
             .map_err(|e| RpcError::invalid_params(format!("群聊请求参数无效：{e}")))?;
+        let is_timeline = matches!(parsed, GroupRequest::Timeline { .. });
         let rt = self.runtime();
-        self.service()
+        let mut resp = self
+            .service()
             .group_request(rt.as_deref(), parsed)
-            .map_err(|e| RpcError::internal(e.to_string()))
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        if is_timeline {
+            sanitize_group_timeline_for_web(&mut resp);
+        }
+        Ok(resp)
     }
 
     fn rpc_get_settings(&self) -> Result<Value, RpcError> {
@@ -1565,6 +1571,41 @@ fn relay_status_json(status: RelayStatus) -> Value {
         "server_version": status.server_version,
         "pairing_available": status.pairing_available,
     })
+}
+
+fn sanitize_group_timeline_for_web(resp: &mut Value) {
+    let Some(events) = resp.get_mut("events").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for event in events {
+        if let Some(asset) = event.get_mut("asset").and_then(Value::as_object_mut) {
+            asset.remove("local_path");
+        }
+        let hash = event
+            .get("payload")
+            .and_then(|p| p.get("hash"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(sticker) = event.get_mut("sticker").and_then(Value::as_object_mut) {
+            if let Some(hash) = hash {
+                if sticker.get("original_path").and_then(Value::as_str).is_some() {
+                    sticker.insert(
+                        "original_path".into(),
+                        Value::String(format!("web-sticker-orig:{hash}")),
+                    );
+                }
+                if sticker.get("thumb_path").and_then(Value::as_str).is_some() {
+                    sticker.insert(
+                        "thumb_path".into(),
+                        Value::String(format!("web-sticker-thumb:{hash}")),
+                    );
+                }
+            } else {
+                sticker.remove("original_path");
+                sticker.remove("thumb_path");
+            }
+        }
+    }
 }
 
 fn chat_message_json(

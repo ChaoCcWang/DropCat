@@ -583,9 +583,9 @@ final class WindowLayoutTests: XCTestCase {
     @MainActor
     func testGroupBubbleUsesLocalDeviceIdentityForAlignment() throws {
         let rowWidth: CGFloat = 420
-        for kind in ["text", "markdown", "file", "image", "sticker"] {
+        for kind in ["text", "markdown"] {
             let event = GroupChatResponse.Event(id: "event", senderId: "sender", kind: kind,
-                payload: .init(text: "群消息", name: nil, title: nil, thumbBase64: nil),
+                payload: .init(text: "群消息"),
                 asset: nil, markdown: nil, readMembers: [.init(id: "recipient", name: "群成员", read: false)],
                 createdAt: 1_700_000_000_000)
             for localId in ["sender", "recipient", nil] {
@@ -603,6 +603,101 @@ final class WindowLayoutTests: XCTestCase {
                 }
             }
         }
+        // Undecrypted non-text events still render fallback text bubble aligned by localId.
+        let undecrypted = GroupChatResponse.Event(id: "enc", senderId: "sender", kind: "file",
+            payload: nil, asset: nil, markdown: nil, readMembers: nil, createdAt: 1_700_000_000_000)
+        let undecryptedHost = NSHostingView(rootView: GroupMessageRow(
+            event: undecrypted, localId: "sender", senderName: "相同昵称",
+            canDownload: false, downloadDisabled: false, onDownload: { _ in }
+        ).frame(width: rowWidth))
+        undecryptedHost.frame.size = undecryptedHost.fittingSize
+        undecryptedHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(findMessageTextView(in: undecryptedHost)).string, "等待同步消息密钥")
+    }
+
+    @MainActor
+    func testGroupFileImageAndStickerBubblesDoNotUseTextBubblesAndAlignByDirection() throws {
+        // 80x80 solid PNG built without mutating global NSGraphicsContext.current.
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 80, pixelsHigh: 80,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let pixels = try XCTUnwrap(rep.bitmapData)
+        for i in stride(from: 0, to: 80 * 80 * 4, by: 4) {
+            pixels[i] = 30
+            pixels[i + 1] = 120
+            pixels[i + 2] = 240
+            pixels[i + 3] = 255
+        }
+        let pngBase64 = try XCTUnwrap(rep.representation(using: .png, properties: [:])).base64EncodedString()
+
+        let fileEvent = GroupChatResponse.Event(
+            id: "f1", senderId: "sender", kind: "file",
+            payload: .init(name: "季度报告.pdf", size: 2048),
+            asset: .init(id: "a1", size: 2048, state: "source_offline"),
+            markdown: nil, readMembers: nil, createdAt: 1_700_000_000_000
+        )
+        let imageEvent = GroupChatResponse.Event(
+            id: "i1", senderId: "sender", kind: "image",
+            payload: .init(name: "照片.png", thumbBase64: pngBase64, size: 4096, width: 80, height: 80),
+            asset: .init(id: "a2", size: 4096, state: "available"),
+            markdown: nil, readMembers: nil, createdAt: 1_700_000_000_000
+        )
+        let builtinStickerEvent = GroupChatResponse.Event(
+            id: "s1", senderId: "sender", kind: "sticker",
+            payload: .init(title: "微笑", thumbBase64: pngBase64, mime: "image/png", packKind: "builtin", packName: "默认表情"),
+            asset: nil, markdown: nil, readMembers: nil, createdAt: 1_700_000_000_000
+        )
+        let customStickerEvent = GroupChatResponse.Event(
+            id: "s2", senderId: "sender", kind: "sticker",
+            payload: .init(title: "猫猫", thumbBase64: pngBase64, mime: "image/png", packKind: "custom", packName: "猫猫包"),
+            asset: nil, markdown: nil, readMembers: nil, createdAt: 1_700_000_000_000
+        )
+
+        func centerOfMassX(of row: GroupMessageRow) throws -> CGFloat {
+            let host = NSHostingView(rootView: row.frame(width: 420))
+            host.frame = CGRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            var sumX: CGFloat = 0
+            var count: CGFloat = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    if let c = bitmap.colorAt(x: x, y: y), c.alphaComponent > 0.05 {
+                        sumX += CGFloat(x)
+                        count += 1
+                    }
+                }
+            }
+            XCTAssertGreaterThan(count, 0)
+            return (sumX / count) * (host.bounds.width / CGFloat(bitmap.pixelsWide))
+        }
+
+        for event in [fileEvent, imageEvent, builtinStickerEvent, customStickerEvent] {
+            let outgoingRow = GroupMessageRow(event: event, localId: "sender", senderName: "群友",
+                                              canDownload: true, downloadDisabled: false, onDownload: { _ in })
+            let incomingRow = GroupMessageRow(event: event, localId: "recipient", senderName: "群友",
+                                              canDownload: true, downloadDisabled: false, onDownload: { _ in })
+            let host = NSHostingView(rootView: outgoingRow.frame(width: 420))
+            host.frame.size = host.fittingSize
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNil(findMessageTextView(in: host), "\(event.kind) should not render a ChatTextBubbleLine")
+            XCTAssertGreaterThan(try centerOfMassX(of: outgoingRow), 210, "\(event.kind) outgoing should align right")
+            XCTAssertLessThan(try centerOfMassX(of: incomingRow), 210, "\(event.kind) incoming should align left")
+        }
+
+        // Built-in sticker height stays compact (32pt + header), smaller than custom 80pt sticker.
+        let builtinHeight = NSHostingView(rootView: GroupMessageRow(
+            event: builtinStickerEvent, localId: "sender", senderName: "群友",
+            canDownload: true, downloadDisabled: false, onDownload: { _ in }
+        ).frame(width: 420)).fittingSize.height
+        let customHeight = NSHostingView(rootView: GroupMessageRow(
+            event: customStickerEvent, localId: "sender", senderName: "群友",
+            canDownload: true, downloadDisabled: false, onDownload: { _ in }
+        ).frame(width: 420)).fittingSize.height
+        XCTAssertLessThan(builtinHeight, customHeight)
     }
 
     @MainActor

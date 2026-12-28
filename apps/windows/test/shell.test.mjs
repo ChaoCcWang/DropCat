@@ -974,7 +974,8 @@ test('群聊气泡按本机设备 ID 区分方向，入群通知不作为气泡'
   const asset = h.root.querySelector('[data-group-event="asset"].timeline-row.outgoing');
   const peer = h.root.querySelector('[data-group-event="peer"].timeline-row.incoming');
   assert.equal(own?.querySelector('.msg-bubble')?.textContent, '本机消息');
-  assert.equal(asset?.querySelector('.msg-bubble')?.querySelector('img')?.getAttribute('alt'), '消息缩略图');
+  assert.equal(asset?.querySelector('.msg-bubble'), null);
+  assert.equal(asset?.querySelector('.chat-image-wrap')?.querySelector('.chat-image')?.getAttribute('alt'), '照片.png');
   assert.equal(peer?.querySelector('.msg-bubble')?.textContent, '**群消息**');
   assert.equal(own.querySelector('.timeline-sender'), null);
   assert.equal(asset.querySelector('.timeline-sender'), null);
@@ -1034,6 +1035,122 @@ test('群聊气泡按本机设备 ID 区分方向，入群通知不作为气泡'
   assert.equal(h.root.ownerDocument.activeElement, h.root.querySelector('.page-scroll'));
   receipt().dispatch('click');
   assert.equal(popup(), null);
+});
+
+test('群聊文件、图片、表情、撤回与未解密气泡与单聊样式一致', async (t) => {
+  const events = [
+    {
+      id: 'file-avail', kind: 'file', sender_id: 'self', created_at: 1_700_000_001_000,
+      payload: { name: '季度报告.pdf', size: 2048 },
+      asset: { id: 'a-file-1', size: 2048, state: 'available', local_path: 'C:\\Users\\Alice\\季度报告.pdf' },
+    },
+    {
+      id: 'file-dl', kind: 'file', sender_id: 'peer', created_at: 1_700_000_002_000,
+      payload: { name: '归档.tar.gz', size: 4096 },
+      asset: { id: 'a-file-2', size: 4096, state: 'source_offline' },
+    },
+    {
+      id: 'file-err', kind: 'file', sender_id: 'peer', created_at: 1_700_000_003_000,
+      payload: { name: '大文件.bin', size: 8192 },
+      asset: { id: 'a-file-3', size: 8192, state: 'blocked_by_relay_limit' },
+    },
+    {
+      id: 'img-local', kind: 'image', sender_id: 'self', created_at: 1_700_000_004_000,
+      payload: { name: '合影.png', thumb_base64: 'AA==' },
+      asset: { id: 'a-img-1', size: 1024, state: 'available', local_path: 'C:\\Users\\Alice\\合影.png' },
+    },
+    {
+      id: 'img-remote', kind: 'image', sender_id: 'peer', created_at: 1_700_000_005_000,
+      payload: { name: '远端图.png', thumb_base64: 'AA==' },
+      asset: { id: 'a-img-2', size: 1024, state: 'source_offline' },
+    },
+    {
+      id: 'stk-builtin', kind: 'sticker', sender_id: 'self', created_at: 1_700_000_006_000,
+      payload: { hash: 'h1', pack_kind: 'builtin', pack_name: '默认表情', title: '微笑', thumb_base64: 'AA==' },
+      sticker: { original_path: 'C:\\stickers\\h1.png', thumb_path: 'C:\\stickers\\h1_t.png' },
+    },
+    {
+      id: 'stk-custom', kind: 'sticker', sender_id: 'peer', created_at: 1_700_000_007_000,
+      payload: { hash: 'h2', pack_kind: 'custom', pack_name: '猫猫包', title: '趴着', thumb_base64: 'AA==' },
+    },
+    {
+      id: 'recalled', kind: 'tombstone', sender_id: 'peer', created_at: 1_700_000_008_000,
+      payload: null,
+    },
+    {
+      id: 'undecrypted', kind: 'file', sender_id: 'peer', created_at: 1_700_000_009_000,
+      payload: null,
+    },
+  ];
+  const h = createHarness({
+    handlers: {
+      group_request: ({ request }) => request.action === 'list'
+        ? { groups: [{ id: 'g1', name: '设计群' }], candidates: [] }
+        : {
+            id: 'g1', name: '设计群', status: 'active', local_id: 'self', owner_id: 'self',
+            members: [{ id: 'self', name: '我' }, { id: 'peer', name: '同事' }], events,
+          },
+    },
+  });
+  t.after(() => h.win.triggerBeforeUnload());
+  await h.app.ready;
+  h.root.querySelector('button[data-action="group-open"]').dispatch('click');
+  await flush();
+
+  // File bubbles use .file-bubble card (same as direct chat), never .msg-bubble.
+  const fileAvail = h.root.querySelector('[data-group-event="file-avail"]');
+  assert.equal(fileAvail.querySelector('.msg-bubble'), null);
+  assert.equal(fileAvail.querySelector('.file-doc-badge')?.textContent, 'PDF');
+  assert.equal(fileAvail.querySelector('.file-name')?.textContent, '季度报告.pdf');
+  assert.equal(fileAvail.querySelector('.file-size')?.textContent, '2 KB · PDF');
+  const openBtn = fileAvail.querySelector('button[data-action="group-open-file"][data-id="a-file-1"]');
+  assert.ok(openBtn);
+  openBtn.dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'open_in_explorer' && c.args.path === 'C:\\Users\\Alice\\季度报告.pdf'));
+
+  const fileDl = h.root.querySelector('[data-group-event="file-dl"]');
+  assert.equal(fileDl.querySelector('.msg-bubble'), null);
+  assert.equal(fileDl.querySelector('.file-doc-badge')?.textContent, 'TAR.G');
+  assert.match(fileDl.querySelector('.file-size')?.textContent ?? '', /TAR\.GZ · 未下载/);
+  const dlBtn = fileDl.querySelector('button[data-action="group-download"][data-id="a-file-2"]');
+  assert.ok(dlBtn);
+  dlBtn.dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'group_request' && c.args?.request?.action === 'download' && c.args?.request?.file_id === 'a-file-2'));
+
+  const fileErr = h.root.querySelector('[data-group-event="file-err"]');
+  assert.equal(fileErr.querySelector('.file-error.warning')?.textContent, '超过中继上限，请在局域网下载');
+
+  // Image bubbles use .chat-image-wrap (same as direct chat), no .msg-bubble or redundant available status.
+  const imgLocal = h.root.querySelector('[data-group-event="img-local"]');
+  assert.equal(imgLocal.querySelector('.msg-bubble'), null);
+  assert.equal(imgLocal.querySelector('.timeline-meta'), null);
+  const imgBtn = imgLocal.querySelector('button[data-action="group-open-image"][data-id="a-img-1"]');
+  assert.ok(imgBtn);
+  imgBtn.dispatch('click');
+  await flush();
+  assert.ok(h.calls.some((c) => c.cmd === 'open_image_viewer' && c.args?.initialFileId === 'a-img-1'));
+
+  const imgRemote = h.root.querySelector('[data-group-event="img-remote"]');
+  assert.equal(imgRemote.querySelector('.msg-bubble'), null);
+  assert.ok(imgRemote.querySelector('button[data-action="group-download"][data-id="a-img-2"]'));
+
+  // Sticker bubbles use .sticker-bubble (builtin / custom), never .msg-bubble or visible title text.
+  const stkBuiltin = h.root.querySelector('[data-group-event="stk-builtin"]');
+  assert.equal(stkBuiltin.querySelector('.msg-bubble'), null);
+  assert.equal(stkBuiltin.querySelector('.sticker-bubble.builtin')?.querySelector('img.sticker-img')?.getAttribute('data-sticker-path'), 'C:\\stickers\\h1.png');
+  assert.equal(stkBuiltin.querySelector('.sticker-bubble')?.textContent?.trim(), '');
+
+  const stkCustom = h.root.querySelector('[data-group-event="stk-custom"]');
+  assert.equal(stkCustom.querySelector('.msg-bubble'), null);
+  assert.equal(stkCustom.querySelector('.sticker-bubble.custom')?.querySelector('img.sticker-img')?.getAttribute('data-sticker-inline'), '1');
+  assert.equal(stkCustom.querySelector('.sticker-bubble')?.getAttribute('title'), null);
+  assert.equal(stkCustom.querySelector('.sticker-bubble')?.textContent?.trim(), '');
+
+  // Tombstone & undecrypted fallback.
+  assert.equal(h.root.querySelector('[data-group-event="recalled"].recalled')?.querySelector('.recalled-bubble')?.textContent, '该消息已撤回');
+  assert.equal(h.root.querySelector('[data-group-event="undecrypted"]')?.querySelector('.msg-bubble')?.textContent, '等待同步消息密钥');
 });
 
 test('群聊只在前台确认已读，同一水位的新回执也会上报', async (t) => {
