@@ -516,9 +516,15 @@ final class WindowLayoutTests: XCTestCase {
         view.setSelectedRange(NSRange(location: 0, length: 4))
         XCTAssertEqual(view.visibleCopyText(), "bold")
 
+        let inlineCode = ChatMarkdownNode(kind: .code, text: "OpenProcess()")
+        let inlineAttr = ChatBubbleMarkdown.attributed(source: "`OpenProcess()`", nodes: [inlineCode], isOutgoing: true)
+        XCTAssertNotNil(inlineAttr.attribute(ChatBubbleMarkdown.inlineCodeBackgroundKey, at: 0, effectiveRange: nil))
+        XCTAssertNil(inlineAttr.attribute(.backgroundColor, at: 0, effectiveRange: nil))
+
         let longCode = String(repeating: "x", count: 200)
         let block = ChatMarkdownNode(kind: .codeBlock, children: [leaf(longCode)], text: nil, url: nil, level: nil, start: nil)
         let code = ChatBubbleMarkdown.attributed(source: longCode, nodes: [block], isOutgoing: false)
+        XCTAssertNotNil(code.attribute(ChatBubbleMarkdown.codeBlockBackgroundKey, at: 0, effectiveRange: nil))
         XCTAssertEqual((code.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName, "PingFangSC-Regular")
         let codeParagraph = code.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
         XCTAssertEqual(codeParagraph?.lineSpacing, 4)
@@ -527,6 +533,85 @@ final class WindowLayoutTests: XCTestCase {
         let wide = try measureChatTextBubble(longCode, rowWidth: 480, isOutgoing: false, markdown: [block])
         XCTAssertGreaterThan(narrow.height, wide.height)
         XCTAssertLessThanOrEqual(narrow.width, 220 - 48 - 20 - 6 - 24 + 1)
+    }
+
+    @MainActor
+    func testMarkdownTableRendersTextTableBlocksAlignmentsAndFitsBubbleWidth() throws {
+        let leaf: (String) -> ChatMarkdownNode = { ChatMarkdownNode(kind: .text, text: $0) }
+        let cell: ([ChatMarkdownNode]) -> ChatMarkdownNode = { ChatMarkdownNode(kind: .tableCell, children: $0) }
+        let table = ChatMarkdownNode(
+            kind: .table,
+            children: [
+                ChatMarkdownNode(kind: .tableHead, children: [cell([leaf("名称")]), cell([leaf("状态")]), cell([leaf("大小")])]),
+                ChatMarkdownNode(kind: .tableRow, children: [
+                    cell([ChatMarkdownNode(kind: .strong, children: [leaf("doc")])]),
+                    cell([ChatMarkdownNode(kind: .code, text: "ok")]),
+                    cell([leaf("12 KB")]),
+                ]),
+                ChatMarkdownNode(kind: .tableRow, children: [cell([leaf("short")])]),
+            ],
+            alignments: [.left, .center, .right]
+        )
+        let raw = "| 名称 | 状态 | 大小 |\n| :--- | :---: | ---: |\n| **doc** | `ok` | 12 KB |\n| short | | |"
+        let attributed = ChatBubbleMarkdown.attributed(source: raw, nodes: [table], isOutgoing: false)
+
+        var blocks: [(row: Int, col: Int, alignment: NSTextAlignment, hasFill: Bool)] = []
+        attributed.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: attributed.length)) { value, range, _ in
+            guard let style = value as? NSParagraphStyle,
+                  let block = style.textBlocks.first as? NSTextTableBlock else { return }
+            let font = attributed.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
+            if block.startingRow == 0 {
+                XCTAssertEqual(font?.fontName, "PingFangSC-Semibold")
+            }
+            blocks.append((block.startingRow, block.startingColumn, style.alignment, block.backgroundColor != nil))
+        }
+        XCTAssertEqual(blocks.count, 9)
+        XCTAssertEqual(blocks[0].row, 0)
+        XCTAssertEqual(blocks[0].col, 0)
+        XCTAssertEqual(blocks[0].alignment, .left)
+        XCTAssertTrue(blocks[0].hasFill)
+        XCTAssertEqual(blocks[1].alignment, .center)
+        XCTAssertEqual(blocks[2].alignment, .right)
+        XCTAssertFalse(blocks[3].hasFill)
+        XCTAssertEqual(blocks[8].row, 2)
+        XCTAssertEqual(blocks[8].col, 2)
+
+        let measured = try measureChatTextBubble(raw, rowWidth: 420, isOutgoing: false, markdown: [table])
+        XCTAssertGreaterThan(measured.width, 100)
+        XCTAssertGreaterThan(measured.height, 60)
+        XCTAssertLessThanOrEqual(measured.width, 420 - 48 - 20 - 6 - 24 + 1)
+
+        let trailing = ChatMarkdownNode(kind: .paragraph, children: [leaf("后续说明")])
+        let withTrailing = ChatBubbleMarkdown.attributed(source: raw, nodes: [table, trailing], isOutgoing: false)
+        let trailingStyle = withTrailing.attribute(.paragraphStyle, at: withTrailing.length - 1, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(trailingStyle?.paragraphSpacingBefore, 6)
+    }
+
+    @MainActor
+    func testMarkdownStrikethroughAndTaskListsRenderAttributesAndMarkers() {
+        let leaf: (String) -> ChatMarkdownNode = { ChatMarkdownNode(kind: .text, text: $0) }
+        let nodes = [
+            ChatMarkdownNode(kind: .paragraph, children: [
+                ChatMarkdownNode(kind: .strikethrough, children: [leaf("已废弃")]),
+            ]),
+            ChatMarkdownNode(kind: .list, children: [
+                ChatMarkdownNode(kind: .item, children: [leaf("已完成")], checked: true),
+                ChatMarkdownNode(kind: .item, children: [leaf("待处理")], checked: false),
+                ChatMarkdownNode(kind: .item, children: [leaf("普通项")]),
+            ]),
+        ]
+        let attributed = ChatBubbleMarkdown.attributed(
+            source: "~~已废弃~~\n\n- [x] 已完成\n- [ ] 待处理\n- 普通项",
+            nodes: nodes,
+            isOutgoing: false
+        )
+        XCTAssertEqual(attributed.string, "已废弃\n☑ 已完成\n☐ 待处理\n• 普通项")
+        XCTAssertEqual(
+            attributed.attribute(.strikethroughStyle, at: 0, effectiveRange: nil) as? Int,
+            NSUnderlineStyle.single.rawValue
+        )
+        let secondLineOffset = ("已废弃\n" as NSString).length
+        XCTAssertNil(attributed.attribute(.strikethroughStyle, at: secondLineOffset, effectiveRange: nil))
     }
 
     @MainActor

@@ -576,6 +576,7 @@ function chatWebUrl(value) {
 
 function renderMarkdown(nodes) {
   const children = (items) => (items ?? []).map(node).join('');
+  const alignClass = (align) => (align === 'left' || align === 'center' || align === 'right' ? ` class="md-align-${align}"` : '');
   function node(item) {
     switch (item.kind) {
       case 'text': return e(item.text);
@@ -591,9 +592,43 @@ function renderMarkdown(nodes) {
       case 'code_block': return `<pre><code>${children(item.children)}</code></pre>`;
       case 'list': return Number.isSafeInteger(item.start) && item.start >= 0
         ? `<ol start="${item.start}">${children(item.children)}</ol>` : `<ul>${children(item.children)}</ul>`;
-      case 'item': return `<li>${children(item.children)}</li>`;
+      case 'item': {
+        if (typeof item.checked === 'boolean') {
+          const box = `<input type="checkbox" class="markdown-task-box" disabled${item.checked ? ' checked' : ''}>`;
+          return `<li class="markdown-task-item">${box}<div class="markdown-task-body">${children(item.children)}</div></li>`;
+        }
+        return `<li>${children(item.children)}</li>`;
+      }
+      case 'table': {
+        const alignments = Array.isArray(item.alignments) ? item.alignments : [];
+        const rows = Array.isArray(item.children) ? item.children : [];
+        const colCount = Math.max(alignments.length, ...rows.map((row) => (row?.children?.length ?? 0)));
+        if (!rows.length || !colCount) return '';
+        const renderCells = (cells, tag) => {
+          let html = '';
+          for (let col = 0; col < colCount; col += 1) {
+            const cell = cells?.[col];
+            if (cell && cell.kind !== 'table_cell') throw new Error('Unsupported Markdown node');
+            html += `<${tag}${alignClass(alignments[col])}>${cell ? children(cell.children) : ''}</${tag}>`;
+          }
+          return html;
+        };
+        let head = '';
+        let body = '';
+        for (const row of rows) {
+          if (row?.kind === 'table_head') {
+            head += `<tr>${renderCells(row.children, 'th')}</tr>`;
+          } else if (row?.kind === 'table_row') {
+            body += `<tr>${renderCells(row.children, 'td')}</tr>`;
+          } else {
+            throw new Error('Unsupported Markdown node');
+          }
+        }
+        return `<div class="markdown-table-wrap"><table>${head ? `<thead>${head}</thead>` : ''}${body ? `<tbody>${body}</tbody>` : ''}</table></div>`;
+      }
       case 'emphasis': return `<em>${children(item.children)}</em>`;
       case 'strong': return `<strong>${children(item.children)}</strong>`;
+      case 'strikethrough': return `<del>${children(item.children)}</del>`;
       case 'link': {
         const label = children(item.children);
         const url = chatWebUrl(item.url);
@@ -1938,7 +1973,7 @@ function renderSettings(state) {
     webSection = settingGroup('Web 模式', webRow);
   }
 
-  const appVersion = state.core?.app_version || '0.1.22';
+  const appVersion = state.core?.app_version || '0.1.23';
   const upd = state.update ?? { status: 'idle' };
   const checkingUpdate = upd.status === 'checking';
   let updateDesc = settingText('点击右侧按钮从 GitHub 检查最新正式版本。');
@@ -3773,7 +3808,7 @@ export function mountApp(root, { invoke: call = invoke, listen: subscribe = list
   async function checkUpdates(manual = false) {
     if (closing) return;
     const revision = ++updateRevision;
-    const currentVersion = state.core?.app_version || '0.1.22';
+    const currentVersion = state.core?.app_version || '0.1.23';
     if (manual) {
       state.update = { status: 'checking' };
       render();

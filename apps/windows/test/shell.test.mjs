@@ -3015,8 +3015,114 @@ test('Markdown bubbles escape inert content, wrap long code, and copy source sep
   assert.match(css, /(?:^|\n)\.msg-bubble\s*\{[^}]*font-family:\s*"Microsoft YaHei"/);
   assert.match(css, /\.timeline-row\.outgoing \.msg-bubble\s*\{[^}]*background:\s*#dbe7df;/);
   assert.match(css, /\.markdown-bubble\s*\{[^}]*font-synthesis:\s*weight style;/);
-  assert.match(css, /\.markdown-bubble code\s*\{[^}]*font-family:\s*inherit;/);
+  assert.match(css, /\.markdown-bubble code\s*\{[^}]*font-family:\s*inherit;[^}]*padding:\s*0\.12em 0\.42em;[^}]*border-radius:\s*5px;/);
+  assert.match(css, /\.markdown-bubble pre\s*\{[^}]*padding:\s*0\.55em 0\.75em;[^}]*border-radius:\s*6px;/);
   assert.match(css, /\.markdown-bubble pre code\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/);
+  assert.match(css, /\.markdown-table-wrap\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.match(css, /\.markdown-bubble table\s*\{[^}]*border-collapse:\s*collapse;/);
+});
+
+test('Markdown tables render thead, tbody, alignments, and inline cells in direct and group chats', async (t) => {
+  const text = (value) => ({ kind: 'text', text: value });
+  const cell = (...children) => ({ kind: 'table_cell', children });
+  const table = {
+    kind: 'table',
+    alignments: ['left', 'center', 'right', 'none'],
+    children: [
+      { kind: 'table_head', children: [cell(text('名称')), cell(text('状态')), cell(text('大小')), cell(text('备注'))] },
+      { kind: 'table_row', children: [
+        cell({ kind: 'strong', children: [text('doc')] }),
+        cell({ kind: 'code', text: 'ok' }),
+        cell(text('12 KB')),
+        cell({ kind: 'link', url: 'https://example.org/doc', children: [text('web')] }),
+      ] },
+      { kind: 'table_row', children: [cell(text('short'))] },
+    ],
+  };
+  const h = createHarness({
+    handlers: {
+      group_request: ({ request }) => request.action === 'list'
+        ? { groups: [{ id: 'grp-table', name: '表格群' }], candidates: [] }
+        : {
+            id: 'grp-table',
+            name: '表格群',
+            status: 'active',
+            local_id: 'self',
+            owner_id: 'self',
+            members: [{ id: 'self', name: 'Me' }, { id: 'dev-online', name: 'Peer' }],
+            events: [{
+              id: 'ge-md-table',
+              kind: 'markdown',
+              sender_id: 'dev-online',
+              created_at: 8200,
+              payload: { text: '| 名称 | 状态 |\n| --- | --- |\n| doc | ok |' },
+              markdown: [table],
+            }],
+          },
+    },
+  });
+  t.after(() => h.win.triggerBeforeUnload());
+  h.state.messages['dev-online'].push({
+    sender_id: 'dev-online',
+    message_id: 'md-table',
+    direction: 'incoming',
+    status: 'received',
+    text: '| 名称 | 状态 | 大小 | 备注 |\n| :--- | :---: | ---: | --- |\n| **doc** | `ok` | 12 KB | [web](https://example.org/doc) |',
+    format: 'markdown',
+    markdown: [table],
+    created_at_ms: 8100,
+  });
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const tableWrap = h.root.querySelector('.markdown-bubble')?.querySelector('.markdown-table-wrap');
+  assert.ok(tableWrap);
+  const html = tableWrap.innerHTML;
+  assert.match(html, /<thead><tr><th class="md-align-left">名称<\/th><th class="md-align-center">状态<\/th><th class="md-align-right">大小<\/th><th>备注<\/th><\/tr><\/thead>/);
+  assert.match(html, /<tbody><tr><td class="md-align-left"><strong>doc<\/strong><\/td><td class="md-align-center"><code>ok<\/code><\/td><td class="md-align-right">12 KB<\/td><td><button[^>]*data-url="https:\/\/example\.org\/doc"[^>]*>web<\/button><\/td><\/tr><tr><td class="md-align-left">short<\/td><td class="md-align-center"><\/td><td class="md-align-right"><\/td><td><\/td><\/tr><\/tbody>/);
+
+  h.root.querySelector('[data-group-row="grp-table"]').dispatch('click');
+  await flush();
+  const groupWrap = h.root.querySelector('[data-group-event="ge-md-table"]')?.querySelector('.markdown-table-wrap');
+  assert.ok(groupWrap);
+  assert.match(groupWrap.innerHTML, /<thead><tr><th class="md-align-left">名称<\/th>/);
+});
+
+test('Markdown strikethrough and task lists render del and disabled checkboxes', async (t) => {
+  const h = createHarness();
+  t.after(() => h.win.triggerBeforeUnload());
+  const text = (value) => ({ kind: 'text', text: value });
+  const nodes = [
+    { kind: 'paragraph', children: [{ kind: 'strikethrough', children: [text('已废弃')] }] },
+    {
+      kind: 'list',
+      start: null,
+      children: [
+        { kind: 'item', checked: true, children: [text('已完成')] },
+        { kind: 'item', checked: false, children: [text('待处理')] },
+        { kind: 'item', children: [text('普通项')] },
+      ],
+    },
+  ];
+  h.state.messages['dev-online'].push({
+    sender_id: 'dev-online',
+    message_id: 'md-gfm',
+    direction: 'incoming',
+    status: 'received',
+    text: '~~已废弃~~\n\n- [x] 已完成\n- [ ] 待处理\n- 普通项',
+    format: 'markdown',
+    markdown: nodes,
+    created_at_ms: 8150,
+  });
+  await h.app.ready;
+  h.root.querySelector('button[data-action="chat"][data-id="dev-online"]').dispatch('click');
+  await flush();
+  const bubble = h.root.querySelector('.markdown-bubble');
+  assert.ok(bubble);
+  assert.match(bubble.innerHTML, /<p><del>已废弃<\/del><\/p>/);
+  assert.match(bubble.innerHTML, /<li class="markdown-task-item"><input type="checkbox" class="markdown-task-box" disabled checked><div class="markdown-task-body">已完成<\/div><\/li>/);
+  assert.match(bubble.innerHTML, /<li class="markdown-task-item"><input type="checkbox" class="markdown-task-box" disabled><div class="markdown-task-body">待处理<\/div><\/li>/);
+  assert.match(bubble.innerHTML, /<li>普通项<\/li>/);
 });
 
 test('Markdown display mode toggles from both menus and stays local to one message', async (t) => {
@@ -4021,4 +4127,154 @@ test('Web in-page image viewer supports initial selection, zoom/rotate/pan, clip
   assert.deepEqual(revokedUrls, createdUrls);
 
   host.close();
+});
+
+test('createWebHost reconnects across restart, retries immediately on tab resume, and reloads on asset_version change', async (t) => {
+  const sockets = [];
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    send() {}
+    close() { this.readyState = 3; }
+    emit(type, event = {}) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(event);
+    }
+  }
+
+  let reloadCount = 0;
+  let healthBehavior = 'unreachable';
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const timers = new Map();
+  let nextTimerId = 1;
+
+  const win = {
+    location: {
+      protocol: 'http:',
+      host: '127.0.0.1:47891',
+      pathname: '/',
+      search: '',
+      hash: '',
+      reload() { reloadCount += 1; },
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
+    setTimeout(fn) {
+      const id = nextTimerId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return 9000; },
+    clearInterval() {},
+  };
+
+  const host = createWebHost({
+    window: win,
+    WebSocketCtor: FakeWebSocket,
+    fetch: async (url) => {
+      if (url === '/api/v1/health') {
+        if (healthBehavior === 'unreachable') throw new Error('ECONNREFUSED');
+        if (healthBehavior === 'revoked') {
+          return { ok: true, json: async () => ({ ok: true, authenticated: false }) };
+        }
+        return { ok: true, json: async () => ({ ok: true, authenticated: true }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  t.after(() => host.close());
+
+  const stateEvents = [];
+  const connEvents = [];
+  host.listen('dropcat-state-changed', (ev) => stateEvents.push(ev.payload));
+  host.listen('dropcat-web-connection', (ev) => connEvents.push(ev.payload));
+
+  await host.ready;
+  assert.equal(sockets.length, 1);
+
+  // 1. Initial connection establishes instance + asset_version.
+  sockets[0].emit('open');
+  sockets[0].emit('message', {
+    data: JSON.stringify({
+      v: 1,
+      type: 'hello',
+      instance_id: 'inst-1',
+      asset_version: 'aaaa1111bbbb2222',
+      revision: 5,
+    }),
+  });
+  assert.equal(host.connection.state, 'connected');
+  assert.equal(reloadCount, 0);
+
+  // 2. Process stops (1001 Away + health unreachable) -> schedules reconnect backoff.
+  healthBehavior = 'unreachable';
+  sockets[0].emit('close', { code: 1001 });
+  await flush();
+  assert.equal(host.connection.state, 'reconnecting');
+  assert.equal(timers.size, 1, 'schedules reconnect timer while service is restarting');
+
+  // 3. Returning to tab triggers immediate reconnect without waiting for backoff.
+  for (const fn of [...(docListeners.get('visibilitychange') ?? [])]) fn();
+  assert.equal(sockets.length, 2, 'visibilitychange immediately opens a new WebSocket');
+
+  // 4. Service restarted with new instance_id and same asset_version -> seamless reconnect, no reload.
+  sockets[1].emit('open');
+  sockets[1].emit('message', {
+    data: JSON.stringify({
+      v: 1,
+      type: 'hello',
+      instance_id: 'inst-2',
+      asset_version: 'aaaa1111bbbb2222',
+      revision: 9,
+    }),
+  });
+  assert.equal(host.connection.state, 'connected');
+  assert.equal(host.connection.instanceChanged, true);
+  assert.equal(reloadCount, 0, 'same asset_version does not reload page');
+  assert.equal(stateEvents.at(-1).instanceChanged, true);
+
+  // 5. Service upgraded (new asset_version) -> triggers automatic page reload.
+  sockets[1].emit('close', { code: 1001 });
+  await flush();
+  for (const [, fn] of [...timers]) { timers.clear(); fn(); }
+  assert.equal(sockets.length, 3);
+  sockets[2].emit('open');
+  sockets[2].emit('message', {
+    data: JSON.stringify({
+      v: 1,
+      type: 'hello',
+      instance_id: 'inst-3',
+      asset_version: 'cccc3333dddd4444',
+      revision: 10,
+    }),
+  });
+  assert.equal(reloadCount, 1, 'changed asset_version triggers location.reload()');
+  assert.equal(connEvents.at(-1).assetChanged, true);
+
+  // 6. Explicit session revocation (authenticated: false) transitions to unavailable and stops retrying.
+  healthBehavior = 'revoked';
+  sockets[2].emit('close', { code: 1006 });
+  await flush();
+  assert.equal(host.connection.state, 'unavailable');
+  assert.equal(timers.size, 0, 'does not schedule reconnect after explicit revocation');
 });

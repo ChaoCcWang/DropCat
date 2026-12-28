@@ -722,9 +722,11 @@ impl AppState {
         let status = if !enabled {
             if let Ok(mut guard) = self.web_module.lock() {
                 if let Some(prev) = guard.take() {
+                    prev.revoke_all_sessions();
                     prev.stop();
                 }
             }
+            dropcat_web::auth::clear_persisted_sessions(&self.data_dir);
             WebServerStatus {
                 enabled: false,
                 running: false,
@@ -809,6 +811,7 @@ impl AppState {
                 module.revoke_all_sessions();
             }
         }
+        dropcat_web::auth::clear_persisted_sessions(&self.data_dir);
     }
 
     /// 请求在下次启动、任何数据库连接打开前重置加密历史。

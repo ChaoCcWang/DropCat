@@ -1,4 +1,4 @@
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use url::Url;
 
@@ -32,6 +32,26 @@ pub fn chat_link(raw: &str) -> Option<Url> {
         .then_some(url)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableAlignment {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+impl From<Alignment> for TableAlignment {
+    fn from(value: Alignment) -> Self {
+        match value {
+            Alignment::None => Self::None,
+            Alignment::Left => Self::Left,
+            Alignment::Center => Self::Center,
+            Alignment::Right => Self::Right,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Node {
@@ -53,12 +73,30 @@ pub enum Node {
         children: Vec<Node>,
     },
     Item {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checked: Option<bool>,
+        children: Vec<Node>,
+    },
+    Table {
+        alignments: Vec<TableAlignment>,
+        children: Vec<Node>,
+    },
+    TableHead {
+        children: Vec<Node>,
+    },
+    TableRow {
+        children: Vec<Node>,
+    },
+    TableCell {
         children: Vec<Node>,
     },
     Emphasis {
         children: Vec<Node>,
     },
     Strong {
+        children: Vec<Node>,
+    },
+    Strikethrough {
         children: Vec<Node>,
     },
     Link {
@@ -83,9 +121,14 @@ enum Container {
     Quote,
     CodeBlock,
     List(Option<u64>),
-    Item,
+    Item(Option<bool>),
+    Table(Vec<TableAlignment>),
+    TableHead,
+    TableRow,
+    TableCell,
     Emphasis,
     Strong,
+    Strikethrough,
     Link(String),
     Group,
 }
@@ -98,9 +141,17 @@ impl Container {
             Self::Quote => Node::Quote { children },
             Self::CodeBlock => Node::CodeBlock { children },
             Self::List(start) => Node::List { start, children },
-            Self::Item => Node::Item { children },
+            Self::Item(checked) => Node::Item { checked, children },
+            Self::Table(alignments) => Node::Table {
+                alignments,
+                children,
+            },
+            Self::TableHead => Node::TableHead { children },
+            Self::TableRow => Node::TableRow { children },
+            Self::TableCell => Node::TableCell { children },
             Self::Emphasis => Node::Emphasis { children },
             Self::Strong => Node::Strong { children },
+            Self::Strikethrough => Node::Strikethrough { children },
             Self::Link(url) => Node::Link { url, children },
             Self::Group => Node::Group { children },
         }
@@ -116,7 +167,11 @@ pub fn parse(source: &str) -> Option<Vec<Node>> {
     let mut stack = vec![(Container::Group, Vec::new())];
     let mut image_depth = 0usize;
     let mut bytes_left = MAX_OUTPUT_TEXT;
-    for (count, (event, range)) in Parser::new(source).into_offset_iter().enumerate() {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    for (count, (event, range)) in Parser::new_ext(source, options)
+        .into_offset_iter()
+        .enumerate()
+    {
         if count == MAX_NODES {
             return None;
         }
@@ -133,9 +188,19 @@ pub fn parse(source: &str) -> Option<Vec<Node>> {
                     Tag::BlockQuote(_) => Container::Quote,
                     Tag::CodeBlock(_) => Container::CodeBlock,
                     Tag::List(start) => Container::List(start),
-                    Tag::Item => Container::Item,
+                    Tag::Item => Container::Item(None),
+                    Tag::Table(alignments) => {
+                        if alignments.len() > MAX_NODES {
+                            return None;
+                        }
+                        Container::Table(alignments.into_iter().map(TableAlignment::from).collect())
+                    }
+                    Tag::TableHead => Container::TableHead,
+                    Tag::TableRow => Container::TableRow,
+                    Tag::TableCell => Container::TableCell,
                     Tag::Emphasis => Container::Emphasis,
                     Tag::Strong => Container::Strong,
+                    Tag::Strikethrough => Container::Strikethrough,
                     Tag::Link { dest_url, .. } => match chat_link(&dest_url) {
                         Some(url) => {
                             bytes_left = bytes_left.checked_sub(url.as_str().len())?;
@@ -153,7 +218,7 @@ pub fn parse(source: &str) -> Option<Vec<Node>> {
                 continue;
             }
             Event::End(tag) => {
-                if matches!(tag, pulldown_cmark::TagEnd::Image) {
+                if matches!(tag, TagEnd::Image) {
                     image_depth -= 1;
                 }
                 let (container, children) = stack.pop()?;
@@ -172,6 +237,19 @@ pub fn parse(source: &str) -> Option<Vec<Node>> {
                 }
             }
             Event::HardBreak | Event::SoftBreak => Node::Break,
+            Event::TaskListMarker(checked) => {
+                let slot = match stack.as_mut_slice() {
+                    [.., (Container::Item(slot), _)] => Some(slot),
+                    [.., (Container::Item(slot), _), (Container::Paragraph, _)] => Some(slot),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    if slot.is_none() {
+                        *slot = Some(checked);
+                    }
+                }
+                continue;
+            }
             Event::Rule => {
                 let text = source.get(range)?;
                 bytes_left = bytes_left.checked_sub(text.len())?;
@@ -344,6 +422,129 @@ mod tests {
         }
         assert_eq!(cache.0.len(), CACHE_CAPACITY);
         assert_eq!(cache.0.front().unwrap().id, "1");
+    }
+
+    #[test]
+    fn gfm_tables_parse_alignments_rows_and_inline_cells() {
+        let source = concat!(
+            "| 名称 | 状态 | 大小 | 备注 |\n",
+            "| :--- | :---: | ---: | --- |\n",
+            "| **doc** | `ok` | 12 KB | [web](https://example.org/doc) |\n",
+            "| empty | | ![pic](https://example.org/p.png) | [bad](file:///tmp/x) |\n",
+        );
+        let nodes = parse(source).unwrap();
+        assert_eq!(nodes.len(), 1);
+        let Node::Table {
+            alignments,
+            children,
+        } = &nodes[0]
+        else {
+            panic!("expected table node, got {:?}", nodes[0]);
+        };
+        assert_eq!(
+            alignments,
+            &[
+                TableAlignment::Left,
+                TableAlignment::Center,
+                TableAlignment::Right,
+                TableAlignment::None,
+            ]
+        );
+        assert_eq!(children.len(), 3);
+        let Node::TableHead { children: head } = &children[0] else {
+            panic!("expected table_head");
+        };
+        assert_eq!(head.len(), 4);
+        let Node::TableRow { children: row1 } = &children[1] else {
+            panic!("expected first table_row");
+        };
+        assert_eq!(row1.len(), 4);
+        assert!(matches!(
+            &row1[0],
+            Node::TableCell { children } if matches!(&children[0], Node::Strong { .. })
+        ));
+        assert!(matches!(
+            &row1[1],
+            Node::TableCell { children } if matches!(&children[0], Node::Code { text } if text == "ok")
+        ));
+        assert!(matches!(
+            &row1[3],
+            Node::TableCell { children } if matches!(&children[0], Node::Link { url, .. } if url == "https://example.org/doc")
+        ));
+        let Node::TableRow { children: row2 } = &children[2] else {
+            panic!("expected second table_row");
+        };
+        assert!(matches!(&row2[1], Node::TableCell { children } if children.is_empty()));
+        let json = serde_json::to_string(&nodes).unwrap();
+        assert!(json.contains("\"kind\":\"table\""));
+        assert!(json.contains("\"alignments\":[\"left\",\"center\",\"right\",\"none\"]"));
+        assert!(json.contains("\"kind\":\"table_head\""));
+        assert!(json.contains("\"kind\":\"table_row\""));
+        assert!(json.contains("\"kind\":\"table_cell\""));
+        assert!(!json.contains("example.org/p.png"));
+        assert!(!json.contains("file:///"));
+    }
+
+    #[test]
+    fn gfm_header_only_table_parses() {
+        let nodes = parse("| A | B |\n|---|---|\n").unwrap();
+        assert_eq!(
+            nodes,
+            vec![Node::Table {
+                alignments: vec![TableAlignment::None, TableAlignment::None],
+                children: vec![Node::TableHead {
+                    children: vec![
+                        Node::TableCell {
+                            children: vec![Node::Text { text: "A".into() }],
+                        },
+                        Node::TableCell {
+                            children: vec![Node::Text { text: "B".into() }],
+                        },
+                    ],
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn gfm_strikethrough_and_task_lists_parse() {
+        let nodes = parse("~~旧文案~~\n\n- [x] 已完成\n- [ ] 待处理\n- 普通项\n").unwrap();
+        assert_eq!(
+            nodes[0],
+            Node::Paragraph {
+                children: vec![Node::Strikethrough {
+                    children: vec![Node::Text {
+                        text: "旧文案".into()
+                    }],
+                }],
+            }
+        );
+        let Node::List { start: None, children } = &nodes[1] else {
+            panic!("expected list, got {:?}", nodes[1]);
+        };
+        assert_eq!(children.len(), 3);
+        assert!(matches!(&children[0], Node::Item { checked: Some(true), .. }));
+        assert!(matches!(&children[1], Node::Item { checked: Some(false), .. }));
+        assert!(matches!(&children[2], Node::Item { checked: None, .. }));
+
+        let plain_item_json = serde_json::to_string(&children[2]).unwrap();
+        assert!(!plain_item_json.contains("checked"));
+        let checked_json = serde_json::to_string(&children[0]).unwrap();
+        assert!(checked_json.contains("\"checked\":true"));
+
+        // Loose task list wraps item contents in paragraphs while keeping checked on the item.
+        let loose = parse("- [x] 第一项\n\n- [ ] 第二项\n").unwrap();
+        let Node::List { children: loose_items, .. } = &loose[0] else {
+            panic!("expected loose list");
+        };
+        assert!(matches!(
+            &loose_items[0],
+            Node::Item { checked: Some(true), children } if matches!(&children[0], Node::Paragraph { .. })
+        ));
+        assert!(matches!(
+            &loose_items[1],
+            Node::Item { checked: Some(false), children } if matches!(&children[0], Node::Paragraph { .. })
+        ));
     }
 
     #[test]

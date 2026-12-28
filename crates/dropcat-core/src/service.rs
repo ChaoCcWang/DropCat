@@ -5511,9 +5511,11 @@ pub unsafe extern "C" fn dropcat_core_web_apply_config(
     let status = if !enabled_bool {
         if let Ok(mut guard) = handle.web.lock() {
             if let Some(prev) = guard.take() {
+                prev.revoke_all_sessions();
                 prev.stop();
             }
         }
+        dropcat_web::auth::clear_persisted_sessions(&config.data_dir);
         dropcat_web::WebServerStatus {
             enabled: false,
             running: false,
@@ -5659,6 +5661,9 @@ pub unsafe extern "C" fn dropcat_core_web_revoke_sessions(handle: *const DropCat
         if let Some(module) = guard.as_ref() {
             module.revoke_all_sessions();
         }
+    }
+    if let Ok(data_dir) = handle.web_host.data_dir.lock() {
+        dropcat_web::auth::clear_persisted_sessions(&data_dir);
     }
     0
 }

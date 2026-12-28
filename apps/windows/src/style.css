@@ -1734,7 +1734,7 @@ progress.pairing-progress::-moz-progress-bar {
   font-synthesis: weight style;
 }
 
-.markdown-bubble :is(p, h1, h2, h3, h4, h5, h6, pre, blockquote, ol, ul) {
+.markdown-bubble :is(p, h1, h2, h3, h4, h5, h6, pre, blockquote, ol, ul, .markdown-table-wrap) {
   margin: 0 0 0.45em;
 }
 
@@ -1746,6 +1746,26 @@ progress.pairing-progress::-moz-progress-bar {
 .markdown-bubble :is(h3, h4, h5, h6) { font-size: 1.06em; }
 .markdown-bubble :is(ol, ul) { padding-inline-start: 1.6em; }
 
+.markdown-bubble li.markdown-task-item {
+  list-style: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-inline-start: -1.35em;
+}
+
+.markdown-bubble .markdown-task-box {
+  margin: 0.28em 0 0;
+  flex: 0 0 auto;
+  pointer-events: none;
+  accent-color: #2f7d57;
+}
+
+.markdown-bubble .markdown-task-body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .markdown-bubble blockquote {
   border-inline-start: 2px solid currentColor;
   padding-inline-start: 0.55em;
@@ -1753,20 +1773,57 @@ progress.pairing-progress::-moz-progress-bar {
 
 .markdown-bubble code {
   font-family: inherit;
-  background: rgba(127, 127, 127, 0.2);
+  padding: 0.12em 0.42em;
+  border-radius: 5px;
+  background: rgba(127, 127, 127, 0.16);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 
 .markdown-bubble pre {
   max-width: 100%;
-  padding: 0.3em;
-  background: rgba(127, 127, 127, 0.2);
+  padding: 0.55em 0.75em;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.16);
 }
 
 .markdown-bubble pre code {
+  padding: 0;
+  border-radius: 0;
   background: transparent;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.markdown-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.markdown-bubble table {
+  border-collapse: collapse;
+  border-spacing: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.markdown-bubble :is(th, td) {
+  padding: 4px 9px;
+  border: 1px solid rgba(24, 36, 55, 0.16);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.markdown-bubble th {
+  font-weight: 600;
+  background: rgba(24, 36, 55, 0.06);
+}
+
+.markdown-bubble :is(th, td).md-align-left { text-align: left; }
+.markdown-bubble :is(th, td).md-align-center { text-align: center; }
+.markdown-bubble :is(th, td).md-align-right { text-align: right; }
 
 .markdown-link {
   display: inline;

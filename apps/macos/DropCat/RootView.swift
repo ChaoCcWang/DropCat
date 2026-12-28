@@ -690,8 +690,6 @@ struct RootView: View {
             groupSessions: groupSessions,
             openChat: openChat,
             openGroup: { openSession(.group($0)) },
-            status: core.status,
-            listenPort: core.listenPort,
             history: core.deviceHistory,
             databaseIssue: core.databaseIssue,
             resetLocalHistory: {
@@ -707,7 +705,6 @@ struct RootView: View {
             relayCandidates: core.relayCandidates,
             conversationSummaries: core.conversationSummaries,
             unreadCounts: core.unreadCounts,
-            runtimeNotice: core.runtimeNotice,
             pairingModeActive: core.pairingModeActive,
             pairingRemainingSeconds: core.pairingRemainingSeconds,
             exitPairingMode: { Task { await core.exitPairingMode() } },
@@ -1038,6 +1035,42 @@ struct RootView: View {
         }
     }
 
+    @ViewBuilder
+    private var windowStatusBar: some View {
+        let protocolText = core.status.map {
+            "协议 \($0.protocolMajor).\($0.protocolMinor) · \(core.listenPort > 0 ? "TLS 1.3 就绪" : "准备安全运行时")"
+        } ?? "正在检查核心状态…"
+        HStack(spacing: 12) {
+            if let notice = core.runtimeNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !notice.isEmpty {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.75))
+                        .frame(width: 6, height: 6)
+                    Text(notice)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(notice)
+            } else {
+                Spacer(minLength: 0)
+            }
+
+            Text(protocolText)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 24)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
     var body: some View {
         let showsDesktopSidebar = layoutMode == .desktop && desktopDetail == .chat
         let catalogKey = groupCatalogKey
@@ -1104,6 +1137,9 @@ struct RootView: View {
             }
             .animation(.easeInOut(duration: 0.24), value: layoutMode)
             .animation(.easeInOut(duration: 0.22), value: desktopDetail)
+
+            Divider()
+            windowStatusBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -1139,7 +1175,7 @@ struct RootView: View {
                     .padding(.vertical, 8)
                     .background(toast.isError ? Color.red.opacity(0.92) : Color.black.opacity(0.82))
                     .clipShape(Capsule())
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 36)
                     .transition(.opacity)
             }
         }
@@ -2420,8 +2456,6 @@ private struct SessionsView: View {
     let groupSessions: [GroupChatResponse.Group]
     let openChat: (HistoricalDevice) -> Void
     let openGroup: (String) -> Void
-    let status: CoreStatus?
-    let listenPort: UInt16
     let history: DeviceHistoryState
     let databaseIssue: DatabaseAccessIssue?
     let resetLocalHistory: () async -> Bool
@@ -2431,7 +2465,6 @@ private struct SessionsView: View {
     let relayCandidates: [RelayCandidateInfo]
     let conversationSummaries: [String: DeviceConversationSummary]
     let unreadCounts: [String: Int]
-    let runtimeNotice: String?
     let pairingModeActive: Bool
     let pairingRemainingSeconds: Int
     let exitPairingMode: () -> Void
@@ -2908,16 +2941,6 @@ private struct SessionsView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
-                    if let runtimeNotice {
-                        Text(runtimeNotice)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.accentColor.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-
                     if let databaseIssue {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(alignment: .top, spacing: 8) {
@@ -3010,16 +3033,6 @@ private struct SessionsView: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 10)
             }
-
-            Divider()
-
-            Text(status.map { "协议 \($0.protocolMajor).\($0.protocolMinor) · \(listenPort > 0 ? "TLS 1.3 就绪" : "准备安全运行时")" } ?? "正在检查核心状态…")
-                .font(.system(size: 10.5))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
         }
         .alert(
             "解除配对",
@@ -3059,6 +3072,9 @@ private struct SessionsView: View {
 }
 
 enum ChatBubbleMarkdown {
+    static let inlineCodeBackgroundKey = NSAttributedString.Key("DropCatInlineCodeBackground")
+    static let codeBlockBackgroundKey = NSAttributedString.Key("DropCatCodeBlockBackground")
+
     static func webURL(_ value: String) -> URL? {
         guard value.utf8.count <= 2048,
               !value.unicodeScalars.contains(where: {
@@ -3077,6 +3093,15 @@ enum ChatBubbleMarkdown {
         style.lineSpacing = 4
         style.paragraphSpacing = 4
         return style
+    }
+
+    private static func tableAlignment(_ alignment: ChatMarkdownNode.TableAlignment?) -> NSTextAlignment {
+        switch alignment {
+        case .some(.left): return .left
+        case .some(.center): return .center
+        case .some(.right): return .right
+        case .some(.none), .none: return .natural
+        }
     }
 
     static func font(size: CGFloat = NSFont.systemFontSize, emphasized: Bool = false) -> NSFont {
@@ -3105,6 +3130,15 @@ enum ChatBubbleMarkdown {
                 append("\n", attributes)
             }
         }
+        var spacingAfterPaddedBlock = false
+        func blockParagraphStyle() -> NSMutableParagraphStyle {
+            let paragraph = paragraphStyle()
+            if spacingAfterPaddedBlock {
+                paragraph.paragraphSpacingBefore = 6
+                spacingAfterPaddedBlock = false
+            }
+            return paragraph
+        }
         func render(_ nodes: [ChatMarkdownNode], _ attributes: [NSAttributedString.Key: Any], depth: Int = 0) {
             for node in nodes {
                 let children = node.children ?? []
@@ -3113,16 +3147,26 @@ enum ChatBubbleMarkdown {
                 case .text: append(node.text ?? "", style)
                 case .lineBreak: append("\n", style)
                 case .code, .codeBlock:
-                    style[.backgroundColor] = textColor.withAlphaComponent(isOutgoing ? 0.08 : 0.10)
+                    let codeFill = textColor.withAlphaComponent(isOutgoing ? 0.09 : 0.11)
                     if node.kind == .code {
+                        style[Self.inlineCodeBackgroundKey] = codeFill
                         append(node.text ?? "", style)
                     } else {
                         newline(attributes)
-                        let paragraph = paragraphStyle()
+                        let paragraph = blockParagraphStyle()
+                        if result.length > 0 && paragraph.paragraphSpacingBefore < 4 {
+                            paragraph.paragraphSpacingBefore = 4
+                        }
+                        paragraph.paragraphSpacing = 0
+                        paragraph.firstLineHeadIndent = 4
+                        paragraph.headIndent = 4
+                        paragraph.tailIndent = -4
                         paragraph.lineBreakMode = .byCharWrapping
+                        style[Self.codeBlockBackgroundKey] = codeFill
                         style[.paragraphStyle] = paragraph
                         render(children, style, depth: depth)
                         newline(attributes)
+                        spacingAfterPaddedBlock = true
                     }
                 case .emphasis, .strong:
                     let currentFont = style[.font] as? NSFont ?? bodyFont
@@ -3132,6 +3176,9 @@ enum ChatBubbleMarkdown {
                         // PingFang SC has no italic face; keep the family and slant the glyphs.
                         style[.obliqueness] = 0.18
                     }
+                    render(children, style, depth: depth)
+                case .strikethrough:
+                    style[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                     render(children, style, depth: depth)
                 case .link:
                     if let url = node.url.flatMap(webURL) {
@@ -3143,20 +3190,28 @@ enum ChatBubbleMarkdown {
                     if node.kind != .paragraph { newline(attributes) }
                     if node.kind == .heading {
                         style[.font] = font(size: size + CGFloat(max(1, 6 - (node.level ?? 1))), emphasized: true)
+                        if spacingAfterPaddedBlock { style[.paragraphStyle] = blockParagraphStyle() }
                     } else if node.kind == .quote {
-                        let paragraph = paragraphStyle()
+                        let paragraph = blockParagraphStyle()
                         paragraph.firstLineHeadIndent = CGFloat(depth + 1) * 10
                         paragraph.headIndent = paragraph.firstLineHeadIndent
                         style[.paragraphStyle] = paragraph
                         append("│ ", style)
+                    } else if spacingAfterPaddedBlock {
+                        style[.paragraphStyle] = blockParagraphStyle()
                     }
                     render(children, style, depth: depth)
                     newline(attributes)
                 case .list:
                     newline(attributes)
                     for (index, item) in children.enumerated() {
-                        let marker = node.start.map { "\($0 + index). " } ?? "• "
-                        let paragraph = paragraphStyle()
+                        let marker: String
+                        if let checked = item.checked {
+                            marker = checked ? "☑ " : "☐ "
+                        } else {
+                            marker = node.start.map { "\($0 + index). " } ?? "• "
+                        }
+                        let paragraph = blockParagraphStyle()
                         paragraph.firstLineHeadIndent = CGFloat(depth) * 12
                         paragraph.headIndent = CGFloat(depth + 1) * 12
                         style[.paragraphStyle] = paragraph
@@ -3164,13 +3219,70 @@ enum ChatBubbleMarkdown {
                         render(item.children ?? [], style, depth: depth + 1)
                         newline(style)
                     }
-                case .item, .group: render(children, style, depth: depth)
+                case .table:
+                    let rows = children.filter { $0.kind == .tableHead || $0.kind == .tableRow }
+                    let alignments = node.alignments ?? []
+                    let columnCount = max(alignments.count, rows.map { ($0.children ?? []).count }.max() ?? 0)
+                    guard !rows.isEmpty, columnCount > 0 else { break }
+                    newline(attributes)
+                    spacingAfterPaddedBlock = false
+                    let table = NSTextTable()
+                    table.numberOfColumns = columnCount
+                    table.collapsesBorders = true
+                    table.hidesEmptyCells = false
+                    table.layoutAlgorithm = .automaticLayoutAlgorithm
+                    let borderColor = textColor.withAlphaComponent(isOutgoing ? 0.20 : 0.24)
+                    let headerFill = textColor.withAlphaComponent(isOutgoing ? 0.06 : 0.08)
+                    for (rowIndex, row) in rows.enumerated() {
+                        let isHeader = row.kind == .tableHead
+                        let cells = row.children ?? []
+                        for colIndex in 0..<columnCount {
+                            let block = NSTextTableBlock(
+                                table: table,
+                                startingRow: rowIndex,
+                                rowSpan: 1,
+                                startingColumn: colIndex,
+                                columnSpan: 1
+                            )
+                            block.setWidth(1, type: .absoluteValueType, for: .border)
+                            block.setBorderColor(borderColor)
+                            block.setWidth(4, type: .absoluteValueType, for: .padding, edge: .minY)
+                            block.setWidth(4, type: .absoluteValueType, for: .padding, edge: .maxY)
+                            block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .minX)
+                            block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .maxX)
+                            if isHeader {
+                                block.backgroundColor = headerFill
+                            }
+                            let paragraph = NSMutableParagraphStyle()
+                            paragraph.lineSpacing = 3
+                            paragraph.paragraphSpacing = 0
+                            paragraph.textBlocks = [block]
+                            paragraph.alignment = tableAlignment(colIndex < alignments.count ? alignments[colIndex] : nil)
+                            var cellStyle = attributes
+                            cellStyle[.paragraphStyle] = paragraph
+                            if isHeader {
+                                let currentFont = cellStyle[.font] as? NSFont ?? bodyFont
+                                cellStyle[.font] = font(size: currentFont.pointSize, emphasized: true)
+                            }
+                            let cellNodes = colIndex < cells.count ? (cells[colIndex].children ?? []) : []
+                            render(cellNodes, cellStyle, depth: depth)
+                            append("\n", cellStyle)
+                        }
+                    }
+                    spacingAfterPaddedBlock = true
+                case .item, .group, .tableHead, .tableRow, .tableCell:
+                    render(children, style, depth: depth)
                 }
             }
         }
         render(nodes, base)
-        // Drop the layout-only separator after the last block, not source whitespace.
-        if result.string.hasSuffix("\n") { result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1)) }
+        // Drop the layout-only separator after the last block, but preserve table cell terminators.
+        if result.string.hasSuffix("\n") {
+            let lastParagraph = result.attribute(.paragraphStyle, at: result.length - 1, effectiveRange: nil) as? NSParagraphStyle
+            if lastParagraph?.textBlocks.isEmpty ?? true {
+                result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1))
+            }
+        }
         return result.length == 0 ? NSAttributedString(string: source, attributes: base) : result
     }
 }
@@ -3191,7 +3303,7 @@ private struct SelectableMessageText: NSViewRepresentable {
     let onToggleDisplay: (() -> Void)?
 
     func makeNSView(context: Context) -> CopyableNSTextView {
-        let view = CopyableNSTextView(frame: .zero)
+        let view = CopyableNSTextView.makeConfigured()
         view.isEditable = false
         view.isSelectable = true
         view.isRichText = false
@@ -3201,9 +3313,6 @@ private struct SelectableMessageText: NSViewRepresentable {
         view.drawsBackground = false
         view.font = ChatBubbleMarkdown.font()
         view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding = 0
-        view.textContainer?.widthTracksTextView = false
-        view.textContainer?.lineBreakMode = .byWordWrapping
         view.isHorizontallyResizable = false
         view.isVerticallyResizable = true
         view.setContentHuggingPriority(.required, for: .vertical)
@@ -3223,6 +3332,10 @@ private struct SelectableMessageText: NSViewRepresentable {
             if preservesSelection, NSMaxRange(selection) <= storage.length {
                 nsView.setSelectedRange(selection)
             }
+        }
+        let targetInset = nsView.containsCodeBackground ? NSSize(width: 4, height: 3) : .zero
+        if nsView.textContainerInset != targetInset {
+            nsView.textContainerInset = targetInset
         }
         nsView.invalidateIntrinsicContentSize()
     }
@@ -3306,8 +3419,96 @@ struct ChatTextBubbleLine<MenuContent: View>: View {
     }
 }
 
+final class ChatMarkdownLayoutManager: NSLayoutManager {
+    private static func isSpacingCharacter(_ unit: unichar) -> Bool {
+        unit == 9 || unit == 10 || unit == 13 || unit == 32 || unit == 0x3000
+    }
+
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        guard let storage = textStorage, storage.length > 0 else { return }
+        let charRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        let nsString = storage.string as NSString
+
+        storage.enumerateAttribute(ChatBubbleMarkdown.codeBlockBackgroundKey, in: charRange) { value, range, _ in
+            guard let color = value as? NSColor else { return }
+            let glyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { return }
+            var minX = CGFloat.greatestFiniteMagnitude
+            var maxX: CGFloat = 0
+            var topY = CGFloat.greatestFiniteMagnitude
+            var bottomY: CGFloat = 0
+            self.enumerateLineFragments(forGlyphRange: glyphRange) { rect, usedRect, _, lineGlyphRange, _ in
+                let firstGlyph = max(glyphRange.location, lineGlyphRange.location)
+                let charIndex = min(storage.length - 1, self.characterIndexForGlyph(at: firstGlyph))
+                let font = (storage.attribute(.font, at: charIndex, effectiveRange: nil) as? NSFont) ?? ChatBubbleMarkdown.font()
+                let baseline = rect.minY + self.location(forGlyphAt: firstGlyph).y
+                minX = min(minX, rect.minX)
+                maxX = max(maxX, max(usedRect.maxX, rect.maxX))
+                topY = min(topY, baseline - font.ascender)
+                bottomY = max(bottomY, baseline - font.descender)
+            }
+            guard topY < bottomY else { return }
+            let blockRect = CGRect(
+                x: origin.x + minX - 4,
+                y: origin.y + topY - 4,
+                width: (maxX - minX) + 8,
+                height: (bottomY - topY) + 8
+            )
+            color.setFill()
+            NSBezierPath(roundedRect: blockRect, xRadius: 6, yRadius: 6).fill()
+        }
+
+        storage.enumerateAttribute(ChatBubbleMarkdown.inlineCodeBackgroundKey, in: charRange) { value, range, _ in
+            guard let color = value as? NSColor else { return }
+            let glyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.length > 0,
+                  let container = self.textContainer(forGlyphAt: glyphRange.location, effectiveRange: nil) else { return }
+            let looseLeft = range.location == 0 || Self.isSpacingCharacter(nsString.character(at: range.location - 1))
+            let endLocation = NSMaxRange(range)
+            let looseRight = endLocation >= nsString.length || Self.isSpacingCharacter(nsString.character(at: endLocation))
+            let leftPad: CGFloat = looseLeft ? 4.0 : 2.0
+            let rightPad: CGFloat = looseRight ? 4.0 : 2.0
+            color.setFill()
+            self.enumerateEnclosingRects(
+                forGlyphRange: glyphRange,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: container
+            ) { rect, _ in
+                guard rect.width > 0, rect.height > 0 else { return }
+                let glyphIndex = self.glyphIndex(for: CGPoint(x: rect.minX + 0.5, y: rect.midY), in: container)
+                let charIndex = min(storage.length - 1, self.characterIndexForGlyph(at: glyphIndex))
+                let font = (storage.attribute(.font, at: charIndex, effectiveRange: nil) as? NSFont) ?? ChatBubbleMarkdown.font()
+                let lineOrigin = self.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil).origin
+                let baseline = lineOrigin.y + self.location(forGlyphAt: glyphIndex).y
+                let glyphTop = baseline - font.ascender
+                let glyphBottom = baseline - font.descender
+                let pillRect = CGRect(
+                    x: origin.x + rect.minX - leftPad,
+                    y: origin.y + glyphTop - 2.0,
+                    width: rect.width + leftPad + rightPad,
+                    height: (glyphBottom - glyphTop) + 4.0
+                )
+                NSBezierPath(roundedRect: pillRect, xRadius: 4.5, yRadius: 4.5).fill()
+            }
+        }
+    }
+}
+
 final class CopyableNSTextView: NSTextView, NSTextViewDelegate {
     var markdownSource: String?
+
+    static func makeConfigured() -> CopyableNSTextView {
+        let storage = NSTextStorage()
+        let layout = ChatMarkdownLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.lineBreakMode = .byWordWrapping
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        return CopyableNSTextView(frame: .zero, textContainer: container)
+    }
     var toggleDisplayTitle: String?
     var onToggleDisplay: (() -> Void)?
 
@@ -3362,21 +3563,65 @@ final class CopyableNSTextView: NSTextView, NSTextViewDelegate {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
+    var containsCodeBackground: Bool {
+        guard let storage = textStorage, storage.length > 0 else { return false }
+        let fullRange = NSRange(location: 0, length: storage.length)
+        var found = false
+        for key in [ChatBubbleMarkdown.inlineCodeBackgroundKey, ChatBubbleMarkdown.codeBlockBackgroundKey] {
+            storage.enumerateAttribute(key, in: fullRange) { value, _, stop in
+                if value != nil {
+                    found = true
+                    stop.pointee = true
+                }
+            }
+            if found { return true }
+        }
+        return false
+    }
+
+    private var containsTextBlocks: Bool {
+        guard let storage = textStorage, storage.length > 0 else { return false }
+        var found = false
+        storage.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: storage.length)) { value, _, stop in
+            if let style = value as? NSParagraphStyle, !style.textBlocks.isEmpty {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
+    }
+
     func measure(maxWidth: CGFloat) -> CGSize {
         guard let container = textContainer, let layout = layoutManager else {
             return .zero
         }
-        container.containerSize = NSSize(width: maxWidth, height: .greatestFiniteMagnitude)
+        let insetX = textContainerInset.width * 2
+        let insetY = textContainerInset.height * 2
+        let hasBlocks = containsTextBlocks
+        // Reserve 1pt when collapsing NSTextTable borders so the right outer stroke stays unclipped.
+        let layoutWidth = max(1, maxWidth - insetX - (hasBlocks ? 1 : 0))
+        container.containerSize = NSSize(width: layoutWidth, height: .greatestFiniteMagnitude)
         layout.ensureLayout(for: container)
         let glyphCount = layout.numberOfGlyphs
         guard glyphCount > 0 else { return .zero }
-        let rect = layout.boundingRect(
+        var rect = layout.boundingRect(
             forGlyphRange: NSRange(location: 0, length: glyphCount),
             in: container
         )
-        let width = min(maxWidth, ceil(rect.width))
-        let height = ceil(rect.height)
-        let lineHeight = ceil((font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)).boundingRectForFont.height)
+        if hasBlocks {
+            var used = layout.usedRect(for: container)
+            let extra = layout.extraLineFragmentRect
+            if extra.height > 0, abs(used.maxY - extra.maxY) < 1,
+               let storage = textStorage, storage.length > 0,
+               let lastStyle = storage.attribute(.paragraphStyle, at: storage.length - 1, effectiveRange: nil) as? NSParagraphStyle,
+               !lastStyle.textBlocks.isEmpty {
+                used.size.height = max(0, used.size.height - extra.height)
+            }
+            rect = rect.union(used)
+        }
+        let width = min(maxWidth, ceil(rect.width) + insetX)
+        let height = ceil(rect.height) + insetY
+        let lineHeight = ceil((font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)).boundingRectForFont.height) + insetY
         return CGSize(width: max(1, width), height: max(1, max(height, lineHeight)))
     }
 

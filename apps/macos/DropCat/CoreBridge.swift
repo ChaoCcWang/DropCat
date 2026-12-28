@@ -375,9 +375,16 @@ enum ChatMessageFormat: UInt8, Equatable, Sendable {
 
 struct ChatMarkdownNode: Decodable, Equatable, Sendable {
     enum Kind: String, Decodable, Sendable {
-        case paragraph, heading, quote, list, item, emphasis, strong, link, group, text, code
+        case paragraph, heading, quote, list, item, table, emphasis, strong, strikethrough, link, group, text, code
         case codeBlock = "code_block"
         case lineBreak = "break"
+        case tableHead = "table_head"
+        case tableRow = "table_row"
+        case tableCell = "table_cell"
+    }
+
+    enum TableAlignment: String, Decodable, Equatable, Sendable {
+        case none, left, center, right
     }
 
     let kind: Kind
@@ -386,6 +393,28 @@ struct ChatMarkdownNode: Decodable, Equatable, Sendable {
     let url: String?
     let level: Int?
     let start: Int?
+    let alignments: [TableAlignment]?
+    let checked: Bool?
+
+    init(
+        kind: Kind,
+        children: [ChatMarkdownNode]? = nil,
+        text: String? = nil,
+        url: String? = nil,
+        level: Int? = nil,
+        start: Int? = nil,
+        alignments: [TableAlignment]? = nil,
+        checked: Bool? = nil
+    ) {
+        self.kind = kind
+        self.children = children
+        self.text = text
+        self.url = url
+        self.level = level
+        self.start = start
+        self.alignments = alignments
+        self.checked = checked
+    }
 
     fileprivate static func decode(_ json: UnsafePointer<CChar>?) -> [Self]? {
         guard let json else { return nil }

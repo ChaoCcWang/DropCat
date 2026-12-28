@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use rustls::{ServerConnection, StreamOwned};
 
@@ -271,6 +272,7 @@ pub fn handle_connection(mut stream: WebStream, ctx: Arc<HttpContext>) {
         let body = json!({
             "ok": true,
             "instance_id": ctx.backend.instance_id(),
+            "asset_version": compute_asset_version(&ctx.static_dir),
             "authenticated": session_id.as_deref().is_some_and(|s| ctx.auth.validate_session(s)),
         })
         .to_string();
@@ -328,15 +330,28 @@ fn handle_ws_upgrade(
     if stream.write_all(response.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
+    let asset_version = compute_asset_version(&ctx.static_dir);
     let prefixed = PrefixedStream::new(req.trailing.clone(), stream);
     run_websocket_connection(
         prefixed,
         Arc::clone(&ctx.backend),
         Arc::clone(&ctx.auth),
         sid,
+        asset_version,
         Arc::clone(&ctx.hub),
         Arc::clone(&ctx.server_stop),
     );
+}
+
+pub(crate) fn compute_asset_version(static_dir: &Path) -> Option<String> {
+    let bytes = fs::read(static_dir.join("index.html")).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Some(out)
 }
 
 fn handle_auth_exchange<S: Read + Write>(

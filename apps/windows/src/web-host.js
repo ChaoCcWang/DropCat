@@ -83,11 +83,13 @@ export function createWebHost({
   let closed = false;
   let socket = null;
   let reqSeq = 0;
+  let wsGeneration = 0;
   let reconnectAttempt = 0;
   let reconnectTimer;
   let heartbeatTimer;
   let lastActivityAt = Date.now();
   let lastInstanceId = null;
+  let lastAssetVersion = null;
   let hasConnectedOnce = false;
   let capabilities = { ...DEFAULT_WEB_CAPABILITIES };
   let connection = { state: 'connecting', detail: '正在连接本地抛猫服务…', retryInSeconds: 0 };
@@ -172,10 +174,12 @@ export function createWebHost({
 
   function connectWebSocket() {
     if (closed) return;
+    const gen = ++wsGeneration;
     clearTimers();
     if (socket) {
-      try { socket.close(); } catch { /* ignore */ }
+      const stale = socket;
       socket = null;
+      try { stale.close(); } catch { /* ignore */ }
     }
     setConnectionState({
       state: hasConnectedOnce ? 'reconnecting' : 'connecting',
@@ -193,10 +197,10 @@ export function createWebHost({
     socket = ws;
 
     ws.addEventListener('open', () => {
-      if (closed || socket !== ws) return;
+      if (closed || socket !== ws || gen !== wsGeneration) return;
       lastActivityAt = Date.now();
       heartbeatTimer = hostWindow.setInterval(() => {
-        if (closed || socket !== ws) return;
+        if (closed || socket !== ws || gen !== wsGeneration) return;
         if (Date.now() - lastActivityAt >= PONG_TIMEOUT_MS) {
           try { ws.close(); } catch { /* ignore */ }
           return;
@@ -210,7 +214,7 @@ export function createWebHost({
     });
 
     ws.addEventListener('message', (event) => {
-      if (closed || socket !== ws) return;
+      if (closed || socket !== ws || gen !== wsGeneration) return;
       lastActivityAt = Date.now();
       let msg;
       try {
@@ -221,9 +225,28 @@ export function createWebHost({
       if (msg.type === 'hello') {
         const reconnected = hasConnectedOnce;
         const instanceChanged = lastInstanceId !== null && lastInstanceId !== msg.instance_id;
+        const nextAssetVersion = typeof msg.asset_version === 'string' && msg.asset_version
+          ? msg.asset_version
+          : null;
+        const assetChanged = Boolean(
+          hasConnectedOnce && lastAssetVersion && nextAssetVersion && nextAssetVersion !== lastAssetVersion,
+        );
         lastInstanceId = msg.instance_id ?? lastInstanceId;
+        if (nextAssetVersion) lastAssetVersion = nextAssetVersion;
         hasConnectedOnce = true;
         reconnectAttempt = 0;
+        if (assetChanged) {
+          setConnectionState({
+            state: 'reconnecting',
+            detail: '本地抛猫服务已更新，正在刷新页面…',
+            retryInSeconds: 0,
+            reconnected,
+            instanceChanged,
+            assetChanged: true,
+          });
+          hostWindow.location?.reload?.();
+          return;
+        }
         if (msg.capabilities && typeof msg.capabilities === 'object') {
           capabilities = { ...DEFAULT_WEB_CAPABILITIES, ...msg.capabilities };
         }
@@ -263,6 +286,7 @@ export function createWebHost({
     });
 
     ws.addEventListener('close', (event) => {
+      if (gen !== wsGeneration) return;
       if (socket === ws) socket = null;
       clearTimers();
       // Never auto-replay in-flight requests across disconnects.
@@ -276,8 +300,8 @@ export function createWebHost({
         });
         return;
       }
-      // Distinguish invalidated session (e.g. local process restart) from transient disconnect.
-      void probeAuthAndRecover();
+      // Distinguish invalidated/revoked session from transient disconnect or service restart.
+      void probeAuthAndRecover(gen);
     });
 
     ws.addEventListener('error', () => {
@@ -285,15 +309,18 @@ export function createWebHost({
     });
   }
 
-  async function probeAuthAndRecover() {
-    if (closed || typeof rawFetch !== 'function') {
+  async function probeAuthAndRecover(gen) {
+    if (closed || gen !== wsGeneration) return;
+    if (typeof rawFetch !== 'function') {
       scheduleReconnect();
       return;
     }
     try {
       const resp = await rawFetch('/api/v1/health', { credentials: 'same-origin' });
+      if (closed || gen !== wsGeneration) return;
       if (resp.ok) {
         const data = await resp.json().catch(() => null);
+        if (closed || gen !== wsGeneration) return;
         if (data && data.authenticated === false) {
           setConnectionState({
             state: 'unavailable',
@@ -304,6 +331,7 @@ export function createWebHost({
         }
       }
     } catch { /* service unreachable */ }
+    if (closed || gen !== wsGeneration) return;
     scheduleReconnect('本地抛猫服务暂不可达，正在重试连接…');
   }
 
@@ -350,7 +378,16 @@ export function createWebHost({
       void bootstrapAndConnect();
     }
   }
+  function onResumeHint() {
+    if (closed) return;
+    if (hostWindow.document?.visibilityState === 'hidden') return;
+    if (connection.state === 'reconnecting' && reconnectTimer !== undefined) {
+      reconnectNow();
+    }
+  }
   hostWindow.addEventListener?.('hashchange', onHashChange);
+  hostWindow.addEventListener?.('online', onResumeHint);
+  hostWindow.document?.addEventListener?.('visibilitychange', onResumeHint);
 
   function sendWsRpc(method, params = {}) {
     if (closed || !socket || socket.readyState !== 1 || connection.state !== 'connected') {
@@ -843,6 +880,7 @@ export function createWebHost({
   function close() {
     if (closed) return;
     closed = true;
+    wsGeneration += 1;
     clearTimers();
     closeInPageImageViewer();
     if (socket) {
@@ -851,6 +889,8 @@ export function createWebHost({
     }
     rejectAllPending('Web 会话已关闭。');
     hostWindow.removeEventListener?.('hashchange', onHashChange);
+    hostWindow.removeEventListener?.('online', onResumeHint);
+    hostWindow.document?.removeEventListener?.('visibilitychange', onResumeHint);
     try { tabChannel?.close?.(); } catch { /* ignore */ }
     listeners.clear();
   }

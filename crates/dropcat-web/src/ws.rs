@@ -195,6 +195,7 @@ pub fn run_websocket_connection(
     backend: Arc<dyn WebRuntimeBackend>,
     auth: Arc<AuthState>,
     session_id: String,
+    asset_version: Option<String>,
     hub: Arc<LazySubscriptionHub>,
     server_stop: Arc<AtomicBool>,
 ) {
@@ -217,6 +218,7 @@ pub fn run_websocket_connection(
         "v": WS_PROTOCOL_VERSION,
         "type": "hello",
         "instance_id": backend.instance_id(),
+        "asset_version": asset_version,
         "revision": backend.current_revision(),
         "capabilities": backend.capabilities(),
     })
@@ -230,17 +232,17 @@ pub fn run_websocket_connection(
     let mut last_ping = Instant::now();
 
     loop {
-        if server_stop.load(Ordering::Acquire) {
-            let _ = ws.close(Some(CloseFrame {
-                code: tungstenite::protocol::frame::coding::CloseCode::Away,
-                reason: "server_stopping".into(),
-            }));
-            break;
-        }
         if auth.revocation_epoch() != initial_epoch || !auth.validate_session(&session_id) {
             let _ = ws.close(Some(CloseFrame {
                 code: tungstenite::protocol::frame::coding::CloseCode::Library(4401),
                 reason: "session_revoked".into(),
+            }));
+            break;
+        }
+        if server_stop.load(Ordering::Acquire) {
+            let _ = ws.close(Some(CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Away,
+                reason: "server_stopping".into(),
             }));
             break;
         }

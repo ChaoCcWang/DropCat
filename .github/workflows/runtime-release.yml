@@ -1,0 +1,627 @@
+name: Runtime Core & CLI Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（例如 0.1.22；留空则读取 crates/dropcat-runtime/Cargo.toml）"
+        required: false
+        default: ""
+        type: string
+      create_release:
+        description: "是否上传产物到 GitHub Release"
+        required: false
+        default: false
+        type: boolean
+      update_homebrew_tap:
+        description: "是否自动更新 Homebrew Tap（需配置 HOMEBREW_TAP_TOKEN Secret）"
+        required: false
+        default: false
+        type: boolean
+      tap_repo:
+        description: "Homebrew Tap 仓库（留空默认 <owner>/homebrew-dropcat 或 vars.HOMEBREW_TAP_REPO）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: runtime-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve Metadata & Build Shared Web UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      update_homebrew_tap: ${{ steps.meta.outputs.update_homebrew_tap }}
+      tap_repo: ${{ steps.meta.outputs.tap_repo }}
+    steps:
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 本仓库使用 SHA-256 Git 对象格式；原生 git clone 可自动协商 object-format=sha256。
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse HEAD
+
+      - name: Resolve version and release metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          INPUT_UPDATE_TAP: ${{ inputs.update_homebrew_tap }}
+          INPUT_TAP_REPO: ${{ inputs.tap_repo }}
+          VAR_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+            CREATE_RELEASE="true"
+            IS_PRERELEASE="false"
+            if [[ "${VERSION}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            fi
+            if [[ "${IS_PRERELEASE}" == "false" ]]; then
+              UPDATE_TAP="true"
+            else
+              UPDATE_TAP="false"
+            fi
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              VERSION="${INPUT_VERSION#v}"
+            else
+              VERSION="$(python3 -c "import re, pathlib; m = re.search(r'^version\s*=\s*\"([^\"]+)\"', pathlib.Path('crates/dropcat-runtime/Cargo.toml').read_text(), re.M); print(m.group(1))")"
+            fi
+            TAG_NAME="v${VERSION}"
+            CREATE_RELEASE="$([[ "${INPUT_CREATE_RELEASE}" == "true" ]] && echo true || echo false)"
+            IS_PRERELEASE="$([[ "${VERSION}" == *-* ]] && echo true || echo false)"
+            UPDATE_TAP="$([[ "${INPUT_UPDATE_TAP}" == "true" ]] && echo true || echo false)"
+          fi
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::非法版本号格式：${VERSION}"
+            exit 1
+          fi
+
+          TAP_REPO="${INPUT_TAP_REPO:-${VAR_TAP_REPO:-${GITHUB_REPOSITORY_OWNER}/homebrew-dropcat}}"
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG_NAME}"
+            echo "create_release=${CREATE_RELEASE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "update_homebrew_tap=${UPDATE_TAP}"
+            echo "tap_repo=${TAP_REPO}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved version=${VERSION}, tag=${TAG_NAME}, create_release=${CREATE_RELEASE}, update_tap=${UPDATE_TAP}, tap_repo=${TAP_REPO}"
+
+      - name: Setup Node.js (shared Web UI build)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/windows/package-lock.json
+
+      - name: Test and build shared Web UI assets
+        working-directory: apps/windows
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm run build
+          test -f dist/index.html
+
+      - name: Upload shared Web UI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropcat-web-ui
+          retention-days: 1
+          path: apps/windows/dist
+
+  build-macos:
+    name: Build Runtime Core macOS (universal)
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Download shared Web UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dropcat-web-ui
+          path: apps/windows/dist
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/dropcat-ipc -> target
+            crates/dropcat-runtime -> target
+            crates/dropcat-cli -> target
+
+      - name: Verify vendored OpenSSL
+        run: |
+          set -euo pipefail
+          cargo tree --locked --manifest-path crates/dropcat-runtime/Cargo.toml | grep -q "openssl-src"
+
+      - name: Run Runtime Core, IPC & CLI tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path crates/dropcat-ipc/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-cli/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-runtime/Cargo.toml
+
+      - name: Build universal dropcatd and dropcat
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "${target}" \
+              --manifest-path crates/dropcat-runtime/Cargo.toml --bin dropcatd
+            cargo build --release --locked --target "${target}" \
+              --manifest-path crates/dropcat-cli/Cargo.toml --bin dropcat
+          done
+
+          mkdir -p dist/universal
+          lipo -create \
+            crates/dropcat-runtime/target/aarch64-apple-darwin/release/dropcatd \
+            crates/dropcat-runtime/target/x86_64-apple-darwin/release/dropcatd \
+            -output dist/universal/dropcatd
+          lipo -create \
+            crates/dropcat-cli/target/aarch64-apple-darwin/release/dropcat \
+            crates/dropcat-cli/target/x86_64-apple-darwin/release/dropcat \
+            -output dist/universal/dropcat
+
+          lipo dist/universal/dropcatd -verify_arch arm64
+          lipo dist/universal/dropcatd -verify_arch x86_64
+          lipo dist/universal/dropcat -verify_arch arm64
+          lipo dist/universal/dropcat -verify_arch x86_64
+
+      - name: Import Apple signing certificate (optional)
+        id: cert
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE_BASE64}" || -z "${APPLE_CERTIFICATE_PASSWORD}" || -z "${APPLE_SIGN_IDENTITY}" ]]; then
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "未配置 Apple Developer ID 签名 Secrets，将使用 Ad-hoc 签名打包。"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/dropcat-runtime-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+
+          echo "${APPLE_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          XCODE_DEV_DIR="$(xcode-select -p)"
+          G2_CER="${XCODE_DEV_DIR}/../SharedFrameworks/DVTFoundation.framework/Versions/A/Resources/DeveloperIDCA-G2.cer"
+          if [[ -f "${G2_CER}" ]]; then
+            security import "${G2_CER}" -k "${KEYCHAIN_PATH}" -A || true
+          fi
+
+          security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            clean="$(echo "${line}" | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            [[ -n "${clean}" ]] && EXISTING_KEYCHAINS+=("${clean}")
+          done < <(security list-keychains -d user)
+          if [[ "${#EXISTING_KEYCHAINS[@]}" -gt 0 ]]; then
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+          else
+            security list-keychains -d user -s "${KEYCHAIN_PATH}"
+          fi
+
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Sign, optionally notarize, and package macOS universal tarball
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SIGNED: ${{ steps.cert.outputs.signed }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          SIGN_ARGS=()
+          if [[ "${SIGNED}" == "true" ]]; then
+            SIGN_ARGS=(--sign-identity "${APPLE_SIGN_IDENTITY}")
+          else
+            SIGN_ARGS=(--adhoc-sign)
+          fi
+
+          ./scripts/package-runtime.sh \
+            --version "${VERSION}" \
+            --target-label macos-universal \
+            --dropcatd dist/universal/dropcatd \
+            --dropcat dist/universal/dropcat \
+            --web-ui apps/windows/dist \
+            --out-dir dist/runtime \
+            "${SIGN_ARGS[@]}"
+
+          # 若同时配置了 Apple 公证 Secrets，则提交签名后的 Mach-O 二进制注册公证票据（在线 CDHash 验证）
+          if [[ "${SIGNED}" == "true" && -n "${APPLE_ID}" && -n "${APPLE_APP_SPECIFIC_PASSWORD}" && -n "${APPLE_TEAM_ID}" ]]; then
+            NOTARY_DIR="${RUNNER_TEMP}/notary-stage"
+            rm -rf "${NOTARY_DIR}"
+            mkdir -p "${NOTARY_DIR}"
+            tar -xzf "dist/runtime/dropcat-runtime-${VERSION}-macos-universal.tar.gz" -C "${NOTARY_DIR}"
+            NOTARY_ZIP="${RUNNER_TEMP}/dropcat-runtime-${VERSION}-macos-universal-notary.zip"
+            ditto -c -k --keepParent "${NOTARY_DIR}/dropcat-runtime-${VERSION}-macos-universal/bin" "${NOTARY_ZIP}"
+            xcrun notarytool submit "${NOTARY_ZIP}" \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait
+            rm -rf "${NOTARY_DIR}" "${NOTARY_ZIP}"
+          fi
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/developer_id.p12"
+          if [[ -f "${RUNNER_TEMP}/dropcat-runtime-signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/dropcat-runtime-signing.keychain-db" || true
+          fi
+
+      - name: Upload macOS universal runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropcat-runtime-macos-universal
+          retention-days: 30
+          path: |
+            dist/runtime/dropcat-runtime-${{ needs.prepare.outputs.version }}-macos-universal.tar.gz
+            dist/runtime/dropcat-runtime-${{ needs.prepare.outputs.version }}-macos-universal.tar.gz.sha256
+
+  build-linux:
+    name: Build Runtime Core Linux (${{ matrix.label }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            label: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            label: linux-aarch64
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Download shared Web UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dropcat-web-ui
+          path: apps/windows/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/dropcat-ipc -> target
+            crates/dropcat-runtime -> target
+            crates/dropcat-cli -> target
+
+      - name: Run Runtime Core, IPC & CLI tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path crates/dropcat-ipc/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-cli/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-runtime/Cargo.toml
+
+      - name: Build release dropcatd and dropcat
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            --manifest-path crates/dropcat-runtime/Cargo.toml --bin dropcatd
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            --manifest-path crates/dropcat-cli/Cargo.toml --bin dropcat
+
+      - name: Package Linux tarball
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          LABEL: ${{ matrix.label }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ./scripts/package-runtime.sh \
+            --version "${VERSION}" \
+            --target-label "${LABEL}" \
+            --dropcatd "crates/dropcat-runtime/target/${TARGET}/release/dropcatd" \
+            --dropcat "crates/dropcat-cli/target/${TARGET}/release/dropcat" \
+            --web-ui apps/windows/dist \
+            --out-dir dist/runtime
+
+      - name: Upload Linux runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropcat-runtime-${{ matrix.label }}
+          retention-days: 30
+          path: |
+            dist/runtime/dropcat-runtime-${{ needs.prepare.outputs.version }}-${{ matrix.label }}.tar.gz
+            dist/runtime/dropcat-runtime-${{ needs.prepare.outputs.version }}-${{ matrix.label }}.tar.gz.sha256
+
+  build-windows:
+    name: Build Runtime Core Windows (x86_64)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CFLAGS: "-DSQLCIPHER_OMIT_LOG"
+      OPENSSL_RUST_USE_NASM: "0"
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Download shared Web UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dropcat-web-ui
+          path: apps/windows/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/dropcat-ipc -> target
+            crates/dropcat-runtime -> target
+            crates/dropcat-cli -> target
+
+      - name: Select native Strawberry Perl for OpenSSL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $perl = Join-Path $env:SystemDrive 'Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path -LiteralPath $perl -PathType Leaf)) {
+            choco install strawberryperl --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Strawberry Perl installation failed.' }
+          }
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
+          "PERL=$perl" >> $env:GITHUB_ENV
+
+      - name: Run IPC & CLI tests and build Windows runtime binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path crates/dropcat-ipc/Cargo.toml
+          cargo test --locked --manifest-path crates/dropcat-cli/Cargo.toml
+          cargo build --release --locked --target x86_64-pc-windows-msvc \
+            --manifest-path crates/dropcat-runtime/Cargo.toml --bin dropcatd
+          cargo build --release --locked --target x86_64-pc-windows-msvc \
+            --manifest-path crates/dropcat-cli/Cargo.toml --bin dropcat
+
+      - name: Package Windows runtime zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgName = "dropcat-runtime-$($env:VERSION)-windows-x86_64"
+          $zipName = "$pkgName.zip"
+          $stageRoot = Join-Path $env:RUNNER_TEMP "dropcat-runtime-win-stage"
+          $stageDir = Join-Path $stageRoot $pkgName
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Path (Join-Path $stageDir "bin") -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stageDir "share\dropcat\web-ui") -Force | Out-Null
+
+          Copy-Item "crates\dropcat-runtime\target\x86_64-pc-windows-msvc\release\dropcatd.exe" (Join-Path $stageDir "bin\dropcatd.exe")
+          Copy-Item "crates\dropcat-cli\target\x86_64-pc-windows-msvc\release\dropcat.exe" (Join-Path $stageDir "bin\dropcat.exe")
+          Copy-Item -Recurse "apps\windows\dist\*" (Join-Path $stageDir "share\dropcat\web-ui")
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" (Join-Path $stageDir "LICENSE") }
+
+          New-Item -ItemType Directory -Path "dist\runtime" -Force | Out-Null
+          $outZip = Join-Path "dist\runtime" $zipName
+          if (Test-Path $outZip) { Remove-Item -Force $outZip }
+          Compress-Archive -Path $stageDir -DestinationPath $outZip
+
+          $hash = (Get-FileHash -Path $outZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path "$outZip.sha256" -Encoding ASCII
+          Get-Content "$outZip.sha256"
+
+      - name: Upload Windows runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropcat-runtime-windows-x86_64
+          retention-days: 30
+          path: |
+            dist/runtime/dropcat-runtime-${{ needs.prepare.outputs.version }}-windows-x86_64.zip
+            dist/runtime/dropcat-runtime-${{ needs.prepare.outputs.version }}-windows-x86_64.zip.sha256
+
+  publish-and-tap:
+    name: Publish Runtime Release & Update Homebrew Tap
+    needs: [prepare, build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Download all runtime archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dropcat-runtime-*
+          merge-multiple: true
+          path: dist/runtime
+
+      - name: Assemble SHA256SUMS-runtime.txt
+        run: |
+          set -euo pipefail
+          LC_ALL=C sort -k2 dist/runtime/*.sha256 > dist/runtime/SHA256SUMS-runtime.txt
+          cat dist/runtime/SHA256SUMS-runtime.txt
+          ls -lh dist/runtime
+
+      - name: Publish Runtime archives to GitHub Release
+        if: needs.prepare.outputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/runtime/dropcat-runtime-${VERSION}-macos-universal.tar.gz"
+            "dist/runtime/dropcat-runtime-${VERSION}-linux-x86_64.tar.gz"
+            "dist/runtime/dropcat-runtime-${VERSION}-linux-aarch64.tar.gz"
+            "dist/runtime/dropcat-runtime-${VERSION}-windows-x86_64.zip"
+            "dist/runtime/SHA256SUMS-runtime.txt"
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+            CREATE_ARGS=(--title "抛猫 ${TAG}" --generate-notes)
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if ! gh release create "${TAG}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"; then
+              gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            fi
+          fi
+
+      - name: Render Homebrew Tap preview (Formula + optional Cask)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAP_REPO: ${{ needs.prepare.outputs.tap_repo }}
+        run: |
+          set -euo pipefail
+          TAP_OWNER="${TAP_REPO%%/*}"
+          MACOS_SUMS_ARGS=()
+          if gh release download "${TAG}" -p "SHA256SUMS.txt" -O dist/runtime/macos-SHA256SUMS.txt 2>/dev/null; then
+            MACOS_SUMS_ARGS=(--macos-sums dist/runtime/macos-SHA256SUMS.txt)
+          fi
+
+          python3 scripts/render-homebrew-tap.py \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tap-owner "${TAP_OWNER}" \
+            --runtime-sums dist/runtime/SHA256SUMS-runtime.txt \
+            "${MACOS_SUMS_ARGS[@]}" \
+            --write-readme \
+            --out-dir dist/homebrew-tap
+
+          cat dist/homebrew-tap/Formula/dropcat.rb
+
+      - name: Upload rendered Homebrew Tap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-tap-${{ needs.prepare.outputs.version }}
+          retention-days: 30
+          path: dist/homebrew-tap
+
+      - name: Push Homebrew Tap Formula (and Cask if DMG available)
+        if: needs.prepare.outputs.update_homebrew_tap == 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAP_REPO: ${{ needs.prepare.outputs.tap_repo }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "未配置 HOMEBREW_TAP_TOKEN Secret，已跳过自动推送至 ${TAP_REPO}（已生成产物供手动同步）。"
+            exit 0
+          fi
+          TAP_OWNER="${TAP_REPO%%/*}"
+          MACOS_SUMS_ARGS=()
+          if [[ -f dist/runtime/macos-SHA256SUMS.txt ]]; then
+            MACOS_SUMS_ARGS=(--macos-sums dist/runtime/macos-SHA256SUMS.txt)
+          fi
+          ./scripts/push-homebrew-tap.sh \
+            --tap-repo "${TAP_REPO}" \
+            --commit-message "dropcat ${VERSION} (runtime formula)" \
+            -- \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tap-owner "${TAP_OWNER}" \
+            --runtime-sums dist/runtime/SHA256SUMS-runtime.txt \
+            "${MACOS_SUMS_ARGS[@]}" \
+            --write-readme
+
+      - name: Write job summary
+        run: |
+          {
+            echo "### 抛猫（DropCat）Runtime Core + CLI + Web 打包完成"
+            echo "- 版本：\`${{ needs.prepare.outputs.version }}\`（Tag：\`${{ needs.prepare.outputs.tag }}\`）"
+            echo "- Homebrew Tap：\`${{ needs.prepare.outputs.tap_repo }}\`"
+            echo '```text'
+            cat dist/runtime/SHA256SUMS-runtime.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"

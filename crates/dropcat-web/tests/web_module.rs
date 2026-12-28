@@ -510,3 +510,162 @@ fn self_signed_https_and_wss_handshake_and_revocation() {
     let closed = ws.read();
     assert!(matches!(closed, Ok(tungstenite::Message::Close(_)) | Err(_)));
 }
+
+#[test]
+fn session_persists_across_restart_and_clears_on_disable_or_revoke() {
+    let tmp = tempfile::tempdir().unwrap();
+    let static_dir = tmp.path().join("web-ui");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&static_dir).unwrap();
+    fs::write(static_dir.join("index.html"), "<html>v1</html>").unwrap();
+
+    let port = free_loopback_port();
+    let connect_ws = |port: u16, cookie: &str| {
+        let ws_req = Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}/api/v1/ws"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Origin", format!("http://127.0.0.1:{port}"))
+            .header("Cookie", cookie)
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .body(())
+            .unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        tungstenite::client(ws_req, tcp)
+    };
+
+    // 1. Start first process instance and obtain session cookie.
+    let uploads1 = UploadStore::new(data_dir.join("web-uploads"));
+    let backend1 = MockBackend::new(uploads1.clone());
+    let module1 = WebServerModule::new(
+        backend1,
+        uploads1,
+        WebServerConfig::disabled(static_dir.clone(), data_dir.clone()),
+    );
+    module1
+        .apply_config(WebServerConfig {
+            enabled: true,
+            port,
+            tls_mode: WebTlsMode::Off,
+            cert_path: None,
+            key_path: None,
+            static_dir: static_dir.clone(),
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+
+    let cookie = exchange_cookie(port, &module1.create_bootstrap_url().unwrap());
+    let raw_sid = cookie.split_once('=').unwrap().1;
+    let persisted = fs::read_to_string(data_dir.join("web-sessions.json")).unwrap();
+    assert!(
+        !persisted.contains(raw_sid),
+        "persisted session file must store SHA-256 hashes, never raw session cookies"
+    );
+
+    let (mut ws1, _) = connect_ws(port, &cookie).unwrap();
+    let hello1: Value = serde_json::from_str(ws1.read().unwrap().to_text().unwrap()).unwrap();
+    let asset_v1 = hello1["asset_version"].as_str().unwrap().to_owned();
+    assert_eq!(asset_v1.len(), 16);
+
+    // 2. Simulate process restart (stop + new WebServerModule instance) and asset upgrade.
+    module1.stop();
+    drop(ws1);
+    drop(module1);
+
+    fs::write(static_dir.join("index.html"), "<html>v2-upgraded</html>").unwrap();
+
+    let uploads2 = UploadStore::new(data_dir.join("web-uploads"));
+    let backend2 = Arc::new(MockBackend {
+        instance_id: "inst-test-2".into(),
+        revision: AtomicU64::new(42),
+        active_subscriptions: Arc::new(AtomicUsize::new(0)),
+        total_subscriptions: Arc::new(AtomicUsize::new(0)),
+        senders: Arc::new(Mutex::new(Vec::new())),
+        uploads: uploads2.clone(),
+    });
+    let module2 = WebServerModule::new(
+        backend2,
+        uploads2,
+        WebServerConfig::disabled(static_dir.clone(), data_dir.clone()),
+    );
+    module2
+        .apply_config(WebServerConfig {
+            enabled: true,
+            port,
+            tls_mode: WebTlsMode::Off,
+            cert_path: None,
+            key_path: None,
+            static_dir: static_dir.clone(),
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+
+    // Existing cookie remains authenticated after restart.
+    let health = http_roundtrip(
+        port,
+        &format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"),
+    );
+    assert!(health.starts_with("HTTP/1.1 200 OK"));
+    let health_json: Value = serde_json::from_str(health.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(health_json["authenticated"], true);
+    assert_eq!(health_json["instance_id"], "inst-test-2");
+
+    let (mut ws2, _) = connect_ws(port, &cookie).unwrap();
+    let hello2: Value = serde_json::from_str(ws2.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(hello2["instance_id"], "inst-test-2");
+    assert_ne!(hello2["asset_version"].as_str().unwrap(), asset_v1);
+    let _ = ws2.close(None);
+    drop(ws2);
+
+    // 3. Disabling Web mode clears persisted sessions so re-enabling rejects old cookies.
+    module2
+        .apply_config(WebServerConfig {
+            enabled: false,
+            port,
+            tls_mode: WebTlsMode::Off,
+            cert_path: None,
+            key_path: None,
+            static_dir: static_dir.clone(),
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+    assert!(!data_dir.join("web-sessions.json").exists());
+
+    module2
+        .apply_config(WebServerConfig {
+            enabled: true,
+            port,
+            tls_mode: WebTlsMode::Off,
+            cert_path: None,
+            key_path: None,
+            static_dir: static_dir.clone(),
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+    let rejected = http_roundtrip(
+        port,
+        &format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"),
+    );
+    let rejected_json: Value =
+        serde_json::from_str(rejected.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(rejected_json["authenticated"], false);
+
+    // 4. Explicit revoke_all_sessions clears persisted sessions across subsequent restarts too.
+    let cookie2 = exchange_cookie(port, &module2.create_bootstrap_url().unwrap());
+    assert!(data_dir.join("web-sessions.json").exists());
+    module2.revoke_all_sessions();
+    assert!(!data_dir.join("web-sessions.json").exists());
+    let after_revoke = http_roundtrip(
+        port,
+        &format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie2}\r\n\r\n"),
+    );
+    let after_revoke_json: Value =
+        serde_json::from_str(after_revoke.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(after_revoke_json["authenticated"], false);
+
+    module2.stop();
+}

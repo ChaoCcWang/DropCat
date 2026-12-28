@@ -8,7 +8,7 @@ use std::time::Duration;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::AuthState;
+use crate::auth::{clear_persisted_sessions, sessions_store_path, AuthState};
 use crate::backend::{UploadStore, WebRuntimeBackend};
 use crate::http::{handle_connection, HttpContext, WebStream};
 use crate::tls::{
@@ -66,9 +66,11 @@ struct RunningServer {
 }
 
 impl RunningServer {
-    fn shutdown(mut self) {
+    fn shutdown(mut self, revoke_sessions: bool) {
+        if revoke_sessions {
+            self.auth.revoke_all_sessions();
+        }
         self.stop_flag.store(true, Ordering::SeqCst);
-        self.auth.revoke_all_sessions();
         self.hub.disconnect_all();
         // Wake blocking accept() on loopback.
         let _ = TcpStream::connect_timeout(
@@ -167,8 +169,9 @@ impl WebServerModule {
 
         if !config.enabled {
             if let Some(prev) = guard.running.take() {
-                prev.shutdown();
+                prev.shutdown(true);
             }
+            clear_persisted_sessions(&config.data_dir);
             self.uploads.cleanup_all();
             guard.config = config;
             guard.last_error = None;
@@ -197,7 +200,7 @@ impl WebServerModule {
             None
         };
         if let Some(prev) = previous {
-            prev.shutdown();
+            prev.shutdown(false);
         }
 
         let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
@@ -215,7 +218,7 @@ impl WebServerModule {
 
         // New port bound successfully; now safely shut down old server on old port if any.
         if let Some(prev) = guard.running.take() {
-            prev.shutdown();
+            prev.shutdown(false);
         }
 
         let running = self.spawn_listener(listener, &config, tls_config, cert_fingerprint)?;
@@ -226,13 +229,15 @@ impl WebServerModule {
         Ok(self.status())
     }
 
+    /// Stops the listener cleanly while preserving persisted sessions so browser tabs
+    /// can reconnect seamlessly after a process restart.
     pub fn stop(&self) {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if let Some(prev) = guard.running.take() {
-            prev.shutdown();
+            prev.shutdown(false);
         }
         self.uploads.cleanup_all();
     }
@@ -268,6 +273,7 @@ impl WebServerModule {
             running.auth.revoke_all_sessions();
             running.hub.disconnect_all();
         }
+        clear_persisted_sessions(&guard.config.data_dir);
     }
 
     fn spawn_listener(
@@ -278,7 +284,9 @@ impl WebServerModule {
         cert_fingerprint: Option<String>,
     ) -> Result<RunningServer, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let auth = Arc::new(AuthState::new());
+        let auth = Arc::new(AuthState::with_persistence(sessions_store_path(
+            &config.data_dir,
+        )));
         let hub = LazySubscriptionHub::new(Arc::clone(&self.backend));
 
         let ctx = Arc::new(HttpContext {

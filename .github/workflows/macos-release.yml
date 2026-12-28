@@ -481,6 +481,32 @@ jobs:
               --generate-notes
           fi
 
+      - name: Push Homebrew Tap Cask (optional)
+        if: steps.meta.outputs.create_release == 'true' && steps.meta.outputs.is_prerelease == 'false' && steps.meta.outputs.arch == 'universal'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VAR_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "未配置 HOMEBREW_TAP_TOKEN Secret，跳过 Homebrew Cask 自动同步。"
+            exit 0
+          fi
+          TAP_REPO="${VAR_TAP_REPO:-${GITHUB_REPOSITORY_OWNER}/homebrew-dropcat}"
+          TAP_OWNER="${TAP_REPO%%/*}"
+          ./scripts/push-homebrew-tap.sh \
+            --tap-repo "${TAP_REPO}" \
+            --commit-message "dropcat ${VERSION} (macos desktop cask)" \
+            -- \
+            --cask-only \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tap-owner "${TAP_OWNER}" \
+            --macos-sums apps/macos/dist/SHA256SUMS.txt
+
       - name: Write job summary
         shell: bash
         run: |

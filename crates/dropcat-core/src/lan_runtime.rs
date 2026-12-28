@@ -1036,6 +1036,9 @@ impl OnlinePeerEntry {
     }
 }
 
+/// 后台自动接收普通文件时用于解析保存目录的回调；返回 `None` 表示保持待确认状态。
+pub type AutoAcceptDirResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
 /// 局域网安全传输运行时：管理统一 TCP/TLS 1.3 监听端口、首次配对通道、已配对重连与在线状态。
 pub struct LanRuntime {
     service: Arc<CoreService>,
@@ -1061,6 +1064,7 @@ pub struct LanRuntime {
     transport_registry: TransportRegistry,
     peer_paths: Arc<Mutex<HashMap<String, PeerMultipathState>>>,
     relay_candidate_source: Mutex<Option<Arc<dyn RelayCandidateSource>>>,
+    auto_accept_dir_resolver: Mutex<Option<AutoAcceptDirResolver>>,
     /// 本次配对尝试中由 Relay 打开的回环桥接地址（配对终态后主动关闭）。
     relay_pairing_bridges: Mutex<HashSet<SocketAddr>>,
     device_relay: Mutex<device_relay::Forwarder>,
@@ -1237,6 +1241,7 @@ impl LanRuntime {
             peer_paths: Arc::new(Mutex::new(HashMap::new())),
             relay_candidate_source: Mutex::new(None),
             relay_pairing_bridges: Mutex::new(HashSet::new()),
+            auto_accept_dir_resolver: Mutex::new(None),
             device_relay: Mutex::default(),
             #[cfg(test)]
             auto_reconnect_paused_for_test: AtomicBool::new(pause_auto_reconnect),
@@ -1305,6 +1310,13 @@ impl LanRuntime {
     pub fn set_relay_candidate_source(&self, source: Option<Arc<dyn RelayCandidateSource>>) {
         if let Ok(mut guard) = self.relay_candidate_source.lock() {
             *guard = source;
+        }
+    }
+
+    /// 绑定或解绑后台普通文件自动接收目录解析器（例如无界面 Runtime Core 在关闭接收前确认时自动落盘）。
+    pub fn set_auto_accept_dir_resolver(&self, resolver: Option<AutoAcceptDirResolver>) {
+        if let Ok(mut guard) = self.auto_accept_dir_resolver.lock() {
+            *guard = resolver;
         }
     }
 
@@ -7058,7 +7070,7 @@ fn handle_incoming_file_offer(
 
     if let Ok(mut ft) = rt.file_transfers.lock() {
         ft.pending_offers.insert(
-            req_hex,
+            req_hex.clone(),
             PendingIncomingOffer {
                 conn_id,
                 request_id_bytes: request_id,
@@ -7068,6 +7080,26 @@ fn handle_incoming_file_offer(
                 expires_at: Instant::now() + FILE_OFFER_TIMEOUT,
             },
         );
+    }
+    let auto_dir = rt
+        .auto_accept_dir_resolver
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .and_then(|resolver| resolver());
+    if let Some(save_dir) = auto_dir {
+        match rt.accept_file_offer(&req_hex, &save_dir) {
+            Ok(()) => return,
+            Err(err) => {
+                log_warn(
+                    "file",
+                    format!(
+                        "后台自动接收文件请求失败（request={}，已保留待确认）：{err}",
+                        &req_hex[..req_hex.len().min(12)]
+                    ),
+                );
+            }
+        }
     }
     let _ = rt.service.notify_change();
 }
