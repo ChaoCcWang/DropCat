@@ -295,8 +295,9 @@ impl RuntimeSecretStore {
 
     fn read_expected_fingerprint(&self) -> Option<String> {
         let raw = fs::read_to_string(self.data_dir.join(FINGERPRINT_FILE)).ok()?;
-        let trimmed = raw.trim().to_ascii_lowercase();
-        (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())).then_some(trimmed)
+        let first_line = raw.lines().next()?.trim().to_ascii_lowercase();
+        (first_line.len() == 64 && first_line.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(first_line)
     }
 
     fn write_expected_fingerprint(&self, device_id: &str) -> Result<(), String> {

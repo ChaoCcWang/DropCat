@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// Returns the platform-standard per-user DropCat data directory, matching the
 /// existing macOS (`~/Library/Application Support/DropCat`) and Windows
-/// (`%APPDATA%\DropCat`) desktop apps so Runtime Core and Desktop share data.
+/// (`%LOCALAPPDATA%\DropCat`) desktop apps so Runtime Core and Desktop share data.
 pub fn default_data_dir() -> PathBuf {
     if let Some(custom) = std::env::var_os("DROPCAT_DATA_DIR") {
         let p = PathBuf::from(custom);
@@ -10,43 +10,7 @@ pub fn default_data_dir() -> PathBuf {
             return p;
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("DropCat");
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("DropCat");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(profile)
-                .join("AppData")
-                .join("Roaming")
-                .join("DropCat");
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            let p = PathBuf::from(xdg);
-            if !p.as_os_str().is_empty() {
-                return p.join("dropcat");
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("dropcat");
-        }
-    }
-    std::env::temp_dir().join("dropcat")
+    os_standard_data_dir()
 }
 
 pub fn is_default_data_dir(dir: &Path) -> bool {
@@ -67,13 +31,16 @@ fn os_standard_data_dir() -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("DropCat");
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local_appdata);
+            if !p.as_os_str().is_empty() {
+                return p.join("DropCat");
+            }
         }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             return PathBuf::from(profile)
                 .join("AppData")
-                .join("Roaming")
+                .join("Local")
                 .join("DropCat");
         }
     }
