@@ -177,6 +177,8 @@ brew install dropcat
 brew install {tap_owner}/dropcat/dropcat
 ```
 
+> Homebrew 7+ 首次从第三方 Tap 安装或加载 Cask 时，若提示未受信任的 Tap，先执行一次 `brew trust {tap_owner.lower()}/dropcat`。
+
 启动用户态后台服务并打开浏览器端（**切勿使用 `sudo`**）：
 
 ```bash
@@ -189,6 +191,8 @@ dropcat web open
 
 ```bash
 brew install --cask {tap_owner}/dropcat/dropcat
+# 若此前已手动安装过 /Applications/DropCat.app，加 --force 改由 Cask 接管：
+brew install --cask --force {tap_owner}/dropcat/dropcat
 ```
 
 ## 升级

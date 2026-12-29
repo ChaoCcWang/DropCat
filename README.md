@@ -177,6 +177,8 @@ DropCat 通过自有 Tap（`ChaoCcWang/homebrew-dropcat`）分发，遵循 Homeb
 brew install ChaoCcWang/dropcat/dropcat
 ```
 
+> Homebrew 7+ 首次从第三方 Tap 安装或加载 Cask 时，若提示未受信任的 Tap，按提示执行一次 `brew trust chaoccwang/dropcat` 即可。
+
 安装内容包含 `dropcatd`（后台核心）、`dropcat`（CLI）与共享静态前端 `web-ui/`。以**当前普通用户**启动后台服务（**切勿使用 `sudo`**）：
 
 ```bash
@@ -198,6 +200,8 @@ brew update && brew upgrade dropcat
 
 ```bash
 brew install --cask ChaoCcWang/dropcat/dropcat
+# 若此前通过 .dmg/.pkg 手动安装过 /Applications/DropCat.app，可加 --force 改由 Homebrew Cask 接管：
+brew install --cask --force ChaoCcWang/dropcat/dropcat
 # 升级桌面应用：
 brew upgrade --cask dropcat
 ```
